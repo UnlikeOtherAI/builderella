@@ -11,6 +11,7 @@ use bella_core::job::Priority;
 use bella_core::{Clock, UnixMillis};
 use bella_ledger::{AttemptTarget, Ledger, LedgerError};
 use bella_net::{ControllerUrl, Fingerprint};
+use bella_scheduler::OfferSetback;
 use bella_store::FsStore;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,7 +106,7 @@ pub(crate) struct Shared {
     pub enroll_limiter: Mutex<EnrollLimiter>,
     /// Machines that recently declined a job or let its offer expire, each
     /// with the time until which the job is not offered there again.
-    pub rejections: Mutex<HashMap<JobId, Vec<(MachineId, UnixMillis)>>>,
+    pub rejections: Mutex<HashMap<JobId, Vec<(MachineId, UnixMillis, OfferSetback)>>>,
     /// Cancellations awaiting the worker's first sign of cleanup.
     pub pending_cancels: Mutex<HashMap<AttemptId, PendingCommand>>,
     /// When `FinishEnvironment` was last sent for an attempt.
@@ -228,11 +229,11 @@ impl Shared {
 
     /// Remember that `machine` should not be offered `job` again for the
     /// rejection back-off.
-    pub(crate) fn note_rejection(&self, job: &JobId, machine: &MachineId) {
+    pub(crate) fn note_rejection(&self, job: &JobId, machine: &MachineId, setback: OfferSetback) {
         let until = self.now().plus(self.tuning.rejection_backoff);
         let mut rejections = lock(&self.rejections);
         let entry = rejections.entry(job.clone()).or_default();
-        entry.retain(|(id, _)| id != machine);
-        entry.push((machine.clone(), until));
+        entry.retain(|(id, _, _)| id != machine);
+        entry.push((machine.clone(), until, setback));
     }
 }

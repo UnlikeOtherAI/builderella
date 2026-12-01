@@ -4,7 +4,7 @@ use crate::support::*;
 use bella_core::UnixMillis;
 use bella_core::job::{Priority, QueueReasonCode as Code};
 use bella_core::resources::ResourceVector;
-use bella_scheduler::{QueuedJob, SchedulerConfig, schedule};
+use bella_scheduler::{OfferSetback, QueuedJob, SchedulerConfig, schedule};
 
 const TICK_MS: u64 = 1_000;
 
@@ -338,7 +338,11 @@ fn a_machine_is_only_kept_free_for_a_job_that_is_waiting_for_room_on_it() {
     let box_ = machine("box", 16, 16);
     // The old job is not short of room: this machine declined it.
     let mut declined: QueuedJob = job("declined", &p, 900_000, spec(1, 12));
-    declined.recently_rejected_by = vec![(box_.id.clone(), UnixMillis(NOW + 60_000))];
+    declined.recently_rejected_by = vec![(
+        box_.id.clone(),
+        UnixMillis(NOW + 60_000),
+        OfferSetback::Declined,
+    )];
     let small = job("small", &p, 1_000, spec(1, 4));
     let mut state = fleet(
         vec![box_.clone()],

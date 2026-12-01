@@ -84,7 +84,11 @@ async fn expire_offers(app: &App) -> Result<(), LedgerError> {
             machine_id = %target.machine_id,
             "offer expired; job queued again"
         );
-        app.note_rejection(&target.job_id, &target.machine_id);
+        app.note_rejection(
+            &target.job_id,
+            &target.machine_id,
+            bella_scheduler::OfferSetback::Expired,
+        );
         let revoke = ControllerCommand::Revoke {
             attempt: target.attempt,
             reason: "the offer expired".into(),

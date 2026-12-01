@@ -764,7 +764,11 @@ impl Session {
                     generation = attempt.generation,
                     "offer rejected; job queued again"
                 );
-                self.app.note_rejection(&job_id, self.machine());
+                self.app.note_rejection(
+                    &job_id,
+                    self.machine(),
+                    bella_scheduler::OfferSetback::Declined,
+                );
                 self.app.changed();
             }
             Ok((OfferReplyOutcome::AlreadyReleased, _)) => {}

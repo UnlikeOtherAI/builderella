@@ -9,7 +9,8 @@ use bella_core::platform::{
 use bella_core::resources::ResourceVector;
 use bella_core::{JobId, UnixMillis};
 use bella_scheduler::{
-    MachineState, QueuedJob, effective_capacity, evaluate, explain, job_blocker, schedule,
+    MachineState, OfferSetback, QueuedJob, effective_capacity, evaluate, explain, job_blocker,
+    schedule,
 };
 
 fn mac(name: &str) -> MachineState {
@@ -674,9 +675,14 @@ fn a_recent_rejection_keeps_the_job_off_that_machine_until_it_expires() {
     let a = machine("alpha", 8, 32);
     let b = machine("beta", 4, 8);
     let mut queued = job("build", &p, 0, spec(2, 4));
-    queued.recently_rejected_by = vec![(a.id.clone(), UnixMillis(NOW + 30_000))];
+    queued.recently_rejected_by = vec![(
+        a.id.clone(),
+        UnixMillis(NOW + 30_000),
+        OfferSetback::Expired,
+    )];
 
-    // Alpha has more headroom and would win, but it declined this job.
+    // Alpha has more headroom and would win, but it let this job's offer
+    // expire.
     let state = fleet(
         vec![a.clone(), b.clone()],
         vec![p.clone()],
@@ -691,9 +697,16 @@ fn a_recent_rejection_keeps_the_job_off_that_machine_until_it_expires() {
     let found = blocker_on(reason, "alpha");
     assert!(!found.permanent);
     assert!(found.message.contains("again in 30 s"), "{}", found.message);
+    assert!(
+        found
+            .message
+            .starts_with("did not answer this job's last offer"),
+        "an expired offer is not called a refusal: {}",
+        found.message
+    );
 
     // Once the avoidance window has passed the machine is offered again.
-    queued.recently_rejected_by = vec![(a.id.clone(), UnixMillis(NOW))];
+    queued.recently_rejected_by = vec![(a.id.clone(), UnixMillis(NOW), OfferSetback::Declined)];
     let state = fleet(vec![a.clone(), b], vec![p], vec![queued.clone()]);
     assert_eq!(offered_machine(&schedule(&state), &queued), a.id);
 }

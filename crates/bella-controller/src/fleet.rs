@@ -165,7 +165,7 @@ pub(crate) fn fleet_state(shared: &Shared, ledger: &Ledger) -> Result<FleetState
     let rejections = {
         let mut rejections = lock(&shared.rejections);
         rejections.retain(|job, machines| {
-            machines.retain(|(_, until)| *until > now);
+            machines.retain(|(_, until, _)| *until > now);
             !machines.is_empty() && queued_ids.contains(job)
         });
         rejections.clone()

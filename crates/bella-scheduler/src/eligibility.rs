@@ -492,17 +492,17 @@ impl<'a> Fleet<'a> {
         }
 
         let now = self.state.now;
-        let avoid_until = job
+        let avoid = job
             .recently_rejected_by
             .iter()
-            .filter(|(id, until)| *id == machine.id && *until > now)
-            .map(|(_, until)| *until)
-            .max();
-        if let Some(until) = avoid_until {
+            .filter(|(id, until, _)| *id == machine.id && *until > now)
+            .max_by_key(|(_, until, _)| *until);
+        if let Some((_, until, setback)) = avoid {
             return Some(temporary(
                 Code::OfferRejected,
                 format!(
-                    "declined this job recently; it is offered here again in {}",
+                    "{}; it is offered here again in {}",
+                    setback.describe(),
                     units::duration_ms(until.0.saturating_sub(now.0))
                 ),
             ));

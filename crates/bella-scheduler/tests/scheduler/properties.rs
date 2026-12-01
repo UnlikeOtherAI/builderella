@@ -7,8 +7,8 @@ use bella_core::platform::{CapabilityRequirement, Os, PlacementChoice, PlatformS
 use bella_core::resources::ResourceVector;
 use bella_core::{MachineId, ProjectId, UnixMillis};
 use bella_scheduler::{
-    FleetState, HeldAttempt, MachineState, ProjectState, QueuedJob, Schedule, effective_capacity,
-    evaluate, schedule,
+    FleetState, HeldAttempt, MachineState, OfferSetback, ProjectState, QueuedJob, Schedule,
+    effective_capacity, evaluate, schedule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -223,7 +223,11 @@ fn random_job(
     }
     if rng.chance(8) && !machines.is_empty() {
         let until = NOW - 10_000 + rng.below(20_000);
-        queued.recently_rejected_by = vec![(pick(rng, machines).id, UnixMillis(until))];
+        queued.recently_rejected_by = vec![(
+            pick(rng, machines).id,
+            UnixMillis(until),
+            OfferSetback::Declined,
+        )];
     }
     queued
 }
