@@ -434,12 +434,10 @@ impl<'a> Fleet<'a> {
                 "its previous attempts are still being reconciled".to_string(),
             ));
         }
-        if has(Flag::Quarantined) {
-            return Some(temporary(
-                Code::Quarantined,
-                "holds capacity whose cleanup could not be verified".to_string(),
-            ));
-        }
+        // A quarantined attempt keeps its own reservation (it is in
+        // `reserved`), so it never frees capacity it may still be using. The
+        // rest of the machine stays usable: blocking the whole machine left a
+        // worker that could not even run the build that fixes its cleanup.
         if has(Flag::Upgrading) {
             return Some(temporary(
                 Code::MachineUpgrading,

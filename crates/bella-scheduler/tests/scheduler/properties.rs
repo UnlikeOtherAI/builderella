@@ -330,8 +330,8 @@ fn check(seed: u64, state: &FleetState, plan: &Schedule) {
             "{ctx}"
         );
         assert!(
-            machine.flags.is_empty(),
-            "{ctx}: every flag stops new offers"
+            machine.flags.iter().all(|flag| *flag == Flag::Quarantined),
+            "{ctx}: every flag but quarantine stops new offers"
         );
         assert!(
             machine.telemetry_age_ms.is_some_and(|age| age <= 15_000),

@@ -590,12 +590,6 @@ fn each_temporary_condition_has_its_own_code() {
             "still being reconciled",
         ),
         (
-            "quarantined",
-            |m| m.flags = vec![Flag::Quarantined],
-            Code::Quarantined,
-            "could not be verified",
-        ),
-        (
             "upgrading",
             |m| m.flags = vec![Flag::Upgrading],
             Code::MachineUpgrading,
@@ -1061,4 +1055,23 @@ fn evaluate_reports_every_machine_in_id_order() {
         .expect("the small machine is blocked");
     assert_eq!(blocked.machine, "small");
     assert_eq!(blocked.code, Code::MachineTooSmall);
+}
+
+/// A quarantined attempt holds only its own reservation: the machine keeps
+/// taking work in the capacity that is left, and never in what is held.
+#[test]
+fn a_quarantined_attempt_holds_its_capacity_but_not_the_whole_machine() {
+    let p = project("app");
+    let mut m = machine("box", 8, 32);
+    m.flags = vec![Flag::Quarantined];
+    m.reserved = ResourceVector::new(6000, 16 * GIB, 0);
+    m.held_attempts = 1;
+
+    let fits = job("small", &p, 0, spec(2, 4));
+    let plan = schedule(&fleet(vec![m.clone()], vec![p.clone()], vec![fits.clone()]));
+    assert_eq!(offered_machine(&plan, &fits), m.id);
+
+    let too_big = job("big", &p, 0, spec(4, 4));
+    let found = sole_blocker(m, too_big);
+    assert_ne!(found.code, Code::Quarantined);
 }
