@@ -478,9 +478,16 @@ impl<'a> Fleet<'a> {
             ));
         }
         if !machine.admitting {
+            // The heartbeat says only that the worker refuses new work. When
+            // its own job-count limit or the live budget explains the refusal
+            // for this job, name that, with its numbers.
+            if let Some(load) = load_blocker(job, machine, &MachineLoad::of(machine)) {
+                return Some(load);
+            }
             return Some(temporary(
                 Code::ForegroundProtection,
-                "its protection loop is not admitting new work right now".to_string(),
+                "its worker is holding back new work to protect what the machine itself is running"
+                    .to_string(),
             ));
         }
 

@@ -635,7 +635,7 @@ fn each_temporary_condition_has_its_own_code() {
             "not-admitting",
             |m| m.admitting = false,
             Code::ForegroundProtection,
-            "not admitting new work",
+            "holding back new work to protect what the machine itself is running",
         ),
     ];
     for (name, tweak, code, text) in cases {
@@ -1074,4 +1074,35 @@ fn a_quarantined_attempt_holds_its_capacity_but_not_the_whole_machine() {
     let too_big = job("big", &p, 0, spec(4, 4));
     let found = sole_blocker(m, too_big);
     assert_ne!(found.code, Code::Quarantined);
+}
+
+/// A worker that refuses new work because it is at its job-count limit, or
+/// because the job does not fit what it can grant, says so with numbers
+/// rather than a generic refusal.
+#[test]
+fn a_refusing_worker_names_the_limit_or_shortfall_that_explains_it() {
+    let p = project("app");
+    let mut at_limit = machine("busy", 8, 32);
+    at_limit.admitting = false;
+    at_limit.policy.max_concurrent_attempts = Some(1);
+    at_limit.held_attempts = 1;
+    at_limit.reserved = ResourceVector::new(2000, 4 * GIB, 0);
+    let found = sole_blocker(at_limit, job("build", &p, 0, spec(2, 4)));
+    assert_eq!(found.code, Code::MachineConcurrencyLimit);
+    assert!(
+        found.message.contains("1 of at most 1"),
+        "{}",
+        found.message
+    );
+
+    let mut small = machine("small", 8, 32);
+    small.admitting = false;
+    small.effective_budget = Some(ResourceVector::new(8000, 4 * GIB, 100 * GIB));
+    let found = sole_blocker(small, job("big", &p, 0, spec(2, 6)));
+    assert_eq!(found.code, Code::WaitingForCapacity);
+    assert!(
+        found.message.starts_with("needs 6 GiB"),
+        "{}",
+        found.message
+    );
 }
