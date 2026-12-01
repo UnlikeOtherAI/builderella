@@ -30,7 +30,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{Instrument, debug, info, warn};
 
@@ -395,7 +395,19 @@ async fn read_loop(mut session: Session, stream: &mut Stream) {
     // is closing.
     let handler = async move {
         while let Some(message) = queued.recv().await {
-            if let Flow::Close(reason) = session.handle(message).await {
+            let kind = message_kind(&message);
+            let started = Instant::now();
+            let flow = session.handle(message).await;
+            let took = started.elapsed();
+            if took >= SLOW_HANDLING {
+                warn!(
+                    kind,
+                    took_ms = took.as_millis() as u64,
+                    backlog = queued.len(),
+                    "handling a worker message took a long time"
+                );
+            }
+            if let Flow::Close(reason) = flow {
                 session.conn.close(reason);
                 return true;
             }
@@ -414,6 +426,23 @@ async fn read_loop(mut session: Session, stream: &mut Stream) {
             }
         }
         _ = &mut handler => {}
+    }
+}
+
+/// Handling a worker message this long holds up every message behind it,
+/// heartbeats included, so it is logged.
+const SLOW_HANDLING: Duration = Duration::from_secs(2);
+
+fn message_kind(message: &WorkerMsg) -> &'static str {
+    match message {
+        WorkerMsg::Hello { .. } => "hello",
+        WorkerMsg::Heartbeat { .. } => "heartbeat",
+        WorkerMsg::OfferReply { .. } => "offer_reply",
+        WorkerMsg::CommandAck { .. } => "command_ack",
+        WorkerMsg::AttemptEvent { .. } => "attempt_event",
+        WorkerMsg::Log { .. } => "log",
+        WorkerMsg::InventoryChanged { .. } => "inventory_changed",
+        WorkerMsg::Pong { .. } => "pong",
     }
 }
 
