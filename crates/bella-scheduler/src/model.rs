@@ -37,6 +37,10 @@ pub struct MachineState {
     /// Sum of every reservation held on this machine, including offered,
     /// uncertain and quarantined ones.
     pub reserved: ResourceVector,
+    /// The part of `reserved` held by quarantined attempts. Unlike other
+    /// reservations it is not released by waiting, so the scheduler never
+    /// keeps a machine free for a job that only fits once it is.
+    pub quarantined: ResourceVector,
     /// Number of attempts holding those reservations.
     pub held_attempts: u32,
     pub connected: bool,

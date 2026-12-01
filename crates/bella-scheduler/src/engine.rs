@@ -516,7 +516,13 @@ impl<'a> Pass<'a> {
         holdable
             .iter()
             .copied()
-            .filter(|&mi| peak.fits_within(&self.loads[mi].capacity))
+            // Waiting frees every reservation but a quarantined one.
+            .filter(|&mi| {
+                let reclaimable = self.loads[mi]
+                    .capacity
+                    .saturating_sub(&self.fleet.machines[mi].quarantined);
+                peak.fits_within(&reclaimable)
+            })
             .min_by_key(|&mi| {
                 let load = &self.loads[mi];
                 let free = load.capacity.saturating_sub(&load.reserved);
