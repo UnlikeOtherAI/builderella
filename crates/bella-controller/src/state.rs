@@ -12,6 +12,10 @@ use bella_core::{Clock, UnixMillis};
 use bella_ledger::{AttemptTarget, Ledger, LedgerError};
 use bella_net::{ControllerUrl, Fingerprint};
 use bella_scheduler::OfferSetback;
+
+/// A machine that did not take a job's offer, until when the job stays off
+/// it, and why.
+pub type Setback = (MachineId, UnixMillis, OfferSetback);
 use bella_store::FsStore;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,9 +108,9 @@ pub(crate) struct Shared {
     dispatch_wake: Notify,
     pub events: EventBus,
     pub enroll_limiter: Mutex<EnrollLimiter>,
-    /// Machines that recently declined a job or let its offer expire, each
-    /// with the time until which the job is not offered there again.
-    pub rejections: Mutex<HashMap<JobId, Vec<(MachineId, UnixMillis, OfferSetback)>>>,
+    /// Machines that recently did not take a job's offer, each with the time
+    /// until which the job is not offered there again, and why.
+    pub rejections: Mutex<HashMap<JobId, Vec<Setback>>>,
     /// Cancellations awaiting the worker's first sign of cleanup.
     pub pending_cancels: Mutex<HashMap<AttemptId, PendingCommand>>,
     /// When `FinishEnvironment` was last sent for an attempt.

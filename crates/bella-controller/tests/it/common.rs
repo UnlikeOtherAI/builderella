@@ -188,11 +188,16 @@ impl Harness {
     }
 
     /// Enroll a 16-CPU, 64 GiB builder, connect it and send one heartbeat,
-    /// so it can be offered work.
+    /// so it can be offered work. Returns once the controller has recorded
+    /// the heartbeat: frames are handled after they arrive, not as they do.
     pub async fn worker(&self, name: &str) -> FakeWorker {
         let enrolled = self.enroll(name, 16, 64).await;
         let (mut worker, _) = FakeWorker::connect(self, &enrolled, boot(1), 1, Vec::new()).await;
         worker.heartbeat().await;
+        self.machine_until(&worker.machine_id, "the first heartbeat", |machine| {
+            machine.telemetry.is_some()
+        })
+        .await;
         worker
     }
 
