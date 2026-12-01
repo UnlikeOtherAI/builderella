@@ -203,6 +203,9 @@ pub fn job_detail(job: &JobView) -> String {
             line.push_str(", released");
         }
         lines.push(line);
+        if let Some(reason) = &attempt.quarantine_reason {
+            lines.push(format!("  quarantined: {reason}"));
+        }
         for step in &attempt.steps {
             let mut line = format!("  step {:<20} {}", step.name, wire_name(&step.state));
             if let Some(code) = step.exit_code {

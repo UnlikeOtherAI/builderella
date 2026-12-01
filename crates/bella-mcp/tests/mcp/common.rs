@@ -88,6 +88,7 @@ pub fn attempt_view(generation: u32, machine: &str, phase: JobPhase) -> AttemptV
         started_at: None,
         exited_at: None,
         released_at: None,
+        quarantine_reason: None,
         steps: Vec::new(),
     }
 }

@@ -278,6 +278,10 @@ pub struct AttemptView {
     pub exited_at: Option<UnixMillis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_at: Option<UnixMillis>,
+    /// Why the worker could not verify cleanup, as it reported it, while the
+    /// attempt is or was quarantined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_reason: Option<String>,
     #[serde(default)]
     pub steps: Vec<StepView>,
 }

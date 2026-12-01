@@ -780,6 +780,7 @@ fn attempt(job_key: &str, generation: u32, machine: &str, phase: JobPhase) -> At
         started_at: None,
         exited_at: None,
         released_at: None,
+        quarantine_reason: None,
         steps: Vec::new(),
     }
 }

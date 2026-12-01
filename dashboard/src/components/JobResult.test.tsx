@@ -25,6 +25,19 @@ const quarantined = find(
 const failed = find((j) => j.outcome?.type === 'failed', 'failed');
 
 describe('JobResult', () => {
+  it("shows the worker's reason when cleanup is quarantined", () => {
+    const withReason: JobView = {
+      ...quarantined,
+      attempts: quarantined.attempts.map((attempt, index, all) =>
+        index === all.length - 1
+          ? { ...attempt, quarantine_reason: 'the workspace could not be removed: Permission denied' }
+          : attempt,
+      ),
+    };
+    render(<JobResult job={withReason} />);
+    expect(screen.getByText(/Permission denied/)).toBeTruthy();
+  });
+
   it('shows a settled pass as settled', () => {
     const { container } = render(<JobResult job={settled} />);
     expect(screen.getByText('Passed')).toBeTruthy();

@@ -2922,3 +2922,10 @@ dialog.drawer[open] {
     display: none;
   }
 }
+
+/* The worker's own words for why cleanup could not be verified. */
+.result-reason {
+  margin: 8px 0 0;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}

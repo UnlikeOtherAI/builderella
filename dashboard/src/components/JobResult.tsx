@@ -7,6 +7,11 @@ import { Chip, Help } from './ui';
  * statements. A job that passed but has not been cleaned up is marked as
  * not settled, so it cannot be read as finished business.
  */
+/** The worker's reason for the newest quarantined attempt, if any. */
+function quarantineReason(job: JobView): string | undefined {
+  return [...job.attempts].reverse().find((attempt) => attempt.quarantine_reason)?.quarantine_reason ?? undefined;
+}
+
 export function JobResult({ job }: { job: JobView }) {
   const summary = summarizeJob(job);
   // Before there is a result or any cleanup, the three parts would only say
@@ -40,6 +45,11 @@ export function JobResult({ job }: { job: JobView }) {
           </h3>
           <Chip tone={summary.cleanup.tone}>{summary.cleanup.label}</Chip>
           <p className="muted">{summary.cleanup.detail}</p>
+          {quarantineReason(job) ? (
+            <p className="result-reason">
+              <strong>Why:</strong> {quarantineReason(job)}
+            </p>
+          ) : null}
         </div>
         <div>
           <h3>Overall</h3>
