@@ -512,7 +512,9 @@ impl Ledger {
     /// current one is refused. The stored boot id is not changed here;
     /// only [`Ledger::reconcile`] accepts a new boot.
     pub fn record_heartbeat(&self, heartbeat: &Heartbeat) -> Result<HeartbeatOutcome> {
-        self.write(|c| {
+        // A heartbeat is superseded within seconds; losing the last one to a
+        // power cut costs nothing, so its commit does not wait for the disk.
+        self.write_relaxed(|c| {
             let machine = &heartbeat.machine_id;
             let row = load(c, machine)?;
             if !row.is_live() {

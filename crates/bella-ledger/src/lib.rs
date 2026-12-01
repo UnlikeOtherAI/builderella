@@ -75,6 +75,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -82,7 +83,13 @@ pub type Result<T, E = LedgerError> = std::result::Result<T, E>;
 
 /// The controller's durable state. See the crate documentation.
 pub struct Ledger {
+    /// The one connection that writes.
     conn: Mutex<Connection>,
+    /// Read-only connections. In WAL mode a reader sees the last committed
+    /// state and never waits for a writer, so queries do not queue behind
+    /// commits. Empty for an in-memory ledger, which reads on `conn`.
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
     clock: Arc<dyn Clock>,
     epoch: u64,
     fleet_id: FleetId,
@@ -113,7 +120,12 @@ impl Ledger {
         let path = path.as_ref();
         let conn = Connection::open(path)?;
         let log_dir = path.parent().unwrap_or(Path::new("")).join("logs");
-        Self::init(conn, clock, Some(log_dir))
+        let mut ledger = Self::init(conn, clock, Some(log_dir))?;
+        // Opened after `init`, so they see the migrated schema.
+        ledger.readers = (0..READERS)
+            .map(|_| open_reader(path).map(Mutex::new))
+            .collect::<Result<_>>()?;
+        Ok(ledger)
     }
 
     /// A private in-memory database, for tests and tools. Log bytes are
@@ -136,6 +148,8 @@ impl Ledger {
         tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
+            readers: Vec::new(),
+            next_reader: AtomicUsize::new(0),
             clock,
             epoch,
             fleet_id,
@@ -218,6 +232,60 @@ impl Ledger {
         }
     }
 
+    /// A read-only connection: a free one if there is one, otherwise the
+    /// next in turn. Without readers, the writing connection.
+    #[track_caller]
+    fn reader(&self) -> Held<'_> {
+        if self.readers.is_empty() {
+            return self.lock();
+        }
+        let caller = Location::caller();
+        let asked = Instant::now();
+        let free = self
+            .readers
+            .iter()
+            .find_map(|reader| reader.try_lock().ok());
+        let conn = free.unwrap_or_else(|| {
+            let turn = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+            self.readers[turn]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
+        Held {
+            conn,
+            caller,
+            waited: asked.elapsed(),
+            since: Instant::now(),
+        }
+    }
+
+    /// Like [`Ledger::write`], but the commit does not wait for the disk.
+    /// For records that are rewritten constantly and worth nothing after a
+    /// power cut, such as a heartbeat: in WAL mode the commit is still
+    /// atomic and the database stays consistent, and the next durable
+    /// commit makes it durable too.
+    #[track_caller]
+    pub(crate) fn write_relaxed<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock();
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let out = (|| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            schema::ensure_owner(&tx, self.epoch)?;
+            let ctx = Ctx {
+                conn: &tx,
+                now: self.clock.now(),
+                epoch: self.epoch,
+                fleet_id: &self.fleet_id,
+                log_dir: self.log_dir.as_deref(),
+            };
+            let out = f(&ctx)?;
+            tx.commit()?;
+            Ok(out)
+        })();
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        out
+    }
+
     /// Run a state transition in one immediate transaction, provided this
     /// ledger still owns the database.
     #[track_caller]
@@ -240,7 +308,7 @@ impl Ledger {
     /// Run queries against one consistent snapshot.
     #[track_caller]
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
-        let mut conn = self.lock();
+        let mut conn = self.reader();
         let tx = conn.transaction()?;
         let ctx = Ctx {
             conn: &tx,
@@ -251,6 +319,19 @@ impl Ledger {
         };
         f(&ctx)
     }
+}
+
+/// Read-only connections next to the writing one.
+const READERS: usize = 4;
+
+/// Open a read-only connection to the ledger at `path`.
+fn open_reader(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.set_prepared_statement_cache_capacity(256);
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    Ok(conn)
 }
 
 /// Every ledger user, heartbeats included, waits while one call holds the

@@ -100,6 +100,26 @@ fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Write the file's data to the disk. On Apple systems `sync_data` asks the
+/// drive to empty its whole cache (`F_FULLFSYNC`), which takes tens of
+/// milliseconds and holds up every other write on the volume; the ledger's
+/// own commits use a plain `fsync`, so the log bytes get the same.
+#[cfg(target_vendor = "apple")]
+fn flush(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `fsync` takes a file descriptor that `file` keeps open.
+    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn flush(file: &File) -> std::io::Result<()> {
+    file.sync_data()
+}
+
 /// Append bytes to an attempt's log file, durably, and return where they
 /// start. Only called with the ledger lock held, so there is one writer.
 fn append_to_file(dir: &Path, attempt: &str, bytes: &[u8]) -> std::io::Result<u64> {
@@ -114,7 +134,7 @@ fn append_to_file(dir: &Path, attempt: &str, bytes: &[u8]) -> std::io::Result<u6
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     let position = file.metadata()?.len();
     file.write_all(bytes)?;
-    file.sync_data()?;
+    flush(&file)?;
     if is_new {
         // The index must never point at a file whose name a crash could lose.
         sync_dir(dir)?;
