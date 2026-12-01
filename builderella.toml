@@ -21,23 +21,23 @@ steps = [
 description = "Clippy and unit tests of the Linux-specific crates on Linux"
 hosts = ["linux"]
 cpu = 1
-memory = "4GiB"
+memory = "1GiB"
 disk = "10GiB"
 timeout = "60m"
 steps = [
-  { name = "clippy", run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy -p bella-worker -p bella-contain --all-targets -- -D warnings" },
-  { name = "test", needs = ["clippy"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test -p bella-worker --lib" },
+  { name = "clippy", run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy -j 1 -p bella-worker -p bella-contain --all-targets -- -D warnings" },
+  { name = "test", needs = ["clippy"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test -j 1 -p bella-worker --lib" },
 ]
 
 [recipes.release-linux]
 description = "Release build of the bella binary for Linux"
 hosts = ["linux"]
 cpu = 1
-memory = "4GiB"
+memory = "1GiB"
 disk = "10GiB"
 timeout = "90m"
 artifacts = ["target/release/bella"]
-run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build --release --locked -p bella-cli"
+run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build -j 1 --release --locked -p bella-cli"
 
 [recipes.dashboard]
 description = "CI's dashboard gate: install, typecheck, unit tests and production build"
