@@ -319,7 +319,10 @@ fn machine_detail(machine: &MachineView) -> String {
         "  disk floor: keeps {} free on the work volume{}",
         crate::output::human_bytes(policy.disk_free_floor_min_bytes),
         if policy.disk_free_floor_percent > 0 {
-            format!(" or {}% of it, whichever is more", policy.disk_free_floor_percent)
+            format!(
+                " or {}% of it, whichever is more",
+                policy.disk_free_floor_percent
+            )
         } else {
             String::new()
         }

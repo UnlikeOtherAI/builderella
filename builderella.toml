@@ -1,0 +1,41 @@
+[project]
+name = "builderella"
+
+[recipes.check]
+description = "CI's Rust gate: rustfmt, clippy with warnings as errors, and the whole test suite"
+hosts = ["windows", "linux", "macos"]
+cpu = 12
+memory = "24GiB"
+disk = "30GiB"
+timeout = "60m"
+steps = [
+  { name = "fmt", run = "cargo fmt --all --check" },
+  { name = "clippy", run = "cargo clippy --workspace --all-targets -- -D warnings", needs = ["fmt"] },
+  { name = "test", run = "cargo test --workspace --no-fail-fast", needs = ["clippy"] },
+]
+
+[recipes.dashboard]
+description = "CI's dashboard gate: install, typecheck, unit tests and production build"
+hosts = ["windows", "linux", "macos"]
+cpu = 4
+memory = "8GiB"
+disk = "5GiB"
+timeout = "20m"
+cwd = "dashboard"
+artifacts = ["dashboard/dist/**"]
+steps = [
+  { name = "install", run = "npm ci" },
+  { name = "typecheck", run = "npm run typecheck", needs = ["install"] },
+  { name = "test", run = "npm test -- --run", needs = ["install"] },
+  { name = "build", run = "npm run build", needs = ["typecheck", "test"] },
+]
+
+[recipes.fixtures]
+description = "Regenerate the dashboard's mock data from bella-core"
+hosts = ["windows", "linux", "macos"]
+cpu = 4
+memory = "8GiB"
+disk = "10GiB"
+timeout = "20m"
+artifacts = ["fixtures.json"]
+run = "cargo run -q -p bella-core --example api_fixtures > fixtures.json"

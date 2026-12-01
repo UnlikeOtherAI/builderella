@@ -236,8 +236,20 @@ fn cleanup_pass(
 
     if let Some(workspace) = &record.workspace {
         let path = Path::new(workspace);
-        bella_materialize::remove_tree(path)
-            .map_err(|error| format!("the workspace could not be removed: {error}"))?;
+        match bella_materialize::remove_tree(path) {
+            Ok(()) => {}
+            // Files a job's containers left owned by another user (root).
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                crate::reclaim::reclaim_workspace(path).map_err(|reason| {
+                    format!("the workspace could not be removed: {error}; {reason}")
+                })?;
+                tracing::info!(workspace = %path.display(), "took back files owned by another user");
+                bella_materialize::remove_tree(path).map_err(|error| {
+                    format!("the workspace could not be removed after taking it back: {error}")
+                })?;
+            }
+            Err(error) => return Err(format!("the workspace could not be removed: {error}")),
+        }
         if path.exists() {
             return Err("the workspace still exists after it was removed".to_string());
         }
