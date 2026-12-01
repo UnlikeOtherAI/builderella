@@ -65,6 +65,29 @@ fn effective_band(
     band
 }
 
+/// Where `job` stands in the order the scheduler serves jobs: 1 plus the
+/// number of queued jobs in a higher band (after aging and the urgent
+/// rule), plus those in the same band that were queued earlier. Fair share
+/// between projects can still change the order inside a band.
+pub(crate) fn queue_position(state: &FleetState, job: &JobId) -> Option<u32> {
+    let band_of = |queued: &QueuedJob| {
+        let project = state.projects.iter().find(|p| p.id == queued.project);
+        effective_band(&state.config, queued, project, state.now)
+    };
+    let me = state.queue.iter().find(|queued| queued.id == *job)?;
+    let mine = (band_of(me), me.queued_at, &me.id);
+    let ahead = state
+        .queue
+        .iter()
+        .filter(|other| other.id != me.id)
+        .filter(|other| {
+            let band = band_of(other);
+            band > mine.0 || (band == mine.0 && (other.queued_at, &other.id) < (mine.1, mine.2))
+        })
+        .count();
+    u32::try_from(ahead + 1).ok()
+}
+
 type SessionKey<'a> = Option<&'a SessionId>;
 type BandLanes<'a> = BTreeMap<&'a ProjectId, BTreeMap<SessionKey<'a>, VecDeque<usize>>>;
 

@@ -466,11 +466,7 @@ pub(crate) async fn explain(
                 });
             }
             let state = fleet_state(app, &app.ledger)?;
-            let position = state
-                .queue
-                .iter()
-                .position(|queued| queued.id == id)
-                .and_then(|index| u32::try_from(index + 1).ok());
+            let position = bella_scheduler::queue_position(&state, &id);
             let reason = bella_scheduler::explain(&state, &id)
                 .or(job.queue_reason)
                 .unwrap_or_else(|| {

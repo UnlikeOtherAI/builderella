@@ -1106,3 +1106,26 @@ fn a_refusing_worker_names_the_limit_or_shortfall_that_explains_it() {
         found.message
     );
 }
+
+/// The queue position follows the serving order: a later interactive job is
+/// ahead of earlier normal ones.
+#[test]
+fn queue_position_puts_higher_priority_first() {
+    let p = project("app");
+    // The third argument is how long ago each job was queued.
+    let first = job("first", &p, 2_000, spec(1, 1));
+    let second = job("second", &p, 1_000, spec(1, 1));
+    let mut urgent_ish = job("later", &p, 0, spec(1, 1));
+    std::sync::Arc::make_mut(&mut urgent_ish.spec).priority = Priority::Interactive;
+    let state = fleet(
+        vec![machine("box", 8, 32)],
+        vec![p],
+        vec![first.clone(), second.clone(), urgent_ish.clone()],
+    );
+    assert_eq!(
+        bella_scheduler::queue_position(&state, &urgent_ish.id),
+        Some(1)
+    );
+    assert_eq!(bella_scheduler::queue_position(&state, &first.id), Some(2));
+    assert_eq!(bella_scheduler::queue_position(&state, &second.id), Some(3));
+}
