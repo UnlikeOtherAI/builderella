@@ -406,8 +406,13 @@ mod tests {
 
     #[test]
     fn disk_floor_is_the_larger_rule() {
-        let policy = MachinePolicy::defaults_for(MachineProfile::ProtectedWorkstation);
-        assert_eq!(policy.disk_floor_bytes(100 * GIB), 20 * GIB);
+        // Defaults: a fixed 50 GiB, whatever the size of the volume.
+        let mut policy = MachinePolicy::defaults_for(MachineProfile::ProtectedWorkstation);
+        assert_eq!(policy.disk_floor_bytes(100 * GIB), 50 * GIB);
+        assert_eq!(policy.disk_floor_bytes(2000 * GIB), 50 * GIB);
+        // With a share turned on, the larger of the two applies.
+        policy.disk_free_floor_percent = 15;
+        assert_eq!(policy.disk_floor_bytes(100 * GIB), 50 * GIB);
         assert_eq!(policy.disk_floor_bytes(1000 * GIB), 150 * GIB);
     }
 }
