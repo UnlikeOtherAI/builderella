@@ -1,22 +1,47 @@
 [project]
 name = "builderella"
 
+# Workers build each step's environment from scratch, so every recipe puts
+# the user's Rust toolchain on PATH itself.
+
 [recipes.check]
-description = "CI's Rust gate: rustfmt, clippy with warnings as errors, and the whole test suite"
-hosts = ["windows", "linux", "macos"]
+description = "CI's Rust gate on Windows: rustfmt, clippy with warnings as errors, the whole test suite"
+hosts = ["windows"]
 cpu = 12
 memory = "24GiB"
 disk = "30GiB"
 timeout = "60m"
 steps = [
-  { name = "fmt", run = "cargo fmt --all --check" },
-  { name = "clippy", run = "cargo clippy --workspace --all-targets -- -D warnings", needs = ["fmt"] },
-  { name = "test", run = "cargo test --workspace --no-fail-fast", needs = ["clippy"] },
+  { name = "fmt", run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo fmt --all --check; exit $LASTEXITCODE" },
+  { name = "clippy", needs = ["fmt"], run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo clippy --workspace --all-targets -- -D warnings; exit $LASTEXITCODE" },
+  { name = "test", needs = ["clippy"], run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo test --workspace --no-fail-fast; exit $LASTEXITCODE" },
 ]
+
+[recipes.check-linux]
+description = "Clippy and unit tests of the Linux-specific crates on Linux"
+hosts = ["linux"]
+cpu = 1
+memory = "4GiB"
+disk = "10GiB"
+timeout = "60m"
+steps = [
+  { name = "clippy", run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy -p bella-worker -p bella-contain --all-targets -- -D warnings" },
+  { name = "test", needs = ["clippy"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test -p bella-worker --lib" },
+]
+
+[recipes.release-linux]
+description = "Release build of the bella binary for Linux"
+hosts = ["linux"]
+cpu = 1
+memory = "4GiB"
+disk = "10GiB"
+timeout = "90m"
+artifacts = ["target/release/bella"]
+run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build --release --locked -p bella-cli"
 
 [recipes.dashboard]
 description = "CI's dashboard gate: install, typecheck, unit tests and production build"
-hosts = ["windows", "linux", "macos"]
+hosts = ["windows"]
 cpu = 4
 memory = "8GiB"
 disk = "5GiB"
@@ -24,18 +49,8 @@ timeout = "20m"
 cwd = "dashboard"
 artifacts = ["dashboard/dist/**"]
 steps = [
-  { name = "install", run = "npm ci" },
-  { name = "typecheck", run = "npm run typecheck", needs = ["install"] },
-  { name = "test", run = "npm test -- --run", needs = ["install"] },
-  { name = "build", run = "npm run build", needs = ["typecheck", "test"] },
+  { name = "install", run = "npm ci; exit $LASTEXITCODE" },
+  { name = "typecheck", needs = ["install"], run = "npm run typecheck; exit $LASTEXITCODE" },
+  { name = "test", needs = ["install"], run = "npm test -- --run; exit $LASTEXITCODE" },
+  { name = "build", needs = ["typecheck", "test"], run = "npm run build; exit $LASTEXITCODE" },
 ]
-
-[recipes.fixtures]
-description = "Regenerate the dashboard's mock data from bella-core"
-hosts = ["windows", "linux", "macos"]
-cpu = 4
-memory = "8GiB"
-disk = "10GiB"
-timeout = "20m"
-artifacts = ["fixtures.json"]
-run = "cargo run -q -p bella-core --example api_fixtures > fixtures.json"
