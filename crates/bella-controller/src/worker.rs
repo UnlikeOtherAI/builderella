@@ -3,6 +3,8 @@
 //! Messages from a worker are handled strictly in the order they arrive,
 //! one at a time, and each is acknowledged only after the ledger has
 //! committed it. Handling one message never waits on another worker.
+//! Frames are read a bounded distance ahead of handling, so arrival counts
+//! as contact even while a slow ledger call holds handling up.
 
 use crate::auth::MachineAuth;
 use crate::error::Failure;
@@ -29,6 +31,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc;
 use tracing::{Instrument, debug, info, warn};
 
 /// WebSocket close code for a policy violation (RFC 6455 §7.4.1).
@@ -39,6 +42,10 @@ const CLOSE_NORMAL: u16 = 1000;
 const MAX_CLOSE_REASON: usize = 120;
 /// Attempt ownership answers cached per connection.
 const MAX_OWNERSHIP_CACHE: usize = 8192;
+/// Frames read ahead of the one being handled. Reading ahead lets the
+/// connection see that the worker is talking while a slow ledger call
+/// holds up handling; handling order is unchanged.
+const READ_AHEAD: usize = 256;
 
 type Sink = SplitSink<WebSocket, Message>;
 type Stream = SplitStream<WebSocket>;
@@ -376,55 +383,70 @@ async fn write_loop(app: &App, conn: &Arc<Conn>, sink: &mut Sink, mut outbox: Ou
 /// Read frames until the socket ends, goes idle or a message makes the
 /// controller close the connection.
 async fn read_loop(mut session: Session, stream: &mut Stream) {
-    let idle = session.app.tuning.ws_idle_timeout;
+    let (ahead, mut queued) = mpsc::channel::<WorkerMsg>(READ_AHEAD);
+    let receiver = receive(
+        session.app.clone(),
+        session.machine().clone(),
+        stream,
+        ahead,
+    );
+    let conn = session.conn.clone();
+    // Handles every frame read so far, in order; true once the connection
+    // is closing.
+    let handler = async move {
+        while let Some(message) = queued.recv().await {
+            if let Flow::Close(reason) = session.handle(message).await {
+                session.conn.close(reason);
+                return true;
+            }
+            if session.conn.is_closing() {
+                return true;
+            }
+        }
+        false
+    };
+    tokio::pin!(receiver, handler);
+    tokio::select! {
+        reason = &mut receiver => {
+            // Frames that arrived before the end are still handled first.
+            if !handler.await {
+                conn.close(reason);
+            }
+        }
+        _ = &mut handler => {}
+    }
+}
+
+/// Read and parse frames, stamping each arrival as contact, until the
+/// connection ends. Returns why it ended.
+async fn receive(
+    app: App,
+    machine: MachineId,
+    stream: &mut Stream,
+    ahead: mpsc::Sender<WorkerMsg>,
+) -> String {
+    let idle = app.tuning.ws_idle_timeout;
     loop {
         let frame = match tokio::time::timeout(idle, stream.next()).await {
             Ok(Some(Ok(frame))) => frame,
-            Ok(Some(Err(error))) => {
-                session.conn.close(format!("the socket failed: {error}"));
-                return;
-            }
-            Ok(None) => {
-                session.conn.close("the worker closed the connection");
-                return;
-            }
-            Err(_) => {
-                session
-                    .conn
-                    .close("nothing was received from the worker for too long");
-                return;
-            }
+            Ok(Some(Err(error))) => return format!("the socket failed: {error}"),
+            Ok(None) => return "the worker closed the connection".to_string(),
+            Err(_) => return "nothing was received from the worker for too long".to_string(),
         };
+        lock(&app.last_frame).insert(machine.clone(), app.now());
         let text = match frame {
             Message::Text(text) => text,
             // Pings are answered by the WebSocket layer; both count as contact.
             Message::Ping(_) | Message::Pong(_) => continue,
-            Message::Close(_) => {
-                session.conn.close("the worker closed the connection");
-                return;
-            }
-            Message::Binary(_) => {
-                session
-                    .conn
-                    .close("binary frames are not part of the protocol");
-                return;
-            }
+            Message::Close(_) => return "the worker closed the connection".to_string(),
+            Message::Binary(_) => return "binary frames are not part of the protocol".to_string(),
         };
         let message = match serde_json::from_str::<WorkerMsg>(text.as_str()) {
             Ok(message) => message,
-            Err(error) => {
-                session
-                    .conn
-                    .close(format!("a message could not be understood: {error}"));
-                return;
-            }
+            Err(error) => return format!("a message could not be understood: {error}"),
         };
-        if let Flow::Close(reason) = session.handle(message).await {
-            session.conn.close(reason);
-            return;
-        }
-        if session.conn.is_closing() {
-            return;
+        if ahead.send(message).await.is_err() {
+            return "the connection is closing".to_string();
         }
     }
 }

@@ -8,7 +8,7 @@ use bella_core::job::{CleanupState, JobPhase, Outcome, QueueReasonCode};
 use bella_core::machine::AvailabilityFlag;
 use bella_core::protocol::{
     ArtifactKind, AttemptEvent, AttemptRef, AttemptReport, ControllerCommand, ControllerMsg,
-    LocalAttemptState, OfferDecision, ReconcileAction, StepState,
+    LocalAttemptState, OfferDecision, ReconcileAction, StepState, WorkerMsg,
 };
 use bella_core::snapshot::Manifest;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -587,6 +587,34 @@ async fn a14_silent_machines_are_flagged_but_keep_their_reservations() {
     let machine = harness.machine(&worker.machine_id).await;
     assert!(!machine.flags.contains(&AvailabilityFlag::Stale));
     assert!(!machine.flags.contains(&AvailabilityFlag::Unreachable));
+}
+
+/// A frame that has arrived counts as contact even before it is handled,
+/// so a machine that keeps talking is never flagged stale.
+#[tokio::test]
+async fn a14_arriving_frames_count_as_contact() {
+    let harness = Harness::start().await;
+    let mut worker = harness.worker("builder").await;
+
+    for _ in 0..3 {
+        harness.advance(Duration::from_secs(10));
+        worker.send(WorkerMsg::Pong { nonce: 1 }).await;
+        // Several liveness sweeps run before the next step.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let machine = harness.machine(&worker.machine_id).await;
+        assert!(
+            !machine.flags.contains(&AvailabilityFlag::Stale),
+            "a machine whose frames keep arriving is not silent"
+        );
+    }
+
+    // Silence still counts.
+    harness.advance(Duration::from_secs(16));
+    harness
+        .machine_until(&worker.machine_id, "the stale flag", |machine| {
+            machine.flags.contains(&AvailabilityFlag::Stale)
+        })
+        .await;
 }
 
 /// A15 and A60: after a controller restart the epoch is new, a

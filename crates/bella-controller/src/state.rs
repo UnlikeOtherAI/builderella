@@ -112,6 +112,10 @@ pub(crate) struct Shared {
     pub finish_sent: Mutex<HashMap<AttemptId, UnixMillis>>,
     /// Machines currently flagged stale or unreachable by the liveness sweep.
     pub out_of_contact: Mutex<HashSet<MachineId>>,
+    /// When a frame last arrived from each machine, stamped on arrival and
+    /// before the frame is handled, so a busy ledger never makes a machine
+    /// that is talking look silent.
+    pub last_frame: Mutex<HashMap<MachineId, UnixMillis>>,
     /// Attempts for which a worker's refusal already forced one reconcile.
     pub forced_reconciles: Mutex<HashSet<AttemptId>>,
     pub job_meta: Mutex<HashMap<JobId, JobMeta>>,
@@ -156,6 +160,7 @@ impl Shared {
             pending_cancels: Mutex::new(HashMap::new()),
             finish_sent: Mutex::new(HashMap::new()),
             out_of_contact: Mutex::new(HashSet::new()),
+            last_frame: Mutex::new(HashMap::new()),
             forced_reconciles: Mutex::new(HashSet::new()),
             job_meta: Mutex::new(HashMap::new()),
             gc_gate: RwLock::new(()),

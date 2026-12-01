@@ -64,7 +64,7 @@ disk = "10GiB"
 timeout = "90m"
 artifacts = ["target/release/bella"]
 steps = [
-  { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-x64.tar.gz; curl -fsSLO https://nodejs.org/dist/$v/$f; curl -fsSL https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-x64 .node" },
+  { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-x64.tar.gz; curl -fsSLO --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/$f; curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-x64 .node" },
   { name = "dashboard", needs = ["node"], cwd = "dashboard", run = "set -eu; PATH=\"$PWD/../.node/bin:$PATH\"; npm ci; npm run build" },
   { name = "bella", needs = ["dashboard"], run = "PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\" nice -n 10 cargo build --release --locked -j 2 -p bella-cli" },
 ]

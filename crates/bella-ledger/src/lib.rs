@@ -72,9 +72,11 @@ use bella_core::ids::FleetId;
 use bella_core::{Clock, UnixMillis};
 use db::Ctx;
 use rusqlite::{Connection, TransactionBehavior};
+use std::ops::{Deref, DerefMut};
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type Result<T, E = LedgerError> = std::result::Result<T, E>;
 
@@ -162,6 +164,7 @@ impl Ledger {
     /// the same list does nothing and a longer list applies only the new
     /// entries. Fails with [`LedgerError::SchemaTooNew`] when the database
     /// is ahead of the list.
+    #[track_caller]
     pub fn apply_component_migrations(&self, component: &str, migrations: &[&str]) -> Result<u32> {
         if component.is_empty() || component == schema::LEDGER {
             return Err(LedgerError::Invalid(format!(
@@ -182,6 +185,7 @@ impl Ledger {
     /// [`LedgerError::StaleEpoch`] once a newer controller has opened the
     /// database. Ledger methods must not be called from inside `f`: the
     /// connection is locked for its duration.
+    #[track_caller]
     pub fn with_transaction<T, E>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> std::result::Result<T, E>,
@@ -199,14 +203,24 @@ impl Ledger {
         Ok(out)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Connection> {
+    #[track_caller]
+    fn lock(&self) -> Held<'_> {
+        let caller = Location::caller();
+        let asked = Instant::now();
         // A panic while the lock was held dropped its transaction, which
         // rolled back, so the connection is consistent.
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        Held {
+            conn,
+            caller,
+            waited: asked.elapsed(),
+            since: Instant::now(),
+        }
     }
 
     /// Run a state transition in one immediate transaction, provided this
     /// ledger still owns the database.
+    #[track_caller]
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -224,6 +238,7 @@ impl Ledger {
     }
 
     /// Run queries against one consistent snapshot.
+    #[track_caller]
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -235,5 +250,45 @@ impl Ledger {
             log_dir: self.log_dir.as_deref(),
         };
         f(&ctx)
+    }
+}
+
+/// Every ledger user, heartbeats included, waits while one call holds the
+/// connection, so a call that holds it this long is logged with its caller.
+const SLOW_HOLD: Duration = Duration::from_millis(500);
+
+/// The locked connection. Dropping it logs a slow hold or a long wait.
+struct Held<'a> {
+    conn: MutexGuard<'a, Connection>,
+    caller: &'static Location<'static>,
+    waited: Duration,
+    since: Instant,
+}
+
+impl Deref for Held<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let held = self.since.elapsed();
+        if held >= SLOW_HOLD || self.waited >= SLOW_HOLD {
+            tracing::warn!(
+                caller = %self.caller,
+                held_ms = held.as_millis() as u64,
+                waited_ms = self.waited.as_millis() as u64,
+                "a ledger call kept the database busy for a long time"
+            );
+        }
     }
 }

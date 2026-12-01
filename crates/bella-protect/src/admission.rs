@@ -582,7 +582,7 @@ fn check_capacity(
     let cpu = cpu_view(input, static_ceiling.cpu_milli, sample.cpu_external_milli());
     let reserved_cpu = sums.reserved.cpu_milli;
     let need_cpu = reserved_cpu.checked_add(request.cpu_milli);
-    if !need_cpu.is_some_and(|need| need <= cpu.ceiling) {
+    if need_cpu.is_none_or(|need| need > cpu.ceiling) {
         let grantable = cpu.ceiling.saturating_sub(reserved_cpu);
         let fits_static = need_cpu.is_some_and(|need| need <= cpu.static_ceiling);
         return Err(if fits_static {
@@ -638,7 +638,7 @@ fn check_capacity(
 
     // Immediate safety, memory.
     let safe = memory_headroom(input, sample, sums);
-    if !safe.is_some_and(|safe| request.memory_bytes <= safe) {
+    if safe.is_none_or(|safe| request.memory_bytes > safe) {
         let grantable = match safe {
             Some(safe) => gib(safe),
             None => "nothing".to_string(),
@@ -681,7 +681,7 @@ fn check_capacity(
 
     // Live disk: free space, the floor, and promises not yet written.
     let disk = disk_headroom(input, sample, sums);
-    if !disk.is_some_and(|disk| request.disk_bytes <= disk) {
+    if disk.is_none_or(|disk| request.disk_bytes > disk) {
         let grantable = match disk {
             Some(disk) => gib(disk),
             None => "nothing".to_string(),
