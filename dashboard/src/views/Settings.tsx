@@ -399,19 +399,19 @@ function MachineForm({
             onChange={(value) => set('availableFloorGib', value)}
           />
           <NumberField
-            label="Free disk floor"
-            hint="Share of the work disk that must stay free…"
+            label="Free disk to keep"
+            hint="The machine takes no new work while its work disk has less free."
+            unit="GiB"
+            value={draft.diskMinGib}
+            onChange={(value) => set('diskMinGib', value)}
+          />
+          <NumberField
+            label="Also keep a share free"
+            hint="Optional. 0 turns it off; the larger of the two applies."
             unit="%"
             max={100}
             value={draft.diskPercent}
             onChange={(value) => set('diskPercent', value)}
-          />
-          <NumberField
-            label="Free disk, at least"
-            hint="…but never less than this."
-            unit="GiB"
-            value={draft.diskMinGib}
-            onChange={(value) => set('diskMinGib', value)}
           />
           <NumberField
             label="Jobs at once"

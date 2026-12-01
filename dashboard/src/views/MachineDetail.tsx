@@ -320,7 +320,9 @@ function PolicyCard({ machine }: { machine: MachineView }) {
         </Fact>
         <Fact label="Free memory floor">{formatBytes(p.available_memory_floor_bytes)}</Fact>
         <Fact label="Free disk floor">
-          {p.disk_free_floor_percent}% (at least {formatBytes(p.disk_free_floor_min_bytes)})
+          {p.disk_free_floor_percent > 0
+            ? `${formatBytes(p.disk_free_floor_min_bytes)} or ${p.disk_free_floor_percent}% of the volume, whichever is more`
+            : `${formatBytes(p.disk_free_floor_min_bytes)} kept free`}
         </Fact>
         <Fact label="Jobs at once">{p.max_concurrent_attempts ?? 'no limit'}</Fact>
         <Fact label="Power">{p.require_ac_power ? 'new jobs only on external power' : 'any'}</Fact>

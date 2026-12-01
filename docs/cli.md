@@ -283,7 +283,7 @@ could not, without capturing or uploading anything.
 | `bella machine rename <machine> <name>` | Administrators. |
 | `bella machine drain <machine>`, `undrain <machine>` | Administrators. Stop or resume offering new work. |
 | `bella machine retire <machine>` | Administrators. Stop offering work and revoke the machine's credentials. |
-| `bella machine policy <machine> [flags]` | Administrators. `--profile`, `--accept-builds true\|false`, `--foreground-cpu PERCENT`, `--foreground-memory PERCENT`, `--max-concurrent N` (0 removes the limit), `--low-priority true\|false`, `--max-disconnected DURATION`. |
+| `bella machine policy <machine> [flags]` | Administrators. `--profile`, `--accept-builds true\|false`, `--foreground-cpu PERCENT`, `--foreground-memory PERCENT`, `--max-concurrent N` (0 removes the limit), `--low-priority true\|false`, `--max-disconnected DURATION`, `--disk-floor SIZE` (free space always kept on the work volume, default 50 GiB), `--disk-floor-percent PERCENT` (also keep this share free; the larger applies; 0, the default, turns it off). |
 | `bella project list`, `project show <name>` | Projects and their policy. |
 | `bella project set <name> [flags]` | Administrators. `--weight N`, `--max-concurrent N`, `--max-environments N` (0 removes a limit), `--cloud existing-only\|manual\|auto-overflow\|hybrid`, `--lan-only true\|false`, `--allow-urgent true\|false`. |
 
