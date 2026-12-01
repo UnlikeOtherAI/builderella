@@ -13,6 +13,9 @@ tracing.workspace = true
 # Builds the bundled zstd C source; no legacy formats or dictionary builder.
 zstd = { version = "0.14", default-features = false }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true
 

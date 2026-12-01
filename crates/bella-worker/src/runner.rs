@@ -21,7 +21,7 @@ use bella_core::protocol::{
     ReleaseProof, StepState, UsageSummary,
 };
 use bella_core::snapshot::Manifest;
-use bella_core::store::StoreError;
+use bella_core::store::{ObjectStore, StoreError};
 use bella_journal::{AttemptRecord, JournalError, JournalTx};
 use bella_materialize::MaterializeError;
 use std::collections::BTreeMap;
@@ -125,6 +125,41 @@ pub(crate) fn retry_cleanup(core: &Arc<Core>, handle: Arc<AttemptHandle>) {
     match spawned {
         Ok(thread) => core.adopt_thread(thread),
         Err(_) => handle.busy.store(false, Ordering::SeqCst),
+    }
+}
+
+/// The object cache as one attempt's materialization sees it: once the
+/// attempt is told to stop, no further object is opened, so a long
+/// materialization ends at the next file instead of running to completion.
+struct StopAware<'a> {
+    store: &'a dyn ObjectStore,
+    handle: &'a AttemptHandle,
+}
+
+impl ObjectStore for StopAware<'_> {
+    fn contains(&self, digest: &Digest) -> Result<bool, StoreError> {
+        self.store.contains(digest)
+    }
+
+    fn put(
+        &self,
+        reader: &mut dyn std::io::Read,
+        expected: Option<&Digest>,
+    ) -> Result<(Digest, u64), StoreError> {
+        self.store.put(reader, expected)
+    }
+
+    fn open(&self, digest: &Digest) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        if self.handle.stop_reason().is_some() {
+            return Err(StoreError::Unavailable(
+                "the attempt is stopping".to_string(),
+            ));
+        }
+        self.store.open(digest)
+    }
+
+    fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
+        self.store.size(digest)
     }
 }
 
@@ -588,7 +623,14 @@ impl<'a> Run<'a> {
         self.handle.mark_started(self.core.clock.now());
         self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
 
-        self.materialize()?;
+        if let Err(outcome) = self.materialize() {
+            // A stop ends materialization early; the stop is the outcome.
+            return Err(if self.stopped() {
+                stop_outcome(self.handle)
+            } else {
+                outcome
+            });
+        }
         self.materialized = true;
         if self.stopped() {
             return Err(stop_outcome(self.handle));
@@ -687,8 +729,11 @@ impl<'a> Run<'a> {
                 .max_total_bytes
                 .min(self.offer.reservation.disk_bytes);
         }
-        let mut result =
-            bella_materialize::materialize(&manifest, cache.as_ref(), &self.src, &options);
+        let source = StopAware {
+            store: cache.as_ref(),
+            handle: self.handle,
+        };
+        let mut result = bella_materialize::materialize(&manifest, &source, &self.src, &options);
         if let Err(error) = &result
             && let Some(damaged) = damaged_object(error)
             && cache.discard_if_corrupt(damaged)
@@ -698,7 +743,7 @@ impl<'a> Run<'a> {
                 SYSTEM_STEP,
                 "a cached source object was damaged and is fetched again",
             );
-            result = bella_materialize::materialize(&manifest, cache.as_ref(), &self.src, &options);
+            result = bella_materialize::materialize(&manifest, &source, &self.src, &options);
         }
         match result {
             Ok(report) => {
