@@ -55,6 +55,15 @@ pub(super) fn output() -> Value {
                         "cpus": amounts("CPUs"),
                         "memory_bytes": amounts("Bytes of memory"),
                         "tokens_free": {"type": "object", "description": "Free countable resources such as simulators, by name."},
+                        "disk_bytes": {
+                            "type": "object",
+                            "description": "The work volume as last reported by the worker, and the free space it always keeps (the floor); below the floor the machine takes no new work.",
+                            "properties": {
+                                "free": {"type": "integer"},
+                                "total": {"type": "integer"},
+                                "floor": {"type": "integer"}
+                            }
+                        },
                         "enforcement": {
                             "type": "object",
                             "description": "How strongly limits are enforced here: none, advisory, bounded_guest or hard.",
@@ -115,6 +124,16 @@ fn machine(view: &MachineView) -> (Value, String) {
             "free": free.memory_bytes,
         }),
     );
+    if let Some(telemetry) = &view.telemetry {
+        entry.insert(
+            "disk_bytes".into(),
+            json!({
+                "free": telemetry.disk_free_bytes,
+                "total": telemetry.disk_total_bytes,
+                "floor": view.policy.disk_floor_bytes(telemetry.disk_total_bytes),
+            }),
+        );
+    }
     if !free.tokens.is_empty() {
         let tokens: Map<String, Value> = free
             .tokens

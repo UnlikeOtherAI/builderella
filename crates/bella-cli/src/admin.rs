@@ -180,8 +180,15 @@ fn machine_line(machine: &MachineView) -> String {
     } else {
         "disconnected"
     };
+    let disk = match &machine.telemetry {
+        Some(telemetry) => format!(
+            "disk {} free  ",
+            crate::output::human_bytes(telemetry.disk_free_bytes)
+        ),
+        None => String::new(),
+    };
     format!(
-        "{:<20} {}  {:<12} {:<10} cpu {}/{}  mem {}/{}  {}{}",
+        "{:<20} {}  {:<12} {:<10} cpu {}/{}  mem {}/{}  {}{}{}",
         machine.name,
         machine.id,
         state,
@@ -190,6 +197,7 @@ fn machine_line(machine: &MachineView) -> String {
         format_cpus(machine.managed_ceiling.cpu_milli),
         crate::output::human_bytes(machine.reserved.memory_bytes),
         crate::output::human_bytes(machine.managed_ceiling.memory_bytes),
+        disk,
         if machine.enforcement.verified {
             format!("enforcement {}", wire_name(&machine.enforcement.memory))
         } else {
