@@ -34,6 +34,13 @@ pub struct StoreOptions {
     /// timestamped by the operating system as they are written, so their
     /// age is always measured against the system clock.
     pub clock: Arc<dyn Clock>,
+    /// Flush each object to the disk before it counts as stored, so a crash
+    /// or power loss never leaves a published object damaged. On by
+    /// default. Off only for a store that is thrown away when its process
+    /// ends, such as the spool a snapshot is captured into before upload:
+    /// flushing every one of tens of thousands of small files is what makes
+    /// a capture slow, on Windows above all.
+    pub durable: bool,
 }
 
 impl Default for StoreOptions {
@@ -41,6 +48,7 @@ impl Default for StoreOptions {
         Self {
             max_object_bytes: defaults::MAX_OBJECT_BYTES,
             clock: Arc::new(SystemClock),
+            durable: true,
         }
     }
 }
@@ -123,6 +131,7 @@ pub struct FsStore {
     lock_path: PathBuf,
     max_object_bytes: u64,
     clock: Arc<dyn Clock>,
+    durable: bool,
     nonce: u64,
     temp_seq: AtomicU64,
     temp_collisions: AtomicU64,
@@ -138,6 +147,20 @@ impl fmt::Debug for FsStore {
 }
 
 impl FsStore {
+    /// [`sync_file`], unless this store is not [`StoreOptions::durable`].
+    fn flush(&self, file: &File) -> io::Result<()> {
+        if self.durable {
+            sync_file(file)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// [`sync_dir`], unless this store is not [`StoreOptions::durable`].
+    fn flush_dir(&self, path: &Path) -> io::Result<()> {
+        if self.durable { sync_dir(path) } else { Ok(()) }
+    }
+
     /// Opens the store at `root` with default options, creating the
     /// directory and its layout if needed.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -181,6 +204,7 @@ impl FsStore {
             lock_path,
             max_object_bytes: options.max_object_bytes,
             clock: options.clock,
+            durable: options.durable,
             temp_seq: AtomicU64::new(0),
             temp_collisions: AtomicU64::new(0),
         };
@@ -352,7 +376,7 @@ impl FsStore {
             }
         };
         if removed && let Some(shard) = path.parent() {
-            sync_dir(shard)?;
+            self.flush_dir(shard)?;
         }
         Ok(removed)
     }
@@ -666,7 +690,7 @@ impl FsStore {
     /// if that object is already published.
     fn publish(&self, mut temp: TempFile, digest: &Digest, len: u64) -> Result<(), StoreError> {
         let dst = self.object_path(digest);
-        sync_file(temp.file_mut()?)?;
+        self.flush(temp.file_mut()?)?;
 
         let renamed = {
             let _lock = self.lock_shared()?;
@@ -684,7 +708,7 @@ impl FsStore {
         if renamed {
             temp.disarm();
             if let Some(shard) = dst.parent() {
-                sync_dir(shard)?;
+                self.flush_dir(shard)?;
             }
         }
         Ok(())
@@ -714,7 +738,7 @@ impl FsStore {
         }
 
         let dst = self.object_path(digest);
-        sync_file(temp.file_mut()?)?;
+        self.flush(temp.file_mut()?)?;
         let lock = File::open(&self.lock_path)?;
         let outcome = {
             // Exclusive, so that no put, repair or collector touches the
@@ -737,7 +761,7 @@ impl FsStore {
         };
         temp.disarm();
         if let Some(shard) = dst.parent() {
-            sync_dir(shard)?;
+            self.flush_dir(shard)?;
         }
         Ok(outcome)
     }

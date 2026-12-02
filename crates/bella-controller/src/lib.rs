@@ -193,6 +193,7 @@ fn open_data_dir(config: &ControllerConfig) -> Result<Opened, ControllerError> {
         StoreOptions {
             max_object_bytes: config.tuning.max_object_bytes,
             clock: config.clock.clone(),
+            durable: true,
         },
     )?;
     let bootstrap_admin_token = bootstrap_admin(&ledger, dir)?;

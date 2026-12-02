@@ -104,6 +104,30 @@ fn assert_nothing_stored(store: &FsStore, case: &str) {
     assert!(tmp_entries(store).is_empty(), "{case}: temporary file left");
 }
 
+/// A spool store that skips flushing stores, verifies and serves objects
+/// exactly like a durable one.
+#[test]
+fn a_store_that_is_not_durable_round_trips_and_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsStore::open_with(
+        dir.path(),
+        StoreOptions {
+            durable: false,
+            ..StoreOptions::default()
+        },
+    )
+    .unwrap();
+    let body = text(70_000);
+    let digest = put_bytes(&store, &body).unwrap();
+    assert_eq!(get_bytes(&store, &digest).unwrap(), body);
+    assert_eq!(put_bytes(&store, &body).unwrap(), digest);
+    assert!(matches!(
+        store.verify(&digest).unwrap(),
+        Verification::Valid { .. }
+    ));
+    assert_eq!(store.stats().unwrap().objects, 1);
+}
+
 #[test]
 fn round_trip_empty_small_and_multi_megabyte() {
     let dir = tempfile::tempdir().unwrap();
