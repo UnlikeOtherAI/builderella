@@ -242,7 +242,7 @@ where it stopped when the same command is run again.
 | `-C`, `--dir <dir>` | Work in this directory instead of the current one. |
 | `--priority <band>` | `maintenance`, `background`, `normal`, `interactive`, `urgent`. |
 | `--platform <platform>` | Preferred platform, such as `linux` or `macos-aarch64`; with `--require` a hard requirement. |
-| `--machine <id or name>` | Run only on this machine. |
+| `--machine <id or name>` | Run only on this machine. Leave it out unless the build needs that exact machine; a pinned job waits for it while other machines sit idle. |
 | `--env KEY=VALUE` | Extra environment variable for the steps; repeatable. Stored with the job, so no secrets. |
 | `--timeout <duration>` | Job timeout, within policy. |
 | `--lan-only` | Keep the source on the local network. |

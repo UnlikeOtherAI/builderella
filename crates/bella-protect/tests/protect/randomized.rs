@@ -70,7 +70,7 @@ fn assert_admission_was_sound(host: &Host, q: &ResourceVector, context: &str) {
         .control
         .boost_until
         .is_some_and(|until| until > host.now);
-    if !boosted {
+    if !boosted && host.policy.foreground_cpu_percent > 0 {
         assert!(
             need_cpu <= total - external.max(entitlement),
             "{context}: cpu against foreground use"
@@ -87,19 +87,45 @@ fn assert_admission_was_sound(host: &Host, q: &ResourceVector, context: &str) {
         "{context}: memory capacity"
     );
 
-    // Immediate safety: A − F − G − Σ max(r_i − u_i, 0) ≥ q.memory.
+    // Immediate safety: A − F − G − Σ p_i ≥ e, where p_i is the whole
+    // unused reservation during the warm-up and a bounded growth allowance
+    // after it, and e is the request or, on an idle machine at normal
+    // pressure, at most the idle entry charge.
+    let config = &host.config;
     let promised: i128 = grants
         .iter()
-        .map(|g| (i128::from(g.reserved.memory_bytes) - memory_use(g)).max(0))
+        .map(|g| {
+            let unused = (i128::from(g.reserved.memory_bytes) - memory_use(g)).max(0);
+            let settled = g.started
+                && g.started_at.is_some_and(|at| {
+                    at <= host.now && host.now.since(at) >= config.promise_warmup
+                });
+            if !settled {
+                return unused;
+            }
+            let peak = i128::from(g.memory_peak_bytes.unwrap_or(0)).max(memory_use(g));
+            let allowance = (peak / 4).clamp(
+                i128::from(config.growth_allowance_min_bytes),
+                i128::from(config.growth_allowance_max_bytes),
+            );
+            unused.min(allowance)
+        })
         .sum();
     let safe = i128::from(sample.memory_available_bytes)
         - i128::from(host.policy.available_memory_floor_bytes)
-        - i128::from(host.config.memory_guard_bytes)
+        - i128::from(config.memory_guard_bytes)
         - promised;
-    assert!(
-        safe >= i128::from(q.memory_bytes),
-        "{context}: immediate safety"
-    );
+    let idle = grants.is_empty()
+        && matches!(
+            sample.memory_pressure,
+            PressureLevel::Unknown | PressureLevel::Normal
+        );
+    let entry = if idle {
+        q.memory_bytes.min(config.idle_entry_bytes)
+    } else {
+        q.memory_bytes
+    };
+    assert!(safe >= i128::from(entry), "{context}: immediate safety");
 
     // Disk: capacity, then free space above the floor and the promises.
     let reserved_disk: i128 = grants
@@ -136,13 +162,6 @@ fn assert_admission_was_sound(host: &Host, q: &ResourceVector, context: &str) {
         assert!(
             (grants.len() as u64) < u64::from(limit),
             "{context}: concurrency"
-        );
-    }
-    for grant in grants {
-        let excess = memory_use(grant) - i128::from(grant.reserved.memory_bytes);
-        assert!(
-            excess <= i128::from(host.config.memory_excess_tolerance_bytes),
-            "{context}: admitted beside an offender"
         );
     }
 }
@@ -184,8 +203,8 @@ fn random_admission_sequences_never_break_capacity_or_immediate_safety() {
         for step in 0..60 {
             let context = format!("seed {seed}, step {step}");
 
-            // The world moves on.
-            host.now = host.now.plus_secs(1);
+            // The world moves on, sometimes past a grant's warm-up.
+            host.now = host.now.plus_secs(1 + rng.up_to(9));
             let now = host.now;
             let available = rng.up_to(memory_gib * GIB);
             let external = rng.up_to(total_cpu);
@@ -220,6 +239,14 @@ fn random_admission_sequences_never_break_capacity_or_immediate_safety() {
                     });
                     grant.disk_used_bytes =
                         rng.chance(70).then(|| rng.up_to(grant.reserved.disk_bytes));
+                    let used = grant.memory_used_bytes.unwrap_or(0);
+                    grant.memory_peak_bytes = Some(
+                        grant
+                            .memory_peak_bytes
+                            .unwrap_or(0)
+                            .max(used)
+                            .max(rng.up_to(grant.reserved.memory_bytes)),
+                    );
                 }
                 grant.suspended = rng.chance(10);
             }

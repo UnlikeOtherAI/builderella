@@ -2,6 +2,7 @@
 
 use crate::format::{cpus, cpus_bare, gib, gib_bare, secs};
 use crate::{Budget, Grant, Input, ProtectConfig, Rejection};
+use bella_core::UnixMillis;
 use bella_core::job::QueueReasonCode;
 use bella_core::machine::{AvailabilityFlag, PressureLevel, Telemetry, ThermalState};
 use bella_core::resources::ResourceVector;
@@ -18,7 +19,7 @@ pub(crate) struct Totals {
     pub disk_promised: u64,
 }
 
-pub(crate) fn totals(grants: &[Grant]) -> Totals {
+pub(crate) fn totals(grants: &[Grant], now: UnixMillis, config: &ProtectConfig) -> Totals {
     let mut sums = Totals {
         reserved: ResourceVector::ZERO,
         memory_charged: 0,
@@ -28,7 +29,9 @@ pub(crate) fn totals(grants: &[Grant]) -> Totals {
     for grant in grants {
         sums.reserved = sums.reserved.saturating_add(&grant.reserved);
         sums.memory_charged = sums.memory_charged.saturating_add(grant.memory_charged());
-        sums.memory_promised = sums.memory_promised.saturating_add(grant.memory_promise());
+        sums.memory_promised = sums
+            .memory_promised
+            .saturating_add(grant.memory_promise(now, config));
         sums.disk_promised = sums.disk_promised.saturating_add(grant.disk_promise());
     }
     sums
@@ -89,7 +92,8 @@ pub(crate) struct CpuView {
 /// idle foreground never enlarges it, so the reserve is never borrowed. A
 /// boost lets managed work keep the static ceiling while the foreground is
 /// over its entitlement. It cannot go beyond the static ceiling, which
-/// already excludes the entitlement.
+/// already excludes the entitlement. A policy with a zero foreground share
+/// keeps the static ceiling whatever the foreground uses.
 pub(crate) fn cpu_view(input: &Input, static_ceiling: u64, external: u64) -> CpuView {
     let total = u64::from(input.hardware.logical_cpus) * 1000;
     let entitlement = total * u64::from(input.policy.foreground_cpu_percent.min(100)) / 100;
@@ -98,7 +102,10 @@ pub(crate) fn cpu_view(input: &Input, static_ceiling: u64, external: u64) -> Cpu
         .boost_until
         .is_some_and(|until| until > input.now);
     let dynamic = total.saturating_sub(external.max(entitlement));
-    let ceiling = if boosted {
+    // A machine whose policy keeps no CPU for the foreground does not
+    // protect it either: other programs' use never shrinks managed work.
+    let protects_foreground = input.policy.foreground_cpu_percent > 0;
+    let ceiling = if boosted || !protects_foreground {
         static_ceiling
     } else {
         static_ceiling.min(dynamic)
@@ -121,6 +128,16 @@ fn memory_headroom(input: &Input, sample: &Telemetry, sums: &Totals) -> Option<u
         .checked_sub(input.policy.available_memory_floor_bytes)?
         .checked_sub(input.config.memory_guard_bytes)?
         .checked_sub(sums.memory_promised)
+}
+
+/// The machine holds no grant and memory pressure is normal (or not
+/// reported), so one job may start on the entry charge alone.
+fn idle_entry(input: &Input, sample: &Telemetry) -> bool {
+    input.grants.is_empty()
+        && matches!(
+            sample.memory_pressure,
+            PressureLevel::Unknown | PressureLevel::Normal
+        )
 }
 
 /// Scratch disk a new request could take: free space minus the floor minus
@@ -151,7 +168,6 @@ fn gate(flag: Option<AvailabilityFlag>, code: QueueReasonCode, message: String) 
 /// first. `admit` reports the first one.
 fn gates(input: &Input, telemetry: &Result<&Telemetry, String>) -> Vec<Gate> {
     let policy = input.policy;
-    let config = input.config;
     let mut out = Vec::new();
 
     if !policy.accept_builds {
@@ -272,19 +288,9 @@ fn gates(input: &Input, telemetry: &Result<&Telemetry, String>) -> Vec<Gate> {
         ));
     }
 
-    for grant in input.grants.iter().filter(|g| is_offender(g, config)) {
-        out.push(gate(
-            None,
-            QueueReasonCode::MemoryPressure,
-            format!(
-                "attempt {} uses {} of memory against a {} reservation ({} over); no new work until it is back within its reservation or gone",
-                grant.attempt_id,
-                gib(grant.memory_in_use()),
-                gib(grant.reserved.memory_bytes),
-                gib(grant.memory_excess())
-            ),
-        ));
-    }
+    // A grant over its reservation does not close admission: it is charged
+    // at its real use, and the pressure loop evicts it first if the host
+    // runs short.
 
     let disk_floor = policy.disk_floor_bytes(sample.disk_total_bytes);
     if sample.disk_free_bytes < disk_floor {
@@ -328,7 +334,7 @@ fn gates(input: &Input, telemetry: &Result<&Telemetry, String>) -> Vec<Gate> {
 /// `free` is `ceiling` minus what the grants are charged.
 pub fn budget(input: &Input) -> Budget {
     let static_ceiling = input.policy.managed_ceiling(input.hardware);
-    let sums = totals(input.grants);
+    let sums = totals(input.grants, input.now, input.config);
     let telemetry = fresh_telemetry(input);
     let closed = gates(input, &telemetry);
 
@@ -379,7 +385,7 @@ pub fn budget(input: &Input) -> Budget {
     }
     for grant in input.grants {
         let excess = grant.memory_excess();
-        if excess > 0 && !is_offender(grant, input.config) {
+        if excess > 0 {
             reasons.push(format!(
                 "attempt {} uses {} of memory, {} over its {} reservation; charged at its real use",
                 grant.attempt_id,
@@ -392,10 +398,16 @@ pub fn budget(input: &Input) -> Budget {
 
     let ceiling = ResourceVector {
         cpu_milli: cpu.ceiling,
-        memory_bytes: static_ceiling.memory_bytes.min(
-            sums.memory_charged
-                .saturating_add(memory_headroom(input, sample, &sums).unwrap_or(0)),
-        ),
+        memory_bytes: {
+            let headroom = memory_headroom(input, sample, &sums).unwrap_or(0);
+            if idle_entry(input, sample) && headroom >= input.config.idle_entry_bytes {
+                static_ceiling.memory_bytes
+            } else {
+                static_ceiling
+                    .memory_bytes
+                    .min(sums.memory_charged.saturating_add(headroom))
+            }
+        },
         disk_bytes: static_ceiling.disk_bytes.min(
             sums.reserved
                 .disk_bytes
@@ -508,17 +520,17 @@ fn check_ever_possible(
 ///
 /// * policy capacity, `Σ max(r_i, u_i) + q ≤ ceiling`, with the CPU ceiling
 ///   reduced by live foreground use;
-/// * immediate safety, `A − F − G − Σ max(r_i − u_i, 0) ≥ q.memory`, and the
+/// * immediate safety, `A − F − G − Σ p_i ≥ e` (see the crate docs), and the
 ///   same shape for scratch disk against the volume's free-space floor;
 ///
 /// and that nothing closes admission altogether: policy, the owner's pause
-/// or drain, missing or old telemetry, power, heat, memory pressure, a grant
-/// over its reservation, low disk or the concurrency limit. Accepting does
+/// or drain, missing or old telemetry, power, heat, memory pressure, low
+/// disk or the concurrency limit. Accepting does
 /// not record anything; the caller journals the grant and passes it in
 /// `Input::grants` from then on.
 pub fn admit(input: &Input, request: &ResourceVector) -> Result<(), Rejection> {
     let static_ceiling = input.policy.managed_ceiling(input.hardware);
-    let sums = totals(input.grants);
+    let sums = totals(input.grants, input.now, input.config);
     let telemetry = fresh_telemetry(input);
     let mut closed = gates(input, &telemetry);
 
@@ -636,9 +648,15 @@ fn check_capacity(
         ));
     }
 
-    // Immediate safety, memory.
+    // Immediate safety, memory. An idle machine needs only the entry
+    // charge, so it always takes one job while pressure is normal.
     let safe = memory_headroom(input, sample, sums);
-    if safe.is_none_or(|safe| request.memory_bytes > safe) {
+    let entry = if idle_entry(input, sample) {
+        request.memory_bytes.min(input.config.idle_entry_bytes)
+    } else {
+        request.memory_bytes
+    };
+    if safe.is_none_or(|safe| entry > safe) {
         let grantable = match safe {
             Some(safe) => gib(safe),
             None => "nothing".to_string(),

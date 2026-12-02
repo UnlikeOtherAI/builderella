@@ -70,6 +70,7 @@ impl Worker {
             attempt_id: AttemptId::derive(&n.to_be_bytes()),
             reserved: wants(token, count),
             memory_used_bytes: None,
+            memory_peak_bytes: None,
             cpu_used_milli: None,
             disk_used_bytes: None,
             started: false,

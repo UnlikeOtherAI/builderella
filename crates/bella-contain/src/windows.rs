@@ -2073,23 +2073,37 @@ impl Containment for JobObjects {
             verified: true,
             notes: Vec::new(),
         };
-        // A dimension is `Hard` only if its check passed on this machine.
-        let mut record = |dimension: &str, result: Result<String, String>| match result {
-            Ok(note) => {
-                report.notes.push(format!("{dimension}: {note}"));
-                Enforcement::Hard
+        // A dimension is `Hard` only if its check passed on this machine. A
+        // check can fail for want of time on a busy machine, just after a
+        // boot for instance, so it is tried again before giving up, and a
+        // report with a dimension that still failed is not verified: it is
+        // not cached, and the next start tests again.
+        let mut record = |dimension: &str, check: &dyn Fn() -> Result<String, String>| {
+            let mut result = check();
+            for _ in 1..SELF_TEST_ATTEMPTS {
+                if result.is_ok() {
+                    break;
+                }
+                result = check();
             }
-            Err(reason) => {
-                report
-                    .notes
-                    .push(format!("{dimension}: not verified: {reason}"));
-                Enforcement::None
+            match result {
+                Ok(note) => {
+                    report.notes.push(format!("{dimension}: {note}"));
+                    Enforcement::Hard
+                }
+                Err(reason) => {
+                    report.verified = false;
+                    report
+                        .notes
+                        .push(format!("{dimension}: not verified: {reason}"));
+                    Enforcement::None
+                }
             }
         };
-        let process_tree = record("process tree", test.process_tree());
-        let process_count = record("process count", test.process_count());
-        let memory = record("memory", test.memory());
-        let cpu = record("cpu", test.cpu());
+        let process_tree = record("process tree", &|| test.process_tree());
+        let process_count = record("process count", &|| test.process_count());
+        let memory = record("memory", &|| test.memory());
+        let cpu = record("cpu", &|| test.cpu());
         report.process_tree = process_tree;
         report.process_count = process_count;
         report.memory = memory;
@@ -2116,6 +2130,9 @@ impl Containment for JobObjects {
 // ---------------------------------------------------------------------------
 
 const SELF_TEST_STEP: Duration = Duration::from_secs(30);
+
+/// How many times one dimension's check runs before it counts as failed.
+const SELF_TEST_ATTEMPTS: u32 = 3;
 
 /// Runs real processes from the system directory inside throw-away scopes.
 struct SelfTest<'a> {

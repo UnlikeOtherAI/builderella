@@ -38,9 +38,13 @@
 //! * Policy capacity: `Σ max(r_i, u_i) + q ≤ C` in every dimension. Use
 //!   beyond a reservation is charged at once; use below it never shrinks the
 //!   promise.
-//! * Immediate safety: `A − F − G − Σ max(r_i − u_i, 0) ≥ q.memory`. The
-//!   memory a grant already uses has already reduced `A`, so only the part
-//!   of each promise that is still unused is subtracted.
+//! * Immediate safety: `A − F − G − Σ p_i ≥ e`. The memory a grant already
+//!   uses has already reduced `A`, so only what it may still grow by, its
+//!   outstanding promise `p_i`, is subtracted: the whole unused reservation
+//!   `max(r_i − u_i, 0)` during the first `promise_warmup` of a run, then a
+//!   growth allowance (see [`Grant::memory_promise`]). The entry charge `e`
+//!   is `q.memory`, or at most `idle_entry_bytes` on a machine that holds
+//!   no grant, so every machine can take one job while pressure is normal.
 //!
 //! An offered or start-authorised grant counts with `u_i = 0`. A suspended
 //! grant counts exactly like a running one: suspension frees no memory and
@@ -92,6 +96,9 @@ pub struct Grant {
     /// Memory charged to the attempt's scope. `None` when unknown. Ignored
     /// until the attempt has started.
     pub memory_used_bytes: Option<u64>,
+    /// Highest memory the attempt's scope has used so far. `None` when
+    /// unknown. Ignored until the attempt has started.
+    pub memory_peak_bytes: Option<u64>,
     /// CPU the attempt's scope is using. Informational.
     pub cpu_used_milli: Option<u64>,
     /// Scratch disk the attempt has already written, which has therefore
@@ -126,12 +133,50 @@ impl Grant {
         self.reserved.memory_bytes.max(self.memory_in_use())
     }
 
-    /// The part of the memory promise not yet backed by real use:
-    /// `max(r_i − u_i, 0)`.
-    pub fn memory_promise(&self) -> u64 {
-        self.reserved
+    /// The part of the memory promise not yet backed by real use.
+    ///
+    /// Until the attempt has run for `promise_warmup` this is the whole
+    /// unused reservation, `max(r_i − u_i, 0)`. After that the attempt has
+    /// shown what it needs, and only a growth allowance stays promised:
+    /// a quarter of its peak, between `growth_allowance_min_bytes` and
+    /// `growth_allowance_max_bytes`, and never more than the unused
+    /// reservation. Agents reserve generously; holding every unused byte
+    /// back for the whole run left machines idle with jobs queued.
+    pub fn memory_promise(&self, now: UnixMillis, config: &ProtectConfig) -> u64 {
+        let unused = self
+            .reserved
             .memory_bytes
-            .saturating_sub(self.memory_in_use())
+            .saturating_sub(self.memory_in_use());
+        let settled = self.started
+            && self
+                .started_at
+                .is_some_and(|at| at <= now && now.since(at) >= config.promise_warmup);
+        if !settled {
+            return unused;
+        }
+        let peak = self
+            .memory_peak_bytes
+            .unwrap_or(0)
+            .max(self.memory_in_use());
+        let allowance = (peak / 4).clamp(
+            config.growth_allowance_min_bytes,
+            config
+                .growth_allowance_max_bytes
+                .max(config.growth_allowance_min_bytes),
+        );
+        unused.min(allowance)
+    }
+
+    /// The memory cap of a job's scope for this reservation: see
+    /// [`ProtectConfig::memory_cap_percent`]. Zero means no cap.
+    pub fn memory_cap(reserved: u64, config: &ProtectConfig) -> u64 {
+        if reserved == 0 {
+            return 0;
+        }
+        let scaled = u128::from(reserved) * u128::from(config.memory_cap_percent.max(100)) / 100;
+        u64::try_from(scaled)
+            .unwrap_or(u64::MAX)
+            .max(reserved.saturating_add(config.memory_cap_slack_bytes))
     }
 
     /// Memory used beyond the reservation: `max(u_i − r_i, 0)`.
@@ -179,8 +224,8 @@ pub struct ProtectConfig {
     pub memory_guard_bytes: u64,
     /// A grant is an offender once it uses more than its memory
     /// reservation plus this much. Use beyond the reservation is charged
-    /// from the first byte; the tolerance only decides when admission stops
-    /// and eviction becomes possible. Default 64 MiB.
+    /// from the first byte; the tolerance only decides when the grant is
+    /// evicted first under pressure. Default 64 MiB.
     pub memory_excess_tolerance_bytes: u64,
     /// Memory pressure must stay at `Warning` or above this long before
     /// admission is stopped and CPU limits are reduced. Default 5 s.
@@ -211,6 +256,30 @@ pub struct ProtectConfig {
     /// window: they drop at once and are raised again only after the
     /// foreground has been quieter for this long. Default 10 s.
     pub cpu_restore_delay: Duration,
+    /// For this long after an attempt starts, its whole unused reservation
+    /// stays promised: it is still loading and has not shown how much it
+    /// needs, and several offers can arrive before any of it shows up in
+    /// available memory. Default 120 s.
+    pub promise_warmup: Duration,
+    /// After the warm-up, a running attempt keeps only a growth allowance
+    /// promised instead of its whole unused reservation: a quarter of its
+    /// peak, at least this much. Default 1 GiB.
+    pub growth_allowance_min_bytes: u64,
+    /// The growth allowance is at most this much. Default 4 GiB.
+    pub growth_allowance_max_bytes: u64,
+    /// A machine holding no grant needs only this much immediate headroom,
+    /// or the request if it is smaller, to take one job, so every machine
+    /// can always run at least one build while pressure is normal. The
+    /// pressure loop still evicts if the host runs short. Default 4 GiB.
+    pub idle_entry_bytes: u64,
+    /// A job's containment scope refuses memory beyond
+    /// `max(r × memory_cap_percent / 100, r + memory_cap_slack_bytes)` for
+    /// a reservation `r`, not beyond `r` itself: a reservation is an
+    /// estimate, and a cap at it fails builds that guess low. Use beyond
+    /// `r` is charged at its real size, and the pressure loop evicts the
+    /// biggest overrunner first. Defaults 200 % and 8 GiB.
+    pub memory_cap_percent: u64,
+    pub memory_cap_slack_bytes: u64,
 }
 
 impl Default for ProtectConfig {
@@ -228,6 +297,12 @@ impl Default for ProtectConfig {
             pressure_cpu_percent: 50,
             cpu_limit_step_milli: 250,
             cpu_restore_delay: Duration::from_secs(10),
+            promise_warmup: Duration::from_secs(120),
+            growth_allowance_min_bytes: 1024 * MIB,
+            growth_allowance_max_bytes: 4 * 1024 * MIB,
+            idle_entry_bytes: 4 * 1024 * MIB,
+            memory_cap_percent: 200,
+            memory_cap_slack_bytes: 8 * 1024 * MIB,
         }
     }
 }

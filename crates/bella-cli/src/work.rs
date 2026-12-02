@@ -342,7 +342,14 @@ pub fn submit(
         .prefix("bella-capture-")
         .tempdir()
         .map_err(|error| WorkError::Local(format!("cannot create a capture spool: {error}")))?;
-    let local = bella_store::FsStore::open(spool.path().join("objects"))
+    // The spool is deleted once the snapshot is uploaded, so nothing in it
+    // needs to survive a crash; flushing every captured file made submits
+    // of large trees take an hour on Windows.
+    let options = bella_store::StoreOptions {
+        durable: false,
+        ..bella_store::StoreOptions::default()
+    };
+    let local = bella_store::FsStore::open_with(spool.path().join("objects"), options)
         .map_err(|error| WorkError::Local(format!("cannot open the capture spool: {error}")))?;
     let captured = bella_capture::capture(&prepared.roots, &prepared.capture_policy, &local, None)
         .map_err(|error| WorkError::Local(format!("capture failed: {error}")))?;

@@ -600,7 +600,11 @@ impl<'a> Run<'a> {
         }
 
         // Scope: journaled before the first spawn.
-        let limits = scope_limits(&self.offer.reservation, &self.policy);
+        let limits = scope_limits(
+            &self.offer.reservation,
+            &self.policy,
+            &self.core.tuning.protect,
+        );
         let scope = match self
             .core
             .containment
@@ -1404,9 +1408,17 @@ impl<'a> Run<'a> {
         {
             // A limit ended it, not the job's own logic.
             let detail = if hits.memory > 0 {
+                let reserved = self.offer.reservation.memory_bytes;
+                let limit = scope_limits(
+                    &self.offer.reservation,
+                    &self.policy,
+                    &self.core.tuning.protect,
+                )
+                .memory_bytes
+                .unwrap_or(reserved);
                 format!(
-                    "the attempt hit its memory limit {} time(s): peak {} bytes against a limit of {} bytes",
-                    hits.memory, usage.memory_peak_bytes, self.offer.reservation.memory_bytes
+                    "the attempt hit its memory limit {} time(s): peak {} bytes against a limit of {} bytes ({} bytes reserved)",
+                    hits.memory, usage.memory_peak_bytes, limit, reserved
                 )
             } else {
                 format!(

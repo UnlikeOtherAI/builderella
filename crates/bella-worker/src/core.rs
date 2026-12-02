@@ -25,7 +25,7 @@ use bella_journal::{
     RevokeOutcome, StartDecision,
 };
 use bella_probe::{ManagedUsage, Sampler};
-use bella_protect::{Action, Budget, Grant, History, Input};
+use bella_protect::{Action, Budget, Grant, History, Input, ProtectConfig};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -356,6 +356,7 @@ impl AttemptHandle {
             attempt_id: self.id().clone(),
             reserved: self.offer.reservation.clone(),
             memory_used_bytes: started.then_some(usage.memory_current_bytes),
+            memory_peak_bytes: started.then_some(usage.memory_peak_bytes),
             cpu_used_milli: None,
             disk_used_bytes: started.then_some(usage.disk_bytes),
             started,
@@ -1699,10 +1700,20 @@ pub(crate) fn nonzero(value: u64) -> Option<u64> {
 }
 
 /// The limits of a new scope for a reservation.
-pub(crate) fn scope_limits(reservation: &ResourceVector, policy: &MachinePolicy) -> Limits {
+/// The containment limits for one attempt.
+///
+/// The memory cap is not the reservation but
+/// [`Grant::memory_cap`](bella_protect::Grant::memory_cap) of it: a
+/// reservation is the agent's estimate, and a hard cap at it fails a build
+/// that guesses low, which pushes agents to reserve far more than they use.
+pub(crate) fn scope_limits(
+    reservation: &ResourceVector,
+    policy: &MachinePolicy,
+    protect: &ProtectConfig,
+) -> Limits {
     Limits {
         cpu_milli: nonzero(reservation.cpu_milli),
-        memory_bytes: nonzero(reservation.memory_bytes),
+        memory_bytes: nonzero(Grant::memory_cap(reservation.memory_bytes, protect)),
         max_processes: None,
         low_priority: policy.low_priority,
     }

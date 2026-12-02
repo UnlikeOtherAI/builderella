@@ -308,3 +308,73 @@ fn negative_headroom_refuses_even_an_empty_request() {
         host.budget().reasons
     );
 }
+
+#[test]
+fn an_idle_machine_takes_one_job_on_the_entry_charge() {
+    // 64 GiB, but only 8 GiB available: a 20 GiB request is far above the
+    // 5.5 GiB of immediate headroom, yet an idle machine takes it.
+    let mut host = Host::with(MachineProfile::ProtectedWorkstation, 16, 64);
+    host.policy.max_concurrent_attempts = None;
+    host.set_available(8 * GIB);
+    assert_eq!(host.admit(&request(1000, 20 * GIB)), Ok(()));
+    let budget = host.budget();
+    assert!(budget.admitting);
+    assert_eq!(
+        budget.free.memory_bytes,
+        host.policy.managed_ceiling(&host.hardware).memory_bytes,
+        "an idle machine offers its whole ceiling"
+    );
+
+    // Below the entry charge it does not.
+    host.set_available(6 * GIB);
+    let rejection = host
+        .admit(&request(1000, 20 * GIB))
+        .expect_err("too little");
+    assert_eq!(rejection.code, QueueReasonCode::ForegroundProtection);
+    assert_eq!(host.budget().free.memory_bytes, 3 * GIB + 512 * MIB);
+
+    // A second job needs the full request.
+    host.set_available(8 * GIB);
+    host.grants = vec![offered(1, 1000, 20 * GIB)];
+    assert!(host.admit(&request(1000, 2 * GIB)).is_err());
+}
+
+#[test]
+fn a_settled_job_keeps_only_a_growth_allowance_promised() {
+    let mut host = Host::with(MachineProfile::ProtectedWorkstation, 16, 64);
+    host.policy.max_concurrent_attempts = None;
+    host.set_available(30 * GIB);
+    // Reserved 24 GiB, using 4 GiB, peaked at 8 GiB.
+    let mut job = running(1, 1000, 24 * GIB, 4 * GIB);
+    job.memory_peak_bytes = Some(8 * GIB);
+    host.grants = vec![job];
+
+    // Warming up: all 20 unused GiB stay promised. 30 − 2.5 − 20 = 7.5.
+    assert_eq!(host.budget().free.memory_bytes, 7 * GIB + 512 * MIB);
+
+    // After the warm-up only a quarter of the peak, 2 GiB, is promised:
+    // 30 − 2.5 − 2 = 25.5.
+    host.now = host.now.plus_secs(121);
+    host.sample().sampled_at = host.now;
+    assert_eq!(host.budget().free.memory_bytes, 25 * GIB + 512 * MIB);
+    assert_eq!(host.admit(&request(1000, 25 * GIB)), Ok(()));
+    assert!(host.admit(&request(1000, 26 * GIB)).is_err());
+}
+
+#[test]
+fn a_zero_foreground_share_keeps_the_whole_cpu_ceiling() {
+    let mut host = Host::with(MachineProfile::ProtectedWorkstation, 16, 64);
+    host.policy.max_concurrent_attempts = None;
+    // Other programs use 12 of the 16 CPUs.
+    host.set_cpu(12_000, 0);
+    let ceiling = host.policy.managed_ceiling(&host.hardware).cpu_milli;
+    assert!(
+        host.budget().free.cpu_milli < ceiling,
+        "the foreground is protected"
+    );
+
+    host.policy.foreground_cpu_percent = 0;
+    let ceiling = host.policy.managed_ceiling(&host.hardware).cpu_milli;
+    assert_eq!(host.budget().free.cpu_milli, ceiling);
+    assert_eq!(host.admit(&request(ceiling, GIB)), Ok(()));
+}
