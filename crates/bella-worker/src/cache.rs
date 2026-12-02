@@ -7,6 +7,7 @@ use bella_store::{FsStore, GcReport, Verification};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -85,6 +86,36 @@ impl ObjectCache {
         }
     }
 
+    /// Fetch the `digests` the local store lacks, `threads` at a time, and
+    /// return how many were fetched. A snapshot holds thousands of small
+    /// objects, and one request at a time spends nearly all its time
+    /// waiting on the network. A failed fetch is left for the caller's own
+    /// read to report. Stops early once `stop` returns true.
+    pub(crate) fn prefetch(
+        &self,
+        digests: &[Digest],
+        threads: usize,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> usize {
+        let next = AtomicUsize::new(0);
+        let fetched = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads.clamp(1, digests.len().max(1)) {
+                scope.spawn(|| {
+                    while !stop() {
+                        let Some(digest) = digests.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        if !self.has_local(digest) && self.fetch(digest).is_ok() {
+                            fetched.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        fetched.into_inner()
+    }
+
     fn fetch(&self, digest: &Digest) -> Result<(), StoreError> {
         let mut reader = self.remote.open(digest)?;
         self.local.put(&mut reader, Some(digest))?;
@@ -148,6 +179,25 @@ mod tests {
         let uploaded = cache.put(&mut &b"artifact"[..], None).unwrap().0;
         assert!(remote.contains(&uploaded).unwrap());
         assert!(!cache.has_local(&uploaded));
+    }
+
+    #[test]
+    fn prefetch_fetches_only_what_is_missing_and_stops_when_asked() {
+        let (_dir, remote, cache) = cache();
+        let digests: Vec<Digest> = (0..40)
+            .map(|i| put_bytes(remote.as_ref(), format!("object {i}").as_bytes()).unwrap())
+            .collect();
+        get_bytes(&cache, &digests[0]).unwrap();
+        assert_eq!(cache.prefetch(&digests, 8, &|| false), 39);
+        assert!(digests.iter().all(|digest| cache.has_local(digest)));
+        assert_eq!(cache.prefetch(&digests, 8, &|| false), 0);
+
+        let (_dir, remote, cache) = self::cache();
+        let digests: Vec<Digest> = (0..10)
+            .map(|i| put_bytes(remote.as_ref(), format!("other {i}").as_bytes()).unwrap())
+            .collect();
+        assert_eq!(cache.prefetch(&digests, 4, &|| true), 0);
+        assert!(!cache.has_local(&digests[0]));
     }
 
     /// a46 at the worker's level: collection never removes an object that

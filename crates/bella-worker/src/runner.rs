@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 
 /// Most files collected as artifacts and test reports of one attempt.
 const MAX_COLLECTED_FILES: usize = 10_000;
+/// Source objects fetched from the controller at once while preparing.
+const PREFETCH_THREADS: usize = 16;
 /// How long a stopped process may take to be reaped after its scope was
 /// killed, and how long output pipes are read after the scope is empty.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
@@ -721,6 +723,27 @@ impl<'a> Run<'a> {
             bella_materialize::check_platform(&manifest, self.core.os(), case_sensitive)
         {
             return Err(rejected(describe_incompatibilities(&problems)));
+        }
+
+        let missing: Vec<Digest> = manifest
+            .digests()
+            .into_iter()
+            .filter(|digest| !cache.has_local(digest))
+            .collect();
+        if !missing.is_empty() {
+            let started = Instant::now();
+            let handle = self.handle;
+            let stop = || handle.stop_reason().is_some();
+            let fetched = cache.prefetch(&missing, PREFETCH_THREADS, &stop);
+            self.note(
+                SYSTEM_STEP,
+                &format!(
+                    "fetched {fetched} of {} source object(s) missing from this machine's \
+                     cache in {:.1}s",
+                    missing.len(),
+                    started.elapsed().as_secs_f64()
+                ),
+            );
         }
 
         let mut options = self.core.tuning.materialize.clone();
