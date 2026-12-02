@@ -74,6 +74,35 @@ fn a_recipe_without_build_hosts_is_pinned_to_the_submitting_platform() {
     );
 }
 
+/// A bare command submitted from Linux with `--platform macos`, or for a
+/// named Mac, runs on the Mac: the submission's own choice replaces the
+/// default pin to the submitting platform instead of contradicting it.
+#[test]
+fn a_chosen_platform_or_machine_replaces_the_submitting_platform_pin() {
+    let p = project("app");
+    let linux = machine("linux-box", 8, 32);
+    let mac_box = mac("mac-box");
+    for placement in [
+        PlacementChoice::Require {
+            platform: PlatformSelector::os(Os::Macos),
+        },
+        PlacementChoice::Machine {
+            machine: "mac-box".to_string(),
+        },
+    ] {
+        let mut chosen = spec(2, 4);
+        chosen.compatibility.build_hosts.clear();
+        chosen.placement = placement;
+        let queued = job("chosen", &p, 0, chosen);
+        let state = fleet(
+            vec![linux.clone(), mac_box.clone()],
+            vec![p.clone()],
+            vec![queued.clone()],
+        );
+        assert_eq!(offered_machine(&schedule(&state), &queued), mac_box.id);
+    }
+}
+
 #[test]
 fn build_hosts_must_match_one_selector_including_the_os_version() {
     let p = project("app");

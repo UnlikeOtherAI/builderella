@@ -182,9 +182,15 @@ impl<'a> Fleet<'a> {
             |message: String| blocker(machine, Code::PlacementConstraint, true, message);
 
         // Build host: the declared set, or the submitting platform when the
-        // recipe declares none.
+        // recipe declares none and the submission names no platform or
+        // machine of its own. An explicit choice replaces that default; it
+        // is checked with the placement below.
+        let chosen = matches!(
+            spec.placement,
+            PlacementChoice::Require { .. } | PlacementChoice::Machine { .. }
+        );
         if compat.build_hosts.is_empty() {
-            if machine.platform != job.origin_platform {
+            if !chosen && machine.platform != job.origin_platform {
                 return Some(wrong_platform(format!(
                     "the recipe declares no build hosts, so the job is pinned to the platform \
                      that submitted it ({}); this machine is {here}",
