@@ -1376,7 +1376,11 @@ fn probe_escape(
 /// this adapter claims; the gaps it documents are reported as notes.
 fn probe_escapes(notes: &mut Vec<String>) -> Result<bool, ContainError> {
     let mut ok = true;
-    if let Some(group) = probe_escape(ESCAPE_GROUP, false, notes)?
+    let group = probe_escape(ESCAPE_GROUP, false, notes)?;
+    if group.as_ref().is_some_and(|probe| !probe.left) {
+        notes.push(not_exercised("an orphan that leaves its process group"));
+    }
+    if let Some(group) = group
         && group.left
     {
         ok &= group.caught;
@@ -1391,10 +1395,13 @@ fn probe_escapes(notes: &mut Vec<String>) -> Result<bool, ContainError> {
         });
     }
 
-    let Some(session) = probe_escape(ESCAPE_SESSION, false, notes)?.filter(|probe| probe.left)
-    else {
+    let Some(session) = probe_escape(ESCAPE_SESSION, false, notes)? else {
         return Ok(ok);
     };
+    if !session.left {
+        notes.push(not_exercised("a daemon that starts its own session"));
+        return Ok(ok);
+    }
     match (session.caught, session.tag_readable) {
         (true, _) => notes.push(format!(
             "self-test: a daemon that started its own session and was orphaned was found by \
@@ -1415,10 +1422,15 @@ fn probe_escapes(notes: &mut Vec<String>) -> Result<bool, ContainError> {
         )),
     }
     if session.tag_readable
-        && let Some(bare) =
-            probe_escape(ESCAPE_SESSION_NO_TAG, true, notes)?.filter(|probe| probe.left)
+        && let Some(bare) = probe_escape(ESCAPE_SESSION_NO_TAG, true, notes)?
     {
-        notes.push(if bare.caught {
+        notes.push(if !bare.left {
+            format!(
+                "self-test: a daemon that starts its own session and clears {SCOPE_ENV} did not \
+                 get away from its parent in time, so this run did not demonstrate that such a \
+                 daemon, orphaned between two observations, is not tracked; it is not."
+            )
+        } else if bare.caught {
             format!(
                 "self-test: a daemon that cleared {SCOPE_ENV} was still caught in this run; \
                  that depends on timing and is not guaranteed."
@@ -1431,6 +1443,15 @@ fn probe_escapes(notes: &mut Vec<String>) -> Result<bool, ContainError> {
         });
     }
     Ok(ok)
+}
+
+/// The note for an escape probe whose process was still where it started
+/// when it was checked, which happens on a slow or busy machine.
+fn not_exercised(what: &str) -> String {
+    format!(
+        "self-test: the probe for {what} had not moved by the time it was checked, so that \
+         case was not exercised in this run."
+    )
 }
 
 struct LimitProbe {
