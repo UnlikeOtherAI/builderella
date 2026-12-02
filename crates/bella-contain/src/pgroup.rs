@@ -1403,7 +1403,12 @@ fn probe_escapes(notes: &mut Vec<String>) -> Result<bool, ContainError> {
         return Ok(ok);
     }
     match (session.caught, session.tag_readable) {
-        (true, _) => notes.push(format!(
+        (true, false) => notes.push(format!(
+            "self-test: a system program that started its own session and was orphaned was \
+             still caught in this run; that depends on timing: this system does not let the \
+             environment of its own binaries be read, so {SCOPE_ENV} cannot identify them."
+        )),
+        (true, true) => notes.push(format!(
             "self-test: a daemon that started its own session and was orphaned was found by \
              its {SCOPE_ENV} value and killed."
         )),
