@@ -54,6 +54,7 @@ pub fn offered(n: u32, cpu_milli: u64, memory_bytes: u64) -> Grant {
         attempt_id: id(n),
         reserved: ResourceVector::new(cpu_milli, memory_bytes, 0),
         memory_used_bytes: None,
+        memory_peak_bytes: None,
         cpu_used_milli: None,
         disk_used_bytes: None,
         started: false,
@@ -68,6 +69,7 @@ pub fn offered(n: u32, cpu_milli: u64, memory_bytes: u64) -> Grant {
 pub fn running(n: u32, cpu_milli: u64, memory_bytes: u64, memory_used: u64) -> Grant {
     Grant {
         memory_used_bytes: Some(memory_used),
+        memory_peak_bytes: None,
         started: true,
         started_at: Some(T0),
         ..offered(n, cpu_milli, memory_bytes)

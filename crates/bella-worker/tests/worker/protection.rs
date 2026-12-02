@@ -25,6 +25,15 @@ fn quick_protection() -> Options {
     options
 }
 
+/// Job scopes capped exactly at their memory reservation, so a test can hit
+/// the cap with a small allocation.
+fn exact_memory_caps() -> Options {
+    let mut options = Options::default();
+    options.tuning.protect.memory_cap_percent = 100;
+    options.tuning.protect.memory_cap_slack_bytes = 0;
+    options
+}
+
 /// Wait until the journal shows `attempt` released, without a controller.
 fn wait_released_offline(h: &Harness, attempt: &AttemptId) -> bella_journal::AttemptRecord {
     let mut found = None;
@@ -41,7 +50,7 @@ fn wait_released_offline(h: &Harness, attempt: &AttemptId) -> bella_journal::Att
 
 #[test]
 fn a05_a_memory_limit_hit_is_resource_exhausted_not_a_failure() {
-    let mut h = Harness::new();
+    let mut h = Harness::with(exact_memory_caps());
     let tamper = Tamper::default();
     tamper.memory_hits.store(1, Ordering::SeqCst);
     h.containment = Some(Tampered::native(&tamper));
@@ -116,7 +125,7 @@ fn a05_a_real_process_over_a_hard_memory_limit_is_resource_exhausted() {
         return;
     }
     eprintln!("memory limit enforced by {}", containment.mechanism());
-    let mut h = Harness::new();
+    let mut h = Harness::with(exact_memory_caps());
     h.containment = Some(containment);
     h.start_connected();
     let mut spec = spec(vec![helper("hog", "hog|512|30")]);

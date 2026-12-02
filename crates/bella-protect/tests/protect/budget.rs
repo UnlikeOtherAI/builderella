@@ -116,11 +116,13 @@ fn explicit_cap_limits_memory_and_disk_too() {
 #[test]
 fn memory_ceiling_is_what_is_charged_plus_what_is_safe_to_grant() {
     let mut host = Host::shared_workstation();
-    // 10 − 2 floor − 0.5 guard = 7.5 GiB.
+    // 10 − 2 floor − 0.5 guard = 7.5 GiB, enough for the idle entry charge:
+    // a machine holding nothing offers its whole ceiling for one job.
     host.set_available(10 * GIB);
     let empty = host.budget();
-    assert_eq!(empty.ceiling.memory_bytes, 7 * GIB + GIB / 2);
-    assert_eq!(empty.free.memory_bytes, 7 * GIB + GIB / 2);
+    let ceiling = host.policy.managed_ceiling(&host.hardware).memory_bytes;
+    assert_eq!(empty.ceiling.memory_bytes, ceiling);
+    assert_eq!(empty.free.memory_bytes, ceiling);
 
     // A started grant using 3 of its 4 GiB still has 1 GiB promised.
     host.grants.push(running(1, 1000, 4 * GIB, 3 * GIB));

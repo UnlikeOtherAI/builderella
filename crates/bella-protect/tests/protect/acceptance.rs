@@ -63,10 +63,10 @@ fn a04_offered_and_unstarted_grants_count_in_full() {
     assert_eq!(slot.code, QueueReasonCode::MachineConcurrencyLimit);
 }
 
-/// A05: use beyond a reservation is charged at once, stops admission and is
-/// remedied by evicting the offender once the host is under pressure.
+/// A05: use beyond a reservation is charged at once, leaves admission open
+/// and is remedied by evicting the offender once the host is under pressure.
 #[test]
-fn a05_observed_excess_is_charged_stops_admission_and_is_evicted_under_pressure() {
+fn a05_observed_excess_is_charged_and_is_evicted_under_pressure() {
     let mut host = Host::shared_workstation();
     let mut bystander = running(2, 1000, 2 * GIB, GIB);
     bystander.priority = Priority::Maintenance;
@@ -75,18 +75,17 @@ fn a05_observed_excess_is_charged_stops_admission_and_is_evicted_under_pressure(
     // Charged at the 6 GiB it uses, not the 4 GiB it reserved.
     let budget = host.budget();
     assert_eq!(budget.free.memory_bytes, EXAMPLE_MEMORY - 8 * GIB);
-    assert!(!budget.admitting);
+    assert!(budget.admitting);
     assert!(
         budget
             .reasons
             .iter()
-            .any(|r| r
-                .contains("uses 6.0 GiB of memory against a 4.0 GiB reservation (2.0 GiB over)")),
+            .any(|r| r.contains("uses 6.0 GiB of memory, 2.0 GiB over its 4.0 GiB reservation")),
         "{:?}",
         budget.reasons
     );
-    let rejection = host.admit(&request(1000, GIB)).expect_err("excess");
-    assert_eq!(rejection.code, QueueReasonCode::MemoryPressure);
+    host.admit(&request(1000, GIB))
+        .expect("an overrun is charged, it does not close the machine");
 
     // The host is fine: the excess is reported, nothing is evicted.
     let mut history = History::new();
