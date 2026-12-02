@@ -628,9 +628,11 @@ fn rank(code: Code) -> u8 {
 ///
 /// When no machine could ever run the job the reason is
 /// `NoCompatibleMachine`. Otherwise it is the temporary blocker closest to
-/// clearing, taken from the first machine (in id order) that has it.
+/// clearing, taken from the first machine (in id order) that has it. When
+/// that machine is the only one the submission allows, the reason says so,
+/// so a pinned job does not look like a fleet that cannot spread work.
 fn summarize(blockers: Vec<MachineBlocker>) -> QueueReason {
-    const LISTED: usize = 3;
+    const LISTED: usize = 6;
     let temporary: Vec<&MachineBlocker> = blockers.iter().filter(|b| !b.permanent).collect();
     let (code, message) = match temporary.iter().min_by_key(|b| rank(b.code)) {
         Some(first) => {
@@ -642,6 +644,11 @@ fn summarize(blockers: Vec<MachineBlocker>) -> QueueReason {
                 message.push_str(&format!(
                     "; {others} other compatible machines cannot take it right now either"
                 ));
+            } else if let Some(pin) = blockers
+                .iter()
+                .find(|b| b.code == Code::PlacementConstraint)
+            {
+                message.push_str(&format!("; no other machine may take it: {}", pin.message));
             }
             (first.code, message)
         }
@@ -711,13 +718,31 @@ mod tests {
 
     #[test]
     fn long_lists_are_shortened_in_the_message_but_not_in_the_blockers() {
-        let blockers: Vec<MachineBlocker> = (0..5)
+        let blockers: Vec<MachineBlocker> = (0..8)
             .map(|i| blocker(&format!("m{i}"), Code::WrongPlatform, true))
             .collect();
         let reason = summarize(blockers);
+        assert!(reason.message.contains("m5:"));
         assert!(reason.message.contains("and 2 more"));
-        assert!(!reason.message.contains("m3:"));
-        assert_eq!(reason.blockers.len(), 5);
+        assert!(!reason.message.contains("m6:"));
+        assert_eq!(reason.blockers.len(), 8);
+    }
+
+    #[test]
+    fn a_job_pinned_to_one_busy_machine_says_it_is_pinned() {
+        let mut pin = blocker("b", Code::PlacementConstraint, true);
+        pin.message = "the submission requires machine `a`".to_string();
+        let reason = summarize(vec![
+            blocker("a", Code::WaitingForCapacity, false),
+            pin,
+            blocker("c", Code::WrongPlatform, true),
+        ]);
+        assert_eq!(reason.code, Code::WaitingForCapacity);
+        assert_eq!(
+            reason.message,
+            "a: WaitingForCapacity; no other machine may take it: the submission requires \
+             machine `a`"
+        );
     }
 
     #[test]
