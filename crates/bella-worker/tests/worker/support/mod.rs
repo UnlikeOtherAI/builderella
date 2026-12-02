@@ -1411,10 +1411,12 @@ impl Harness {
         }
     }
 
-    /// An authority valid for a minute with an hour to the hard deadline.
+    /// An authority valid for ten minutes with an hour to the hard deadline.
+    /// Nothing renews it, so it must outlast a whole test on a slow, busy
+    /// runner; tests of a lapse build their own.
     pub fn authority(&self) -> ExecutionAuthority {
         ExecutionAuthority {
-            valid_until: self.now().plus_secs(60),
+            valid_until: self.now().plus_secs(600),
             hard_deadline: self.now().plus_secs(3600),
             disconnected_continuation_secs: 0,
         }
