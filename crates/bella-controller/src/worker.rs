@@ -446,7 +446,7 @@ fn message_kind(message: &WorkerMsg) -> &'static str {
     }
 }
 
-/// Read and parse frames, stamping each arrival as contact, until the
+/// Read and parse frames, stamping each protocol message as contact, until the
 /// connection ends. Returns why it ended.
 async fn receive(
     app: App,
@@ -462,14 +462,16 @@ async fn receive(
             Ok(None) => return "the worker closed the connection".to_string(),
             Err(_) => return "nothing was received from the worker for too long".to_string(),
         };
-        lock(&app.last_frame).insert(machine.clone(), app.now());
         let text = match frame {
             Message::Text(text) => text,
-            // Pings are answered by the WebSocket layer; both count as contact.
+            // The WebSocket layer answers pings by itself, even when the
+            // worker's own loop is wedged, so only protocol messages count
+            // as contact.
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Close(_) => return "the worker closed the connection".to_string(),
             Message::Binary(_) => return "binary frames are not part of the protocol".to_string(),
         };
+        lock(&app.last_frame).insert(machine.clone(), app.now());
         let message = match serde_json::from_str::<WorkerMsg>(text.as_str()) {
             Ok(message) => message,
             Err(error) => return format!("a message could not be understood: {error}"),
