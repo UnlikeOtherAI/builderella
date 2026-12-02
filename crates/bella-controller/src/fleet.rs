@@ -161,12 +161,13 @@ pub(crate) fn fleet_state(shared: &Shared, ledger: &Ledger) -> Result<FleetState
         .collect();
 
     let queued = ledger.queued_jobs(shared.tuning.max_queue_scan)?;
-    let queued_ids: HashSet<&JobId> = queued.iter().map(|job| &job.job_id).collect();
+    // Setbacks expire by time only. One is noted before its job is queued
+    // again, so dropping those of jobs not queued right now would lose it.
     let rejections = {
         let mut rejections = lock(&shared.rejections);
-        rejections.retain(|job, machines| {
+        rejections.retain(|_, machines| {
             machines.retain(|(_, until, _)| *until > now);
-            !machines.is_empty() && queued_ids.contains(job)
+            !machines.is_empty()
         });
         rejections.clone()
     };

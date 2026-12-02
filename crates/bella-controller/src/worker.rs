@@ -742,11 +742,19 @@ impl Session {
             }
         }
         let reference = attempt.clone();
+        // A refusal keeps the job off this machine before the requeue
+        // commits; noted afterwards, a dispatch pass in between could offer
+        // the job straight back to the machine that just declined it.
+        let setback = (!accepted).then(|| (self.app.clone(), self.machine().clone()));
         let recorded = self
             .app
             .db(move |ledger| {
+                let job_id = ledger.attempt(&reference.attempt_id)?.job_id;
+                if let Some((app, machine)) = &setback {
+                    app.note_rejection(&job_id, machine, bella_scheduler::OfferSetback::Declined);
+                }
                 let outcome = ledger.record_offer_reply(&reference, &decision)?;
-                Ok((outcome, ledger.attempt(&reference.attempt_id)?.job_id))
+                Ok((outcome, job_id))
             })
             .await;
         match recorded {
@@ -765,11 +773,6 @@ impl Session {
                     attempt_id = %attempt.attempt_id,
                     generation = attempt.generation,
                     "offer rejected; job queued again"
-                );
-                self.app.note_rejection(
-                    &job_id,
-                    self.machine(),
-                    bella_scheduler::OfferSetback::Declined,
                 );
                 self.app.changed();
             }
