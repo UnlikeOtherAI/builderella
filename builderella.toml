@@ -39,6 +39,16 @@ timeout = "90m"
 artifacts = ["target/release/bella"]
 run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build -j 1 --release --locked -p bella-cli"
 
+[recipes.release-windows]
+description = "Release build of the bella binary for Windows"
+hosts = ["windows"]
+cpu = 6
+memory = "8GiB"
+disk = "20GiB"
+timeout = "60m"
+artifacts = ["target/release/bella.exe"]
+run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 6 --release --locked -p bella-cli; exit $LASTEXITCODE"
+
 [recipes.dashboard]
 description = "CI's dashboard gate: install, typecheck, unit tests and production build"
 hosts = ["windows"]
