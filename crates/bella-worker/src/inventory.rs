@@ -53,6 +53,13 @@ pub fn executor_info(data_dir: &Path, containment: &dyn Containment, os: &OsInfo
             && cached.os_version == os.os_version
             && cached.kernel == os.kernel
             && cached.report.verified
+            // Reports cached before a failed dimension made a report
+            // unverified: test again rather than keep the failure forever.
+            && !cached
+                .report
+                .notes
+                .iter()
+                .any(|note| note.contains(": not verified: "))
     });
     let enforcement = match cached {
         Some(cached) => cached.report,
