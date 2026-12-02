@@ -96,7 +96,25 @@ fn spec(
     spec.name = id.name;
     spec.args = args;
     spec.account = install.account.clone();
+    if let Some(path) = worker_path(role, host_os()?) {
+        spec.env.insert("PATH".to_string(), path);
+    }
     Ok(spec)
+}
+
+/// The `PATH` a worker service keeps: the one of the shell that installs it.
+///
+/// launchd and systemd start a service with a bare `/usr/bin:/bin`, and a
+/// job inherits the worker's environment, so without this a build could not
+/// find the toolchains its owner installed (Node, Homebrew, rustup). A
+/// Windows task runs in the account's own environment and keeps that.
+fn worker_path(role: Role, os: Os) -> Option<String> {
+    if role != Role::Worker || os == Os::Windows {
+        return None;
+    }
+    let path = std::env::var("PATH").ok()?;
+    let path = path.trim();
+    (!path.is_empty() && !path.chars().any(char::is_control)).then(|| path.to_string())
 }
 
 fn install(ctx: &Ctx, spec: &ServiceSpec, install: &InstallFlags) -> CliResult<Exit> {
