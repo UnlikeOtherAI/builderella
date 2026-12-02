@@ -357,7 +357,9 @@ pub struct WorkArgs {
     /// With `--platform`: never run anywhere else.
     #[arg(long, requires = "platform")]
     pub require: bool,
-    /// Run only on this machine (id or name).
+    /// Run only on this machine (id or name). Leave it out unless the build
+    /// needs that exact machine: a pinned job waits for that one machine
+    /// while others sit idle. Use `--platform` to choose an operating system.
     #[arg(long, value_name = "MACHINE")]
     pub machine: Option<String>,
     /// Extra environment variable for the steps, `KEY=VALUE`.

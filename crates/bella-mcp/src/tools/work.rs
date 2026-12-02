@@ -67,7 +67,7 @@ pub(crate) fn properties() -> Map<String, Value> {
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "description": "Run only on this machine: its id or unique name from list_fleet. Cannot be combined with `platform`."
+            "description": "Run only on this machine: its id or unique name from list_fleet. Leave it out unless the build needs that exact machine (attached hardware, a local signing identity): a pinned job waits for that one machine while others sit idle. To choose an operating system, use `platform`. Cannot be combined with `platform`."
         },
         "env": {
             "type": "object",
