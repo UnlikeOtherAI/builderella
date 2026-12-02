@@ -21,7 +21,7 @@ use bella_core::protocol::{
     ReleaseProof, StepState, UsageSummary,
 };
 use bella_core::snapshot::Manifest;
-use bella_core::store::StoreError;
+use bella_core::store::{ObjectStore, StoreError};
 use bella_journal::{AttemptRecord, JournalError, JournalTx};
 use bella_materialize::MaterializeError;
 use std::collections::BTreeMap;
@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 
 /// Most files collected as artifacts and test reports of one attempt.
 const MAX_COLLECTED_FILES: usize = 10_000;
+/// Source objects fetched from the controller at once while preparing.
+const PREFETCH_THREADS: usize = 16;
 /// How long a stopped process may take to be reaped after its scope was
 /// killed, and how long output pipes are read after the scope is empty.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
@@ -125,6 +127,41 @@ pub(crate) fn retry_cleanup(core: &Arc<Core>, handle: Arc<AttemptHandle>) {
     match spawned {
         Ok(thread) => core.adopt_thread(thread),
         Err(_) => handle.busy.store(false, Ordering::SeqCst),
+    }
+}
+
+/// The object cache as one attempt's materialization sees it: once the
+/// attempt is told to stop, no further object is opened, so a long
+/// materialization ends at the next file instead of running to completion.
+struct StopAware<'a> {
+    store: &'a dyn ObjectStore,
+    handle: &'a AttemptHandle,
+}
+
+impl ObjectStore for StopAware<'_> {
+    fn contains(&self, digest: &Digest) -> Result<bool, StoreError> {
+        self.store.contains(digest)
+    }
+
+    fn put(
+        &self,
+        reader: &mut dyn std::io::Read,
+        expected: Option<&Digest>,
+    ) -> Result<(Digest, u64), StoreError> {
+        self.store.put(reader, expected)
+    }
+
+    fn open(&self, digest: &Digest) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        if self.handle.stop_reason().is_some() {
+            return Err(StoreError::Unavailable(
+                "the attempt is stopping".to_string(),
+            ));
+        }
+        self.store.open(digest)
+    }
+
+    fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
+        self.store.size(digest)
     }
 }
 
@@ -236,8 +273,20 @@ fn cleanup_pass(
 
     if let Some(workspace) = &record.workspace {
         let path = Path::new(workspace);
-        bella_materialize::remove_tree(path)
-            .map_err(|error| format!("the workspace could not be removed: {error}"))?;
+        match bella_materialize::remove_tree(path) {
+            Ok(()) => {}
+            // Files a job's containers left owned by another user (root).
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                crate::reclaim::reclaim_workspace(path).map_err(|reason| {
+                    format!("the workspace could not be removed: {error}; {reason}")
+                })?;
+                tracing::info!(workspace = %path.display(), "took back files owned by another user");
+                bella_materialize::remove_tree(path).map_err(|error| {
+                    format!("the workspace could not be removed after taking it back: {error}")
+                })?;
+            }
+            Err(error) => return Err(format!("the workspace could not be removed: {error}")),
+        }
         if path.exists() {
             return Err("the workspace still exists after it was removed".to_string());
         }
@@ -576,7 +625,14 @@ impl<'a> Run<'a> {
         self.handle.mark_started(self.core.clock.now());
         self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
 
-        self.materialize()?;
+        if let Err(outcome) = self.materialize() {
+            // A stop ends materialization early; the stop is the outcome.
+            return Err(if self.stopped() {
+                stop_outcome(self.handle)
+            } else {
+                outcome
+            });
+        }
         self.materialized = true;
         if self.stopped() {
             return Err(stop_outcome(self.handle));
@@ -669,14 +725,38 @@ impl<'a> Run<'a> {
             return Err(rejected(describe_incompatibilities(&problems)));
         }
 
+        let missing: Vec<Digest> = manifest
+            .digests()
+            .into_iter()
+            .filter(|digest| !cache.has_local(digest))
+            .collect();
+        if !missing.is_empty() {
+            let started = Instant::now();
+            let handle = self.handle;
+            let stop = || handle.stop_reason().is_some();
+            let fetched = cache.prefetch(&missing, PREFETCH_THREADS, &stop);
+            self.note(
+                SYSTEM_STEP,
+                &format!(
+                    "fetched {fetched} of {} source object(s) missing from this machine's \
+                     cache in {:.1}s",
+                    missing.len(),
+                    started.elapsed().as_secs_f64()
+                ),
+            );
+        }
+
         let mut options = self.core.tuning.materialize.clone();
         if self.offer.reservation.disk_bytes > 0 {
             options.max_total_bytes = options
                 .max_total_bytes
                 .min(self.offer.reservation.disk_bytes);
         }
-        let mut result =
-            bella_materialize::materialize(&manifest, cache.as_ref(), &self.src, &options);
+        let source = StopAware {
+            store: cache.as_ref(),
+            handle: self.handle,
+        };
+        let mut result = bella_materialize::materialize(&manifest, &source, &self.src, &options);
         if let Err(error) = &result
             && let Some(damaged) = damaged_object(error)
             && cache.discard_if_corrupt(damaged)
@@ -686,7 +766,7 @@ impl<'a> Run<'a> {
                 SYSTEM_STEP,
                 "a cached source object was damaged and is fetched again",
             );
-            result = bella_materialize::materialize(&manifest, cache.as_ref(), &self.src, &options);
+            result = bella_materialize::materialize(&manifest, &source, &self.src, &options);
         }
         match result {
             Ok(report) => {

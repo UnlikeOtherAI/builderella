@@ -257,12 +257,16 @@ fn attempt_views(c: &Ctx<'_>, job: &JobId) -> Result<Vec<AttemptView>> {
                 started_at: opt_time(row, "started_at")?,
                 exited_at: opt_time(row, "exited_at")?,
                 released_at: opt_time(row, "released_at")?,
+                quarantine_reason: None,
                 steps: Vec::new(),
             })
         },
     )?;
     for view in &mut views {
         view.steps = steps(c, view.id.as_str())?;
+        if view.cleanup == CleanupState::Quarantined || view.phase == JobPhase::Quarantined {
+            view.quarantine_reason = quarantine_reason(c, job, view.id.as_str())?;
+        }
     }
     Ok(views)
 }
@@ -569,4 +573,23 @@ pub(crate) fn counts(c: &Ctx<'_>) -> Result<JobCounts> {
         }
     }
     Ok(counts)
+}
+
+/// The reason in the attempt's latest `attempt.quarantined` event.
+fn quarantine_reason(c: &Ctx<'_>, job: &JobId, attempt: &str) -> Result<Option<String>> {
+    let data: Option<String> = opt_row(
+        c.conn,
+        "SELECT data FROM events
+         WHERE job_id = ?1 AND entity = 'attempt' AND entity_id = ?2 AND kind = 'attempt.quarantined'
+         ORDER BY seq DESC LIMIT 1",
+        params![job.as_str(), attempt],
+        |row| text(row, "data"),
+    )?;
+    Ok(data
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+        .and_then(|data| {
+            data.get("reason")
+                .and_then(|r| r.as_str())
+                .map(str::to_string)
+        }))
 }

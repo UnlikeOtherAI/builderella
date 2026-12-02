@@ -37,6 +37,10 @@ pub struct MachineState {
     /// Sum of every reservation held on this machine, including offered,
     /// uncertain and quarantined ones.
     pub reserved: ResourceVector,
+    /// The part of `reserved` held by quarantined attempts. Unlike other
+    /// reservations it is not released by waiting, so the scheduler never
+    /// keeps a machine free for a job that only fits once it is.
+    pub quarantined: ResourceVector,
     /// Number of attempts holding those reservations.
     pub held_attempts: u32,
     pub connected: bool,
@@ -80,9 +84,31 @@ pub struct QueuedJob {
     pub snapshot_has_symlinks: bool,
     /// An earlier attempt is still live or its release is unproven.
     pub has_unresolved_attempt: bool,
-    /// Machines that declined this job, each with the time until which the
-    /// job should not be offered to it again.
-    pub recently_rejected_by: Vec<(MachineId, UnixMillis)>,
+    /// Machines that did not take this job's last offer, each with the
+    /// time until which the job is not offered to it again, and why.
+    pub recently_rejected_by: Vec<(MachineId, UnixMillis, OfferSetback)>,
+}
+
+/// Why a machine did not take an offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferSetback {
+    /// The worker declined it.
+    Declined,
+    /// The worker did not answer before the offer expired.
+    Expired,
+    /// The offer could not be delivered to the worker.
+    NotSent,
+}
+
+impl OfferSetback {
+    /// What happened, as the start of a sentence about the machine.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Declined => "declined this job's last offer",
+            Self::Expired => "did not answer this job's last offer before it expired",
+            Self::NotSent => "could not be sent this job's last offer",
+        }
+    }
 }
 
 /// One project and what it currently holds.

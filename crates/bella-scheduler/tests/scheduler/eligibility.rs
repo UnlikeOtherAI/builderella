@@ -9,7 +9,8 @@ use bella_core::platform::{
 use bella_core::resources::ResourceVector;
 use bella_core::{JobId, UnixMillis};
 use bella_scheduler::{
-    MachineState, QueuedJob, effective_capacity, evaluate, explain, job_blocker, schedule,
+    MachineState, OfferSetback, QueuedJob, effective_capacity, evaluate, explain, job_blocker,
+    schedule,
 };
 
 fn mac(name: &str) -> MachineState {
@@ -71,6 +72,35 @@ fn a_recipe_without_build_hosts_is_pinned_to_the_submitting_platform() {
         "{}",
         on_mac.message
     );
+}
+
+/// A bare command submitted from Linux with `--platform macos`, or for a
+/// named Mac, runs on the Mac: the submission's own choice replaces the
+/// default pin to the submitting platform instead of contradicting it.
+#[test]
+fn a_chosen_platform_or_machine_replaces_the_submitting_platform_pin() {
+    let p = project("app");
+    let linux = machine("linux-box", 8, 32);
+    let mac_box = mac("mac-box");
+    for placement in [
+        PlacementChoice::Require {
+            platform: PlatformSelector::os(Os::Macos),
+        },
+        PlacementChoice::Machine {
+            machine: "mac-box".to_string(),
+        },
+    ] {
+        let mut chosen = spec(2, 4);
+        chosen.compatibility.build_hosts.clear();
+        chosen.placement = placement;
+        let queued = job("chosen", &p, 0, chosen);
+        let state = fleet(
+            vec![linux.clone(), mac_box.clone()],
+            vec![p.clone()],
+            vec![queued.clone()],
+        );
+        assert_eq!(offered_machine(&schedule(&state), &queued), mac_box.id);
+    }
 }
 
 #[test]
@@ -590,12 +620,6 @@ fn each_temporary_condition_has_its_own_code() {
             "still being reconciled",
         ),
         (
-            "quarantined",
-            |m| m.flags = vec![Flag::Quarantined],
-            Code::Quarantined,
-            "could not be verified",
-        ),
-        (
             "upgrading",
             |m| m.flags = vec![Flag::Upgrading],
             Code::MachineUpgrading,
@@ -641,7 +665,7 @@ fn each_temporary_condition_has_its_own_code() {
             "not-admitting",
             |m| m.admitting = false,
             Code::ForegroundProtection,
-            "not admitting new work",
+            "holding back new work to protect what the machine itself is running",
         ),
     ];
     for (name, tweak, code, text) in cases {
@@ -680,9 +704,14 @@ fn a_recent_rejection_keeps_the_job_off_that_machine_until_it_expires() {
     let a = machine("alpha", 8, 32);
     let b = machine("beta", 4, 8);
     let mut queued = job("build", &p, 0, spec(2, 4));
-    queued.recently_rejected_by = vec![(a.id.clone(), UnixMillis(NOW + 30_000))];
+    queued.recently_rejected_by = vec![(
+        a.id.clone(),
+        UnixMillis(NOW + 30_000),
+        OfferSetback::Expired,
+    )];
 
-    // Alpha has more headroom and would win, but it declined this job.
+    // Alpha has more headroom and would win, but it let this job's offer
+    // expire.
     let state = fleet(
         vec![a.clone(), b.clone()],
         vec![p.clone()],
@@ -697,9 +726,16 @@ fn a_recent_rejection_keeps_the_job_off_that_machine_until_it_expires() {
     let found = blocker_on(reason, "alpha");
     assert!(!found.permanent);
     assert!(found.message.contains("again in 30 s"), "{}", found.message);
+    assert!(
+        found
+            .message
+            .starts_with("did not answer this job's last offer"),
+        "an expired offer is not called a refusal: {}",
+        found.message
+    );
 
     // Once the avoidance window has passed the machine is offered again.
-    queued.recently_rejected_by = vec![(a.id.clone(), UnixMillis(NOW))];
+    queued.recently_rejected_by = vec![(a.id.clone(), UnixMillis(NOW), OfferSetback::Declined)];
     let state = fleet(vec![a.clone(), b], vec![p], vec![queued.clone()]);
     assert_eq!(offered_machine(&schedule(&state), &queued), a.id);
 }
@@ -1061,4 +1097,77 @@ fn evaluate_reports_every_machine_in_id_order() {
         .expect("the small machine is blocked");
     assert_eq!(blocked.machine, "small");
     assert_eq!(blocked.code, Code::MachineTooSmall);
+}
+
+/// A quarantined attempt holds only its own reservation: the machine keeps
+/// taking work in the capacity that is left, and never in what is held.
+#[test]
+fn a_quarantined_attempt_holds_its_capacity_but_not_the_whole_machine() {
+    let p = project("app");
+    let mut m = machine("box", 8, 32);
+    m.flags = vec![Flag::Quarantined];
+    m.reserved = ResourceVector::new(6000, 16 * GIB, 0);
+    m.held_attempts = 1;
+
+    let fits = job("small", &p, 0, spec(2, 4));
+    let plan = schedule(&fleet(vec![m.clone()], vec![p.clone()], vec![fits.clone()]));
+    assert_eq!(offered_machine(&plan, &fits), m.id);
+
+    let too_big = job("big", &p, 0, spec(4, 4));
+    let found = sole_blocker(m, too_big);
+    assert_ne!(found.code, Code::Quarantined);
+}
+
+/// A worker that refuses new work because it is at its job-count limit, or
+/// because the job does not fit what it can grant, says so with numbers
+/// rather than a generic refusal.
+#[test]
+fn a_refusing_worker_names_the_limit_or_shortfall_that_explains_it() {
+    let p = project("app");
+    let mut at_limit = machine("busy", 8, 32);
+    at_limit.admitting = false;
+    at_limit.policy.max_concurrent_attempts = Some(1);
+    at_limit.held_attempts = 1;
+    at_limit.reserved = ResourceVector::new(2000, 4 * GIB, 0);
+    let found = sole_blocker(at_limit, job("build", &p, 0, spec(2, 4)));
+    assert_eq!(found.code, Code::MachineConcurrencyLimit);
+    assert!(
+        found.message.contains("1 of at most 1"),
+        "{}",
+        found.message
+    );
+
+    let mut small = machine("small", 8, 32);
+    small.admitting = false;
+    small.effective_budget = Some(ResourceVector::new(8000, 4 * GIB, 100 * GIB));
+    let found = sole_blocker(small, job("big", &p, 0, spec(2, 6)));
+    assert_eq!(found.code, Code::WaitingForCapacity);
+    assert!(
+        found.message.starts_with("needs 6 GiB"),
+        "{}",
+        found.message
+    );
+}
+
+/// The queue position follows the serving order: a later interactive job is
+/// ahead of earlier normal ones.
+#[test]
+fn queue_position_puts_higher_priority_first() {
+    let p = project("app");
+    // The third argument is how long ago each job was queued.
+    let first = job("first", &p, 2_000, spec(1, 1));
+    let second = job("second", &p, 1_000, spec(1, 1));
+    let mut urgent_ish = job("later", &p, 0, spec(1, 1));
+    std::sync::Arc::make_mut(&mut urgent_ish.spec).priority = Priority::Interactive;
+    let state = fleet(
+        vec![machine("box", 8, 32)],
+        vec![p],
+        vec![first.clone(), second.clone(), urgent_ish.clone()],
+    );
+    assert_eq!(
+        bella_scheduler::queue_position(&state, &urgent_ish.id),
+        Some(1)
+    );
+    assert_eq!(bella_scheduler::queue_position(&state, &first.id), Some(2));
+    assert_eq!(bella_scheduler::queue_position(&state, &second.id), Some(3));
 }

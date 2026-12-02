@@ -84,7 +84,11 @@ async fn expire_offers(app: &App) -> Result<(), LedgerError> {
             machine_id = %target.machine_id,
             "offer expired; job queued again"
         );
-        app.note_rejection(&target.job_id, &target.machine_id);
+        app.note_rejection(
+            &target.job_id,
+            &target.machine_id,
+            bella_scheduler::OfferSetback::Expired,
+        );
         let revoke = ControllerCommand::Revoke {
             attempt: target.attempt,
             reason: "the offer expired".into(),
@@ -148,6 +152,7 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
     let unreachable_after = app.tuning.unreachable_after;
     let started_at = app.started_at;
     let shared = app.clone();
+    let frames = lock(&app.last_frame).clone();
     let changed = app
         .db(move |ledger| {
             let mut changed = false;
@@ -157,9 +162,14 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
                 }
                 // A machine that has never connected has nothing to lose
                 // contact with.
-                let Some(seen) = view.last_seen_at else {
+                let Some(recorded) = view.last_seen_at else {
                     continue;
                 };
+                // A frame that arrived but waits behind others to be
+                // handled still shows the machine is there.
+                let seen = frames
+                    .get(&view.id)
+                    .map_or(recorded, |&frame| recorded.max(frame));
                 // Machines get a full window to come back after a
                 // controller restart before they are flagged.
                 let silent = now.since(seen.max(started_at));

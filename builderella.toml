@@ -1,0 +1,80 @@
+[project]
+name = "builderella"
+
+# Workers build each step's environment from scratch, so every recipe puts
+# the user's Rust toolchain on PATH itself.
+
+[recipes.check]
+description = "CI's Rust gate on Windows: rustfmt, clippy with warnings as errors, the whole test suite"
+hosts = ["windows"]
+cpu = 12
+memory = "24GiB"
+disk = "30GiB"
+timeout = "60m"
+steps = [
+  { name = "fmt", run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo fmt --all --check; exit $LASTEXITCODE" },
+  { name = "clippy", needs = ["fmt"], run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo clippy --workspace --all-targets -- -D warnings; exit $LASTEXITCODE" },
+  { name = "test", needs = ["clippy"], run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo test --workspace --no-fail-fast; exit $LASTEXITCODE" },
+]
+
+[recipes.check-linux]
+description = "Clippy and unit tests of the Linux-specific crates on Linux"
+hosts = ["linux"]
+cpu = 1
+memory = "1GiB"
+disk = "10GiB"
+timeout = "60m"
+steps = [
+  { name = "clippy", run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy -j 1 -p bella-worker -p bella-contain --all-targets -- -D warnings" },
+  { name = "test", needs = ["clippy"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test -j 1 -p bella-worker --lib" },
+]
+
+[recipes.release-linux]
+description = "Release build of the bella binary for Linux"
+hosts = ["linux"]
+cpu = 1
+memory = "1GiB"
+disk = "10GiB"
+timeout = "90m"
+artifacts = ["target/release/bella"]
+run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build -j 1 --release --locked -p bella-cli"
+
+[recipes.release-windows]
+description = "Release build of the bella binary for Windows"
+hosts = ["windows"]
+cpu = 6
+memory = "8GiB"
+disk = "20GiB"
+timeout = "60m"
+artifacts = ["target/release/bella.exe"]
+run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 6 --release --locked -p bella-cli; exit $LASTEXITCODE"
+
+[recipes.dashboard]
+description = "CI's dashboard gate: install, typecheck, unit tests and production build"
+hosts = ["windows"]
+cpu = 4
+memory = "8GiB"
+disk = "5GiB"
+timeout = "20m"
+cwd = "dashboard"
+artifacts = ["dashboard/dist/**"]
+steps = [
+  { name = "install", run = "npm ci; exit $LASTEXITCODE" },
+  { name = "typecheck", needs = ["install"], run = "npm run typecheck; exit $LASTEXITCODE" },
+  { name = "test", needs = ["install"], run = "npm test -- --run; exit $LASTEXITCODE" },
+  { name = "build", needs = ["typecheck", "test"], run = "npm run build; exit $LASTEXITCODE" },
+]
+
+[recipes.release-macos-x86]
+description = "Release bella for Intel macOS (the controller host) with the dashboard embedded"
+hosts = ["macos-x86_64"]
+cpu = 2
+memory = "4GiB"
+disk = "10GiB"
+timeout = "90m"
+artifacts = ["target/release/bella"]
+steps = [
+  { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-x64.tar.gz; curl -fsSLO --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/$f; curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-x64 .node" },
+  { name = "dashboard", needs = ["node"], cwd = "dashboard", run = "set -eu; PATH=\"$PWD/../.node/bin:$PATH\"; npm ci; npm run build" },
+  { name = "bella", needs = ["dashboard"], run = "PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\" nice -n 10 cargo build --release --locked -j 2 -p bella-cli" },
+]

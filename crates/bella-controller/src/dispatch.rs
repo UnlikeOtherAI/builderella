@@ -13,7 +13,7 @@ use bella_core::ids::JobId;
 use bella_core::job::QueueReason;
 use bella_core::protocol::ControllerCommand;
 use bella_ledger::LedgerError;
-use bella_scheduler::{PlannedOffer, Schedule};
+use bella_scheduler::{OfferSetback, PlannedOffer, Schedule};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -184,7 +184,7 @@ async fn offer(app: &App, planned: PlannedOffer) -> bool {
         {
             warn!(%error, attempt_id = %record.attempt.attempt_id, "could not revoke an unsent offer");
         }
-        app.note_rejection(&record.job_id, &record.machine_id);
+        app.note_rejection(&record.job_id, &record.machine_id, OfferSetback::NotSent);
         app.kick_dispatch();
     }
     true

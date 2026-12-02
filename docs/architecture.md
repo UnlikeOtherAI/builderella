@@ -401,10 +401,11 @@ pure overflow policy with hysteresis and launch limits.
 
 ### 6.14 dashboard
 
-Five views: Fleet, Queue, Job, Environments, Administration. Reads the REST
-API and the event stream. Shows measured use, reservations, external
-activity and the protected foreground share as separate bars, and the
-enforcement strength per machine. Nothing beyond those views.
+Overview shows machine health, running jobs, the queue and recent activity.
+Machines, Jobs, Queue, Services and Settings use the REST API and event
+stream for detail and operator actions. Machine details show measured use,
+reservations, external activity, the protected foreground share and the
+strength of resource enforcement.
 
 ### 6.15 bella-client
 

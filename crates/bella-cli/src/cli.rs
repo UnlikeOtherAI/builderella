@@ -523,6 +523,14 @@ pub struct MachinePolicyArgs {
     /// Longest an attempt may run without controller contact.
     #[arg(long, value_name = "DURATION")]
     pub max_disconnected: Option<String>,
+    /// Free space always kept on the work volume, such as `50GiB`. The
+    /// machine takes no new work while it has less.
+    #[arg(long, value_name = "SIZE")]
+    pub disk_floor: Option<String>,
+    /// Also keep this share of the work volume free, in percent; the larger
+    /// of the two applies. `0` turns the share off.
+    #[arg(long, value_name = "PERCENT")]
+    pub disk_floor_percent: Option<u8>,
 }
 
 #[derive(Debug, Subcommand)]

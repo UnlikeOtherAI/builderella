@@ -581,6 +581,8 @@ type StreamKey = (AttemptId, String, LogStream);
 pub struct Ctl {
     rt: tokio::runtime::Handle,
     accept: mpsc::UnboundedReceiver<ServerSide>,
+    /// A connection seen by `connection_waiting`, kept for `accept_hello`.
+    early: Option<ServerSide>,
     conn: Option<ServerSide>,
     pub epoch: u64,
     pub fleet: FleetId,
@@ -881,13 +883,29 @@ impl Ctl {
         text
     }
 
+    /// Has the worker connected? Waits up to `within`; a connection that
+    /// arrives is kept for the next [`Ctl::accept_hello`].
+    pub fn connection_waiting(&mut self, within: Duration) -> bool {
+        if self.early.is_none() {
+            let rt = self.rt.clone();
+            self.early = rt
+                .block_on(async { tokio::time::timeout(within, self.accept.recv()).await })
+                .ok()
+                .flatten();
+        }
+        self.early.is_some()
+    }
+
     /// Wait for the worker's next connection and its `Hello`.
     pub fn accept_hello(&mut self) -> Hello {
         let rt = self.rt.clone();
-        let side = rt
-            .block_on(async { tokio::time::timeout(WAIT, self.accept.recv()).await })
-            .expect("the worker did not connect")
-            .expect("the connector is gone");
+        let side = match self.early.take() {
+            Some(side) => side,
+            None => rt
+                .block_on(async { tokio::time::timeout(WAIT, self.accept.recv()).await })
+                .expect("the worker did not connect")
+                .expect("the connector is gone"),
+        };
         self.conn = Some(side);
         self.received_on_connection = 0;
         self.conn_events.clear();
@@ -1180,6 +1198,7 @@ impl Harness {
             ctl: Ctl {
                 rt: rt.handle().clone(),
                 accept: accept_rx,
+                early: None,
                 conn: None,
                 epoch: 7,
                 fleet: fleet.clone(),
@@ -1293,8 +1312,18 @@ impl Harness {
     }
 
     /// Start the daemon and complete the handshake.
+    ///
+    /// A worker that stops before it connects fails the test with what
+    /// `run` returned instead of a timeout.
     pub fn start_connected(&mut self) -> Hello {
         self.start();
+        let deadline = Instant::now() + WAIT;
+        while !self.ctl.connection_waiting(Duration::from_millis(50)) {
+            if let Some(result) = self.finished() {
+                panic!("the worker stopped before it connected: {result:?}");
+            }
+            assert!(Instant::now() < deadline, "the worker did not connect");
+        }
         self.ctl.connect()
     }
 
@@ -1382,10 +1411,13 @@ impl Harness {
         }
     }
 
-    /// An authority valid for a minute with an hour to the hard deadline.
+    /// An authority with an hour to the hard deadline, valid for a minute on
+    /// a test's own clock. Nothing renews it, so on the real clock it is
+    /// valid for ten minutes, to outlast a whole test on a slow, busy runner.
     pub fn authority(&self) -> ExecutionAuthority {
+        let valid = if self.manual.is_some() { 60 } else { 600 };
         ExecutionAuthority {
-            valid_until: self.now().plus_secs(60),
+            valid_until: self.now().plus_secs(valid),
             hard_deadline: self.now().plus_secs(3600),
             disconnected_continuation_secs: 0,
         }

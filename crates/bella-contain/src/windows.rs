@@ -1019,12 +1019,29 @@ fn resolve_program(
         (None, Some(batch)) => Err(batch_error(program, &batch)),
         (None, None) => Err(ContainError::Spawn {
             program: program.to_owned(),
-            source: io::Error::new(
-                io::ErrorKind::NotFound,
-                "program not found in the working directory, the PATH of the process \
-                 environment or the system directory",
-            ),
+            source: io::Error::new(io::ErrorKind::NotFound, not_found_message(program)),
         }),
+    }
+}
+
+/// Commands that `cmd.exe` runs itself; there is no program file to start.
+const CMD_BUILTINS: &[&str] = &[
+    "assoc", "call", "cd", "chdir", "cls", "copy", "date", "del", "dir", "echo", "erase", "exit",
+    "for", "ftype", "if", "md", "mkdir", "mklink", "move", "path", "popd", "pushd", "rd", "ren",
+    "rename", "rmdir", "set", "start", "time", "title", "type", "ver", "vol",
+];
+
+fn not_found_message(program: &str) -> String {
+    let searched = "program not found in the working directory, the PATH of the process \
+                    environment or the system directory";
+    if CMD_BUILTINS.contains(&program.to_ascii_lowercase().as_str()) {
+        format!(
+            "{searched}: `{program}` is a command built into cmd.exe, not a program; run it \
+             through a shell, such as `cmd /c {program} ...`, or use a recipe step's `run` \
+             script"
+        )
+    } else {
+        searched.to_owned()
     }
 }
 
@@ -2370,6 +2387,13 @@ mod tests {
     fn line(argv: &[&str]) -> String {
         let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
         command_line(&argv).unwrap()
+    }
+
+    #[test]
+    fn a_missing_cmd_builtin_says_it_needs_a_shell() {
+        assert!(not_found_message("ECHO").contains("built into cmd.exe"));
+        assert!(not_found_message("echo").contains("`cmd /c echo ...`"));
+        assert!(!not_found_message("cargo").contains("cmd.exe"));
     }
 
     #[test]

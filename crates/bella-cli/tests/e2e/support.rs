@@ -468,6 +468,10 @@ impl Fleet {
             name,
         ])
         .ok();
+        // Test machines often have less free disk than the default floor;
+        // these jobs write a few kilobytes.
+        self.bella(&["machine", "policy", name, "--disk-floor", "1GiB"])
+            .ok();
         self.workers.push(Worker {
             name: name.into(),
             data_dir,

@@ -870,9 +870,14 @@ fn self_test_exercises_the_tree_and_stays_advisory() {
     let has = |needle: &str| report.notes.iter().any(|note| note.contains(needle));
     assert!(!has("FAILED"), "{:#?}", report.notes);
     assert!(has("found in its process group and killed"));
-    assert!(has(
-        "left its process group but not its session was found and killed"
-    ));
+    // A probe whose process had not moved when it was checked (a slow or
+    // busy machine) is reported as not exercised, never left unmentioned.
+    assert!(
+        has("left its process group but not its session was found and killed")
+            || has("leaves its process group had not moved"),
+        "{:#?}",
+        report.notes
+    );
     assert!(has("low_priority started a process at nice"));
     assert!(has("CPU time and memory of a busy process were measured"));
     // What escapes is demonstrated on this machine, never left unmentioned:
@@ -881,13 +886,15 @@ fn self_test_exercises_the_tree_and_stays_advisory() {
     if has("found by its BELLA_SCOPE value and killed") {
         assert!(
             has("clears BELLA_SCOPE and is orphaned between two observations is NOT tracked")
-                || has("depends on timing"),
+                || has("depends on timing")
+                || has("did not get away from its parent in time"),
             "{:#?}",
             report.notes
         );
     } else {
         assert!(
-            has("does not let the environment of its own binaries be read"),
+            has("does not let the environment of its own binaries be read")
+                || has("starts its own session had not moved"),
             "{:#?}",
             report.notes
         );

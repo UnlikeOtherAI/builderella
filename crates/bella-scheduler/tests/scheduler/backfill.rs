@@ -4,7 +4,7 @@ use crate::support::*;
 use bella_core::UnixMillis;
 use bella_core::job::{Priority, QueueReasonCode as Code};
 use bella_core::resources::ResourceVector;
-use bella_scheduler::{QueuedJob, SchedulerConfig, schedule};
+use bella_scheduler::{OfferSetback, QueuedJob, SchedulerConfig, schedule};
 
 const TICK_MS: u64 = 1_000;
 
@@ -338,7 +338,11 @@ fn a_machine_is_only_kept_free_for_a_job_that_is_waiting_for_room_on_it() {
     let box_ = machine("box", 16, 16);
     // The old job is not short of room: this machine declined it.
     let mut declined: QueuedJob = job("declined", &p, 900_000, spec(1, 12));
-    declined.recently_rejected_by = vec![(box_.id.clone(), UnixMillis(NOW + 60_000))];
+    declined.recently_rejected_by = vec![(
+        box_.id.clone(),
+        UnixMillis(NOW + 60_000),
+        OfferSetback::Declined,
+    )];
     let small = job("small", &p, 1_000, spec(1, 4));
     let mut state = fleet(
         vec![box_.clone()],
@@ -350,4 +354,33 @@ fn a_machine_is_only_kept_free_for_a_job_that_is_waiting_for_room_on_it() {
     let plan = schedule(&state);
     assert_eq!(reason_for(&plan, &declined).code, Code::OfferRejected);
     assert_eq!(offered_machine(&plan, &small), box_.id);
+}
+
+/// Waiting frees every reservation but a quarantined one, so a machine is
+/// never kept free for a job that only fits once quarantined capacity is
+/// released: the smaller job behind it runs instead.
+#[test]
+fn no_machine_is_kept_free_for_a_job_that_needs_quarantined_capacity() {
+    let p = project("app");
+    let mut box_ = machine("box", 4, 8);
+    box_.reserved = vector(2, 7);
+    box_.quarantined = vector(2, 7);
+    box_.held_attempts = 1;
+    let starving = job("starving", &p, 3_600_000, spec(1, 4));
+    let fix = job("fix", &p, 1_000, spec(1, 1));
+    let mut state = fleet(
+        vec![box_.clone()],
+        vec![p],
+        vec![starving.clone(), fix.clone()],
+    );
+    state.config = starving_after(600_000);
+    let plan = schedule(&state);
+
+    assert_eq!(offered_machine(&plan, &fix), box_.id);
+    let waiting = reason_for(&plan, &starving);
+    assert!(
+        !waiting.message.contains("takes no other work"),
+        "{}",
+        waiting.message
+    );
 }

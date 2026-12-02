@@ -455,3 +455,38 @@ fn a_superseded_ledger_can_no_longer_write() {
     new.request_cancel(&job).unwrap();
     assert_eq!(old.ledger.job(&job).unwrap().phase, JobPhase::Finished);
 }
+
+/// Reads use their own connections: a query answers while a write
+/// transaction holds the writing connection, and sees what was committed.
+#[test]
+fn reads_do_not_wait_for_a_write_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = ManualClock::at(START);
+    let f = with_principals(open(&path, &clock), clock.clone());
+    let job = f.submit("app");
+
+    let (holding_tx, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let ledger = &f.ledger;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            ledger
+                .with_transaction(|_| {
+                    holding_tx.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok::<_, LedgerError>(())
+                })
+                .unwrap();
+        });
+        holding.recv().unwrap();
+        let started = std::time::Instant::now();
+        let view = f.ledger.job(&job).unwrap();
+        assert_eq!(view.phase, JobPhase::Queued);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the read waited for the writer"
+        );
+        release.send(()).unwrap();
+    });
+}

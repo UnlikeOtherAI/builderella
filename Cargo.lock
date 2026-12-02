@@ -278,11 +278,13 @@ name = "bella-ledger"
 version = "0.1.0"
 dependencies = [
  "bella-core",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -383,6 +385,7 @@ name = "bella-store"
 version = "0.1.0"
 dependencies = [
  "bella-core",
+ "libc",
  "tempfile",
  "tracing",
  "zstd",

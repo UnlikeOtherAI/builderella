@@ -3,6 +3,7 @@
 use crate::state::{JobMeta, Shared, lock};
 use bella_core::api::ProjectPolicy;
 use bella_core::ids::{JobId, MachineId, ProjectId};
+use bella_core::job::JobPhase;
 use bella_core::machine::{Inventory, MachineLifecycle, MachineProfile};
 use bella_core::platform::{CapabilityState, Os};
 use bella_core::resources::ResourceVector;
@@ -58,6 +59,13 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
         managed_ceiling: view.managed_ceiling,
         effective_budget: view.effective_budget,
         reserved: view.reserved,
+        quarantined: view
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.phase == JobPhase::Quarantined)
+            .fold(ResourceVector::ZERO, |sum, attempt| {
+                sum.saturating_add(&attempt.reserved)
+            }),
         held_attempts: u32::try_from(view.attempts.len()).unwrap_or(u32::MAX),
         connected: view.connected && conn.is_some(),
         admitting: status.admitting,
@@ -153,12 +161,13 @@ pub(crate) fn fleet_state(shared: &Shared, ledger: &Ledger) -> Result<FleetState
         .collect();
 
     let queued = ledger.queued_jobs(shared.tuning.max_queue_scan)?;
-    let queued_ids: HashSet<&JobId> = queued.iter().map(|job| &job.job_id).collect();
+    // Setbacks expire by time only. One is noted before its job is queued
+    // again, so dropping those of jobs not queued right now would lose it.
     let rejections = {
         let mut rejections = lock(&shared.rejections);
-        rejections.retain(|job, machines| {
-            machines.retain(|(_, until)| *until > now);
-            !machines.is_empty() && queued_ids.contains(job)
+        rejections.retain(|_, machines| {
+            machines.retain(|(_, until, _)| *until > now);
+            !machines.is_empty()
         });
         rejections.clone()
     };

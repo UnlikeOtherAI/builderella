@@ -392,6 +392,7 @@ export const AttemptView = z.object({
   started_at: opt(millis),
   exited_at: opt(millis),
   released_at: opt(millis),
+  quarantine_reason: opt(z.string()),
   steps: list(StepView),
 });
 export type AttemptView = z.infer<typeof AttemptView>;

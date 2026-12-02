@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Fixtures, type JobView } from '../api/schemas';
 import { summarizeJob } from '../lib/job';
 import { rawFixtures } from '../test/fixtures';
-import { JobResult, JobResultChips } from './JobResult';
+import { JobResult } from './JobResult';
 
 afterEach(cleanup);
 
@@ -25,6 +25,19 @@ const quarantined = find(
 const failed = find((j) => j.outcome?.type === 'failed', 'failed');
 
 describe('JobResult', () => {
+  it("shows the worker's reason when cleanup is quarantined", () => {
+    const withReason: JobView = {
+      ...quarantined,
+      attempts: quarantined.attempts.map((attempt, index, all) =>
+        index === all.length - 1
+          ? { ...attempt, quarantine_reason: 'the workspace could not be removed: Permission denied' }
+          : attempt,
+      ),
+    };
+    render(<JobResult job={withReason} />);
+    expect(screen.getByText(/Permission denied/)).toBeTruthy();
+  });
+
   it('shows a settled pass as settled', () => {
     const { container } = render(<JobResult job={settled} />);
     expect(screen.getByText('Passed')).toBeTruthy();
@@ -80,19 +93,11 @@ describe('JobResult', () => {
   });
 });
 
-describe('JobResultChips', () => {
-  it('adds a cleanup marker to a pass that is not settled', () => {
-    render(<JobResultChips job={settled} />);
-    expect(screen.getByText('Passed')).toBeTruthy();
-    expect(screen.queryByText(/cleanup/)).toBeNull();
-    cleanup();
-
-    render(<JobResultChips job={cleaning} />);
-    expect(screen.getByText('Passed')).toBeTruthy();
-    expect(screen.getByText('cleanup pending')).toBeTruthy();
-    cleanup();
-
-    render(<JobResultChips job={quarantined} />);
-    expect(screen.getByText('cleanup quarantined')).toBeTruthy();
+describe('JobResult before a result', () => {
+  it('says so in one sentence instead of three empty parts', () => {
+    const queued = jobs.find((j) => j.phase === 'queued')!;
+    render(<JobResult job={queued} />);
+    expect(screen.getByText(/^No result yet\./)).toBeTruthy();
+    expect(screen.queryByText('Not settled')).toBeNull();
   });
 });

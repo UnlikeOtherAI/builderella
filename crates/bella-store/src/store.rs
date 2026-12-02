@@ -595,7 +595,7 @@ impl FsStore {
                 let mut temp = self.create_temp()?;
                 let file = temp.file_mut()?;
                 file.write_all(format!("{LAYOUT_VERSION}\n").as_bytes())?;
-                file.sync_all()?;
+                sync_file(file)?;
                 temp.close();
                 match fs::rename(temp.path(), &path) {
                     Ok(()) => temp.disarm(),
@@ -666,7 +666,7 @@ impl FsStore {
     /// if that object is already published.
     fn publish(&self, mut temp: TempFile, digest: &Digest, len: u64) -> Result<(), StoreError> {
         let dst = self.object_path(digest);
-        temp.file_mut()?.sync_all()?;
+        sync_file(temp.file_mut()?)?;
 
         let renamed = {
             let _lock = self.lock_shared()?;
@@ -714,7 +714,7 @@ impl FsStore {
         }
 
         let dst = self.object_path(digest);
-        temp.file_mut()?.sync_all()?;
+        sync_file(temp.file_mut()?)?;
         let lock = File::open(&self.lock_path)?;
         let outcome = {
             // Exclusive, so that no put, repair or collector touches the
@@ -1082,11 +1082,33 @@ fn header_matches(path: &Path, len: u64) -> bool {
         .is_ok_and(|header| header.len == len)
 }
 
+/// Flush a file to the disk. On Apple systems `sync_all` asks the drive to
+/// empty its whole cache (`F_FULLFSYNC`), which takes tens of milliseconds
+/// per call and holds up every other write on the volume; materializing a
+/// snapshot of thousands of objects then crawls. A plain `fsync` is the
+/// guarantee SQLite gives its own commits, and objects are verified by
+/// digest when read, so a damaged one is fetched again.
+#[cfg(target_vendor = "apple")]
+fn sync_file(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `fsync` takes a file descriptor that `file` keeps open.
+    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
 /// Flushes a directory's entries to disk so a completed rename survives a
 /// power loss.
 #[cfg(unix)]
 fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    sync_file(&File::open(path)?)
 }
 
 /// Windows offers no way to flush a directory through the standard library;

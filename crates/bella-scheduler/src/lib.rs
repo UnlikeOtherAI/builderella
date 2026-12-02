@@ -114,8 +114,8 @@ mod units;
 
 pub use eligibility::effective_capacity;
 pub use model::{
-    BandWeights, FleetState, HeldAttempt, MachineState, PlannedOffer, ProjectState, QueuedJob,
-    Schedule, SchedulerConfig,
+    BandWeights, FleetState, HeldAttempt, MachineState, OfferSetback, PlannedOffer, ProjectState,
+    QueuedJob, Schedule, SchedulerConfig,
 };
 
 use bella_core::job::{MachineBlocker, QueueReason, QueueReasonCode};
@@ -136,6 +136,12 @@ use bella_core::{JobId, MachineId};
 ///   of its vectors.
 pub fn schedule(state: &FleetState) -> Schedule {
     engine::schedule(state)
+}
+
+/// Where `job` stands in the order jobs are served: higher priority bands
+/// first (after aging), then by queue time. `None` when it is not queued.
+pub fn queue_position(state: &FleetState, job: &JobId) -> Option<u32> {
+    engine::queue_position(state, job)
 }
 
 /// Why `job` is still queued, or `Schedulable` when the next [`schedule`]

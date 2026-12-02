@@ -43,7 +43,13 @@ pub struct MachinePolicy {
     /// Instantaneous safety floor on available memory. Checked separately
     /// from the entitlement above; the two are not added together.
     pub available_memory_floor_bytes: u64,
+    /// Free space always kept on the work volume, as a share of the volume.
+    /// `0` turns the share off. The larger of this and
+    /// `disk_free_floor_min_bytes` applies.
     pub disk_free_floor_percent: u8,
+    /// Free space always kept on the work volume, in bytes. The defaults
+    /// keep 50 GiB free: a share of the volume grows with the disk and on a
+    /// large drive would hold back far more than any build needs.
     pub disk_free_floor_min_bytes: u64,
     /// Explicit cap on managed resources, applied on top of the floors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,8 +88,8 @@ impl MachinePolicy {
             foreground_memory_percent: 10,
             foreground_memory_min_bytes: 2 * GIB,
             available_memory_floor_bytes: GIB,
-            disk_free_floor_percent: 10,
-            disk_free_floor_min_bytes: 10 * GIB,
+            disk_free_floor_percent: 0,
+            disk_free_floor_min_bytes: 50 * GIB,
             max_managed: None,
             max_concurrent_attempts: None,
             low_priority: false,
@@ -101,8 +107,6 @@ impl MachinePolicy {
                 foreground_memory_percent: 20,
                 foreground_memory_min_bytes: 4 * GIB,
                 available_memory_floor_bytes: 2 * GIB,
-                disk_free_floor_percent: 15,
-                disk_free_floor_min_bytes: 20 * GIB,
                 max_concurrent_attempts: Some(1),
                 low_priority: true,
                 ..base
@@ -129,6 +133,7 @@ impl MachinePolicy {
                 foreground_memory_percent: 5,
                 foreground_memory_min_bytes: GIB,
                 available_memory_floor_bytes: GIB / 2,
+                disk_free_floor_min_bytes: 20 * GIB,
                 max_disconnected_secs: 2 * 60,
                 ..base
             },
@@ -401,8 +406,13 @@ mod tests {
 
     #[test]
     fn disk_floor_is_the_larger_rule() {
-        let policy = MachinePolicy::defaults_for(MachineProfile::ProtectedWorkstation);
-        assert_eq!(policy.disk_floor_bytes(100 * GIB), 20 * GIB);
+        // Defaults: a fixed 50 GiB, whatever the size of the volume.
+        let mut policy = MachinePolicy::defaults_for(MachineProfile::ProtectedWorkstation);
+        assert_eq!(policy.disk_floor_bytes(100 * GIB), 50 * GIB);
+        assert_eq!(policy.disk_floor_bytes(2000 * GIB), 50 * GIB);
+        // With a share turned on, the larger of the two applies.
+        policy.disk_free_floor_percent = 15;
+        assert_eq!(policy.disk_floor_bytes(100 * GIB), 50 * GIB);
         assert_eq!(policy.disk_floor_bytes(1000 * GIB), 150 * GIB);
     }
 }

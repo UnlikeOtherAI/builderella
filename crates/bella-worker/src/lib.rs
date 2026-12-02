@@ -70,6 +70,7 @@ mod env;
 mod inventory;
 mod lock;
 mod readiness;
+mod reclaim;
 mod runner;
 mod selftest;
 mod spool;

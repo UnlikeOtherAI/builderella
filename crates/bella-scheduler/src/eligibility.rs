@@ -182,9 +182,15 @@ impl<'a> Fleet<'a> {
             |message: String| blocker(machine, Code::PlacementConstraint, true, message);
 
         // Build host: the declared set, or the submitting platform when the
-        // recipe declares none.
+        // recipe declares none and the submission names no platform or
+        // machine of its own. An explicit choice replaces that default; it
+        // is checked with the placement below.
+        let chosen = matches!(
+            spec.placement,
+            PlacementChoice::Require { .. } | PlacementChoice::Machine { .. }
+        );
         if compat.build_hosts.is_empty() {
-            if machine.platform != job.origin_platform {
+            if !chosen && machine.platform != job.origin_platform {
                 return Some(wrong_platform(format!(
                     "the recipe declares no build hosts, so the job is pinned to the platform \
                      that submitted it ({}); this machine is {here}",
@@ -434,12 +440,10 @@ impl<'a> Fleet<'a> {
                 "its previous attempts are still being reconciled".to_string(),
             ));
         }
-        if has(Flag::Quarantined) {
-            return Some(temporary(
-                Code::Quarantined,
-                "holds capacity whose cleanup could not be verified".to_string(),
-            ));
-        }
+        // A quarantined attempt keeps its own reservation (it is in
+        // `reserved`), so it never frees capacity it may still be using. The
+        // rest of the machine stays usable: blocking the whole machine left a
+        // worker that could not even run the build that fixes its cleanup.
         if has(Flag::Upgrading) {
             return Some(temporary(
                 Code::MachineUpgrading,
@@ -480,24 +484,31 @@ impl<'a> Fleet<'a> {
             ));
         }
         if !machine.admitting {
+            // The heartbeat says only that the worker refuses new work. When
+            // its own job-count limit or the live budget explains the refusal
+            // for this job, name that, with its numbers.
+            if let Some(load) = load_blocker(job, machine, &MachineLoad::of(machine)) {
+                return Some(load);
+            }
             return Some(temporary(
                 Code::ForegroundProtection,
-                "its protection loop is not admitting new work right now".to_string(),
+                "its worker is holding back new work to protect what the machine itself is running"
+                    .to_string(),
             ));
         }
 
         let now = self.state.now;
-        let avoid_until = job
+        let avoid = job
             .recently_rejected_by
             .iter()
-            .filter(|(id, until)| *id == machine.id && *until > now)
-            .map(|(_, until)| *until)
-            .max();
-        if let Some(until) = avoid_until {
+            .filter(|(id, until, _)| *id == machine.id && *until > now)
+            .max_by_key(|(_, until, _)| *until);
+        if let Some((_, until, setback)) = avoid {
             return Some(temporary(
                 Code::OfferRejected,
                 format!(
-                    "declined this job recently; it is offered here again in {}",
+                    "{}; it is offered here again in {}",
+                    setback.describe(),
                     units::duration_ms(until.0.saturating_sub(now.0))
                 ),
             ));

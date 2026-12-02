@@ -91,10 +91,12 @@ work never takes:
 
 | Profile | CPU kept back | Memory kept back | Other defaults |
 | --- | --- | --- | --- |
-| `protected-workstation` (default) | 20% | 20%, at least 4 GiB | one attempt at a time, low priority, disk floor 15% or 20 GiB |
+| `protected-workstation` (default) | 20% | 20%, at least 4 GiB | one attempt at a time, low priority |
 | `portable-builder` | 20% | 20%, at least 4 GiB | two attempts, low priority, only on AC power and above 50% battery |
 | `dedicated-builder` | 10% | 10%, at least 2 GiB | no attempt limit |
 | `infrastructure-only` | | | accepts no builds |
+
+Every profile also keeps 50 GiB free on the work volume and takes no new work while there is less. Change it per machine with `bella machine policy <machine> --disk-floor 80GiB`, add a share of the volume with `--disk-floor-percent`, or edit it under Settings in the dashboard.
 
 These are starting values, not measurements; check them on the machine. The
 person at a workstation can also act locally, with or without the
@@ -141,5 +143,5 @@ another one is refused at connection time with the reason. To upgrade:
 | A file the build needs is missing on the worker | Ignored and secret-looking files (`.env`, `*.pem`, `*.key`, …) are left out of snapshots. List what the build needs in `include_ignored` or `allow_secrets` in `builderella.toml` ([recipes.md](recipes.md)). |
 | A job waits with a reason | `bella explain <job>` says why it is not placed, per machine. |
 | The dashboard does not open in a browser | The fleet certificate is self-signed, so the browser has to be told to accept it once. Compare the SHA-256 fingerprint the browser shows with the one the controller printed before you do. Some embedded browsers refuse self-signed certificates altogether. |
-| A workstation never gets work | Check `bella fleet` for flags such as `disk_low`: the protected-workstation profile keeps 15% of the work volume (at least 20 GiB) free, and a machine below that takes no new work. |
+| A workstation never gets work | Check `bella fleet` for flags such as `disk_low`: a machine keeps 50 GiB free on its work volume by default and takes no new work below that. Free space, or change the floor with `bella machine policy <machine> --disk-floor`. |
 | SQLite "unable to open database file" or connection resets under load on macOS | The open-file limit. `bella` raises its soft limit; check the hard limit of the service. |

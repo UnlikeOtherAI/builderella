@@ -208,6 +208,25 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Start `command`. On Linux, `exec` of a file fails with "text file busy"
+/// while any process holds it open for writing, which a fork elsewhere in
+/// this process can do for a moment after the file was written (a tool
+/// installed just before the probe); a few short retries ride that out.
+fn spawn(command: &mut Command) -> Result<Child, RunFailure> {
+    const RETRIES: u32 = 5;
+    let mut tries = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < RETRIES => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20 * u64::from(tries)));
+            }
+            Err(e) => return Err(RunFailure::Spawn(e.to_string())),
+        }
+    }
+}
+
 /// Run a prepared command with closed standard input and a hard deadline.
 pub(crate) fn run_command(
     mut command: Command,
@@ -223,9 +242,7 @@ pub(crate) fn run_command(
     tree::prepare(&mut command);
 
     let started = Instant::now();
-    let mut child = command
-        .spawn()
-        .map_err(|e| RunFailure::Spawn(e.to_string()))?;
+    let mut child = spawn(&mut command)?;
     let guard = tree::Guard::attach(&child);
     let stdout = Capture::start(child.stdout.take());
     let stderr = Capture::start(child.stderr.take());

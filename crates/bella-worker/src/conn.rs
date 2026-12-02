@@ -40,7 +40,40 @@ pub(crate) async fn run(
     }
     let stopping = core.clone();
     blocking(move || stopping.shutdown()).await?;
+    release(core).await;
     Ok(())
+}
+
+/// How long `run` waits for the last users of the core to finish.
+const LAST_HOLDERS: Duration = Duration::from_secs(10);
+
+/// Drop the core, and with it the data directory's lock, once nothing else
+/// holds it. A blocking call that the dropped connection left running can
+/// outlive `shutdown` by a moment; a daemon started right after `run`
+/// returns would otherwise find the directory still locked.
+async fn release(mut core: Arc<Core>) {
+    let deadline = std::time::Instant::now() + LAST_HOLDERS;
+    loop {
+        match Arc::try_unwrap(core) {
+            Ok(last) => {
+                // Closing the journal can touch the disk.
+                let _ = blocking(move || drop(last)).await;
+                return;
+            }
+            Err(shared) if std::time::Instant::now() >= deadline => {
+                tracing::warn!(
+                    holders = Arc::strong_count(&shared) - 1,
+                    "worker parts were still running at shutdown; the data directory stays \
+                     locked until they finish"
+                );
+                return;
+            }
+            Err(shared) => {
+                core = shared;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
 }
 
 /// A small xorshift generator for backoff jitter; nothing here needs to be

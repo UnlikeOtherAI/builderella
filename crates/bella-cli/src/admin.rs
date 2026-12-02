@@ -180,8 +180,15 @@ fn machine_line(machine: &MachineView) -> String {
     } else {
         "disconnected"
     };
+    let disk = match &machine.telemetry {
+        Some(telemetry) => format!(
+            "disk {} free  ",
+            crate::output::human_bytes(telemetry.disk_free_bytes)
+        ),
+        None => String::new(),
+    };
     format!(
-        "{:<20} {}  {:<12} {:<10} cpu {}/{}  mem {}/{}  {}{}",
+        "{:<20} {}  {:<12} {:<10} cpu {}/{}  mem {}/{}  {}{}{}",
         machine.name,
         machine.id,
         state,
@@ -190,6 +197,7 @@ fn machine_line(machine: &MachineView) -> String {
         format_cpus(machine.managed_ceiling.cpu_milli),
         crate::output::human_bytes(machine.reserved.memory_bytes),
         crate::output::human_bytes(machine.managed_ceiling.memory_bytes),
+        disk,
         if machine.enforcement.verified {
             format!("enforcement {}", wire_name(&machine.enforcement.memory))
         } else {
@@ -315,6 +323,18 @@ fn machine_detail(machine: &MachineView) -> String {
         policy.foreground_memory_percent,
         policy.low_priority
     ));
+    lines.push(format!(
+        "  disk floor: keeps {} free on the work volume{}",
+        crate::output::human_bytes(policy.disk_free_floor_min_bytes),
+        if policy.disk_free_floor_percent > 0 {
+            format!(
+                " or {}% of it, whichever is more",
+                policy.disk_free_floor_percent
+            )
+        } else {
+            String::new()
+        }
+    ));
     let control = &machine.local_control;
     if control.paused || control.draining || control.boost_until.is_some() {
         lines.push(format!(
@@ -418,6 +438,7 @@ fn patched_policy(
     for (flag, value) in [
         ("foreground-cpu", args.foreground_cpu),
         ("foreground-memory", args.foreground_memory),
+        ("disk-floor-percent", args.disk_floor_percent),
     ] {
         if value.is_some_and(|percent| percent > 100) {
             return Err(CliError::local(format!(
@@ -440,6 +461,13 @@ fn patched_policy(
     if let Some(text) = &args.max_disconnected {
         policy.max_disconnected_secs = parse_duration_secs(text)
             .map_err(|error| CliError::local(format!("--max-disconnected: {error}")))?;
+    }
+    if let Some(text) = &args.disk_floor {
+        policy.disk_free_floor_min_bytes = bella_recipe::units::parse_bytes(text)
+            .map_err(|error| CliError::local(format!("--disk-floor: {error}")))?;
+    }
+    if let Some(value) = args.disk_floor_percent {
+        policy.disk_free_floor_percent = value;
     }
     Ok(policy)
 }

@@ -1100,7 +1100,8 @@ mod tests {
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].state, CapabilityState::Unhealthy);
-        assert!(found[0].attributes["error"].contains("timed out"));
+        let error = &found[0].attributes["error"];
+        assert!(error.contains("timed out"), "{error}");
     }
 
     /// One detector failing, hanging or panicking leaves the others' entries

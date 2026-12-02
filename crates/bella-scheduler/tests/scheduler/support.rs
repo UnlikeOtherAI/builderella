@@ -39,6 +39,7 @@ pub fn vector(cpus: u64, memory_gib: u64) -> ResourceVector {
 pub fn machine(name: &str, cpus: u64, memory_gib: u64) -> MachineState {
     let ceiling = ResourceVector::new(cpus * 1000, memory_gib * GIB, 500 * GIB);
     MachineState {
+        quarantined: ResourceVector::ZERO,
         id: MachineId::derive(name.as_bytes()),
         name: name.to_string(),
         platform: LINUX,

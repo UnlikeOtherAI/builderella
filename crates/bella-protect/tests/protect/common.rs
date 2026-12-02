@@ -104,8 +104,14 @@ impl Host {
     }
 
     pub fn with(profile: MachineProfile, logical_cpus: u32, memory_gib: u64) -> Self {
+        // The disk-floor tests work through a share-plus-minimum rule
+        // (`max(15% of the volume, 20 GiB)`), which a policy can still be set
+        // to; the profile defaults keep a fixed 50 GiB instead.
+        let mut policy = MachinePolicy::defaults_for(profile);
+        policy.disk_free_floor_percent = 15;
+        policy.disk_free_floor_min_bytes = 20 * GIB;
         Self {
-            policy: MachinePolicy::defaults_for(profile),
+            policy,
             hardware: hardware(logical_cpus, memory_gib),
             telemetry: Some(healthy(T0, memory_gib)),
             now: T0,
