@@ -90,6 +90,8 @@ steps = [
 
 The submission receipt names otherwise eligible workers missing a declared dependency. Bella keeps the same job ID and looks for a worker that satisfies the requirements. When every suitable worker is busy or missing a tool, the job waits. Use `explain_queue` for its current placement or read the warnings again with `get_job`. An iOS archive with `hosts = ["macos"]` and `requires = ["xcode"]` waits for a capable Mac. Other operating systems generate no dependency warning for that archive.
 
+If a step runs `python`, declare `{ name = "python", version = ">=3", attributes = { command = "python" } }` in `requires`. A worker with only `python3` will report the missing command, and Bella can place the job elsewhere. Use `command = "python3"` when the step calls that name.
+
 For browser tests that use a preinstalled Playwright Chromium headless shell, add `"playwright-chromium=1255"` to `requires`, using the browser revision your project pins. Workers check whether that executable can load and report a missing Linux shared library when the loader identifies it. Install project dependencies from the lockfile inside the job as usual.
 
 Agents can call **`list_job_reports`** or read **`bella --json reports`** for active findings. The report includes:
