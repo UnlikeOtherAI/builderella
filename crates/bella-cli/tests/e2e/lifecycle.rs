@@ -184,6 +184,10 @@ fn a16_a_worker_killed_mid_job_releases_the_attempt_only_after_its_restart() {
 fn a60_a_restarted_controller_reconciles_before_any_new_offer() {
     let mut fleet = Fleet::start(Options::default());
     let (id, finish) = start_gated_job(&fleet, "reconcile", 1);
+    let before = fleet.job(&id);
+    let offers_before = before["attempts"].as_array().unwrap().len();
+    let running = started_attempts(&before);
+    assert_eq!(running.len(), 1);
     let epoch_before = fleet.fleet_view()["controller_epoch"].as_u64().unwrap();
 
     fleet.restart_controller();
@@ -196,8 +200,11 @@ fn a60_a_restarted_controller_reconciles_before_any_new_offer() {
     assert_eq!(waited.code, 0, "{}\n{}", waited.stderr, fleet.daemon_logs());
     let job = waited.json()["job"].clone();
     let attempts = job["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 1, "no second attempt was offered: {job}");
-    assert_eq!(attempts[0]["generation"], 1);
+    assert_eq!(attempts.len(), offers_before, "restart created a new offer");
+    let completed = started_attempts(&job);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0]["id"], running[0]["id"]);
+    assert_eq!(completed[0]["generation"], running[0]["generation"]);
     assert_eq!(job["outcome"]["type"], "succeeded");
 
     // New work is offered once the worker has reconciled.
