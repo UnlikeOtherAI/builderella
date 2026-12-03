@@ -910,6 +910,10 @@ impl Ctl {
         self.received_on_connection = 0;
         self.conn_events.clear();
         self.conn_log_end.clear();
+        // An acknowledgement sent on the previous connection may have been
+        // lost. Acknowledge replayed events and log bytes on this socket.
+        self.acked_seq.clear();
+        self.acked_log.clear();
         let first = self.recv(WAIT).expect("the worker did not say Hello");
         let WorkerMsg::Hello {
             protocol_version,
