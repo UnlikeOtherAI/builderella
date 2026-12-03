@@ -254,6 +254,16 @@ fn set_condition(
         "UPDATE machines SET controller_flags = ?1 WHERE id = ?2",
         params![to_json(&flags)?, machine.as_str()],
     )?;
+    if on && condition == AvailabilityFlag::Unreachable {
+        // A fresh frame can clear the liveness flags on the same socket.
+        // Only a full attempt report on Hello restores dispatch eligibility.
+        exec(
+            c.conn,
+            "UPDATE machines SET reconciled_epoch = NULL WHERE id = ?1",
+            params![machine.as_str()],
+        )?;
+        attempts::mark_held_uncertain(c, machine)?;
+    }
     let name = enum_text(&condition)?;
     let kind = if on {
         format!("machine.{name}")

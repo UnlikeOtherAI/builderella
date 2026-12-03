@@ -679,6 +679,22 @@ pub(crate) fn set_uncertain(c: &Ctx<'_>, attempt: &AttemptRecord, uncertain: boo
     Ok(true)
 }
 
+pub(crate) fn mark_held_uncertain(c: &Ctx<'_>, machine: &MachineId) -> Result<Vec<AttemptTarget>> {
+    let held = held_on_machine(c, machine)?;
+    for attempt in &held {
+        if set_uncertain(c, attempt, true)? {
+            tracing::info!(
+                job_id = %attempt.job_id,
+                attempt_id = %attempt.id,
+                generation = attempt.generation,
+                machine_id = %machine,
+                "attempt is uncertain"
+            );
+        }
+    }
+    Ok(held.iter().map(AttemptRecord::target).collect())
+}
+
 impl Ledger {
     /// Apply one journaled worker event.
     ///
@@ -784,11 +800,7 @@ impl Ledger {
     pub fn mark_machine_uncertain(&self, machine: &MachineId) -> Result<Vec<AttemptTarget>> {
         self.write(|c| {
             machines::load(c, machine)?;
-            let held = held_on_machine(c, machine)?;
-            for attempt in &held {
-                set_uncertain(c, attempt, true)?;
-            }
-            Ok(held.iter().map(AttemptRecord::target).collect())
+            mark_held_uncertain(c, machine)
         })
     }
 
