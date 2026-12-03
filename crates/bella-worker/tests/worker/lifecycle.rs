@@ -447,6 +447,54 @@ fn cancel_converges_on_cleanup_and_repeats_change_nothing() {
     h.assert_no_workspaces();
 }
 
+/// A25: Windows can keep a workspace file open after all job processes exit.
+#[cfg(windows)]
+#[test]
+fn a25_reports_stopped_processes_while_workspace_removal_is_blocked() {
+    use bella_core::job::CleanupState;
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    let mut h = Harness::new();
+    h.start_connected();
+    let offer = h.launch(spec(vec![helper("wait", "sleep|60")]));
+    let id = &offer.attempt.attempt_id;
+    h.ctl.wait_step(id, "wait", StepState::Running);
+    let workspace = h.journal().attempt(id).unwrap().unwrap().workspace.unwrap();
+    let lock = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(Path::new(&workspace).join("held-open"))
+        .unwrap();
+
+    assert_eq!(h.ctl.cancel(&offer.attempt, 1), CommandResult::Applied);
+    h.ctl.wait_event(id, "workspace quarantine", |event| {
+        matches!(event, AttemptEvent::Quarantined { .. }).then_some(())
+    });
+    let events = h.ctl.events_of(id);
+    let stopped = position(&events, |event| {
+        matches!(
+            event,
+            AttemptEvent::Cleanup {
+                state: CleanupState::ProcessesStopped,
+                ..
+            }
+        )
+    });
+    let quarantined = position(&events, |event| {
+        matches!(event, AttemptEvent::Quarantined { .. })
+    });
+    assert!(stopped < quarantined);
+    assert_eq!(h.journal().held_resources().unwrap(), offer.reservation);
+    drop(lock);
+
+    let proof = h.ctl.wait_released(id);
+    assert!(proof.scope_empty && proof.workspace_removed);
+    h.assert_no_workspaces();
+}
+
 #[test]
 fn a24_a_daemon_left_by_a_step_keeps_the_attempt_until_it_is_killed() {
     let mut h = Harness::new();

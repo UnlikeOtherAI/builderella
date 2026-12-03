@@ -197,7 +197,7 @@ fn cleanup_pass(
     handle: &AttemptHandle,
     pumps: &[Pump],
     proven: Option<&str>,
-) -> Result<ReleaseProof, String> {
+) -> Result<(ReleaseProof, bool), String> {
     let record = core
         .journal
         .attempt(handle.id())
@@ -271,6 +271,11 @@ fn cleanup_pass(
         pump.wait_until(deadline);
     }
 
+    // A large workspace may take minutes to delete after its scope is empty.
+    // Keep a quarantined attempt's reason visible until a retry actually succeeds.
+    let reported_stopped = record.state == LocalAttemptState::Cleaning
+        && report_processes_stopped(core, handle, &method);
+
     if let Some(workspace) = &record.workspace {
         let path = Path::new(workspace);
         match bella_materialize::remove_tree(path) {
@@ -291,11 +296,33 @@ fn cleanup_pass(
             return Err("the workspace still exists after it was removed".to_string());
         }
     }
-    Ok(ReleaseProof {
+    let proof = ReleaseProof {
         scope_empty: true,
         workspace_removed: true,
         method,
-    })
+    };
+    Ok((proof, reported_stopped))
+}
+
+fn report_processes_stopped(core: &Core, handle: &AttemptHandle, method: &str) -> bool {
+    match core.tx(|tx| {
+        tx.append_event(
+            &handle.attempt,
+            AttemptEvent::Cleanup {
+                state: CleanupState::ProcessesStopped,
+                detail: method.to_owned(),
+            },
+        )
+    }) {
+        Ok(_) => {
+            core.events_pending(handle.id());
+            true
+        }
+        Err(error) => {
+            tracing::warn!(attempt = %handle.id(), %error, "could not journal process cleanup before workspace removal");
+            false
+        }
+    }
 }
 
 /// Run a cleanup pass and journal its result: a release with its proof, or
@@ -310,7 +337,7 @@ pub(crate) fn finish_cleanup(
     let attempt = &handle.attempt;
     let id = handle.id();
     let failure = match cleanup_pass(core, handle, pumps, proven) {
-        Ok(proof) => {
+        Ok((proof, reported_stopped)) => {
             let released = core.tx(|tx| {
                 let record = tx
                     .attempt(id)?
@@ -318,13 +345,15 @@ pub(crate) fn finish_cleanup(
                 if record.state == LocalAttemptState::Quarantined {
                     tx.set_state(id, LocalAttemptState::Cleaning)?;
                 }
-                tx.append_event(
-                    attempt,
-                    AttemptEvent::Cleanup {
-                        state: CleanupState::ProcessesStopped,
-                        detail: proof.method.clone(),
-                    },
-                )?;
+                if !reported_stopped {
+                    tx.append_event(
+                        attempt,
+                        AttemptEvent::Cleanup {
+                            state: CleanupState::ProcessesStopped,
+                            detail: proof.method.clone(),
+                        },
+                    )?;
+                }
                 tx.append_event(
                     attempt,
                     AttemptEvent::Cleanup {
