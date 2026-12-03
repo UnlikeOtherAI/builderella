@@ -9,7 +9,7 @@ use crate::events::emit;
 use crate::identity::load_principal;
 use crate::{JobCounts, Ledger, LedgerError, QueuedJob, Result, phase, projects};
 use bella_core::api::{
-    AttemptView, EntityKind, JobView, ListJobsQuery, StepView, SubmitJobRequest,
+    AttemptView, EntityKind, JobView, ListJobsQuery, StepView, SubmissionKind, SubmitJobRequest,
 };
 use bella_core::ids::{Digest, JobId, PrincipalId, ProjectId, SnapshotId};
 use bella_core::job::{
@@ -126,13 +126,18 @@ pub(crate) fn finish(
          WHERE id = ?3",
         params![to_json(outcome)?, enum_text(&cleanup)?, job.id.as_str()],
     )?;
-    emit(
+    let finished_seq = emit(
         c,
         EntityKind::Job,
         job.id.as_str(),
         Some(&job.id),
         "job.finished",
         json!({ "outcome": outcome, "generation": job.generation }),
+    )?;
+    exec(
+        c.conn,
+        "UPDATE jobs SET finished_seq = ?1 WHERE id = ?2",
+        params![crate::db::int(finished_seq)?, job.id.as_str()],
     )?;
     Ok(())
 }
@@ -181,6 +186,7 @@ const JOB_VIEW: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.pri
 fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let phase: JobPhase = enumeration(row, "phase")?;
     Ok(JobView {
+        submission: None,
         id: id(row, "id")?,
         project_id: id(row, "project_id")?,
         project_name: text(row, "project_name")?,
@@ -299,6 +305,30 @@ pub(crate) fn views_where(
     Ok(views)
 }
 
+fn bind_request_key(
+    c: &Ctx<'_>,
+    principal: &PrincipalId,
+    idempotency_key: Option<&str>,
+    request_digest: &Digest,
+    job: &JobId,
+) -> Result<()> {
+    if let Some(key) = idempotency_key {
+        exec(
+            c.conn,
+            "INSERT INTO idempotency_keys (principal_id, key, request_digest, job_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                principal.as_str(),
+                key,
+                request_digest.as_str(),
+                job.as_str(),
+                ms(c.now)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn submit(
     c: &Ctx<'_>,
     principal: &PrincipalId,
@@ -312,7 +342,24 @@ fn submit(
             "principal {principal} is revoked"
         )));
     }
-    let request_digest = Digest::of_bytes(to_json(request)?.as_bytes());
+    let receipt = |job: &JobId, kind| -> Result<JobView> {
+        let mut value = view(c, job, false)?;
+        value.submission = Some(kind);
+        Ok(value)
+    };
+    // Reconnecting an MCP client changes its session label, not its build intent.
+    // The original job retains the session that actually submitted it.
+    let digest_request;
+    let identity = if request.build.is_some() {
+        digest_request = SubmitJobRequest {
+            session: None,
+            ..request.clone()
+        };
+        &digest_request
+    } else {
+        request
+    };
+    let request_digest = Digest::of_bytes(to_json(identity)?.as_bytes());
     if let Some(key) = idempotency_key {
         if key.is_empty() || key.len() > 255 {
             return Err(LedgerError::Invalid(
@@ -332,7 +379,7 @@ fn submit(
                     key: key.to_string(),
                 });
             }
-            return view(c, &job, false);
+            return receipt(&job, SubmissionKind::ReplayedRequest);
         }
     }
 
@@ -354,15 +401,110 @@ fn submit(
     }
     projects::snapshot(c, &request.snapshot_id)?;
 
+    if let Some(build) = &request.build {
+        if !(8..=128).contains(&build.key.len())
+            || !build
+                .key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
+        {
+            return Err(LedgerError::Invalid("invalid component build key".into()));
+        }
+        exec(
+            c.conn,
+            "INSERT INTO component_builds(principal_id,project_id,build_key,digest) VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
+            params![
+                principal.as_str(),
+                project.id.as_str(),
+                build.key,
+                build.digest.as_str()
+            ],
+        )?;
+        let stored = opt_row(
+            c.conn,
+            "SELECT digest FROM component_builds WHERE principal_id=?1 AND project_id=?2 AND build_key=?3",
+            params![principal.as_str(), project.id.as_str(), build.key],
+            |r| text(r, 0),
+        )?;
+        if stored.as_deref() != Some(build.digest.as_str()) {
+            return Err(LedgerError::IdempotencyMismatch {
+                key: build.key.clone(),
+            });
+        }
+    }
+    let cache_key = match &request.cache_context {
+        Some(context) => {
+            if context.trim().is_empty()
+                || context.len() > 256
+                || context.chars().any(char::is_control)
+            {
+                return Err(LedgerError::Invalid("cache_context must be a nonblank toolchain or external-input identity of at most 256 bytes".into()));
+            }
+            if spec.environment.is_some()
+                || spec
+                    .steps
+                    .iter()
+                    .any(|s| s.kind == bella_core::job::StepKind::Service)
+            {
+                return Err(LedgerError::Invalid(
+                    "service and environment jobs require fresh execution".into(),
+                ));
+            }
+            let identity = to_json(&(
+                &request.snapshot_id,
+                spec,
+                &request.origin_platform,
+                context,
+            ))?;
+            let digest = Digest::of_bytes(identity.as_bytes());
+            let previous = opt_row(
+                c.conn,
+                "SELECT j.id, j.outcome = ?4 AND j.cancel_requested = 0 AND j.cleanup = 'released'
+                        AND EXISTS (SELECT 1 FROM attempts a JOIN machines m ON a.machine_id=m.id
+                                    WHERE a.job_id=j.id AND a.generation=j.generation
+                                    AND a.cache_inventory=m.inventory AND m.connected=1
+                                    AND m.retired_at IS NULL)
+                        AND NOT EXISTS (SELECT 1 FROM jobs later WHERE later.project_id=j.project_id
+                            AND later.principal_id=j.principal_id AND later.snapshot_id=j.snapshot_id
+                            AND later.spec=j.spec AND later.origin_platform=j.origin_platform
+                            AND later.phase='finished' AND later.finished_seq>j.finished_seq
+                            AND later.outcome!=?4)
+                 FROM jobs j WHERE j.project_id=?1 AND j.principal_id=?2 AND j.result_cache_key=?3
+                   AND j.phase='finished' ORDER BY j.finished_seq DESC LIMIT 1",
+                params![
+                    project.id.as_str(),
+                    principal.as_str(),
+                    digest.as_str(),
+                    to_json(&Outcome::Succeeded)?
+                ],
+                |row| Ok((id::<JobId, _>(row, 0)?, flag(row, 1)?)),
+            )?;
+            if let Some((job, true)) = previous {
+                emit(
+                    c,
+                    EntityKind::Job,
+                    job.as_str(),
+                    Some(&job),
+                    "job.result_reused",
+                    json!({"principal_id":principal,"session_id":request.session.as_ref().map(|s| &s.id)}),
+                )?;
+                bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
+                return receipt(&job, SubmissionKind::ReusedSuccess);
+            }
+            Some(digest)
+        }
+        None => None,
+    };
+
     let job = JobId::generate();
     exec(
         c.conn,
         "INSERT INTO jobs
              (id, project_id, principal_id, session_id, session, snapshot_id, origin_platform,
               recipe, priority, spec, envelope, retry_class, max_attempts, max_log_bytes, phase,
-              cleanup, created_at, queued_at, updated_at, dependency_warnings)
+              cleanup, created_at, queued_at, updated_at, dependency_warnings, result_cache_key)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued',
-                 'not_started', ?15, ?15, ?15, ?16)",
+                 'not_started', ?15, ?15, ?15, ?16, ?17)",
         params![
             job.as_str(),
             project.id.as_str(),
@@ -382,23 +524,11 @@ fn submit(
             spec.max_attempts.max(1),
             clamp_int(spec.outputs.max_log_bytes),
             ms(c.now),
-            to_json(&warnings)?
+            to_json(&warnings)?,
+            cache_key.as_ref().map(Digest::as_str),
         ],
     )?;
-    if let Some(key) = idempotency_key {
-        exec(
-            c.conn,
-            "INSERT INTO idempotency_keys (principal_id, key, request_digest, job_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                principal.as_str(),
-                key,
-                request_digest.as_str(),
-                job.as_str(),
-                ms(c.now)
-            ],
-        )?;
-    }
+    bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
     emit(
         c,
         EntityKind::Job,
@@ -413,7 +543,7 @@ fn submit(
             "priority": spec.priority,
         }),
     )?;
-    view(c, &job, false)
+    receipt(&job, SubmissionKind::Created)
 }
 
 fn queued_from(row: &Row<'_>) -> Result<QueuedJob> {
@@ -523,12 +653,14 @@ impl Ledger {
                 "WHERE (?1 IS NULL OR j.project_id = ?1)
                    AND (?2 IS NULL OR j.session_id = ?2)
                    AND (?3 IS NULL OR (j.phase != 'finished') = ?3)
+                 AND (?5 IS NULL OR j.recipe = ?5)
                  ORDER BY j.seq DESC LIMIT ?4",
                 params![
                     project.as_ref().map(ProjectId::as_str),
                     query.session.as_ref().map(|s| s.as_str()),
                     query.active,
-                    limit
+                    limit,
+                    query.recipe.as_deref()
                 ],
             )
         })

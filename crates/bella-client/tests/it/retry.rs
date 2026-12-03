@@ -27,6 +27,8 @@ fn submit_request() -> SubmitJobRequest {
     let fx = fixtures();
     let job = &fx.jobs[0];
     SubmitJobRequest {
+        build: None,
+        cache_context: None,
         project: job.project_name.clone(),
         snapshot_id: job.snapshot_id.clone(),
         spec: job.spec.clone().unwrap(),

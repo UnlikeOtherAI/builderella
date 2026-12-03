@@ -210,6 +210,7 @@ blocking_calls! {
     fn jobs(&self, query: &ListJobsQuery) -> Vec<JobView>;
     fn job(&self, id: &JobId) -> JobView;
     fn wait_job(&self, id: &JobId, query: &WaitQuery) -> WaitResponse;
+    fn cancel_session_job(&self,id:&JobId,guard:&bella_core::api::SessionCancellation) -> JobView;
     fn cancel_job(&self, id: &JobId) -> JobView;
     fn job_logs(&self, id: &JobId, query: &LogQuery) -> LogPage;
     fn job_artifacts(&self, id: &JobId) -> Vec<ArtifactView>;

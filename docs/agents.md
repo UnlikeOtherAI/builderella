@@ -207,3 +207,13 @@ standard input and output, without an SDK.
 
 Diagnostics go to standard error. If a client shows the server as failed,
 start the same command in a terminal and read what it prints there.
+
+Plan named components before submitting another revision. Each MCP submission
+requires an explicit `cacheable` boolean. The component guide includes the JSON
+request, shared input boundaries, result identity and the ownership checks for
+cancelling an older job. [Scheduling components](components.md)
+
+The `submit_build` tool accepts a stable build key and a JSON component selection.
+Inspect each receipt and follow its job ID. A partial result includes the earlier
+receipts and identifies which component failed to submit. Retry the original
+selection after repairing the cause. [Component build contract](components.md)

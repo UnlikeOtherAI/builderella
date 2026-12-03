@@ -39,6 +39,7 @@ fn request(
         recipe,
         command,
         project: None,
+        cache_context: None,
         overrides,
         resources,
     }
@@ -72,13 +73,14 @@ impl FleetOps for Fleet {
     }
 
     fn submit(&self, req: SubmitArgs) -> Result<SubmitOutcome, ApiError> {
-        let request = request(
+        let mut request = request(
             req.workspace,
             req.recipe,
             req.command,
             overrides(req.priority, req.placement, req.env),
             req.resources,
         );
+        request.cache_context = req.cache_context;
         let submitted = work::submit(
             &self.client,
             &request,
@@ -87,12 +89,23 @@ impl FleetOps for Fleet {
         )
         .map_err(work::WorkError::into_api_error)?;
         Ok(SubmitOutcome {
+            source_snapshot_id: submitted.source_snapshot_id,
             job: submitted.job,
             snapshot_id: submitted.snapshot.id,
             consistency: submitted.capture.meta.consistency,
             excluded_secrets: submitted.capture.excluded_secrets,
             warnings: submitted.warnings,
         })
+    }
+
+    fn submit_build(
+        &self,
+        workspace: &Path,
+        build: bella_mcp::BuildSelection,
+        session: SessionInfo,
+    ) -> Result<bella_mcp::BuildReceipt, ApiError> {
+        work::submit_build(&self.client, workspace, build, Some(session))
+            .map_err(work::WorkError::into_api_error)
     }
 
     fn job(&self, id: &JobId) -> Result<JobView, ApiError> {
@@ -111,8 +124,15 @@ impl FleetOps for Fleet {
             .map_err(|e| e.into_api_error())
     }
 
-    fn cancel(&self, id: &JobId) -> Result<JobView, ApiError> {
-        self.client.cancel_job(id).map_err(|e| e.into_api_error())
+    fn cancel(
+        &self,
+        id: &JobId,
+        guard: &bella_core::api::SessionCancellation,
+    ) -> Result<JobView, ApiError> {
+        work::require_component_support(&self.client).map_err(work::WorkError::into_api_error)?;
+        self.client
+            .cancel_session_job(id, guard)
+            .map_err(|e| e.into_api_error())
     }
 
     fn artifacts(&self, id: &JobId) -> Result<Vec<ArtifactView>, ApiError> {

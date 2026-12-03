@@ -19,10 +19,11 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
         &[(
             "builderella.toml",
             &format!(
-                "[project]\nname = \"agent\"\n\n[recipes.build]\nartifacts = [\"out/a.txt\"]\nrun = {build}\n\n[recipes.needs-tool]\nhosts = [\"any\"]\nrequires = [\"bella-test-uninstalled-tool\"]\nrun = {build}\n"
+                "[project]\nname = \"agent\"\n\n[recipes.build]\ninputs = [\"source.txt\"]\nartifacts = [\"out/a.txt\"]\nrun = {build}\n\n[recipes.needs-tool]\nhosts = [\"any\"]\nrequires = [\"bella-test-uninstalled-tool\"]\nrun = {build}\n"
             ),
         )],
     );
+    std::fs::write(repo.join("source.txt"), "first").unwrap();
     let mut session = McpSession::start(&fleet, &repo);
 
     let init = session.request(
@@ -75,7 +76,10 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
                 .then_some(())
         },
     );
-    let blocked = session.call("submit_job", json!({"recipe":"needs-tool"}));
+    let blocked = session.call(
+        "submit_job",
+        json!({"cacheable": false, "recipe":"needs-tool"}),
+    );
     let blocked_id = blocked["job_id"].as_str().unwrap();
     assert!(
         blocked["warnings"]
@@ -102,7 +106,23 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
         );
     }
     assert_eq!(fleet.job(blocked_id)["phase"], "queued");
-    let stopped = session.call("cancel_job", json!({"job_id":blocked_id}));
+    let next = session.call(
+        "submit_job",
+        json!({"cacheable":false,"recipe":"needs-tool"}),
+    );
+    let next_id = next["job_id"].as_str().unwrap();
+    let premature = session.request(
+        "tools/call",
+        json!({"name":"cancel_job","arguments":{"job_id":blocked_id,"replacement_job_id":next_id}}),
+    );
+    assert_eq!(premature["isError"], true);
+    assert!(!fleet.job(blocked_id)["cancel_requested"].as_bool().unwrap());
+    let stopped = session.call(
+        "cancel_job",
+        json!({"job_id":blocked_id,"replacement_job_id":next_id,"confirmed_no_consumers":true}),
+    );
+    assert_eq!(fleet.job(next_id)["phase"], "queued");
+    session.call("cancel_job", json!({"job_id":next_id}));
     assert_eq!(stopped["outcome"]["type"], "cancelled");
     assert!(
         session.call("list_job_reports", json!({}))["findings"]
@@ -114,7 +134,10 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
     let plan = session.call("plan_job", json!({ "recipe": "build" }));
     assert_eq!(plan["feasible"], true, "{plan}");
 
-    let submitted = session.call("submit_job", json!({ "recipe": "build" }));
+    let submitted = session.call(
+        "submit_job",
+        json!({"cacheable": true, "cache_context":"fixture-v1", "recipe":"build"}),
+    );
     let id = submitted["job_id"].as_str().expect("a job id").to_string();
     assert!(
         submitted["dashboard_url"]
@@ -133,6 +156,43 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
     assert_eq!(waited["timed_out"], false, "{waited}");
     assert_eq!(waited["outcome"]["type"], "succeeded", "{waited}");
 
+    std::fs::write(repo.join("other-component.txt"), "changed").unwrap();
+    let reused = session.call(
+        "submit_job",
+        json!({"recipe":"build","cacheable":true,"cache_context":"fixture-v1"}),
+    );
+    assert_eq!(reused["submission"], "reused_success", "{reused}");
+    assert_eq!(reused["job_id"], id);
+    assert_eq!(reused["snapshot_id"], submitted["snapshot_id"]);
+    assert_ne!(
+        reused["source_snapshot_id"],
+        submitted["source_snapshot_id"]
+    );
+    let selection = json!({"build_key":"web-and-other-001","components":[
+        {"recipe":"build","cacheable":true,"cache_context":"fixture-v1"},
+        {"recipe":"needs-tool","cacheable":false}
+    ]});
+    let selected = session.call("submit_build", selection.clone());
+    assert_eq!(selected["components"][0]["job_id"], id, "{selected}");
+    assert_eq!(selected["components"][0]["submission"], "reused_success");
+    assert_eq!(selected["components"].as_array().unwrap().len(), 2);
+    assert!(selected["error"].is_null());
+    let replay = session.call("submit_build", selection.clone());
+    assert_eq!(
+        replay["components"][1]["job_id"],
+        selected["components"][1]["job_id"]
+    );
+    assert_eq!(replay["components"][1]["submission"], "replayed_request");
+    std::fs::write(repo.join("source.txt"), "new revision").unwrap();
+    let failed = session.request(
+        "tools/call",
+        json!({"name":"submit_build","arguments":selection}),
+    );
+    assert_eq!(failed["isError"], true);
+    let mismatch = &failed["structuredContent"];
+    assert_eq!(mismatch["stopped_at"], "build");
+    assert!(mismatch["components"].as_array().unwrap().is_empty());
+    assert!(mismatch["error"].is_object());
     let logs = session.call("read_logs", json!({ "job_id": id }));
     let text: String = logs["entries"]
         .as_array()

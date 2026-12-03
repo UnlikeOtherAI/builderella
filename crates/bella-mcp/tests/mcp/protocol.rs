@@ -188,7 +188,7 @@ fn stateless_revision_needs_no_handshake() {
     let listed = client.request("tools/list", json!({}));
     let result = &listed["result"];
     assert_eq!(result["resultType"], "complete");
-    assert_eq!(result["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(result["tools"].as_array().unwrap().len(), 14);
     assert!(result["ttlMs"].as_u64().is_some());
     assert_eq!(result["cacheScope"], "public");
     assert!(result["_meta"]["io.modelcontextprotocol/serverInfo"].is_object());
@@ -595,14 +595,14 @@ fn published_schemas_are_valid_and_match_sample_inputs() {
         |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"].clone();
     let id = "job_0190f3a2b4c57d8e9f00112233445566";
     let valid = [
-        ("submit_job", json!({"recipe": "test"})),
+        ("submit_job", json!({"cacheable": false, "recipe": "test"})),
         (
             "submit_job",
-            json!({"command": "cargo test", "priority": "interactive", "platform": "linux", "require": true}),
+            json!({"cacheable": false, "command": "cargo test", "priority": "interactive", "platform": "linux", "require": true}),
         ),
         (
             "submit_job",
-            json!({"command": ["cargo", "test"], "env": {"CI": "1"}, "cpu": 4, "memory": "8GiB", "idempotency_key": "retry-0001"}),
+            json!({"cacheable": false, "command": ["cargo", "test"], "env": {"CI": "1"}, "cpu": 4, "memory": "8GiB", "idempotency_key": "retry-0001"}),
         ),
         ("plan_job", json!({"recipe": "build", "machine": "mini"})),
         (
@@ -627,15 +627,24 @@ fn published_schemas_are_valid_and_match_sample_inputs() {
         check_schema(&schema(name), &sample, name).unwrap_or_else(|e| panic!("{sample}: {e}"));
     }
     let invalid = [
-        ("submit_job", json!({"recipe": "test", "wait": true})),
-        ("submit_job", json!({"command": 5})),
-        ("submit_job", json!({"command": []})),
         (
             "submit_job",
-            json!({"recipe": "test", "priority": "highest"}),
+            json!({"cacheable": false, "recipe": "test", "wait": true}),
         ),
-        ("submit_job", json!({"recipe": "test", "env": {"A": 1}})),
-        ("submit_job", json!({"recipe": "test", "cpu": 0})),
+        ("submit_job", json!({"cacheable": false, "command": 5})),
+        ("submit_job", json!({"cacheable": false, "command": []})),
+        (
+            "submit_job",
+            json!({"cacheable": false, "recipe": "test", "priority": "highest"}),
+        ),
+        (
+            "submit_job",
+            json!({"cacheable": false, "recipe": "test", "env": {"A": 1}}),
+        ),
+        (
+            "submit_job",
+            json!({"cacheable": false, "recipe": "test", "cpu": 0}),
+        ),
         ("wait_job", json!({"timeout_seconds": 5})),
         ("wait_job", json!({"job_id": id, "timeout_seconds": -1})),
         ("wait_job", json!({"job_id": id, "timeout_seconds": "30"})),

@@ -236,6 +236,7 @@ async fn every_route_round_trips(tls: bool) {
         origin_platform: platform(),
     };
     let planned = PlanResponse {
+        advice: Vec::new(),
         feasible: true,
         placements: vec![PlacementOption {
             machine_id: machine.id.clone(),
@@ -253,6 +254,8 @@ async fn every_route_round_trips(tls: bool) {
 
     // POST /jobs with the idempotency key.
     let submit = SubmitJobRequest {
+        build: None,
+        cache_context: None,
         project: job.project_name.clone(),
         snapshot_id: job.snapshot_id.clone(),
         spec: spec.clone(),
@@ -275,6 +278,7 @@ async fn every_route_round_trips(tls: bool) {
     assert_plain(&take(&mock));
     let session = job.session.as_ref().map(|session| session.id.clone());
     let query = ListJobsQuery {
+        recipe: None,
         project: Some("web & api".into()),
         session: session.clone(),
         active: Some(true),
@@ -590,6 +594,8 @@ async fn submit_job_refuses_a_missing_idempotency_key_without_sending() {
     let client = server.client();
     let job = &fx.jobs[0];
     let submit = SubmitJobRequest {
+        build: None,
+        cache_context: None,
         project: job.project_name.clone(),
         snapshot_id: job.snapshot_id.clone(),
         spec: job.spec.clone().unwrap(),

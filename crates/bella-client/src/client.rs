@@ -573,6 +573,7 @@ mod tests {
 
         let some = Call::new(Method::GET, url.clone())
             .query(&ListJobsQuery {
+                recipe: None,
                 project: Some("web & api".into()),
                 session: None,
                 active: Some(true),

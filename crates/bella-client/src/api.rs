@@ -151,7 +151,12 @@ impl Client {
                 "the idempotency key contains characters that cannot be sent in a header",
             )
         })?;
-        let call = Call::new(Method::POST, self.endpoint(&["jobs"])?)
+        let route = if request.build.is_some() {
+            "component-jobs"
+        } else {
+            "jobs"
+        };
+        let call = Call::new(Method::POST, self.endpoint(&[route])?)
             .header(HeaderName::from_static(IDEMPOTENCY_HEADER), key)
             .retry()
             .json(request)?;
@@ -222,6 +227,16 @@ impl Client {
     pub async fn cancel_job(&self, id: &JobId) -> Result<JobView, ClientError> {
         let url = self.endpoint(&["jobs", id.as_str(), "cancel"])?;
         self.json(&Call::new(Method::POST, url).retry()).await
+    }
+
+    pub async fn cancel_session_job(
+        &self,
+        id: &JobId,
+        guard: &bella_core::api::SessionCancellation,
+    ) -> Result<JobView, ClientError> {
+        let url = self.endpoint(&["jobs", id.as_str(), "cancel-session"])?;
+        self.json(&Call::new(Method::POST, url).retry().json(guard)?)
+            .await
     }
 
     /// `GET /jobs/{id}/logs`: one bounded page of log output. The text is

@@ -117,6 +117,7 @@ pub fn work_request(args: &WorkArgs) -> CliResult<WorkRequest> {
     };
     Ok(WorkRequest {
         workspace,
+        cache_context: None,
         recipe: args.recipe.clone(),
         command,
         project: args.project.clone(),
@@ -196,14 +197,38 @@ pub fn plan(ctx: &Ctx, args: &PlanArgs) -> CliResult<Exit> {
                 .iter()
                 .map(|issue| format!("issue: {issue}")),
         );
+        lines.extend(response.advice.iter().cloned());
         lines.join("\n")
     });
     Ok(Exit::Success)
 }
 
+pub fn submit_build(ctx: &Ctx, dir: &Path, path: &Path) -> CliResult<Exit> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(131073).read_to_end(&mut bytes))
+        .map_err(|e| CliError::local(format!("cannot read build selection: {e}")))?;
+    if bytes.len() > 131072 {
+        return Err(CliError::local("build selection exceeds 128 KiB"));
+    }
+    let build = serde_json::from_slice(&bytes)
+        .map_err(|e| CliError::local(format!("invalid JSON build selection: {e}")))?;
+    let receipt = work::submit_build(&ctx.blocking()?, dir, build, None).map_err(work_error)?;
+    ctx.out.print_json(&receipt);
+    Ok(if receipt.error.is_some() {
+        Exit::Refused
+    } else {
+        Exit::Success
+    })
+}
+
 pub fn submit(ctx: &Ctx, args: &SubmitArgs) -> CliResult<Exit> {
     let client = ctx.blocking()?;
-    let request = work_request(&args.work)?;
+    let mut request = work_request(&args.work)?;
+    request.cache_context =
+        crate::components::cache_context(args.cacheable, args.cache_context.as_deref())
+            .map_err(CliError::local)?;
     let wait_timeout = args
         .wait_timeout
         .as_deref()
@@ -263,6 +288,7 @@ pub fn submit(ctx: &Ctx, args: &SubmitArgs) -> CliResult<Exit> {
     let mut document = json!({
         "job": job,
         "snapshot_id": submitted.snapshot.id,
+        "source_snapshot_id": submitted.source_snapshot_id,
         "idempotency_key": key,
         "dashboard": link,
         "excluded_secrets": submitted.capture.excluded_secrets,
@@ -642,6 +668,7 @@ pub fn jobs(ctx: &Ctx, args: &JobsArgs) -> CliResult<Exit> {
         ),
     };
     let jobs = client.jobs(&ListJobsQuery {
+        recipe: None,
         project: args.project.clone(),
         session: None,
         active: (state == Some("active")).then_some(true),

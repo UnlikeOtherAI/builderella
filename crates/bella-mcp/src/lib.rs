@@ -36,7 +36,10 @@ mod schema;
 mod server;
 mod tools;
 
-pub use ops::{FleetOps, PlanArgs, SubmitArgs, SubmitOutcome};
+pub use ops::{
+    BuildReceipt, BuildSelection, ComponentReceipt, ComponentSelection, FleetOps, PlanArgs,
+    SubmitArgs, SubmitOutcome,
+};
 pub use rpc::SUPPORTED_PROTOCOL_VERSIONS;
 pub use server::{ServerOptions, serve};
 pub use tools::TOOL_NAMES;

@@ -16,6 +16,7 @@ pub(crate) const LEDGER: &str = "ledger";
 pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_reports.sql"),
+    include_str!("../migrations/0003_result_cache.sql"),
 ];
 
 /// Bring `component` up to `migrations.len()`. Must run inside a

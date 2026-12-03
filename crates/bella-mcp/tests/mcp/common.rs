@@ -43,6 +43,7 @@ pub fn snapshot_id() -> SnapshotId {
 
 pub fn job_view(id: &JobId, phase: JobPhase) -> JobView {
     JobView {
+        submission: None,
         id: id.clone(),
         project_id: ProjectId::derive(b"project"),
         project_name: "demo".into(),
@@ -421,6 +422,7 @@ impl FleetOps for FakeFleet {
         let mut state = self.enter("plan")?;
         state.plans.push(req);
         Ok(state.plan.clone().unwrap_or(PlanResponse {
+            advice: Vec::new(),
             feasible: true,
             placements: Vec::new(),
             issues: Vec::new(),
@@ -443,12 +445,25 @@ impl FleetOps for FakeFleet {
         };
         state.submits.push(req);
         Ok(SubmitOutcome {
+            source_snapshot_id: snapshot_id(),
             job: state.jobs[&id].clone(),
             snapshot_id: snapshot_id(),
             consistency: Consistency::BestEffort,
             excluded_secrets: state.excluded.clone(),
             warnings: state.warnings.clone(),
         })
+    }
+
+    fn submit_build(
+        &self,
+        _: &Path,
+        _: bella_mcp::BuildSelection,
+        _: SessionInfo,
+    ) -> Result<bella_mcp::BuildReceipt, ApiError> {
+        Err(ApiError::new(
+            bella_core::ErrorCode::BadRequest,
+            "no build configured",
+        ))
     }
 
     fn job(&self, id: &JobId) -> Result<JobView, ApiError> {
@@ -494,7 +509,11 @@ impl FleetOps for FakeFleet {
         }))
     }
 
-    fn cancel(&self, id: &JobId) -> Result<JobView, ApiError> {
+    fn cancel(
+        &self,
+        id: &JobId,
+        _guard: &bella_core::api::SessionCancellation,
+    ) -> Result<JobView, ApiError> {
         let mut state = self.enter("cancel")?;
         let job = state.jobs.get_mut(id).ok_or_else(|| not_found("job"))?;
         job.cancel_requested = true;

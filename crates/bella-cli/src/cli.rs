@@ -41,6 +41,15 @@ pub enum Command {
     Token(TokenCmd),
     /// Snapshot the working tree and submit a job.
     Submit(SubmitArgs),
+    /// Schedule a JSON selection of independent recipes from one capture.
+    SubmitBuild {
+        #[arg(short = 'C', long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Print the bundled opt-in Mergify configuration.
+    MergifyConfig,
     /// Dry run: could the fleet run this job, and where?
     Plan(PlanArgs),
     /// List jobs.
@@ -397,6 +406,12 @@ pub enum PriorityArg {
 pub struct SubmitArgs {
     #[command(flatten)]
     pub work: WorkArgs,
+    /// Allow reuse of a successful build with identical component inputs and execution context.
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
+    pub cacheable: bool,
+    /// Identity of the pinned toolchain and external inputs, required for cacheable work.
+    #[arg(long)]
+    pub cache_context: Option<String>,
     /// Wait until the job has finished; the exit status follows its outcome.
     #[arg(long)]
     pub wait: bool,

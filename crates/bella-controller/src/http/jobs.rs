@@ -314,9 +314,29 @@ pub(crate) async fn cancel(
     Developer(principal): Developer,
     ApiPath(id): ApiPath,
 ) -> ApiResult<Json<JobView>> {
-    let id: JobId = parse_id(&id)?;
+    cancel_checked(app, principal, parse_id(&id)?, None).await
+}
+
+pub(crate) async fn cancel_session(
+    State(app): State<App>,
+    Developer(principal): Developer,
+    ApiPath(id): ApiPath,
+    ApiJson(guard): ApiJson<bella_core::api::SessionCancellation>,
+) -> ApiResult<Json<JobView>> {
+    cancel_checked(app, principal, parse_id(&id)?, Some(guard)).await
+}
+
+async fn cancel_checked(
+    app: App,
+    principal: bella_ledger::Principal,
+    id: JobId,
+    guard: Option<bella_core::api::SessionCancellation>,
+) -> ApiResult<Json<JobView>> {
     let wanted = id.clone();
-    let outcome = app.db(move |ledger| ledger.request_cancel(&wanted)).await?;
+    let actor = principal.id.clone();
+    let outcome = app
+        .db(move |ledger| ledger.cancel_for_principal(&wanted, &actor, guard.as_ref()))
+        .await?;
     let reason = "the job was cancelled";
     match &outcome {
         CancelOutcome::Cancelled {
@@ -593,6 +613,7 @@ pub(crate) async fn plan(
                 issues.push(reason.message);
             }
             Ok(PlanResponse {
+                advice: Vec::new(),
                 feasible,
                 placements,
                 issues,

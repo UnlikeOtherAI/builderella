@@ -230,7 +230,20 @@ pub struct SessionInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildClaim {
+    pub key: String,
+    pub digest: Digest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitJobRequest {
+    /// Binds a multi-component build key to an immutable selection and source capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<BuildClaim>,
+    /// Explicit opt-in for a reproducible result. Identifies external inputs such as the
+    /// pinned toolchain. Omitting it requests fresh execution and publishes no cache entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_context: Option<String>,
     pub project: String,
     pub snapshot_id: SnapshotId,
     pub spec: JobSpec,
@@ -286,8 +299,19 @@ pub struct AttemptView {
     pub steps: Vec<StepView>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionKind {
+    Created,
+    ReplayedRequest,
+    ReusedSuccess,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobView {
+    /// Only a submission receipt carries a disposition. Earlier controllers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<SubmissionKind>,
     pub id: JobId,
     pub project_id: ProjectId,
     pub project_name: String,
@@ -334,8 +358,19 @@ impl JobView {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCancellation {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<JobId>,
+    #[serde(default)]
+    pub confirmed_no_consumers: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListJobsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,6 +480,9 @@ pub struct PlacementOption {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanResponse {
+    /// Client guidance for reviewing overlapping work and component inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advice: Vec<String>,
     /// At least one enrolled machine could ever run this.
     pub feasible: bool,
     pub placements: Vec<PlacementOption>,

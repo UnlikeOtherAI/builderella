@@ -479,3 +479,206 @@ fn counts_follow_the_phases() {
     assert_eq!(counts.active(), 2);
     assert_eq!(f.ledger.fleet_overview("0.1.0", true).unwrap().running, 1);
 }
+
+#[test]
+fn component_cache_requires_matching_opt_in_and_released_success() {
+    use bella_core::api::SubmissionKind;
+    let f = fixture();
+    let mut req = f.request("project-a", spec());
+    req.cache_context = Some("locked-toolchain-v1".into());
+    let put = |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap();
+    let original = put(&req);
+    let other = put(&req);
+    assert_ne!(original.id, other.id);
+    let m = f.machine("builder");
+    let a = f.start(&original.id, &m);
+    f.finish(&a, Outcome::Succeeded);
+    let reused = f
+        .ledger
+        .submit_job(&f.dev, Some("cache-hit"), &req)
+        .unwrap();
+    assert_eq!(reused.id, original.id);
+    assert_eq!(reused.submission, Some(SubmissionKind::ReusedSuccess));
+    assert_eq!(
+        f.ledger
+            .submit_job(&f.dev, Some("cache-hit"), &req)
+            .unwrap()
+            .submission,
+        Some(SubmissionKind::ReplayedRequest)
+    );
+    let mut changed = req.clone();
+    changed.cache_context = None;
+    assert_ne!(put(&changed).id, original.id);
+    changed.cache_context = Some("new-toolchain".into());
+    assert_ne!(put(&changed).id, original.id);
+    changed = req.clone();
+    changed.project = "project-b".into();
+    assert_ne!(put(&changed).id, original.id);
+    changed = req.clone();
+    changed.spec.env.insert("TARGET".into(), "other".into());
+    assert_ne!(put(&changed).id, original.id);
+    assert!(
+        f.job_event_kinds(&original.id)
+            .iter()
+            .any(|kind| kind == "job.result_reused")
+    );
+    // Finish on the same clock tick. Ledger event order still invalidates the earlier green.
+    let b = f.start(&other.id, &m);
+    f.finish(
+        &b,
+        Outcome::Failed {
+            step: None,
+            exit_code: Some(1),
+        },
+    );
+    assert_eq!(put(&req).submission, Some(SubmissionKind::Created));
+}
+
+/// A11: a replacement can cancel only a known earlier job of the same principal, session and target.
+#[test]
+fn a11_session_replacement_checks_ownership_order_and_consumers() {
+    use bella_core::SessionId;
+    use bella_core::api::{SessionCancellation, SessionInfo};
+    let f = fixture();
+    let mut r = f.request("app", spec());
+    let session = SessionId::generate();
+    r.session = Some(SessionInfo {
+        id: session.clone(),
+        label: None,
+        agent: None,
+        origin_machine: None,
+        thread_ref: None,
+    });
+    let send =
+        |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap().id;
+    let old = send(&r);
+    let newer = send(&r);
+    let mut guard = SessionCancellation {
+        session_id: session,
+        replacement: Some(newer.clone()),
+        confirmed_no_consumers: false,
+    };
+    let cancel = |job: &JobId, guard: &SessionCancellation| {
+        f.ledger.cancel_for_principal(job, &f.dev, Some(guard))
+    };
+    assert!(cancel(&old, &guard).is_err());
+    guard.confirmed_no_consumers = true;
+    guard.replacement = Some(old.clone());
+    assert!(cancel(&newer, &guard).is_err());
+    r.session.as_mut().unwrap().id = SessionId::generate();
+    guard.replacement = Some(send(&r));
+    assert!(cancel(&old, &guard).is_err());
+    assert!(!f.ledger.job(&old).unwrap().cancel_requested);
+    guard.replacement = Some(newer.clone());
+    cancel(&old, &guard).unwrap();
+    assert_eq!(
+        f.ledger.job(&old).unwrap().outcome,
+        Some(Outcome::Cancelled)
+    );
+    assert!(!f.ledger.job(&newer).unwrap().cancel_requested);
+}
+
+#[test]
+fn fresh_failure_invalidates_a_green_for_the_same_execution() {
+    let f = fixture();
+    let mut r = f.request("app", spec());
+    r.cache_context = Some("locked".into());
+    let send =
+        |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap().id;
+    let green = send(&r);
+    let m = f.machine("worker");
+    f.finish(&f.start(&green, &m), Outcome::Succeeded);
+    let mut fresh = r.clone();
+    fresh.cache_context = None;
+    let failed = send(&fresh);
+    f.finish(
+        &f.start(&failed, &m),
+        Outcome::Failed {
+            step: None,
+            exit_code: Some(1),
+        },
+    );
+    assert_ne!(send(&r), green);
+}
+
+#[test]
+fn a11_plain_cancel_after_reconnect_requires_authenticated_ownership() {
+    use bella_core::api::{Role, SessionCancellation};
+    let f = fixture();
+    let old = f.submit("app");
+    let other = f
+        .ledger
+        .create_principal("other", Role::Developer, "other-hash")
+        .unwrap();
+    let guard = SessionCancellation {
+        session_id: bella_core::SessionId::generate(),
+        replacement: None,
+        confirmed_no_consumers: false,
+    };
+    assert!(
+        f.ledger
+            .cancel_for_principal(&old, &other.id, None)
+            .is_err()
+    );
+    assert!(
+        f.ledger
+            .cancel_for_principal(&old, &other.id, Some(&guard))
+            .is_err()
+    );
+    assert!(!f.ledger.job(&old).unwrap().cancel_requested);
+    f.ledger
+        .cancel_for_principal(&old, &f.dev, Some(&guard))
+        .unwrap();
+    assert_eq!(
+        f.ledger.job(&old).unwrap().outcome,
+        Some(Outcome::Cancelled)
+    );
+}
+
+/// A21: retry a partly accepted component selection after the MCP process restarts.
+#[test]
+fn a21_component_retry_keeps_the_original_job_and_its_owner_session() {
+    use bella_core::api::{BuildClaim, SessionInfo, SubmissionKind};
+    let f = fixture();
+    let mut request = f.request("site", spec());
+    request.build = Some(BuildClaim {
+        key: "component-set-1".into(),
+        digest: bella_core::Digest::of_bytes(b"source and selection"),
+    });
+    let mut session = SessionInfo {
+        id: bella_core::SessionId::generate(),
+        label: None,
+        agent: None,
+        origin_machine: None,
+        thread_ref: None,
+    };
+    request.session = Some(session.clone());
+    let submit =
+        |r: &bella_core::api::SubmitJobRequest, key| f.ledger.submit_job(&f.dev, Some(key), r);
+    let original = submit(&request, "part-1").unwrap();
+    session.id = bella_core::SessionId::generate();
+    request.session = Some(session);
+    let resumed = submit(&request, "part-1").unwrap();
+    assert_eq!(resumed.id, original.id);
+    assert_eq!(resumed.session, original.session);
+    assert_eq!(resumed.submission, Some(SubmissionKind::ReplayedRequest));
+    request.build.as_mut().unwrap().digest = bella_core::Digest::of_bytes(b"other source");
+    assert!(submit(&request, "part-2").is_err());
+    assert_eq!(f.ledger.list_jobs(&Default::default()).unwrap().len(), 1);
+}
+
+#[test]
+fn changed_worker_inventory_requires_a_new_execution() {
+    let f = fixture();
+    let mut r = f.request("app", spec());
+    r.cache_context = Some("pinned".into());
+    let put = || f.ledger.submit_job(&f.dev, None, &r).unwrap().id;
+    let first = put();
+    let worker = f.machine("builder");
+    f.finish(&f.start(&first, &worker), Outcome::Succeeded);
+    assert_eq!(put(), first);
+    let mut inventory = f.ledger.machine_view(&worker).unwrap().inventory;
+    inventory.worker_version.push_str("-upgrade");
+    f.ledger.update_inventory(&worker, &inventory).unwrap();
+    assert_ne!(put(), first);
+}

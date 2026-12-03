@@ -594,3 +594,7 @@ idle_timeout = "15m"
 lease = "30m"
 max_lifetime = "4h"
 ```
+
+## Component inputs
+
+Set `inputs` on a named recipe to a list of literal files and directory subtrees. Include shared lockfiles and build configuration. Paths in additional roots start with the mount name. A missing declared input stops submission. Recipes without `inputs` retain full capture. [Scheduling components](components.md)

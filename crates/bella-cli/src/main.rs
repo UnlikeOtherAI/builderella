@@ -5,6 +5,7 @@
 
 mod admin;
 mod cli;
+mod components;
 mod controller;
 mod ctx;
 mod error;
@@ -82,6 +83,12 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
         Command::Login(args) => admin::login(ctx, args),
         Command::Token(command) => admin::token(ctx, command),
         Command::Submit(args) => jobs::submit(ctx, args),
+        Command::SubmitBuild { dir, file } => jobs::submit_build(ctx, dir, file),
+        Command::MergifyConfig => {
+            let yaml = include_str!("../assets/mergify.yml");
+            ctx.out.emit(&yaml, || yaml.trim_end().to_owned());
+            Ok(Exit::Success)
+        }
         Command::Plan(args) => jobs::plan(ctx, args),
         Command::Jobs(args) => jobs::jobs(ctx, args),
         Command::Job(args) => jobs::job(ctx, args),

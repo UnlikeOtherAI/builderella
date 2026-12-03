@@ -70,6 +70,7 @@ pub(super) fn plan_output() -> Value {
     let properties = json!({
         "feasible": {"type": "boolean", "description": "At least one enrolled machine could ever run this."},
         "eligible_now": {"type": "integer", "description": "Machines that could start it right now."},
+        "advice": {"type":"array","items":{"type":"string"}},
         "machines_considered": {"type": "integer"},
         "placements": {
             "type": "array",
@@ -182,6 +183,14 @@ pub(super) fn plan(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
     lines.push("Nothing was uploaded, queued or reserved.".into());
 
     let mut fields = Map::new();
+    let advice: Vec<_> = response
+        .advice
+        .iter()
+        .take(10)
+        .map(|item| message(item))
+        .collect();
+    lines.extend(advice.iter().cloned());
+    fields.insert("advice".into(), json!(advice));
     fields.insert("feasible".into(), json!(response.feasible));
     fields.insert("eligible_now".into(), json!(eligible));
     fields.insert("machines_considered".into(), json!(considered));
@@ -192,6 +201,80 @@ pub(super) fn plan(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
 }
 
 // -------------------------------------------------------------- submit_job
+
+pub(super) fn build_input() -> Value {
+    let component = object_schema(
+        as_map(json!({
+            "recipe": {"type":"string","minLength":1,"description":"Named recipe defining this component's execution and captured inputs."},
+            "cacheable": {"type":"boolean","description":"Choose true to reuse verified reproducible output, or false to require a fresh execution."},
+            "cache_context": {"type":"string","minLength":1,"maxLength":256,"description":"Required only when cacheable. Give the pinned toolchain and other external input versions in at most 256 bytes."}
+        })),
+        &["recipe", "cacheable"],
+    );
+    object_schema(
+        as_map(json!({
+            "workspace":work::properties()["workspace"],
+            "build_key":{"type":"string","minLength":8,"maxLength":128,"description":"Stable key for retrying the same source and selection, including after reconnect. Use a new key for a changed selection."},
+            "components":{"type":"array","minItems":1,"maxItems":32,"items":component,"description":"Independent named recipes from this workspace. Include every component affected by changed shared inputs."}
+        })),
+        &["build_key", "components"],
+    )
+}
+
+pub(super) fn build_output() -> Value {
+    output_schema(
+        as_map(json!({
+            "source_snapshot_id":{"type":"string"},
+            "components":{"type":"array","items":{"type":"object"}},
+            "stopped_at":{"type":["string","null"]},
+            "error":{"type":["object","null"]}
+        })),
+        &["source_snapshot_id", "components", "stopped_at", "error"],
+    )
+}
+
+pub(super) fn build(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResult {
+    let workspace = work::workspace(call, arguments)?;
+    let mut selection = arguments.clone();
+    selection.remove("workspace");
+    let build = serde_json::from_value(Value::Object(selection))
+        .map_err(|_| Failure::Invalid("invalid component build selection".into()))?;
+    let receipt = call
+        .fleet
+        .submit_build(&workspace, build, call.config.session.clone())?;
+    let mut lines = vec![format!(
+        "Source {}. {} component receipts.",
+        receipt.source_snapshot_id,
+        receipt.components.len()
+    )];
+    for part in &receipt.components {
+        lines.push(format!(
+            "{}: {} ({:?})",
+            inline(&part.recipe, 128),
+            part.job_id,
+            part.submission
+        ));
+    }
+    if let Some(recipe) = &receipt.stopped_at {
+        lines.push(format!(
+            "Stopped at {}. Previously accepted jobs keep their IDs.",
+            inline(recipe, 128)
+        ));
+    }
+    let partial = receipt.error.is_some();
+    if let Some(error) = &receipt.error {
+        lines.push(inline(&error.message, 512));
+    }
+    let mut output = Output::new(
+        lines,
+        as_map(
+            serde_json::to_value(receipt)
+                .map_err(|_| Failure::Other("cannot encode build receipt".into()))?,
+        ),
+    );
+    output.is_error = partial;
+    Ok(output)
+}
 
 pub(super) fn submit_input() -> Value {
     let mut properties = work::properties();
@@ -204,7 +287,9 @@ pub(super) fn submit_input() -> Value {
             "description": "Optional. Repeating a submission of unchanged files with the same key returns the existing job instead of creating another, which makes a retry after a lost reply safe. Letters, digits, `.`, `_`, `:` and `-` only. A fresh key is generated for each call when omitted."
         }),
     );
-    object_schema(properties, &[])
+    properties.insert("cacheable".into(), json!({"type":"boolean","description":"Choose true only for a reproducible, side-effect-free component with pinned external inputs. False always requests fresh execution and publishes no reusable result."}));
+    properties.insert("cache_context".into(), json!({"type":"string","minLength":1,"maxLength":256,"description":"Required with cacheable=true. Non-secret identity of the pinned toolchain, dependencies and other external inputs. Change it when any changes."}));
+    object_schema(properties, &["cacheable"])
 }
 
 pub(super) fn submit_output() -> Value {
@@ -217,6 +302,8 @@ pub(super) fn submit_output() -> Value {
             "required": ["code", "message"]
         },
         "snapshot_id": {"type": "string", "description": "The immutable snapshot that was captured for this job."},
+        "submission": {"type":"string","enum":["created","replayed_request","reused_success","unknown"]},
+        "source_snapshot_id": {"type":"string","description":"Full source capture before component input selection."},
         "consistency": {"type": "string", "description": "best_effort, filesystem_snapshot or coordinated."},
         "excluded_secrets": {"type": "array", "items": {"type": "string"}, "description": "Paths left out of the snapshot because they match a secret pattern."},
         "excluded_secrets_omitted": {"type": "integer"},
@@ -270,7 +357,27 @@ pub(super) fn submit(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
         env,
         resources,
     } = work::parse(call, arguments)?;
+    let cache_context = match (
+        flag_arg(arguments, "cacheable"),
+        text_arg(arguments, "cache_context"),
+    ) {
+        (Some(false), None) => None,
+        (Some(true), Some(value))
+            if !value.trim().is_empty()
+                && value.len() <= 256
+                && !value.chars().any(char::is_control) =>
+        {
+            Some(value.to_owned())
+        }
+        _ => {
+            return Err(Failure::Invalid(
+                "choose cacheable true with a pinned cache_context, or false without a context"
+                    .into(),
+            ));
+        }
+    };
     let outcome = call.fleet.submit(SubmitArgs {
+        cache_context,
         workspace,
         recipe,
         command,
@@ -298,6 +405,16 @@ pub(super) fn submit(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
             message(&reason.message)
         ));
     }
+    let disposition = job
+        .submission
+        .map(|kind| tag(&kind))
+        .unwrap_or_else(|| "unknown".into());
+    fields.insert(
+        "source_snapshot_id".into(),
+        json!(outcome.source_snapshot_id),
+    );
+    fields.insert("submission".into(), json!(disposition));
+    lines.push(format!("submission: {disposition}"));
     fields.insert("snapshot_id".into(), json!(snapshot));
     fields.insert("consistency".into(), json!(consistency));
     lines.push(format!("snapshot: {snapshot} (consistency: {consistency})"));
@@ -338,8 +455,13 @@ pub(super) fn submit(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
         lines.push(format!("dashboard: {link}"));
         fields.insert("dashboard_url".into(), json!(link));
     }
-    lines.push(SUBMIT_NOTE.into());
-    fields.insert("note".into(), json!(SUBMIT_NOTE));
+    let note = if job.is_settled() {
+        "Existing terminal job returned. Inspect its outcome with get_job and retrieve its artifacts with get_artifacts."
+    } else {
+        SUBMIT_NOTE
+    };
+    lines.push(note.into());
+    fields.insert("note".into(), json!(note));
     Ok(Output::new(lines, fields))
 }
 
@@ -596,7 +718,13 @@ pub(super) fn wait(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
 // -------------------------------------------------------------- cancel_job
 
 pub(super) fn cancel_input() -> Value {
-    object_schema(as_map(json!({"job_id": job_id_schema()})), &["job_id"])
+    object_schema(
+        as_map(
+            json!({"job_id": job_id_schema(), "replacement_job_id":job_id_schema(),
+        "confirmed_no_consumers":{"type":"boolean","description":"Required true for replacement after checking downstream consumers of the old revision."}}),
+        ),
+        &["job_id"],
+    )
 }
 
 pub(super) fn cancel_output() -> Value {
@@ -613,7 +741,22 @@ pub(super) fn cancel_output() -> Value {
 
 pub(super) fn cancel(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResult {
     let id = job_id_arg(arguments)?;
-    let job = call.fleet.cancel(&id)?;
+    let replacement = text_arg(arguments, "replacement_job_id")
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| Failure::Invalid("invalid replacement job ID".into()))?;
+    let confirmed = flag_arg(arguments, "confirmed_no_consumers").unwrap_or(false);
+    if replacement.is_some() != confirmed {
+        return Err(Failure::Invalid(
+            "replacement_job_id and confirmed_no_consumers=true must be given together".into(),
+        ));
+    }
+    let guard = bella_core::api::SessionCancellation {
+        session_id: call.config.session.id.clone(),
+        replacement,
+        confirmed_no_consumers: confirmed,
+    };
+    let job = call.fleet.cancel(&id, &guard)?;
     let (mut fields, mut lines) = job_summary(&job, call.config);
     fields.insert("cancel_accepted".into(), json!(true));
     lines.insert(1, "cancel request accepted".into());
