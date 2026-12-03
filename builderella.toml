@@ -68,6 +68,16 @@ steps = [
   { name = "build", needs = ["typecheck", "test"], run = "npm run build; exit $LASTEXITCODE" },
 ]
 
+[recipes.release-macos-arm64]
+description = "Release bella for Apple-silicon macOS (dictator's CLI and worker; no dashboard)"
+hosts = ["macos-aarch64"]
+cpu = 2
+memory = "4GiB"
+disk = "10GiB"
+timeout = "90m"
+artifacts = ["target/release/bella"]
+run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nice -n 10 cargo build --release --locked -j 2 -p bella-cli"
+
 [recipes.release-macos-x86]
 description = "Release bella for Intel macOS (the controller host) with the dashboard embedded"
 hosts = ["macos-x86_64"]
