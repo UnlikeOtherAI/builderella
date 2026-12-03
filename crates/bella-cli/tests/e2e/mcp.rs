@@ -183,6 +183,19 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
         selected["components"][1]["job_id"]
     );
     assert_eq!(replay["components"][1]["submission"], "replayed_request");
+    fleet
+        .bella(&["project", "set", "agent", "--allow-urgent", "true"])
+        .ok();
+    let urgent = session.call(
+        "submit_build",
+        json!({"build_key":"urgent-component-001","priority":"urgent","components":[
+            {"recipe":"needs-tool","cacheable":false}
+        ]}),
+    );
+    let urgent_id = urgent["components"][0]["job_id"].as_str().unwrap();
+    let urgent_job = fleet.job(urgent_id);
+    assert_eq!(urgent_job["priority"], "urgent");
+    assert_eq!(urgent_job["phase"], "queued");
     std::fs::write(repo.join("source.txt"), "new revision").unwrap();
     let failed = session.request(
         "tools/call",

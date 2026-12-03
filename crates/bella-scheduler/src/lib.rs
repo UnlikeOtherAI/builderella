@@ -99,10 +99,10 @@
 //! # Placement
 //!
 //! Among machines that can take the job now: one satisfying a `Prefer`
-//! choice; then one that is not a protected workstation; then the one the
-//! fewest other waiting jobs can run on exclusively (a portable job stays
-//! off the only macOS machine while an Xcode job waits); then the one left
-//! with the most headroom; then the lowest machine id.
+//! choice. In the urgent band, prefer the most available CPU, then RAM.
+//! For remaining ties and all other bands, prefer a dedicated builder,
+//! then the machine fewest other queued jobs need exclusively. Finally
+//! prefer the most headroom and break ties by machine id.
 
 #![forbid(unsafe_code)]
 

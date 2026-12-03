@@ -88,6 +88,8 @@ steps = [
 ]
 ```
 
+For a time-sensitive build, run `bella submit --priority urgent web` in a project that allows urgent jobs. Bella gives it the highest queue priority and picks the eligible worker with the most available CPU, then RAM. If the largest worker cannot take the job, another eligible worker can start it. For a component build, set `"priority": "urgent"` in the selection file.
+
 The submission receipt names otherwise eligible workers missing a declared dependency. Bella keeps the same job ID and looks for a worker that satisfies the requirements. When every suitable worker is busy or missing a tool, the job waits. Use `explain_queue` for its current placement or read the warnings again with `get_job`. An iOS archive with `hosts = ["macos"]` and `requires = ["xcode"]` waits for a capable Mac. Other operating systems generate no dependency warning for that archive.
 
 If a step runs `python`, declare `{ name = "python", version = ">=3", attributes = { command = "python" } }` in `requires`. A worker with only `python3` will report the missing command, and Bella can place the job elsewhere. Use `command = "python3"` when the step calls that name.

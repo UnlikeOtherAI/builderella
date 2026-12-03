@@ -1,10 +1,10 @@
 //! Rules 5 and 6: which machine, and never the same capacity twice.
 
 use crate::support::*;
-use bella_core::job::QueueReasonCode as Code;
+use bella_core::job::{Priority, QueueReasonCode as Code};
 use bella_core::machine::{MachinePolicy, MachineProfile};
 use bella_core::platform::{CapabilityRequirement, Os, PlacementChoice, PlatformSelector};
-use bella_scheduler::{MachineState, schedule};
+use bella_scheduler::{MachineState, ProjectState, schedule};
 
 fn mac(name: &str, cpus: u64, memory_gib: u64) -> MachineState {
     let mut m = machine(name, cpus, memory_gib);
@@ -64,6 +64,39 @@ fn portable_work_stays_off_protected_workstations_when_it_can() {
         vec![queued.clone()],
     );
     assert_eq!(offered_machine(&schedule(&state), &queued), workstation.id);
+}
+
+/// A09: the urgent band spends its placement opportunity on available compute.
+#[test]
+fn a09_urgent_prefers_available_cpu_then_memory_and_respects_project_policy() {
+    let mut p = project("app");
+    let mut fast = machine("workstation", 32, 192);
+    fast.policy = MachinePolicy::defaults_for(MachineProfile::ProtectedWorkstation);
+    let builder = machine("dedicated", 8, 128);
+    let mut release = spec(2, 4);
+    release.priority = Priority::Urgent;
+    let queued = job("release", &p, 0, release);
+    let pick = |p: &ProjectState, fast: &MachineState| {
+        let state = fleet(
+            vec![fast.clone(), builder.clone()],
+            vec![p.clone()],
+            vec![queued.clone()],
+        );
+        offered_machine(&schedule(&state), &queued)
+    };
+
+    assert_eq!(pick(&p, &fast), builder.id);
+    p.policy.allow_urgent = true;
+    assert_eq!(pick(&p, &fast), fast.id);
+    fast.reserved = vector(24, 0);
+    assert_eq!(pick(&p, &fast), fast.id);
+    fast.reserved = vector(24, 80);
+    assert_eq!(pick(&p, &fast), builder.id);
+    fast.reserved = vector(25, 0);
+    assert_eq!(pick(&p, &fast), builder.id);
+    fast.reserved = vector(0, 0);
+    fast.admitting = false;
+    assert_eq!(pick(&p, &fast), builder.id);
 }
 
 /// Portable work is not put on the only macOS machine while an Xcode job

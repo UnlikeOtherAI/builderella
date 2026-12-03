@@ -49,6 +49,12 @@ and `error` in the receipt. On a partial submission retry the identical
 document and source, including after reconnecting. A changed source or selection
 requires a new build key. The CLI also returns nonzero on a partial receipt.
 
+For a priority build, add `"priority": "urgent"` beside `"build_key"` and
+use a new build key. This overrides the priority on every selected recipe
+for this submission. The project must allow urgent jobs. When a component
+needs to run, Bella prefers the eligible worker with the most CPU available
+now, then the most available RAM. Existing attempts keep their reservations.
+
 Use a reproducible recipe and require the toolchain and platform named by
 your context in the recipe or execution environment. Set `cacheable` to
 `false` for live checks, publishing, changing services, unpinned toolchains or

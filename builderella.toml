@@ -30,6 +30,21 @@ steps = [
   { name = "test", needs = ["clippy"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test -j 1 -p bella-probe -p bella-worker --lib" },
 ]
 
+[recipes.check-scheduling]
+description = "Verify worker placement and component submission through the agent interface"
+hosts = ["any"]
+requires = ["rust>=1.89", "cargo"]
+cpu = 4
+memory = "6GiB"
+disk = "15GiB"
+timeout = "60m"
+steps = [
+  { name = "format", run = ["cargo", "fmt", "--all", "--check"] },
+  { name = "scheduler", needs = ["format"], run = ["cargo", "test", "--locked", "-j", "4", "-p", "bella-scheduler"] },
+  { name = "agent", needs = ["scheduler"], run = ["cargo", "test", "--locked", "-j", "4", "-p", "bella-cli", "--test", "e2e", "a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio"] },
+  { name = "lint", needs = ["agent"], run = ["cargo", "clippy", "--locked", "-j", "4", "-p", "bella-scheduler", "-p", "bella-cli", "-p", "bella-mcp", "--all-targets", "--", "-D", "warnings"] },
+]
+
 [recipes.check-controller]
 description = "Check the native controller and its ledger on workers with Rust and Cargo"
 hosts = ["any"]

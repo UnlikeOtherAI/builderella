@@ -249,7 +249,7 @@ where it stopped when the same command is run again.
 | `--idempotency-key <key>` | Reuse the key of an earlier submission to get the same job back. A key is generated and printed when none is given. |
 | `--project <name>` | Project name; default the recipe file's. |
 | `-C`, `--dir <dir>` | Work in this directory instead of the current one. |
-| `--priority <band>` | `maintenance`, `background`, `normal`, `interactive`, `urgent`. |
+| `--priority <band>` | `maintenance`, `background`, `normal`, `interactive`, `urgent`. For example, `bella submit --priority urgent <recipe>` requests the highest queue band and prefers the eligible worker with the most CPU available now, then available RAM. The project must allow urgent jobs. |
 | `--platform <platform>` | Prefer a platform among eligible workers. Accepts selectors such as `any`, `linux` and `macos-aarch64`. |
 | `--require` | Use the selected platform as a requirement. For a bare command this replaces the submitting-platform default. A recipe's declared host and capability requirements still apply. |
 | `--machine <id or name>` | Run only on this machine. Leave it out unless the build needs that exact machine; a pinned job waits for it while other machines sit idle. |

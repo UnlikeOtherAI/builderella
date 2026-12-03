@@ -214,6 +214,7 @@ pub(super) fn build_input() -> Value {
     object_schema(
         as_map(json!({
             "workspace":work::properties()["workspace"],
+            "priority":work::properties()["priority"],
             "build_key":{"type":"string","minLength":8,"maxLength":128,"description":"Stable key for retrying the same source and selection, including after reconnect. Use a new key for a changed selection."},
             "components":{"type":"array","minItems":1,"maxItems":32,"items":component,"description":"Independent named recipes from this workspace. Include every component affected by changed shared inputs."}
         })),

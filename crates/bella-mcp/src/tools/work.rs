@@ -51,7 +51,7 @@ pub(crate) fn properties() -> Map<String, Value> {
         "priority": {
             "type": "string",
             "enum": ["maintenance", "background", "normal", "interactive", "urgent"],
-            "description": "Priority band. Defaults to the recipe's own, normally `normal`. Project policy may refuse `urgent`."
+            "description": "Override recipe priority for this submission. Where the project allows it, urgent uses the highest queue band and prefers the eligible worker with the most available CPU, then RAM."
         },
         "platform": {
             "type": "string",
