@@ -1191,7 +1191,7 @@ mod tests {
         assert!(requirement("python3").check(&found).is_ok());
         assert!(requirement("python").check(&found).is_err());
         let python_two = CapabilityRequirement {
-            version: Some("=2".to_string()),
+            version: Some("2".to_string()),
             ..requirement("python")
         };
         assert!(python_two.check(&found).is_ok());
