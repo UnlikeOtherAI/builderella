@@ -1108,8 +1108,14 @@ fn self_test_exercises_and_verifies_every_enabled_dimension() {
         fs::read_to_string(adapter.base().join("cgroup.procs")).unwrap(),
         ""
     );
-    let own = fs::read_to_string("/proc/self/cgroup").unwrap();
-    assert!(!own.contains("/bella-"), "{own}");
+    let supervisor = adapter.base().join("supervisor/cgroup.procs");
+    let members = fs::read_to_string(&supervisor).unwrap();
+    let pid = std::process::id().to_string();
+    assert!(
+        members.lines().any(|member| member == pid),
+        "test process {pid} missing from {}",
+        supervisor.display()
+    );
 
     let native = bella_contain::native().expect("native");
     assert_eq!(native.kind(), ScopeKind::LinuxCgroup);
