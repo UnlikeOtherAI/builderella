@@ -4,7 +4,7 @@
 use super::{Call, Failure, flag_arg, text_arg};
 use crate::sanitize::inline;
 use bella_core::job::{CommandSpec, Priority};
-use bella_core::platform::{Arch, Os, PlacementChoice, PlatformSelector};
+use bella_core::platform::{PlacementChoice, PlatformSelector};
 use bella_core::resources::ResourceVector;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -57,7 +57,7 @@ pub(crate) fn properties() -> Map<String, Value> {
             "type": "string",
             "minLength": 1,
             "maxLength": 64,
-            "description": "Where to run: an operating system (`linux`, `macos`, `windows`), optionally with an architecture (`linux-x86_64`, `macos-aarch64`). A preference unless `require` is true."
+            "description": "Select a platform such as `any`, `linux` or `macos-aarch64`. A bare command defaults to the submitting platform. For a portable command, set `platform` to `any` and `require` to true."
         },
         "require": {
             "type": "boolean",
@@ -245,29 +245,13 @@ fn placement(arguments: &Map<String, Value>) -> Result<Option<PlacementChoice>, 
     }
 }
 
-/// `linux`, `macos-aarch64`, `windows-x86_64`, with the aliases
-/// `bella-core` accepts (`darwin`, `arm64`, `amd64`, `x64`).
+/// Use the CLI's selector grammar and keep MCP arguments case-insensitive.
 pub(crate) fn platform_selector(text: &str) -> Result<PlatformSelector, String> {
-    let lowered = text.trim().to_ascii_lowercase();
-    let (os, arch) = match lowered.split_once('-') {
-        Some((os, arch)) => (os, Some(arch)),
-        None => (lowered.as_str(), None),
-    };
-    let hint = "expected an operating system (`linux`, `macos`, `windows`), optionally followed by `-x86_64` or `-aarch64`";
-    let os: Os = os
-        .parse()
-        .map_err(|_| format!("`platform` `{}` is not known: {hint}", inline(text, 64)))?;
-    let arch = match arch {
-        Some(arch) => Some(
-            arch.parse::<Arch>()
-                .map_err(|_| format!("`platform` `{}` is not known: {hint}", inline(text, 64)))?,
-        ),
-        None => None,
-    };
-    Ok(PlatformSelector {
-        os: Some(os),
-        arch,
-        os_version: None,
+    bella_recipe::parse_platform(&text.trim().to_ascii_lowercase()).map_err(|_| {
+        format!(
+            "`platform` `{}` is not known: use any, linux, macos or windows, optionally followed by -x86_64, -aarch64 or -any",
+            inline(text, 64)
+        )
     })
 }
 
@@ -358,6 +342,7 @@ pub(crate) fn memory_bytes(text: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bella_core::platform::{Arch, Os};
 
     #[test]
     fn memory_sizes_parse_with_binary_and_decimal_units() {
@@ -382,6 +367,8 @@ mod tests {
 
     #[test]
     fn platforms_parse_with_and_without_architecture() {
+        let wildcard = platform_selector(" any-X64 ").unwrap();
+        assert_eq!((wildcard.os, wildcard.arch), (None, Some(Arch::X86_64)));
         let linux = platform_selector("linux").unwrap();
         assert_eq!((linux.os, linux.arch), (Some(Os::Linux), None));
         let mac = platform_selector("macOS-arm64").unwrap();

@@ -302,6 +302,7 @@ name = "bella-mcp"
 version = "0.1.0"
 dependencies = [
  "bella-core",
+ "bella-recipe",
  "serde",
  "serde_json",
  "tempfile",

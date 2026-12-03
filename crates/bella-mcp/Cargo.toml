@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 bella-core.workspace = true
+bella-recipe.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

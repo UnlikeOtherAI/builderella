@@ -105,6 +105,19 @@ fn plan_job_reports_feasibility_and_blockers() {
 }
 
 #[test]
+fn plan_and_submit_keep_the_explicit_any_platform_requirement() {
+    let mut f = fixture();
+    let args = json!({"command": ["node", "--version"], "platform": "any", "require": true});
+    f.client.call_ok("plan_job", args.clone());
+    f.client.call_ok("submit_job", args);
+    let required = Some(PlacementChoice::Require {
+        platform: Default::default(),
+    });
+    assert_eq!(f.fleet.plans()[0].placement, required);
+    assert_eq!(f.fleet.submits()[0].placement, required);
+}
+
+#[test]
 fn plan_and_submit_reject_contradictory_arguments() {
     let mut f = fixture();
     let cases = [
