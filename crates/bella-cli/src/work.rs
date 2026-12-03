@@ -609,6 +609,10 @@ pub fn submit_build(
         let request = WorkRequest {
             workspace: workspace.to_owned(),
             recipe: Some(part.recipe),
+            overrides: Overrides {
+                priority: build.priority,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let prepared = prepare(client, &request)?;

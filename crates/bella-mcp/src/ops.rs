@@ -141,6 +141,9 @@ pub trait FleetOps: Send + Sync {
 #[serde(deny_unknown_fields)]
 pub struct BuildSelection {
     pub build_key: String,
+    /// Override the selected recipes' priorities for this submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
     pub components: Vec<ComponentSelection>,
 }
 

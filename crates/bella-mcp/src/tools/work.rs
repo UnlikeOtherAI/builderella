@@ -51,7 +51,7 @@ pub(crate) fn properties() -> Map<String, Value> {
         "priority": {
             "type": "string",
             "enum": ["maintenance", "background", "normal", "interactive", "urgent"],
-            "description": "Priority band. Defaults to the recipe's own, normally `normal`. Project policy may refuse `urgent`."
+            "description": "Override recipe priority for this submission. Where the project allows it, urgent uses the highest queue band and prefers the eligible worker with the most available CPU, then RAM."
         },
         "platform": {
             "type": "string",
@@ -340,7 +340,7 @@ pub(crate) fn memory_bytes(text: &str) -> Result<u64, String> {
     };
     let bytes = value * factor;
     // 2^53 bytes is far beyond any machine and still exact as a float.
-    if !bytes.is_finite() || bytes < 1.0 || bytes > 9_007_199_254_740_992.0 {
+    if !(1.0..=9_007_199_254_740_992.0).contains(&bytes) {
         return Err(format!("`memory` `{}` is out of range", inline(text, 32)));
     }
     Ok(bytes.round() as u64)

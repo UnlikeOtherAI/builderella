@@ -410,7 +410,7 @@ impl<'a> Pass<'a> {
             }
         }
 
-        if let Some(mi) = self.best_machine(idx, job, &open) {
+        if let Some(mi) = self.best_machine(idx, job, &open, band == URGENT) {
             self.offer(idx, band, mi);
             return;
         }
@@ -434,11 +434,15 @@ impl<'a> Pass<'a> {
         self.out.reasons.insert(job.id.clone(), reason);
     }
 
-    /// The best of the machines that can take the job now: one that
-    /// satisfies a stated preference; then one that is not a protected
-    /// workstation; then the one fewest other waiting jobs depend on; then
-    /// the one left with most headroom; then the lowest id.
-    fn best_machine(&self, idx: usize, job: &QueuedJob, open: &[usize]) -> Option<usize> {
+    /// Rank only workers that can start now. An explicit platform preference
+    /// wins first. Urgent jobs then prefer available CPU and break ties on RAM.
+    fn best_machine(
+        &self,
+        idx: usize,
+        job: &QueuedJob,
+        open: &[usize],
+        urgent: bool,
+    ) -> Option<usize> {
         let fleet = self.fleet;
         let peak = &job.spec.envelope.peak;
         open.iter().copied().min_by_key(|&mi| {
@@ -460,6 +464,7 @@ impl<'a> Pass<'a> {
             let headroom = fleet.totals.headroom(&free_after);
             (
                 misses_preference,
+                urgent.then_some(Reverse((free_after.cpu_milli, free_after.memory_bytes))),
                 protected,
                 depended_on,
                 Reverse(headroom),

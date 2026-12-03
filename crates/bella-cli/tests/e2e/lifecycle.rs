@@ -73,16 +73,28 @@ while ! test -f "$FINISH_MARKER"; do sleep 1; done"#,
         &[("builderella.toml", &recipe), ("gate.cmd", batch)],
     );
     let id = submit(fleet, &repo);
-    eventually("the fixture child to start", PATIENCE, || {
+    let waiting = Instant::now();
+    loop {
         let job = fleet.job(&id);
         assert_ne!(
             job["phase"], "finished",
             "fixture exited before the test action: {}",
             job["outcome"]["type"]
         );
-        let running = job["attempts"].as_array()?.last()?["started_at"].is_number();
-        (started.is_file() && running).then_some(())
-    });
+        let attempt = job["attempts"].as_array().and_then(|all| all.last());
+        let marker = started.is_file();
+        if marker && attempt.is_some_and(|a| a["started_at"].is_number()) {
+            break;
+        }
+        assert!(
+            waiting.elapsed() < PATIENCE,
+            "fixture child did not start: job={id}, phase={}, queue_reason={}, attempt_phase={}, marker={marker}",
+            job["phase"],
+            job["queue_reason"]["code"],
+            attempt.map_or(&Value::Null, |a| &a["phase"])
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
     (id, finish)
 }
 

@@ -318,9 +318,11 @@ input.
 * Backfill: small jobs may pass a large one unless it has waited past the
   starvation threshold, after which one eligible machine stops admitting
   other work until the large job fits (`ReservedForOlderJob`).
-* Placement: prefer machines that are not protected workstations for
-  portable work, keep scarce capabilities free, then most headroom.
-  Deterministic tie-breaks. Offers within one call never double-book.
+* Placement honors an explicit platform preference among eligible workers.
+  In the urgent band, rank those workers by available CPU, then RAM, after
+  protection budgets and reservations. Break ties using ordinary placement:
+  prefer a dedicated builder, keep scarce capabilities free, then prefer
+  the most headroom and the lowest machine ID. Offers within one call never double-book.
 * Covers: A01, A02, A09, A10, A19, A38, A39, A40, A55.
 
 ### 6.7 bella-probe
