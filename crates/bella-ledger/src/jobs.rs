@@ -126,13 +126,18 @@ pub(crate) fn finish(
          WHERE id = ?3",
         params![to_json(outcome)?, enum_text(&cleanup)?, job.id.as_str()],
     )?;
-    emit(
+    let finished_seq = emit(
         c,
         EntityKind::Job,
         job.id.as_str(),
         Some(&job.id),
         "job.finished",
         json!({ "outcome": outcome, "generation": job.generation }),
+    )?;
+    exec(
+        c.conn,
+        "UPDATE jobs SET finished_seq = ?1 WHERE id = ?2 AND result_cache_key IS NOT NULL",
+        params![crate::db::int(finished_seq)?, job.id.as_str()],
     )?;
     Ok(())
 }
@@ -384,6 +389,37 @@ fn submit(
     }
     projects::snapshot(c, &request.snapshot_id)?;
 
+    if let Some(build) = &request.build {
+        if !(8..=128).contains(&build.key.len())
+            || !build
+                .key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
+        {
+            return Err(LedgerError::Invalid("invalid component build key".into()));
+        }
+        exec(
+            c.conn,
+            "INSERT INTO component_builds(principal_id,project_id,build_key,digest) VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
+            params![
+                principal.as_str(),
+                project.id.as_str(),
+                build.key,
+                build.digest.as_str()
+            ],
+        )?;
+        let stored = opt_row(
+            c.conn,
+            "SELECT digest FROM component_builds WHERE principal_id=?1 AND project_id=?2 AND build_key=?3",
+            params![principal.as_str(), project.id.as_str(), build.key],
+            |r| text(r, 0),
+        )?;
+        if stored.as_deref() != Some(build.digest.as_str()) {
+            return Err(LedgerError::IdempotencyMismatch {
+                key: build.key.clone(),
+            });
+        }
+    }
     let cache_key = match &request.cache_context {
         Some(context) => {
             if context.trim().is_empty()
@@ -411,18 +447,30 @@ fn submit(
             let digest = Digest::of_bytes(identity.as_bytes());
             let previous = opt_row(
                 c.conn,
-                "SELECT id FROM jobs WHERE project_id = ?1 AND principal_id = ?2
-                 AND result_cache_key = ?3 AND phase = 'finished' AND cleanup = 'released'
-                 AND cancel_requested = 0 AND outcome = ?4 ORDER BY seq DESC LIMIT 1",
+                "SELECT j.id, j.outcome = ?4 AND j.cancel_requested = 0 AND j.cleanup = 'released'
+                        AND EXISTS (SELECT 1 FROM attempts a JOIN machines m ON a.machine_id=m.id
+                                    WHERE a.job_id=j.id AND a.generation=j.generation
+                                    AND a.cache_inventory=m.inventory AND m.connected=1
+                                    AND m.retired_at IS NULL)
+                 FROM jobs j WHERE j.project_id=?1 AND j.principal_id=?2 AND j.result_cache_key=?3
+                   AND j.phase='finished' ORDER BY j.finished_seq DESC LIMIT 1",
                 params![
                     project.id.as_str(),
                     principal.as_str(),
                     digest.as_str(),
                     to_json(&Outcome::Succeeded)?
                 ],
-                |row| id::<JobId, _>(row, 0),
+                |row| Ok((id::<JobId, _>(row, 0)?, flag(row, 1)?)),
             )?;
-            if let Some(job) = previous {
+            if let Some((job, true)) = previous {
+                emit(
+                    c,
+                    EntityKind::Job,
+                    job.as_str(),
+                    Some(&job),
+                    "job.result_reused",
+                    json!({"principal_id":principal,"session_id":request.session.as_ref().map(|s| &s.id)}),
+                )?;
                 bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
                 return receipt(&job, SubmissionKind::ReusedSuccess);
             }
@@ -588,12 +636,14 @@ impl Ledger {
                 "WHERE (?1 IS NULL OR j.project_id = ?1)
                    AND (?2 IS NULL OR j.session_id = ?2)
                    AND (?3 IS NULL OR (j.phase != 'finished') = ?3)
+                 AND (?5 IS NULL OR j.recipe = ?5)
                  ORDER BY j.seq DESC LIMIT ?4",
                 params![
                     project.as_ref().map(ProjectId::as_str),
                     query.session.as_ref().map(|s| s.as_str()),
                     query.active,
-                    limit
+                    limit,
+                    query.recipe.as_deref()
                 ],
             )
         })

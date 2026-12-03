@@ -454,6 +454,18 @@ impl FleetOps for FakeFleet {
         })
     }
 
+    fn submit_build(
+        &self,
+        _: &Path,
+        _: bella_mcp::BuildSelection,
+        _: SessionInfo,
+    ) -> Result<bella_mcp::BuildReceipt, ApiError> {
+        Err(ApiError::new(
+            bella_core::ErrorCode::BadRequest,
+            "no build configured",
+        ))
+    }
+
     fn job(&self, id: &JobId) -> Result<JobView, ApiError> {
         let state = self.enter("job")?;
         state.jobs.get(id).cloned().ok_or_else(|| not_found("job"))
@@ -497,7 +509,11 @@ impl FleetOps for FakeFleet {
         }))
     }
 
-    fn cancel(&self, id: &JobId) -> Result<JobView, ApiError> {
+    fn cancel(
+        &self,
+        id: &JobId,
+        _guard: &bella_core::api::SessionCancellation,
+    ) -> Result<JobView, ApiError> {
         let mut state = self.enter("cancel")?;
         let job = state.jobs.get_mut(id).ok_or_else(|| not_found("job"))?;
         job.cancel_requested = true;

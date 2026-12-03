@@ -517,4 +517,61 @@ fn component_cache_requires_matching_opt_in_and_released_success() {
     changed = req.clone();
     changed.spec.env.insert("TARGET".into(), "other".into());
     assert_ne!(put(&changed).id, original.id);
+    assert!(
+        f.job_event_kinds(&original.id)
+            .iter()
+            .any(|kind| kind == "job.result_reused")
+    );
+    // Finish on the same clock tick. Ledger event order still invalidates the earlier green.
+    let b = f.start(&other.id, &m);
+    f.finish(
+        &b,
+        Outcome::Failed {
+            step: None,
+            exit_code: Some(1),
+        },
+    );
+    assert_eq!(put(&req).submission, Some(SubmissionKind::Created));
+}
+
+/// A11: a replacement can cancel only a known earlier job of the same principal, session and target.
+#[test]
+fn a11_session_replacement_checks_ownership_order_and_consumers() {
+    use bella_core::SessionId;
+    use bella_core::api::{SessionCancellation, SessionInfo};
+    let f = fixture();
+    let mut r = f.request("app", spec());
+    let session = SessionId::generate();
+    r.session = Some(SessionInfo {
+        id: session.clone(),
+        label: None,
+        agent: None,
+        origin_machine: None,
+        thread_ref: None,
+    });
+    let send =
+        |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap().id;
+    let old = send(&r);
+    let newer = send(&r);
+    let mut guard = SessionCancellation {
+        session_id: session,
+        replacement: Some(newer.clone()),
+        confirmed_no_consumers: false,
+    };
+    let cancel = |job, guard| f.ledger.cancel_for_principal(job, &f.dev, Some(guard));
+    assert!(cancel(&old, &guard).is_err());
+    guard.confirmed_no_consumers = true;
+    guard.replacement = Some(old.clone());
+    assert!(cancel(&newer, &guard).is_err());
+    r.session.as_mut().unwrap().id = SessionId::generate();
+    guard.replacement = Some(send(&r));
+    assert!(cancel(&old, &guard).is_err());
+    assert!(!f.ledger.job(&old).unwrap().cancel_requested);
+    guard.replacement = Some(newer.clone());
+    cancel(&old, &guard).unwrap();
+    assert_eq!(
+        f.ledger.job(&old).unwrap().outcome,
+        Some(Outcome::Cancelled)
+    );
+    assert!(!f.ledger.job(&newer).unwrap().cancel_requested);
 }

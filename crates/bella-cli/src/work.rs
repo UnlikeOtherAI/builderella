@@ -100,6 +100,7 @@ pub struct Prepared {
     /// Recipe warnings, formatted with their positions.
     pub warnings: Vec<String>,
     pub recipe_file: Option<PathBuf>,
+    config_digest: Option<Digest>,
     roots: Vec<RootSpec>,
     pub inputs: Vec<String>,
     pub shared_inputs: Vec<String>,
@@ -314,6 +315,7 @@ pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepare
         .map(|(_, file)| crate::components::shared_inputs(&inputs, file, &resolved.spec.recipe))
         .unwrap_or_default();
     Ok(Prepared {
+        config_digest: found.as_ref().map(|(_, f)| f.source_digest.clone()),
         shared_inputs,
         inputs,
         project,
@@ -336,7 +338,8 @@ pub fn plan(
         spec: prepared.spec.clone(),
         origin_platform: origin_platform()?,
     })?;
-    response.advice = crate::components::related(client, &prepared.project, &prepared.spec, None);
+    response.advice =
+        crate::components::related(client, &prepared.project, &prepared.spec, None, None);
     if !prepared.inputs.is_empty() {
         response.advice.insert(0, format!("Component inputs: {}. A change to any captured input invalidates this component snapshot.", prepared.inputs.join(", ")));
     }
@@ -361,8 +364,32 @@ pub fn submit(
     session: Option<SessionInfo>,
 ) -> Result<Submitted, WorkError> {
     let prepared = prepare(client, request)?;
-    let origin = origin_platform()?;
+    let pinned = capture(&prepared)?;
+    let full_snapshot = pinned.source.snapshot_id.clone();
+    let mut captured = pinned.source;
+    scope(&mut captured, &prepared)?;
+    publish(
+        client,
+        prepared,
+        Submission {
+            build: None,
+            cache_context: request.cache_context.clone(),
+            key: idempotency_key,
+            session,
+            source: full_snapshot,
+        },
+        &pinned.local,
+        captured,
+    )
+}
 
+struct PinnedCapture {
+    source: CaptureResult,
+    local: bella_store::FsStore,
+    _spool: tempfile::TempDir,
+}
+
+fn capture(prepared: &Prepared) -> Result<PinnedCapture, WorkError> {
     let spool = tempfile::Builder::new()
         .prefix("bella-capture-")
         .tempdir()
@@ -376,16 +403,70 @@ pub fn submit(
     };
     let local = bella_store::FsStore::open_with(spool.path().join("objects"), options)
         .map_err(|error| WorkError::Local(format!("cannot open the capture spool: {error}")))?;
-    let mut captured =
-        bella_capture::capture(&prepared.roots, &prepared.capture_policy, &local, None)
-            .map_err(|error| WorkError::Local(format!("capture failed: {error}")))?;
+    let captured = bella_capture::capture(&prepared.roots, &prepared.capture_policy, &local, None)
+        .map_err(|error| WorkError::Local(format!("capture failed: {error}")))?;
 
-    let full_snapshot = captured.snapshot_id.clone();
+    Ok(PinnedCapture {
+        source: captured,
+        local,
+        _spool: spool,
+    })
+}
+
+fn scope(captured: &mut CaptureResult, prepared: &Prepared) -> Result<(), WorkError> {
     if !prepared.inputs.is_empty() {
         crate::components::scope(&mut captured.manifest, &prepared.inputs)?;
         captured.snapshot_id = captured.manifest.id();
+        captured
+            .meta
+            .roots
+            .retain(|r| captured.manifest.roots.iter().any(|s| s.mount == r.mount));
+        let paths = captured
+            .manifest
+            .roots
+            .iter()
+            .flat_map(|root| {
+                root.entries.iter().map(|entry| {
+                    if root.mount == "." {
+                        entry.path().to_owned()
+                    } else {
+                        format!("{}/{}", root.mount, entry.path())
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        captured.meta.windows_incompatible = paths
+            .iter()
+            .find_map(|path| bella_core::snapshot::windows_incompatibility(path));
+        captured.meta.case_sensitive_only =
+            !bella_core::snapshot::find_collisions(paths.iter().map(String::as_str)).is_empty();
+        captured.meta.has_symlinks = captured
+            .manifest
+            .roots
+            .iter()
+            .flat_map(|r| &r.entries)
+            .any(|entry| matches!(entry, Entry::Symlink { .. }));
     }
+    Ok(())
+}
 
+struct Submission<'a> {
+    cache_context: Option<String>,
+    build: Option<bella_core::api::BuildClaim>,
+    key: &'a str,
+    session: Option<SessionInfo>,
+    source: bella_core::SnapshotId,
+}
+
+fn publish(
+    client: &BlockingClient,
+    prepared: Prepared,
+    submission: Submission<'_>,
+    local: &bella_store::FsStore,
+    captured: CaptureResult,
+) -> Result<Submitted, WorkError> {
+    let full_snapshot = submission.source;
+    let origin = origin_platform()?;
     let mut digests = Vec::new();
     let mut seen = BTreeSet::new();
     for root in &captured.manifest.roots {
@@ -401,7 +482,7 @@ pub fn submit(
     let missing = remote.missing(&digests).map_err(store_error)?;
     let mut uploaded_bytes = 0;
     for digest in &missing {
-        uploaded_bytes += upload(&local, &remote, digest)?;
+        uploaded_bytes += upload(local, &remote, digest)?;
     }
     tracing::info!(
         files = captured.stats.files,
@@ -418,14 +499,15 @@ pub fn submit(
     })?;
     let job = client.submit_job(
         &SubmitJobRequest {
-            cache_context: request.cache_context.clone(),
+            build: submission.build,
+            cache_context: submission.cache_context,
             project: prepared.project.clone(),
             snapshot_id: snapshot.id.clone(),
             spec: prepared.spec.clone(),
             origin_platform: origin,
-            session,
+            session: submission.session.clone(),
         },
-        idempotency_key,
+        submission.key,
     )?;
     let mut warnings = prepared.warnings;
     if !prepared.inputs.is_empty() {
@@ -442,6 +524,7 @@ pub fn submit(
         &prepared.project,
         &prepared.spec,
         Some(&job),
+        submission.session.as_ref(),
     ));
     warnings.extend(job.dependency_warnings.iter().map(|warning| {
         format!(
@@ -465,6 +548,149 @@ pub fn submit(
         warnings,
         capture_policy: prepared.capture_policy,
     })
+}
+
+/// Validate every component before queueing the first. All components use the same local spool.
+pub fn submit_build(
+    client: &BlockingClient,
+    workspace: &Path,
+    build: bella_mcp::BuildSelection,
+    session: Option<SessionInfo>,
+) -> Result<bella_mcp::BuildReceipt, WorkError> {
+    if !(8..=128).contains(&build.build_key.len())
+        || !build
+            .build_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".:_-".contains(&b))
+    {
+        return Err(WorkError::Local(
+            "build_key requires 8 to 128 letters, digits or .:_-".into(),
+        ));
+    }
+    if build.components.is_empty() || build.components.len() > 32 {
+        return Err(WorkError::Local(
+            "select between one and 32 independent components".into(),
+        ));
+    }
+    let selection_bytes =
+        serde_json::to_vec(&build).map_err(|e| WorkError::Local(e.to_string()))?;
+    let mut seen = BTreeSet::new();
+    let mut jobs = Vec::new();
+    for part in build.components {
+        if !seen.insert(part.recipe.clone()) {
+            return Err(WorkError::Local(format!(
+                "duplicate component {}",
+                part.recipe
+            )));
+        }
+        let context =
+            crate::components::cache_context(part.cacheable, part.cache_context.as_deref())
+                .map_err(WorkError::Local)?;
+        let request = WorkRequest {
+            workspace: workspace.to_owned(),
+            recipe: Some(part.recipe),
+            ..Default::default()
+        };
+        let prepared = prepare(client, &request)?;
+        if context.is_some()
+            && (prepared.spec.environment.is_some()
+                || prepared
+                    .spec
+                    .steps
+                    .iter()
+                    .any(|s| s.kind == bella_core::job::StepKind::Service))
+        {
+            return Err(WorkError::Local(format!(
+                "{} runs a service and needs cacheable=false",
+                prepared.spec.recipe
+            )));
+        }
+        jobs.push((prepared, context));
+    }
+    let first = &jobs[0].0;
+    if jobs.iter().any(|(p, _)| {
+        p.roots != first.roots
+            || p.capture_policy != first.capture_policy
+            || p.project != first.project
+            || p.recipe_file != first.recipe_file
+            || p.config_digest != first.config_digest
+    }) {
+        return Err(WorkError::Local(
+            "component configuration changed during planning; retry from the intended revision"
+                .into(),
+        ));
+    }
+    let pinned = capture(first)?;
+    let config_entry = pinned
+        .source
+        .manifest
+        .roots
+        .iter()
+        .filter(|r| r.mount == ".")
+        .flat_map(|r| &r.entries)
+        .find_map(|e| match e {
+            Entry::File { path, digest, .. } if path == bella_recipe::RECIPE_FILE_NAME => {
+                Some(digest)
+            }
+            _ => None,
+        });
+    if config_entry.is_none() || config_entry != first.config_digest.as_ref() {
+        return Err(WorkError::Local(
+            "build selection needs the same captured builderella.toml used to resolve its recipes"
+                .into(),
+        ));
+    }
+    let source = pinned.source.snapshot_id.clone();
+    let digest =
+        Digest::of_bytes(format!("{}:{}", source, Digest::of_bytes(&selection_bytes)).as_bytes());
+    let claim = bella_core::api::BuildClaim {
+        key: build.build_key.clone(),
+        digest,
+    };
+    let mut receipt = bella_mcp::BuildReceipt {
+        source_snapshot_id: source.clone(),
+        components: Vec::new(),
+        stopped_at: None,
+        error: None,
+    };
+    for (prepared, _) in &jobs {
+        if !prepared.inputs.is_empty() {
+            crate::components::scope(&mut pinned.source.manifest.clone(), &prepared.inputs)?;
+        }
+    }
+    for (prepared, context) in jobs {
+        let recipe = prepared.spec.recipe.clone();
+        let key = format!(
+            "build-{}",
+            Digest::of_bytes(
+                format!("{}:{}:{recipe}", prepared.project, build.build_key).as_bytes()
+            )
+        );
+        let mut captured = pinned.source.clone();
+        scope(&mut captured, &prepared)?;
+        let params = Submission {
+            build: Some(claim.clone()),
+            cache_context: context,
+            key: &key,
+            session: session.clone(),
+            source: source.clone(),
+        };
+        match publish(client, prepared, params, &pinned.local, captured) {
+            Ok(submitted) => receipt.components.push(bella_mcp::ComponentReceipt {
+                recipe,
+                job_id: submitted.job.id,
+                snapshot_id: submitted.snapshot.id,
+                submission: submitted.job.submission,
+                advice: submitted.warnings,
+            }),
+            Err(error) => {
+                receipt.stopped_at = Some(recipe);
+                receipt.error = Some(error.into_api_error());
+                break;
+            }
+        }
+    }
+    Ok(receipt)
 }
 
 fn upload(

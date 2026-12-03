@@ -575,3 +575,20 @@ executors; GUI and device runners; signing lanes; pooled shared-service
 adapters; remote Streamable-HTTP MCP; signed installers and automatic
 updates; S3/GCS object stores; controller high availability; chunk-level
 deduplication; distributed compilation.
+
+### Component submissions
+
+The optional build claim on `POST /component-jobs` binds one authenticated
+principal, project and build key to a source and selection digest in the
+submission transaction. A per-component idempotency key survives a lost
+reply. The submit receipt identifies created jobs, idempotent replays and
+reused results. Cache reads use the latest terminal evidence for the exact
+component, specification and caller-declared external context. The ledger
+compares the producer's recorded inventory with its connected worker before
+reusing a released success and records a reuse event. Fresh jobs are private
+to their request and publish no reusable result.
+
+`POST /jobs/{id}/cancel-session` checks authenticated ownership and
+recorded session. An explicit replacement also checks project, recipe,
+submission order and the caller's confirmation that consumers were checked.
+The existing cleanup and release protocol handles every accepted cancellation.

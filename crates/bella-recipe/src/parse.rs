@@ -76,6 +76,7 @@ pub fn parse(text: &str) -> Result<RecipeFile, Vec<Issue>> {
     sort_issues(&mut issues);
     match project {
         Some(project) if !issues.iter().any(Issue::is_error) => Ok(RecipeFile {
+            source_digest: bella_core::Digest::of_bytes(text.as_bytes()),
             project,
             capture,
             recipes,

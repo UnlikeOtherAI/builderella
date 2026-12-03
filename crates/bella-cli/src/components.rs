@@ -84,6 +84,7 @@ pub fn related(
     project: &str,
     spec: &JobSpec,
     submitted: Option<&JobView>,
+    session: Option<&bella_core::api::SessionInfo>,
 ) -> Vec<String> {
     if spec.recipe == "(ad-hoc)" {
         return Vec::new();
@@ -91,6 +92,7 @@ pub fn related(
     let jobs = client.jobs(&ListJobsQuery {
         project: Some(project.to_owned()),
         active: Some(true),
+        recipe: Some(spec.recipe.clone()),
         limit: Some(50),
         ..Default::default()
     });
@@ -111,7 +113,7 @@ pub fn related(
                         | JobPhase::Preparing
                         | JobPhase::Executing
                 )
-                && submitted.is_none_or(|s| s.id != j.id && j.created_at < s.created_at)
+                && submitted.is_none_or(|s| s.id != j.id && j.created_at <= s.created_at)
         })
         .take(3)
     {
@@ -120,7 +122,17 @@ pub fn related(
             Some(_) => "different component snapshot",
             None => "snapshot comparison pending capture",
         };
-        notes.push(format!("Review active job {} ({relation}) for the same project and recipe. Follow it if it covers the requested check. Confirm the original owner, revision, platform and downstream consumers before explicitly cancelling obsolete work.", job.id));
+        let own = submitted.is_some_and(|s| {
+            s.principal_id == job.principal_id
+                && s.submission == Some(bella_core::api::SubmissionKind::Created)
+        }) && session
+            .is_some_and(|s| job.session.as_ref().is_some_and(|other| other.id == s.id));
+        let action = if own {
+            "Same submitting session. If this revision is obsolete and its consumers have been checked, use cancel_job with its replacement job ID and confirmed_no_consumers=true."
+        } else {
+            "Ownership or replacement relationship unconfirmed. Inspect or follow this job."
+        };
+        notes.push(format!("{} ({relation}), snapshot {}, phase {:?}, submitted {}, session {}, worker {}. {action}",job.id,job.snapshot_id,job.phase,crate::output::utc(job.created_at),job.session.as_ref().map(|s|s.id.as_str()).unwrap_or("unknown"),job.current_attempt().map(|a|a.machine_id.as_str()).unwrap_or("unassigned")));
     }
     notes
 }

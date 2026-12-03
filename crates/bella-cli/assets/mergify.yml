@@ -1,3 +1,9 @@
+merge_protections_settings:
+  auto_merge_conditions:
+    - base=main
+    - label=queue-with-mergify
+    - -draft
+
 # Opt in per PR after completing repository-specific branch protection setup.
 queue_rules:
   - name: builderella

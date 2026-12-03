@@ -43,10 +43,11 @@ fn a_workspace_outside_the_roots_is_never_handed_to_the_fleet() {
     let parent = root.path().parent().unwrap();
     for workspace in [outside.path(), climbing.as_path(), parent] {
         for tool in ["submit_job", "plan_job"] {
-            let error = client.call_err(
-                tool,
-                json!({"recipe": "test", "workspace": path_text(workspace)}),
-            );
+            let mut args = json!({"recipe":"test","workspace":path_text(workspace)});
+            if tool == "submit_job" {
+                args["cacheable"] = json!(false);
+            }
+            let error = client.call_err(tool, args);
             assert!(
                 error.contains("outside the directories this server was started for"),
                 "{error}"
@@ -444,6 +445,7 @@ fn a61_there_is_no_tool_for_policy_budgets_or_enrollment() {
         [
             "plan_job",
             "submit_job",
+            "submit_build",
             "get_job",
             "wait_job",
             "read_logs",

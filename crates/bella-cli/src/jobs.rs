@@ -203,6 +203,26 @@ pub fn plan(ctx: &Ctx, args: &PlanArgs) -> CliResult<Exit> {
     Ok(Exit::Success)
 }
 
+pub fn submit_build(ctx: &Ctx, dir: &Path, path: &Path) -> CliResult<Exit> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(131073).read_to_end(&mut bytes))
+        .map_err(|e| CliError::local(format!("cannot read build selection: {e}")))?;
+    if bytes.len() > 131072 {
+        return Err(CliError::local("build selection exceeds 128 KiB"));
+    }
+    let build = serde_json::from_slice(&bytes)
+        .map_err(|e| CliError::local(format!("invalid JSON build selection: {e}")))?;
+    let receipt = work::submit_build(&ctx.blocking()?, dir, build, None).map_err(work_error)?;
+    ctx.out.print_json(&receipt);
+    Ok(if receipt.error.is_some() {
+        Exit::Refused
+    } else {
+        Exit::Success
+    })
+}
+
 pub fn submit(ctx: &Ctx, args: &SubmitArgs) -> CliResult<Exit> {
     let client = ctx.blocking()?;
     let mut request = work_request(&args.work)?;
@@ -648,6 +668,7 @@ pub fn jobs(ctx: &Ctx, args: &JobsArgs) -> CliResult<Exit> {
         ),
     };
     let jobs = client.jobs(&ListJobsQuery {
+        recipe: None,
         project: args.project.clone(),
         session: None,
         active: (state == Some("active")).then_some(true),

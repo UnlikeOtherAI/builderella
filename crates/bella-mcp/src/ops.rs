@@ -85,6 +85,13 @@ pub trait FleetOps: Send + Sync {
     /// Returns as soon as the job exists; it does not wait for the build.
     fn submit(&self, req: SubmitArgs) -> Result<SubmitOutcome, ApiError>;
 
+    fn submit_build(
+        &self,
+        workspace: &Path,
+        build: BuildSelection,
+        session: SessionInfo,
+    ) -> Result<BuildReceipt, ApiError>;
+
     fn job(&self, id: &JobId) -> Result<JobView, ApiError>;
 
     /// Long poll for at most `query.timeout_ms`. A timeout is a normal
@@ -95,7 +102,11 @@ pub trait FleetOps: Send + Sync {
     fn logs(&self, id: &JobId, query: LogQuery) -> Result<LogPage, ApiError>;
 
     /// Request cancellation. The returned view shows how far cleanup got.
-    fn cancel(&self, id: &JobId) -> Result<JobView, ApiError>;
+    fn cancel(
+        &self,
+        id: &JobId,
+        guard: &bella_core::api::SessionCancellation,
+    ) -> Result<JobView, ApiError>;
 
     fn artifacts(&self, id: &JobId) -> Result<Vec<ArtifactView>, ApiError>;
 
@@ -123,4 +134,38 @@ pub trait FleetOps: Send + Sync {
     fn reports(&self) -> Result<bella_core::api::FleetReports, ApiError>;
 
     fn fleet(&self) -> Result<FleetOverview, ApiError>;
+}
+
+/// A set of independent named recipes resolved against one source capture.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildSelection {
+    pub build_key: String,
+    pub components: Vec<ComponentSelection>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentSelection {
+    pub recipe: String,
+    pub cacheable: bool,
+    pub cache_context: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BuildReceipt {
+    pub source_snapshot_id: SnapshotId,
+    pub components: Vec<ComponentReceipt>,
+    /// If publication stopped, earlier receipts still identify real jobs.
+    pub stopped_at: Option<String>,
+    pub error: Option<ApiError>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ComponentReceipt {
+    pub recipe: String,
+    pub job_id: JobId,
+    pub snapshot_id: SnapshotId,
+    pub submission: Option<bella_core::api::SubmissionKind>,
+    pub advice: Vec<String>,
 }

@@ -175,6 +175,8 @@ pub(crate) fn router(app: App) -> Router {
         .route("/jobs", post(jobs::submit).get(jobs::list))
         .route("/jobs/{id}", get(jobs::show))
         .route("/jobs/{id}/wait", get(jobs::wait))
+        .route("/component-jobs", post(jobs::submit))
+        .route("/jobs/{id}/cancel-session", post(jobs::cancel_session))
         .route("/jobs/{id}/cancel", post(jobs::cancel))
         .route("/jobs/{id}/logs", get(jobs::logs))
         .route("/jobs/{id}/artifacts", get(jobs::artifacts))

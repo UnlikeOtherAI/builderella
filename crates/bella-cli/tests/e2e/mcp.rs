@@ -152,6 +152,26 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
         reused["source_snapshot_id"],
         submitted["source_snapshot_id"]
     );
+    let selection = json!({"build_key":"web-and-other-001","components":[
+        {"recipe":"build","cacheable":true,"cache_context":"fixture-v1"},
+        {"recipe":"needs-tool","cacheable":false}
+    ]});
+    let selected = session.call("submit_build", selection.clone());
+    assert_eq!(selected["components"][0]["job_id"], id, "{selected}");
+    assert_eq!(selected["components"][0]["submission"], "reused_success");
+    assert_eq!(selected["components"].as_array().unwrap().len(), 2);
+    assert!(selected["error"].is_null());
+    let replay = session.call("submit_build", selection.clone());
+    assert_eq!(
+        replay["components"][1]["job_id"],
+        selected["components"][1]["job_id"]
+    );
+    assert_eq!(replay["components"][1]["submission"], "replayed_request");
+    std::fs::write(repo.join("source.txt"), "new revision").unwrap();
+    let mismatch = session.call("submit_build", selection);
+    assert_eq!(mismatch["stopped_at"], "build");
+    assert!(mismatch["components"].as_array().unwrap().is_empty());
+    assert!(mismatch["error"].is_object());
     let logs = session.call("read_logs", json!({ "job_id": id }));
     let text: String = logs["entries"]
         .as_array()

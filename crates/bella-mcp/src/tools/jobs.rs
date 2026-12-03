@@ -202,6 +202,74 @@ pub(super) fn plan(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
 
 // -------------------------------------------------------------- submit_job
 
+pub(super) fn build_input() -> Value {
+    let component = object_schema(
+        as_map(json!({
+            "recipe": {"type":"string","minLength":1},
+            "cacheable": {"type":"boolean"},
+            "cache_context": {"type":"string","minLength":1,"maxLength":256}
+        })),
+        &["recipe", "cacheable"],
+    );
+    object_schema(
+        as_map(json!({
+            "workspace":work::properties()["workspace"],
+            "build_key":{"type":"string","minLength":8,"maxLength":128},
+            "components":{"type":"array","minItems":1,"maxItems":32,"items":component}
+        })),
+        &["build_key", "components"],
+    )
+}
+
+pub(super) fn build_output() -> Value {
+    output_schema(
+        as_map(json!({
+            "source_snapshot_id":{"type":"string"},
+            "components":{"type":"array","items":{"type":"object"}},
+            "stopped_at":{"type":["string","null"]},
+            "error":{"type":["object","null"]}
+        })),
+        &["source_snapshot_id", "components", "stopped_at", "error"],
+    )
+}
+
+pub(super) fn build(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResult {
+    let workspace = work::workspace(call, arguments)?;
+    let mut selection = arguments.clone();
+    selection.remove("workspace");
+    let build = serde_json::from_value(Value::Object(selection))
+        .map_err(|_| Failure::Invalid("invalid component build selection".into()))?;
+    let receipt = call
+        .fleet
+        .submit_build(&workspace, build, call.config.session.clone())?;
+    let mut lines = vec![format!(
+        "Source {}. {} component receipts.",
+        receipt.source_snapshot_id,
+        receipt.components.len()
+    )];
+    for part in &receipt.components {
+        lines.push(format!(
+            "{}: {} ({:?})",
+            inline(&part.recipe, 128),
+            part.job_id,
+            part.submission
+        ));
+    }
+    if let Some(recipe) = &receipt.stopped_at {
+        lines.push(format!(
+            "Stopped at {}. Previously accepted jobs keep their IDs.",
+            inline(recipe, 128)
+        ));
+    }
+    Ok(Output::new(
+        lines,
+        as_map(
+            serde_json::to_value(receipt)
+                .map_err(|_| Failure::Other("cannot encode build receipt".into()))?,
+        ),
+    ))
+}
+
 pub(super) fn submit_input() -> Value {
     let mut properties = work::properties();
     properties.insert(
@@ -644,7 +712,13 @@ pub(super) fn wait(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
 // -------------------------------------------------------------- cancel_job
 
 pub(super) fn cancel_input() -> Value {
-    object_schema(as_map(json!({"job_id": job_id_schema()})), &["job_id"])
+    object_schema(
+        as_map(
+            json!({"job_id": job_id_schema(), "replacement_job_id":job_id_schema(),
+        "confirmed_no_consumers":{"type":"boolean","description":"Required true for replacement after checking downstream consumers of the old revision."}}),
+        ),
+        &["job_id"],
+    )
 }
 
 pub(super) fn cancel_output() -> Value {
@@ -661,7 +735,22 @@ pub(super) fn cancel_output() -> Value {
 
 pub(super) fn cancel(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResult {
     let id = job_id_arg(arguments)?;
-    let job = call.fleet.cancel(&id)?;
+    let replacement = text_arg(arguments, "replacement_job_id")
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| Failure::Invalid("invalid replacement job ID".into()))?;
+    let confirmed = flag_arg(arguments, "confirmed_no_consumers").unwrap_or(false);
+    if replacement.is_some() != confirmed {
+        return Err(Failure::Invalid(
+            "replacement_job_id and confirmed_no_consumers=true must be given together".into(),
+        ));
+    }
+    let guard = bella_core::api::SessionCancellation {
+        session_id: call.config.session.id.clone(),
+        replacement,
+        confirmed_no_consumers: confirmed,
+    };
+    let job = call.fleet.cancel(&id, &guard)?;
     let (mut fields, mut lines) = job_summary(&job, call.config);
     fields.insert("cancel_accepted".into(), json!(true));
     lines.insert(1, "cancel request accepted".into());

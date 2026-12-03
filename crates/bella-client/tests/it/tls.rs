@@ -32,6 +32,7 @@ async fn a_changed_certificate_is_a_pin_mismatch_and_nothing_is_sent() {
     // A request with a body: neither the body nor the token may leave.
     let job = &fx.jobs[0];
     let submit = SubmitJobRequest {
+        build: None,
         cache_context: None,
         project: job.project_name.clone(),
         snapshot_id: job.snapshot_id.clone(),

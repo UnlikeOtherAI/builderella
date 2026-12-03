@@ -323,3 +323,7 @@ This binary's version and protocol version, and the controller's
 | Controller data directory | `ledger.sqlite`, `objects/`, `logs/`, `tls/` (the fleet certificate and its key) and `admin-token`. |
 | Worker data directory | `journal.sqlite`, `machine-token`, `worker.lock`, `commissioning.json`, `inventory.json`, `cache/`, `spool/`, and `work/` unless `--work-root` says otherwise. |
 | Service logs | `<data-dir>/logs` unless `--log-dir` is given; the journal on Linux. |
+
+## Component build selection
+
+Run `bella submit-build -C <worktree> --file selection.json` to capture once and receive a JSON job receipt per selected recipe. `bella mergify-config` prints the optional merge queue configuration. [Scheduling components](components.md)

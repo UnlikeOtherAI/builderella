@@ -64,6 +64,7 @@ fn calls_work(tls: bool) {
         ],
     );
     let submit = SubmitJobRequest {
+        build: None,
         cache_context: None,
         project: job.project_name.clone(),
         snapshot_id: job.snapshot_id.clone(),

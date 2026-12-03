@@ -41,6 +41,15 @@ pub enum Command {
     Token(TokenCmd),
     /// Snapshot the working tree and submit a job.
     Submit(SubmitArgs),
+    /// Schedule a JSON selection of independent recipes from one capture.
+    SubmitBuild {
+        #[arg(short = 'C', long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Print the bundled opt-in Mergify configuration.
+    MergifyConfig,
     /// Dry run: could the fleet run this job, and where?
     Plan(PlanArgs),
     /// List jobs.

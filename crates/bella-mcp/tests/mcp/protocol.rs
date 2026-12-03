@@ -188,7 +188,7 @@ fn stateless_revision_needs_no_handshake() {
     let listed = client.request("tools/list", json!({}));
     let result = &listed["result"];
     assert_eq!(result["resultType"], "complete");
-    assert_eq!(result["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(result["tools"].as_array().unwrap().len(), 14);
     assert!(result["ttlMs"].as_u64().is_some());
     assert_eq!(result["cacheScope"], "public");
     assert!(result["_meta"]["io.modelcontextprotocol/serverInfo"].is_object());

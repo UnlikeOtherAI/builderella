@@ -126,17 +126,7 @@ pub(crate) fn parse(call: &Call<'_>, arguments: &Map<String, Value>) -> Result<W
     let resources = resources(arguments)?;
 
     // Last, so that a call with bad arguments never touches the filesystem.
-    let roots = &call.config.roots;
-    let workspace = match text_arg(arguments, "workspace") {
-        Some(raw) => roots
-            .existing_dir("workspace", raw)
-            .map_err(Failure::Invalid)?,
-        None => roots.first().ok_or_else(|| {
-            Failure::Invalid(
-                "no `workspace` was given and this server was started without a usable directory; ask the user to restart `bella mcp` with `--root <directory>`".into(),
-            )
-        })?,
-    };
+    let workspace = workspace(call, arguments)?;
 
     Ok(Work {
         workspace,
@@ -146,6 +136,23 @@ pub(crate) fn parse(call: &Call<'_>, arguments: &Map<String, Value>) -> Result<W
         placement,
         env,
         resources,
+    })
+}
+
+pub(super) fn workspace(
+    call: &Call<'_>,
+    arguments: &Map<String, Value>,
+) -> Result<std::path::PathBuf, Failure> {
+    let roots = &call.config.roots;
+    Ok(match text_arg(arguments, "workspace") {
+        Some(raw) => roots
+            .existing_dir("workspace", raw)
+            .map_err(Failure::Invalid)?,
+        None => roots.first().ok_or_else(|| {
+            Failure::Invalid(
+                "no `workspace` was given and this server was started without a usable directory; ask the user to restart `bella mcp` with `--root <directory>`".into(),
+            )
+        })?,
     })
 }
 

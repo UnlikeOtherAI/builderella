@@ -23,9 +23,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The names of every tool, in the order `tools/list` returns them.
-pub const TOOL_NAMES: [&str; 13] = [
+pub const TOOL_NAMES: [&str; 14] = [
     "plan_job",
     "submit_job",
+    "submit_build",
     "get_job",
     "wait_job",
     "read_logs",
@@ -150,7 +151,7 @@ pub(crate) struct Tool {
     run: fn(&Call<'_>, &Map<String, Value>) -> ToolResult,
 }
 
-static TOOLS: [Tool; 13] = [
+static TOOLS: [Tool; 14] = [
     Tool {
         name: "plan_job",
         title: "Plan a fleet job",
@@ -172,6 +173,19 @@ static TOOLS: [Tool; 13] = [
             idempotent: false,
         },
         run: jobs::submit,
+    },
+    Tool {
+        name: "submit_build",
+        title: "Submit selected build components",
+        description: "Choose independent recipes, an explicit cache decision for each, and a stable build_key. Bella captures the workspace once. Follow each returned job ID, including accepted jobs in a partial receipt.",
+        input: jobs::build_input,
+        output: jobs::build_output,
+        hints: Hints {
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+        },
+        run: jobs::build,
     },
     Tool {
         name: "get_job",

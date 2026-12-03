@@ -98,6 +98,16 @@ impl FleetOps for Fleet {
         })
     }
 
+    fn submit_build(
+        &self,
+        workspace: &Path,
+        build: bella_mcp::BuildSelection,
+        session: SessionInfo,
+    ) -> Result<bella_mcp::BuildReceipt, ApiError> {
+        work::submit_build(&self.client, workspace, build, Some(session))
+            .map_err(work::WorkError::into_api_error)
+    }
+
     fn job(&self, id: &JobId) -> Result<JobView, ApiError> {
         self.client.job(id).map_err(|e| e.into_api_error())
     }
@@ -114,8 +124,14 @@ impl FleetOps for Fleet {
             .map_err(|e| e.into_api_error())
     }
 
-    fn cancel(&self, id: &JobId) -> Result<JobView, ApiError> {
-        self.client.cancel_job(id).map_err(|e| e.into_api_error())
+    fn cancel(
+        &self,
+        id: &JobId,
+        guard: &bella_core::api::SessionCancellation,
+    ) -> Result<JobView, ApiError> {
+        self.client
+            .cancel_session_job(id, guard)
+            .map_err(|e| e.into_api_error())
     }
 
     fn artifacts(&self, id: &JobId) -> Result<Vec<ArtifactView>, ApiError> {

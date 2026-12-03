@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 /// into a job; only overrides and policy limits can still be refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecipeFile {
+    /// Digest of the exact recipe text used during resolution.
+    pub source_digest: bella_core::Digest,
     /// `[project]`.
     pub project: ProjectSection,
     /// `[capture]`; empty when the file has none.
