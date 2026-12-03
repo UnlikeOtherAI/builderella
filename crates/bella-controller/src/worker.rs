@@ -635,7 +635,7 @@ impl Session {
                     // machine stops being offered work and reconciles on
                     // its next Hello.
                     return Flow::Close(
-                        "the heartbeat sequence is broken; reconnect to reconcile".into(),
+                        "a fresh attempt report is required; reconnect to reconcile".into(),
                     );
                 }
                 if let Some(policy) = policy {

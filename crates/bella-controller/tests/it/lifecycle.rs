@@ -542,7 +542,9 @@ async fn a12_a_lost_start_acknowledgement_keeps_the_attempt_held() {
 async fn a14_silent_machines_are_flagged_but_keep_their_reservations() {
     let harness = Harness::start().await;
     let developer = harness.developer().await;
-    let mut worker = harness.worker("builder").await;
+    let enrolled = harness.enroll("builder", 16, 64).await;
+    let (mut worker, _) = FakeWorker::connect(&harness, &enrolled, boot(1), 1, Vec::new()).await;
+    worker.heartbeat().await;
     let running = harness.submit(&developer, "app", spec()).await;
     let offer = worker.start_next().await;
     worker.event(&offer.attempt, AttemptEvent::Preparing).await;
@@ -580,7 +582,33 @@ async fn a14_silent_machines_are_flagged_but_keep_their_reservations() {
     assert!(uncertain.outcome.is_none());
     assert_no_start_or_offer(&mut worker, "an unreachable machine").await;
 
-    // Heard from again: the flags clear and the queued job is offered.
+    // A frame on the original socket restores contact, but cannot settle
+    // the running attempt or permit another offer.
+    worker.send(WorkerMsg::Pong { nonce: 1 }).await;
+    harness
+        .machine_until(&worker.machine_id, "contact to resume", |machine| {
+            !machine.flags.contains(&AvailabilityFlag::Unreachable)
+        })
+        .await;
+    assert_no_start_or_offer(&mut worker, "a returning worker before Hello").await;
+    worker.heartbeat().await;
+    assert!(worker.expect_close().await.contains("reconcile"));
+    assert!(current(&harness.job(&running.id).await).uncertain);
+
+    let report = AttemptReport {
+        attempt: offer.attempt.clone(),
+        job_id: running.id.clone(),
+        state: LocalAttemptState::Running,
+        last_event_seq: 1,
+        reserved: offer.reservation.clone(),
+        usage: None,
+    };
+    let (mut worker, verdicts) =
+        FakeWorker::connect(&harness, &enrolled, boot(1), 2, vec![report]).await;
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0].attempt, offer.attempt);
+    assert_eq!(verdicts[0].action, ReconcileAction::Continue);
+    assert!(!current(&harness.job(&running.id).await).uncertain);
     worker.heartbeat().await;
     let (_, next) = worker.expect_offer().await;
     assert_eq!(next.job_id, waiting.id);

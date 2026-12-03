@@ -187,22 +187,12 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
                 if unreachable && !flagged_unreachable {
                     changed |=
                         ledger.set_machine_condition(&view.id, AvailabilityFlag::Unreachable, true)?;
-                    let held = ledger.mark_machine_uncertain(&view.id)?;
                     warn!(
                         machine_id = %view.id,
                         silent_ms = silent.as_millis() as u64,
-                        held_attempts = held.len(),
+                        held_attempts = view.attempts.len(),
                         "machine is unreachable: its reservations stay held and its attempts are uncertain"
                     );
-                    for target in held {
-                        info!(
-                            job_id = %target.job_id,
-                            attempt_id = %target.attempt.attempt_id,
-                            generation = target.attempt.generation,
-                            machine_id = %target.machine_id,
-                            "attempt is uncertain"
-                        );
-                    }
                 }
                 if !stale && view.connected && (flagged_stale || flagged_unreachable) {
                     // Heard from again, but the flags were not cleared by a
