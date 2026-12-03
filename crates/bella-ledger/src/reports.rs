@@ -152,7 +152,7 @@ impl Ledger {
             let warnings = all_rows(
                 c.conn,
                 "SELECT j.id, p.name AS project, j.recipe, j.dependency_warnings FROM jobs j
-                 JOIN projects p ON p.id=j.project_id WHERE j.phase != 'finished'
+                 JOIN projects p ON p.id=j.project_id WHERE j.phase = 'queued'
                  AND j.dependency_warnings != '[]' ORDER BY j.seq",
                 params![],
                 |row| {

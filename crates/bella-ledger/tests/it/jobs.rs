@@ -31,6 +31,44 @@ fn a_submitted_job_is_queued_with_a_frozen_spec() {
 }
 
 #[test]
+fn active_dependency_reports_follow_queue_membership() {
+    use bella_core::api::FindingKind;
+    use bella_core::job::MachineBlocker;
+
+    let f = fixture();
+    let worker = f.machine("equipped");
+    let warning = MachineBlocker {
+        machine: "other".into(),
+        code: QueueReasonCode::MissingCapability,
+        message: "pnpm is missing".into(),
+        permanent: true,
+    };
+    let job = f
+        .ledger
+        .submit_with_warnings(&f.dev, None, &f.request("app", spec()), &[warning])
+        .unwrap();
+    let active_warning = || {
+        f.ledger.reports().unwrap().findings.iter().any(|finding| {
+            finding.job_id == job.id && finding.kind == FindingKind::MissingDependency
+        })
+    };
+    assert!(active_warning());
+    let attempt = f.offer(&job.id, &worker);
+    assert!(!active_warning());
+    assert_eq!(
+        f.ledger.job(&job.id).unwrap().dependency_warnings,
+        job.dependency_warnings
+    );
+
+    f.ledger.revoke_offer(&attempt, "offer expired").unwrap();
+    assert!(active_warning());
+    f.ledger
+        .update_dependency_warnings(&[(job.id.clone(), vec![])])
+        .unwrap();
+    assert!(!active_warning());
+}
+
+#[test]
 fn the_same_key_and_request_return_the_same_job() {
     let f = fixture();
     let request = f.request("app", spec());
