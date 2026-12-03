@@ -1,7 +1,7 @@
 # Using the fleet from a coding agent
 
 `bella mcp` is a local [Model Context Protocol](https://modelcontextprotocol.io)
-server. A coding agent starts it as a subprocess and gets twelve tools for
+server. A coding agent starts it as a subprocess and gets thirteen tools for
 planning, submitting, following and cancelling fleet jobs. The server captures
 the working tree on the machine where the agent runs, so it has to run there;
 it talks to the controller with the credentials `bella` is already configured
@@ -105,6 +105,7 @@ on its standard input and output. Standard error carries diagnostics only.
 | `finish_environment` | Requests teardown of an environment. | Requests a stop |
 | `explain_queue` | Why a job is waiting: permanent and temporary blockers per machine, suggestions. | No |
 | `list_fleet` | Machines with availability flags, free and reserved CPU and memory, enforcement strength. | No |
+| `list_job_reports` | Active dependency warnings, quiet builds, per-attempt CPU or memory findings and unverified cleanup. Pass `next_offset` as `offset` to continue past the first 20 findings. | No |
 
 Every tool returns compact text and, for clients that support it, the same
 facts as structured JSON described by an output schema.

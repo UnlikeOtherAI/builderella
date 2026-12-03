@@ -166,6 +166,10 @@ impl FleetOps for Fleet {
         self.client.explain_job(id).map_err(|e| e.into_api_error())
     }
 
+    fn reports(&self) -> Result<bella_core::api::FleetReports, ApiError> {
+        self.client.reports().map_err(|e| e.into_api_error())
+    }
+
     fn fleet(&self) -> Result<FleetOverview, ApiError> {
         self.client.fleet().map_err(|e| e.into_api_error())
     }

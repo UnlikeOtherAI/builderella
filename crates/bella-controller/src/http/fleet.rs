@@ -12,6 +12,14 @@ use bella_core::machine::{AvailabilityFlag, MachinePolicy};
 use bella_core::protocol::ControllerCommand;
 use tracing::info;
 
+/// Current job diagnostics, without reading build logs or changing an attempt.
+pub(crate) async fn reports(
+    State(app): State<App>,
+    _viewer: Viewer,
+) -> ApiResult<Json<bella_core::api::FleetReports>> {
+    Ok(Json(app.db(|ledger| ledger.reports()).await?))
+}
+
 /// `GET /fleet`.
 pub(crate) async fn overview(
     State(app): State<App>,

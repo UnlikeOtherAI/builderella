@@ -160,7 +160,7 @@ pub(crate) struct AttemptHandle {
     stop_changed: Condvar,
     /// The scope that owns the attempt's processes, once created.
     pub scope: Mutex<Option<Box<dyn Scope>>>,
-    usage: Mutex<UsageSummary>,
+    usage: Mutex<(UsageSummary, Option<UnixMillis>)>,
     pub disk_bytes: AtomicU64,
     /// Processes may exist.
     pub started: AtomicBool,
@@ -181,7 +181,7 @@ impl AttemptHandle {
             stop: Mutex::new(StopState::default()),
             stop_changed: Condvar::new(),
             scope: Mutex::new(None),
-            usage: Mutex::new(UsageSummary::default()),
+            usage: Mutex::new((UsageSummary::default(), None)),
             disk_bytes: AtomicU64::new(0),
             started: AtomicBool::new(false),
             started_at: Mutex::new(None),
@@ -285,34 +285,38 @@ impl AttemptHandle {
     }
 
     pub(crate) fn usage(&self) -> UsageSummary {
-        let mut usage = self
+        self.sampled_usage().0
+    }
+
+    fn sampled_usage(&self) -> (UsageSummary, Option<UnixMillis>) {
+        let (mut usage, sampled_at) = self
             .usage
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         usage.disk_bytes = self.disk_bytes.load(Ordering::SeqCst);
-        usage
+        (usage, sampled_at)
     }
 
     /// Remember a measurement, keeping the highest peak seen.
-    pub(crate) fn record_usage(&self, mut measured: UsageSummary) {
+    pub(crate) fn record_usage(&self, mut measured: UsageSummary, now: UnixMillis) {
         let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         measured.memory_peak_bytes = measured
             .memory_peak_bytes
             .max(measured.memory_current_bytes)
-            .max(usage.memory_peak_bytes);
-        measured.cpu_time_ms = measured.cpu_time_ms.max(usage.cpu_time_ms);
-        *usage = measured;
+            .max(usage.0.memory_peak_bytes);
+        measured.cpu_time_ms = measured.cpu_time_ms.max(usage.0.cpu_time_ms);
+        *usage = (measured, Some(now));
     }
 
     /// Measure the scope if nobody else is using it right now.
-    fn refresh_usage(&self) {
+    fn refresh_usage(&self, now: UnixMillis) {
         let measured = match self.scope.try_lock() {
             Ok(guard) => guard.as_ref().and_then(|scope| scope.usage().ok()),
             Err(_) => None,
         };
         if let Some(measured) = measured {
-            self.record_usage(measured);
+            self.record_usage(measured, now);
         }
     }
 
@@ -768,7 +772,7 @@ impl Core {
             memory_bytes: 0,
         };
         for handle in &handles {
-            handle.refresh_usage();
+            handle.refresh_usage(now);
             let usage = handle.usage();
             managed.cpu_time_ms_total = managed.cpu_time_ms_total.saturating_add(usage.cpu_time_ms);
             managed.memory_bytes = managed
@@ -1084,7 +1088,9 @@ impl Core {
             if let Some(handle) = state.attempts.get(&report.attempt.attempt_id)
                 && handle.started.load(Ordering::SeqCst)
             {
-                report.usage = Some(handle.usage());
+                let (usage, sampled_at) = handle.sampled_usage();
+                report.usage = Some(usage);
+                report.usage_sampled_at = sampled_at;
             }
         }
         let effective_budget = match &state.budget {

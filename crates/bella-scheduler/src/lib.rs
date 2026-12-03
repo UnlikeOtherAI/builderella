@@ -138,6 +138,11 @@ pub fn schedule(state: &FleetState) -> Schedule {
     engine::schedule(state)
 }
 
+/// Declared dependencies that prevent otherwise compatible workers from taking this job.
+pub fn dependency_warnings(state: &FleetState, job: &QueuedJob) -> Vec<MachineBlocker> {
+    eligibility::Fleet::new(state).dependency_warnings(job)
+}
+
 /// Where `job` stands in the order jobs are served: higher priority bands
 /// first (after aging), then by queue time. `None` when it is not queued.
 pub fn queue_position(state: &FleetState, job: &JobId) -> Option<u32> {

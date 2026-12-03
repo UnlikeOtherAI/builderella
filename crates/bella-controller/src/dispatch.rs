@@ -13,7 +13,7 @@ use bella_core::ids::JobId;
 use bella_core::job::QueueReason;
 use bella_core::protocol::ControllerCommand;
 use bella_ledger::LedgerError;
-use bella_scheduler::{OfferSetback, PlannedOffer, Schedule};
+use bella_scheduler::{OfferSetback, PlannedOffer};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -36,13 +36,14 @@ pub(crate) async fn run(app: App) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Reasons as last written, so an unchanged queue costs no write.
     let mut written: HashMap<JobId, QueueReason> = HashMap::new();
+    let mut reports = HashMap::new();
     loop {
         tokio::select! {
             () = app.shutdown.cancelled() => return,
             () = app.dispatch_kicked() => {}
             _ = tick.tick() => {}
         }
-        if let Err(error) = pass(&app, &mut written).await {
+        if let Err(error) = pass(&app, &mut written, &mut reports).await {
             warn!(%error, "dispatch pass failed");
         }
         // A burst of changes is served by the next pass, not one pass each.
@@ -83,15 +84,43 @@ async fn recover(app: &App) -> Result<(), LedgerError> {
     Ok(())
 }
 
-async fn pass(app: &App, written: &mut HashMap<JobId, QueueReason>) -> Result<(), LedgerError> {
+async fn pass(
+    app: &App,
+    written: &mut HashMap<JobId, QueueReason>,
+    reports: &mut HashMap<JobId, Vec<bella_core::job::MachineBlocker>>,
+) -> Result<(), LedgerError> {
     let shared = app.clone();
-    let schedule: Schedule = app
+    let (schedule, current_reports) = app
         .db(move |ledger| {
             let state = fleet_state(&shared, ledger)?;
-            Ok(bella_scheduler::schedule(&state))
+            let current: HashMap<_, _> = state
+                .queue
+                .iter()
+                .filter(|j| !j.spec.compatibility.requires.is_empty())
+                .map(|j| {
+                    (
+                        j.id.clone(),
+                        bella_scheduler::dependency_warnings(&state, j),
+                    )
+                })
+                .collect();
+            Ok((bella_scheduler::schedule(&state), current))
         })
         .await?;
 
+    let updates: Vec<_> = current_reports
+        .iter()
+        .filter(|(id, warnings)| reports.get(*id) != Some(*warnings))
+        .map(|(id, warnings)| (id.clone(), warnings.clone()))
+        .collect();
+    if !updates.is_empty()
+        && app
+            .db(move |ledger| ledger.update_dependency_warnings(&updates))
+            .await?
+    {
+        app.events.touch();
+    }
+    *reports = current_reports;
     let changed: Vec<(JobId, QueueReason)> = schedule
         .reasons
         .iter()

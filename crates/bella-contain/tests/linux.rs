@@ -506,6 +506,12 @@ fn memory_limit_kills_the_allocator_and_the_oom_kill_is_visible() {
     );
 
     assert!(scope.oom_kills().unwrap() >= 1);
+    if Path::new(&scope.identity().detail)
+        .join("memory.events.local")
+        .is_file()
+    {
+        assert!(scope.limit_hits().unwrap().unwrap().memory >= 1);
+    }
     assert_eq!(oom_kills(&scope.identity()), scope.oom_kills());
     let usage = scope.usage().unwrap();
     assert!(usage.memory_peak_bytes > LIMIT / 2, "{usage:?}");

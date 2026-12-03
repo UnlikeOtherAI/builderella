@@ -601,6 +601,7 @@ async fn a14_silent_machines_are_flagged_but_keep_their_reservations() {
         state: LocalAttemptState::Running,
         last_event_seq: 1,
         reserved: offer.reservation.clone(),
+        usage_sampled_at: None,
         usage: None,
     };
     let (mut worker, verdicts) =
@@ -774,6 +775,7 @@ async fn a60_reconcile_verdicts_after_a_restart() {
         state,
         last_event_seq: seq,
         reserved: offer.reservation.clone(),
+        usage_sampled_at: None,
         usage: None,
     };
     let (mut worker, verdicts) = FakeWorker::connect(
@@ -1066,6 +1068,7 @@ async fn cancelling_queued_offered_and_running_jobs() {
             state: LocalAttemptState::Running,
             last_event_seq: 1,
             reserved: offer.reservation.clone(),
+            usage_sampled_at: None,
             usage: None,
         }],
     )

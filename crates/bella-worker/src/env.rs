@@ -145,6 +145,17 @@ pub(crate) fn step_env(
         &offer.reservation.memory_bytes.to_string(),
     );
     set(&mut env, "CI", "true");
+    if offer
+        .spec
+        .compatibility
+        .requires
+        .iter()
+        .any(|req| req.name == "playwright-chromium")
+        && let Some(cache) = bella_probe::playwright_cache()
+        && let Some(path) = cache.to_str()
+    {
+        set(&mut env, "PLAYWRIGHT_BROWSERS_PATH", path);
+    }
     for (name, value) in &offer.spec.env {
         set(&mut env, name, value);
     }

@@ -74,6 +74,7 @@ pub mod parse;
 mod sys;
 mod telemetry;
 
+pub use capabilities::playwright_cache;
 pub use exec::ProbeOptions;
 pub use telemetry::{CounterReport, CounterSource, ManagedUsage, Sampler};
 

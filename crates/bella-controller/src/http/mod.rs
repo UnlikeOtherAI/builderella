@@ -183,6 +183,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/environments/{id}", get(environments::show))
         .route("/environments/{id}/renew", post(environments::renew))
         .route("/environments/{id}/finish", post(environments::finish))
+        .route("/reports", get(fleet::reports))
         .route("/fleet", get(fleet::overview))
         .route(
             "/machines/{id}",

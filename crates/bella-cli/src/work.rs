@@ -395,6 +395,12 @@ pub fn submit(
         idempotency_key,
     )?;
     let mut warnings = prepared.warnings;
+    warnings.extend(job.dependency_warnings.iter().map(|warning| {
+        format!(
+            "{} skipped: {}. Bella keeps this job on its eligible hosts.",
+            warning.machine, warning.message
+        )
+    }));
     warnings.extend(
         captured
             .warnings

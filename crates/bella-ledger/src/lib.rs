@@ -61,6 +61,7 @@ mod phase;
 mod projects;
 mod reconcile;
 mod records;
+mod reports;
 mod schema;
 mod views;
 

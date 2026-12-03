@@ -1171,3 +1171,38 @@ fn queue_position_puts_higher_priority_first() {
     assert_eq!(bella_scheduler::queue_position(&state, &first.id), Some(2));
     assert_eq!(bella_scheduler::queue_position(&state, &second.id), Some(3));
 }
+
+#[test]
+fn dependency_reports_follow_host_constraints_and_leave_a_healthy_route() {
+    let p = project("app");
+    let linux = machine("linux", 8, 32);
+    let mut apple = mac("mac");
+    apple.capabilities = vec![capability("node", "24")];
+    let mut stale = windows("offline");
+    stale.flags.push(Flag::Stale);
+    let mut portable = spec(1, 1);
+    portable
+        .compatibility
+        .requires
+        .push(CapabilityRequirement::named("node"));
+    let web = job("web", &p, 0, portable);
+    let mut archive = spec(1, 1);
+    archive.compatibility.build_hosts = vec![PlatformSelector::os(Os::Macos)];
+    archive
+        .compatibility
+        .requires
+        .push(CapabilityRequirement::named("xcode"));
+    let ios = job("ios", &p, 0, archive);
+    let state = fleet(
+        vec![linux, apple.clone(), stale],
+        vec![p],
+        vec![web.clone(), ios.clone()],
+    );
+    let warnings = bella_scheduler::dependency_warnings(&state, &web);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].machine, "linux");
+    assert_eq!(offered_machine(&schedule(&state), &web), apple.id);
+    let warnings = bella_scheduler::dependency_warnings(&state, &ios);
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].machine, "mac");
+}

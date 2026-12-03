@@ -21,7 +21,7 @@ const MAX_ISSUES: usize = 10;
 const MAX_BLOCKERS: usize = 20;
 const MAX_SUGGESTIONS: usize = 10;
 const MAX_EXCLUDED: usize = 50;
-const MAX_WARNINGS: usize = 10;
+pub(super) const MAX_WARNINGS: usize = 10;
 const MAX_STEPS: usize = 50;
 const MAX_ATTEMPTS_SHOWN: usize = 10;
 

@@ -185,6 +185,7 @@ fn a_heartbeat_reports_usage_without_shrinking_the_reservation() {
         state: LocalAttemptState::Running,
         last_event_seq: 0,
         reserved: vector(1000, 1),
+        usage_sampled_at: None,
         usage: Some(UsageSummary {
             memory_current_bytes: 1 << 20,
             ..UsageSummary::default()

@@ -218,6 +218,7 @@ blocking_calls! {
     fn environment(&self, id: &EnvironmentId) -> EnvironmentView;
     fn renew_environment(&self, id: &EnvironmentId) -> EnvironmentView;
     fn finish_environment(&self, id: &EnvironmentId) -> EnvironmentView;
+    fn reports(&self) -> bella_core::api::FleetReports;
     fn fleet(&self) -> FleetOverview;
     fn machine(&self, id: &MachineId) -> MachineView;
     fn update_machine(&self, id: &MachineId, request: &UpdateMachineRequest) -> MachineView;

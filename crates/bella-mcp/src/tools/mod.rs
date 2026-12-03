@@ -1,4 +1,4 @@
-//! The twelve tools: their published contracts and their implementations.
+//! The thirteen tools: their published contracts and their implementations.
 //!
 //! The list is fixed. There is deliberately no tool that changes machine
 //! policy, project policy, cloud budgets or enrollment.
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The names of every tool, in the order `tools/list` returns them.
-pub const TOOL_NAMES: [&str; 12] = [
+pub const TOOL_NAMES: [&str; 13] = [
     "plan_job",
     "submit_job",
     "get_job",
@@ -36,6 +36,7 @@ pub const TOOL_NAMES: [&str; 12] = [
     "finish_environment",
     "explain_queue",
     "list_fleet",
+    "list_job_reports",
 ];
 
 /// Guidance sent to the client at initialisation or discovery, for the
@@ -43,7 +44,7 @@ pub const TOOL_NAMES: [&str; 12] = [
 pub(crate) const INSTRUCTIONS: &str = "\
 Builderella runs builds, tests and other heavy commands on a shared fleet of machines. Use these tools for that work instead of running it on this machine.
 
-Workflow: plan_job (optional dry run) -> submit_job (returns a job id at once) -> wait_job and read_logs -> get_artifacts. Use cancel_job only when the job should stop.
+Workflow: plan_job (optional dry run) -> submit_job (returns a job id at once) -> wait_job and read_logs -> get_artifacts. Use list_job_reports for active dependency, quiet-output and resource findings. Use cancel_job only when the job should stop.
 
 Rules:
 - submit_job snapshots the workspace as it is on disk at that moment. Later edits are not part of the job, and a result applies only to the snapshot it reports.
@@ -149,7 +150,7 @@ pub(crate) struct Tool {
     run: fn(&Call<'_>, &Map<String, Value>) -> ToolResult,
 }
 
-static TOOLS: [Tool; 12] = [
+static TOOLS: [Tool; 13] = [
     Tool {
         name: "plan_job",
         title: "Plan a fleet job",
@@ -277,6 +278,15 @@ static TOOLS: [Tool; 12] = [
         output: fleet::output,
         hints: READ,
         run: fleet::list,
+    },
+    Tool {
+        name: "list_job_reports",
+        title: "Inspect job diagnostics",
+        description: "List active job IDs with missing dependencies, quiet child output, high measured CPU or memory use, or unavailable telemetry. Review evidence and use get_job before deciding whether to call cancel_job. Cancellation is always explicit.",
+        input: fleet::reports_input,
+        output: fleet::reports_output,
+        hints: READ,
+        run: fleet::reports,
     },
 ];
 

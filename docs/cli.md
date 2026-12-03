@@ -278,6 +278,7 @@ could not, without capturing or uploading anything.
 | Command | Meaning |
 | --- | --- |
 | `bella fleet` | Machines with their state, flags, reservations, ceilings and enforcement strength. |
+| `bella reports` | Review job and attempt findings. Use `--json` for structured output and `bella cancel <job-id>` to request a stop. |
 | `bella queue` | Queued jobs in order and each project's fair-share standing. |
 | `bella machine show <machine>` | One machine. `<machine>` is an id or a unique name. |
 | `bella machine rename <machine> <name>` | Administrators. |

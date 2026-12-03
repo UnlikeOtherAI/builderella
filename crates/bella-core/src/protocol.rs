@@ -280,6 +280,9 @@ pub struct AttemptReport {
     pub reserved: ResourceVector,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageSummary>,
+    /// Worker clock at the last successful measurement of the attempt's containment scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_sampled_at: Option<UnixMillis>,
 }
 
 /// Periodic worker report: observations plus what is actually active.

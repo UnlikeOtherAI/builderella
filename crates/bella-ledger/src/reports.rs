@@ -1,0 +1,207 @@
+//! Job diagnostics from accepted observations, evaluated against the ledger clock.
+use crate::db::{all_rows, flag, id, json, opt_json, opt_uint, text};
+use crate::{Ledger, Result};
+use bella_core::api::{FindingKind, FleetReports, JobFinding};
+use bella_core::job::MachineBlocker;
+use bella_core::protocol::UsageSummary;
+use bella_core::resources::ResourceVector;
+use rusqlite::params;
+
+const FIRST_OUTPUT_MS: u64 = 120_000;
+const QUIET_MS: u64 = 600_000;
+const SAMPLE_FRESH_MS: u64 = 30_000;
+
+fn quiet(
+    now: u64,
+    start: u64,
+    output: Option<u64>,
+    step: Option<u64>,
+) -> Option<(FindingKind, String)> {
+    match output {
+        None if now.saturating_sub(start) >= FIRST_OUTPUT_MS => Some((
+            FindingKind::NoFirstOutput,
+            format!(
+                "No child output received for {}s of observation after confirmed command start.",
+                now.saturating_sub(start) / 1000
+            ),
+        )),
+        Some(last) => {
+            let age = now.saturating_sub(last.max(step.unwrap_or(start)).max(start));
+            (age >= QUIET_MS).then(|| {
+                (
+                    FindingKind::QuietAttempt,
+                    format!(
+                        "No new child output or step transition observed for {}s.",
+                        age / 1000
+                    ),
+                )
+            })
+        }
+        None => None,
+    }
+}
+
+fn near_reservation(used: u64, reserved: u64) -> bool {
+    reserved > 0 && u128::from(used) * 10 >= u128::from(reserved) * 9
+}
+
+const HELD_ATTEMPTS: &str =
+    "SELECT j.id AS job_id, p.name AS project, j.recipe, m.name AS machine, m.connected,
+            a.id AS attempt_id, a.phase, a.uncertain, a.log_truncated,
+            a.phase='executing' AND a.outcome IS NULL AND j.environment_id IS NULL AS check_silence,
+            a.observation_started_at, a.last_child_output_at, a.last_step_progress_at,
+            a.observation_resumed_at, a.attempt_contact_at, a.usage_sample_at, a.measured_cpu_milli, a.reserved, a.usage
+     FROM attempts a JOIN jobs j ON j.id=a.job_id JOIN projects p ON p.id=j.project_id
+       JOIN machines m ON m.id=a.machine_id
+     WHERE a.held=1 AND a.phase != 'offered' ORDER BY j.seq, a.generation";
+
+fn attempt_findings(row: &rusqlite::Row<'_>, now: u64) -> Result<Vec<JobFinding>> {
+    let job_id: bella_core::JobId = id(row, "job_id")?;
+    let attempt_id: bella_core::AttemptId = id(row, "attempt_id")?;
+    let project = text(row, "project")?;
+    let recipe = text(row, "recipe")?;
+    let machine = text(row, "machine")?;
+    let mut entries = Vec::new();
+    let mut add = |kind, message| {
+        entries.push(JobFinding {
+            job_id: job_id.clone(),
+            attempt_id: Some(attempt_id.clone()),
+            project: project.clone(),
+            recipe: recipe.clone(),
+            machine: machine.clone(),
+            kind,
+            message,
+        })
+    };
+    if text(row, "phase")? == "quarantined" {
+        add(
+            FindingKind::CleanupUnverified,
+            "The worker could not prove cleanup. The reservation is still held.".into(),
+        );
+    }
+    let contact = opt_uint(row, "attempt_contact_at")?;
+    if flag(row, "uncertain")?
+        || !flag(row, "connected")?
+        || !contact.is_some_and(|t| t <= now && now - t <= SAMPLE_FRESH_MS)
+    {
+        add(
+            FindingKind::TelemetryUnavailable,
+            "Worker contact for this attempt is unconfirmed.".into(),
+        );
+        return Ok(entries);
+    }
+    if flag(row, "check_silence")?
+        && let Some(start) = opt_uint(row, "observation_started_at")?
+    {
+        if flag(row, "log_truncated")? {
+            add(
+                FindingKind::TelemetryUnavailable,
+                "The log was truncated. Child output can no longer establish progress.".into(),
+            );
+        } else {
+            let since = start.max(opt_uint(row, "observation_resumed_at")?.unwrap_or(start));
+            if let Some((kind, message)) = quiet(
+                now,
+                since,
+                opt_uint(row, "last_child_output_at")?,
+                opt_uint(row, "last_step_progress_at")?,
+            ) {
+                add(kind, message);
+            }
+        }
+    }
+    let sample = opt_uint(row, "usage_sample_at")?;
+    if !sample.is_some_and(|t| t <= now && now - t <= SAMPLE_FRESH_MS) {
+        add(
+            FindingKind::TelemetryUnavailable,
+            "No recent timestamped CPU or memory measurement for this attempt.".into(),
+        );
+        return Ok(entries);
+    }
+    let reservation: ResourceVector = json(row, "reserved")?;
+    if let Some(cpu) = opt_uint(row, "measured_cpu_milli")?
+        && near_reservation(cpu, reservation.cpu_milli)
+    {
+        add(
+            FindingKind::HighCpu,
+            format!(
+                "Measured {cpu} milli-CPUs against {} reserved.",
+                reservation.cpu_milli
+            ),
+        );
+    }
+    if let Some(usage) = opt_json::<UsageSummary, _>(row, "usage")?
+        && near_reservation(usage.memory_current_bytes, reservation.memory_bytes)
+    {
+        add(
+            FindingKind::HighMemory,
+            format!(
+                "Current memory {} bytes against {} reserved.",
+                usage.memory_current_bytes, reservation.memory_bytes
+            ),
+        );
+    }
+    Ok(entries)
+}
+
+impl Ledger {
+    /// A consistent read across current jobs, attempts, and worker observations.
+    pub fn reports(&self) -> Result<FleetReports> {
+        self.read(|c| {
+            let mut findings = Vec::new();
+            let warnings = all_rows(
+                c.conn,
+                "SELECT j.id, p.name AS project, j.recipe, j.dependency_warnings FROM jobs j
+                 JOIN projects p ON p.id=j.project_id WHERE j.phase != 'finished'
+                 AND j.dependency_warnings != '[]' ORDER BY j.seq",
+                params![],
+                |row| {
+                    Ok((
+                        id::<bella_core::JobId, _>(row, "id")?,
+                        text(row, "project")?,
+                        text(row, "recipe")?,
+                        json::<Vec<MachineBlocker>, _>(row, "dependency_warnings")?,
+                    ))
+                },
+            )?;
+            for (job_id, project, recipe, warnings) in warnings {
+                for warning in warnings {
+                    findings.push(JobFinding {
+                        job_id: job_id.clone(),
+                        project: project.clone(),
+                        recipe: recipe.clone(),
+                        machine: warning.machine,
+                        attempt_id: None,
+                        kind: FindingKind::MissingDependency,
+                        message: warning.message,
+                    });
+                }
+            }
+            let attempts = all_rows(c.conn, HELD_ATTEMPTS, params![], |row| {
+                attempt_findings(row, c.now.0)
+            })?;
+            findings.extend(attempts.into_iter().flatten());
+            Ok(FleetReports { findings })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quiet_requires_child_start_and_observed_inactivity() {
+        assert!(quiet(120_000, 1, None, None).is_none());
+        assert!(matches!(
+            quiet(120_001, 1, None, None),
+            Some((FindingKind::NoFirstOutput, _))
+        ));
+        assert!(quiet(700_000, 1, Some(40), Some(650_000)).is_none());
+        assert!(matches!(
+            quiet(700_000, 1, Some(100_000), None),
+            Some((FindingKind::QuietAttempt, _))
+        ));
+        assert!(!near_reservation(0, 0));
+        assert!(near_reservation(90, 100));
+    }
+}

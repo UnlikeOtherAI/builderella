@@ -248,7 +248,7 @@ fn cleanup_pass(
                 }
             }
             if let Ok(usage) = scope.usage() {
-                handle.record_usage(usage);
+                handle.record_usage(usage, core.clock.now());
             }
             match guard.take() {
                 Some(scope) => scope
@@ -1391,7 +1391,7 @@ impl<'a> Run<'a> {
         let mut hits = None;
         if let Some(scope) = guard.as_ref() {
             if let Ok(usage) = scope.usage() {
-                self.handle.record_usage(usage);
+                self.handle.record_usage(usage, self.core.clock.now());
             }
             hits = scope.limit_hits().ok().flatten();
         }
