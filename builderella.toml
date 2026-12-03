@@ -42,8 +42,17 @@ steps = [
   { name = "format", run = ["cargo", "fmt", "--all", "--check"] },
   { name = "scheduler", needs = ["format"], run = ["cargo", "test", "--locked", "-j", "4", "-p", "bella-scheduler"] },
   { name = "agent", needs = ["scheduler"], run = ["cargo", "test", "--locked", "-j", "4", "-p", "bella-cli", "--test", "e2e", "a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio"] },
-  { name = "lint", needs = ["agent"], run = ["cargo", "clippy", "--locked", "-j", "4", "-p", "bella-scheduler", "-p", "bella-cli", "-p", "bella-mcp", "--all-targets", "--", "-D", "warnings"] },
 ]
+
+[recipes.lint-scheduling]
+description = "Lint the scheduler and both agent submission entry points"
+hosts = ["any"]
+requires = ["rust>=1.89", "cargo"]
+cpu = 4
+memory = "6GiB"
+disk = "15GiB"
+timeout = "60m"
+run = ["cargo", "clippy", "--locked", "-j", "4", "-p", "bella-scheduler", "-p", "bella-cli", "-p", "bella-mcp", "--all-targets", "--", "-D", "warnings"]
 
 [recipes.check-controller]
 description = "Check the native controller and its ledger on workers with Rust and Cargo"
