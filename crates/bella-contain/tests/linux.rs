@@ -968,6 +968,42 @@ fn usage_outlives_the_processes_it_measured() {
     destroy(scope).unwrap();
 }
 
+/// A04: starting a later step still confines it to the journaled attempt
+/// after a nested worker has enabled domain controllers in the scope.
+#[test]
+fn a04_spawn_after_nested_worker_prepares_its_supervisor() {
+    let _serial = serial();
+    let Some(adapter) = adapter() else { return };
+    let (mut scope, _janitor) = new_scope(&adapter, "nested-step", &Limits::default());
+    if adapter.enforcement().memory != Enforcement::Hard {
+        assert!(std::env::var_os("BELLA_REQUIRE_CGROUP").is_none());
+        return;
+    }
+    let mut prepare = sh(concat!(
+        "set -eu\n",
+        "mkdir \"$SCOPE/supervisor\"\n",
+        "echo 0 > \"$SCOPE/supervisor/cgroup.procs\"\n",
+        "echo +memory > \"$SCOPE/cgroup.subtree_control\"",
+    ));
+    prepare.env.insert(
+        "SCOPE".to_string(),
+        scope.path().to_string_lossy().into_owned(),
+    );
+    let (exit, _, stderr) = finish(scope.spawn(&prepare).unwrap());
+    assert_eq!(exit.code, Some(0), "{stderr}");
+    let mut adopted = adapter.adopt_scope(&scope.identity()).unwrap().unwrap();
+    let (exit, membership, _) = finish(adopted.spawn(&sh("cat /proc/self/cgroup")).unwrap());
+    assert_eq!(exit.code, Some(0));
+    let name = scope.identity().name;
+    assert!(
+        membership
+            .trim_end()
+            .ends_with(&format!("/bella-{name}/supervisor"))
+    );
+    expect_empty(&adopted);
+    destroy(adopted).unwrap();
+}
+
 /// A job with write access to its own cgroup can make child cgroups. They
 /// are still part of the scope.
 #[test]
