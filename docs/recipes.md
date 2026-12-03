@@ -114,7 +114,9 @@ without a recipe.
 
 Steps do not inherit the worker's environment. They start with the system
 essentials and Builderella's own `BELLA_*` variables, then get the recipe's
-`env` and the step's. Anything else the build needs has to be set in `env`.
+`env` and the step's. When a recipe requires `android-sdk`, the worker supplies the
+verified SDK path as `ANDROID_HOME` unless the recipe or step already sets
+`ANDROID_HOME` or `ANDROID_SDK_ROOT`.
 
 A command is written in one of two ways:
 

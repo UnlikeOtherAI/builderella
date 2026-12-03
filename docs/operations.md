@@ -132,6 +132,11 @@ another one is refused at connection time with the reason. To upgrade:
 3. For the controller: stop it, replace the binary, start it. Workers
    reconnect, and nothing is offered to a worker until it has reconciled.
 
+Workers recheck tool capabilities every ten minutes and send changes to the
+controller. A tool installed on the running worker's PATH, or one that
+recovers from a transient startup probe failure, can then admit waiting jobs.
+Changing the service's PATH requires restarting the worker with the new environment.
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |

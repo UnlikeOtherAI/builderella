@@ -37,6 +37,14 @@ pub fn git(stdout: &str) -> Option<String> {
     version_after(stdout, "git version ")
 }
 
+/// GNU tar and libarchive's bsdtar (including the Windows system tar).
+pub fn tar(stdout: &str) -> Option<String> {
+    let line = stdout.lines().next()?.trim();
+    line.strip_prefix("tar (GNU tar) ")
+        .or_else(|| line.strip_prefix("bsdtar "))
+        .and_then(version_token)
+}
+
 /// `git lfs version`: `git-lfs/3.7.1 (GitHub; darwin arm64; go 1.25.3)`.
 pub fn git_lfs(stdout: &str) -> Option<String> {
     version_after(stdout, "git-lfs/")
@@ -477,6 +485,19 @@ mod tests {
         assert_eq!(git("git version 2.43.0\n").as_deref(), Some("2.43.0"));
         assert_eq!(git("fatal: not a thing\n"), None);
         assert_eq!(git(""), None);
+    }
+
+    #[test]
+    fn tar_versions() {
+        assert_eq!(
+            tar("tar (GNU tar) 1.35\nCopyright...").as_deref(),
+            Some("1.35")
+        );
+        assert_eq!(
+            tar("bsdtar 3.7.7 - libarchive 3.7.7").as_deref(),
+            Some("3.7.7")
+        );
+        assert_eq!(tar("libarchive 3.7.7"), None);
     }
 
     #[test]

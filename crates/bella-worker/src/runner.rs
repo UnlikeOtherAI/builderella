@@ -820,6 +820,7 @@ impl<'a> Run<'a> {
             env: env::step_env(
                 &self.core.system_env,
                 &self.offer,
+                &self.core.inventory.borrow().capabilities,
                 &self.src,
                 &self.tmp,
                 &step.env,

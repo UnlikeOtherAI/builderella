@@ -31,7 +31,7 @@
 //!
 //! | Name | Version | Attributes |
 //! | --- | --- | --- |
-//! | `git`, `cargo`, `node`, `npm`, `pnpm`, `yarn`, `bun`, `python`, `go`, `gradle`, `kotlin`, `cmake`, `ninja`, `make`, `gcc` | as printed by the tool | `path` |
+//! | `git`, `tar`, `cargo`, `node`, `npm`, `pnpm`, `yarn`, `bun`, `python`, `go`, `gradle`, `kotlin`, `cmake`, `ninja`, `make`, `gcc` | as printed by the tool | `path` |
 //! | `git-lfs` | `git lfs version` | `path` when `git-lfs` is on `PATH` |
 //! | `rust` | `rustc -vV` release | `targets` (comma separated), `host`, `path` |
 //! | `jdk` (one per JDK) | `java -version`; `1.8.0_392` becomes `8.0.392` | `path` (the JDK home), `vendor`, `runtime`, `raw_version` |

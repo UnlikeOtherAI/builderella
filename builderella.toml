@@ -18,20 +18,23 @@ steps = [
 ]
 
 [recipes.check-linux]
-description = "Clippy and unit tests of the Linux-specific crates on Linux"
+description = "Format, lint and test the worker and tool probes on Linux"
 hosts = ["linux"]
+requires = ["rust>=1.89", "cargo"]
 cpu = 1
 memory = "1GiB"
 disk = "10GiB"
 timeout = "60m"
 steps = [
-  { name = "clippy", run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy -j 1 -p bella-worker -p bella-contain --all-targets -- -D warnings" },
-  { name = "test", needs = ["clippy"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test -j 1 -p bella-worker --lib" },
+  { name = "fmt", run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo fmt --all --check" },
+  { name = "clippy", needs = ["fmt"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy -j 1 -p bella-probe -p bella-worker -p bella-contain --all-targets -- -D warnings" },
+  { name = "test", needs = ["clippy"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test -j 1 -p bella-probe -p bella-worker --lib" },
 ]
 
 [recipes.release-linux]
 description = "Release build of the bella binary for Linux"
 hosts = ["linux"]
+requires = ["rust>=1.89", "cargo"]
 cpu = 1
 memory = "1GiB"
 disk = "10GiB"

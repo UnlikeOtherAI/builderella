@@ -29,6 +29,8 @@ pub(crate) async fn run(
     config: WorkerConfig,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), WorkerError> {
+    let refresh_tools = config.hooks.inventory.is_none();
+    let data_dir = config.data_dir.clone();
     let connector = config.connector.clone();
     let core = blocking(move || Core::start(config)).await??;
     core.spawn_protection_loop()?;
@@ -37,11 +39,35 @@ pub(crate) async fn run(
     tokio::select! {
         () = &mut shutdown => {}
         () = connection_loop(core.clone(), connector) => {}
+        () = refresh_capabilities(&core, &data_dir), if refresh_tools => {}
     }
     let stopping = core.clone();
     blocking(move || stopping.shutdown()).await?;
     release(core).await;
     Ok(())
+}
+
+/// Probe away from the heartbeat, protection and connection loops. A slow
+/// probe can finish after shutdown starts, but it holds no core or directory
+/// lock and cannot publish anything on its own.
+async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        match blocking(|| bella_probe::detect_capabilities(&Default::default())).await {
+            Ok(capabilities) => {
+                let worker = core.clone();
+                let dir = data_dir.to_owned();
+                if let Err(error) = blocking(move || {
+                    crate::inventory::update_capabilities(&dir, &worker.inventory, capabilities);
+                })
+                .await
+                {
+                    tracing::warn!(%error, "could not publish worker capabilities");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not refresh worker capabilities"),
+        }
+    }
 }
 
 /// How long `run` waits for the last users of the core to finish.
@@ -150,6 +176,8 @@ async fn connection_loop(core: Arc<Core>, connector: Arc<dyn Connector>) {
 async fn serve(core: &Arc<Core>, connection: Connection) -> Result<String, String> {
     let Connection { tx, mut rx } = connection;
 
+    // Subscribe before Hello so a refresh during the handshake is delivered.
+    let inventory = core.inventory.subscribe();
     let greeter = core.clone();
     let hello = blocking(move || greeter.hello())
         .await
@@ -195,7 +223,7 @@ async fn serve(core: &Arc<Core>, connection: Connection) -> Result<String, Strin
     let (control_tx, control_rx) = mpsc::unbounded_channel::<WorkerMsg>();
     let ended = tokio::select! {
         reason = read(core, &mut rx, &control_tx) => reason,
-        reason = heartbeats(core, heartbeat_interval, &control_tx) => reason,
+        reason = heartbeats(core, heartbeat_interval, &control_tx, inventory) => reason,
         reason = write(core, &tx, control_rx) => reason,
     };
     Ok(ended)
@@ -229,6 +257,7 @@ async fn heartbeats(
     core: &Arc<Core>,
     interval: Duration,
     control: &mpsc::UnboundedSender<WorkerMsg>,
+    mut inventory: tokio::sync::watch::Receiver<bella_core::machine::Inventory>,
 ) -> String {
     loop {
         let reporter = core.clone();
@@ -244,6 +273,12 @@ async fn heartbeats(
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
             () = core.heartbeat_wake.notified() => {}
+            Ok(()) = inventory.changed() => {
+                let updated = inventory.borrow_and_update().clone();
+                if control.send(WorkerMsg::InventoryChanged { inventory: Box::new(updated) }).is_err() {
+                    return "the connection's writer ended".to_string();
+                }
+            }
         }
     }
 }
