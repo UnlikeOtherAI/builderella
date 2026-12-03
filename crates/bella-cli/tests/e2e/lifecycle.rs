@@ -1,7 +1,7 @@
 //! Jobs across cancellation and restarts of the worker and the controller,
 //! and the machine owner's offline pause.
 
-use crate::support::{Fleet, Options, PATIENCE, eventually, sleep_script};
+use crate::support::{Fleet, Options, PATIENCE, eventually, script, sleep_script, toml_str};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -82,14 +82,30 @@ fn a11_cancel_of_a_running_job_ends_after_the_workers_cleanup() {
 #[test]
 fn a16_a_worker_killed_mid_job_releases_the_attempt_only_after_its_restart() {
     let mut fleet = Fleet::start(Options::default());
-    let repo = sleeper_repo(
-        &fleet,
-        "restart",
-        6,
-        "max_attempts = 2\ncpu = 1\nmemory = \"128MiB\"\n",
+    // The first child stays alive until the worker is killed. Its marker is
+    // in this test fleet's private directory and survives the workspace.
+    // The retry sees the marker and finishes without another delay.
+    let marker = fleet.path().join("first-child-started");
+    let run = script(
+        r#"if test -f "$RESTART_MARKER"; then exit 0; fi; echo ready > "$RESTART_MARKER" && exec sleep 300"#,
+        r#"if exist "%RESTART_MARKER%" exit /b 0 & echo ready>"%RESTART_MARKER%" & ping -n 301 127.0.0.1 >nul"#,
     );
+    let recipe = format!(
+        "[project]\nname = \"restart\"\n\n[recipes.sleep]\nmax_attempts = 2\ncpu = 1\nmemory = \"128MiB\"\nrun = {run}\nenv = {{ RESTART_MARKER = {} }}\n",
+        toml_str(marker.to_str().unwrap())
+    );
+    let repo = fleet.repo("restart", &[("builderella.toml", &recipe)]);
     let id = submit(&fleet, &repo);
-    wait_until_running(&fleet, &id);
+    eventually("the first restart-test child to start", PATIENCE, || {
+        let job = fleet.job(&id);
+        assert_ne!(
+            job["phase"], "finished",
+            "the fixture exited before the worker was killed: {}",
+            job["outcome"]["type"]
+        );
+        let started = job["attempts"].as_array()?.last()?["started_at"].is_number();
+        (marker.is_file() && started).then_some(())
+    });
 
     fleet.kill_worker(0);
     // Without the worker, nothing can prove the process is gone: the
