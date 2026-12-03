@@ -1,6 +1,7 @@
 //! The environment and command line of a step.
 
 use bella_core::job::CommandSpec;
+use bella_core::platform::{Capability, CapabilityRequirement};
 use bella_core::protocol::Offer;
 use bella_core::snapshot::validate_rel_path;
 use std::collections::BTreeMap;
@@ -104,6 +105,7 @@ fn set(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
 pub(crate) fn step_env(
     system: &BTreeMap<String, String>,
     offer: &Offer,
+    capabilities: &[Capability],
     src: &Path,
     tmp_dir: &Path,
     step: &BTreeMap<String, String>,
@@ -149,7 +151,38 @@ pub(crate) fn step_env(
     for (name, value) in step {
         set(&mut env, name, value);
     }
+    add_android_home(&mut env, &offer.spec.compatibility.requires, capabilities);
     env
+}
+
+/// Gradle discovers the SDK through ANDROID_HOME. Use the installed SDK that
+/// satisfied the recipe unless the job or step supplied its own location.
+fn add_android_home(
+    env: &mut BTreeMap<String, String>,
+    requires: &[CapabilityRequirement],
+    capabilities: &[Capability],
+) {
+    let Some(requirement) = requires.iter().find(|req| req.name == "android-sdk") else {
+        return;
+    };
+    let overridden = env.keys().any(|key| {
+        ["ANDROID_HOME", "ANDROID_SDK_ROOT"].iter().any(|name| {
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case(name)
+            } else {
+                key == *name
+            }
+        })
+    });
+    if !overridden
+        && let Some(path) = capabilities
+            .iter()
+            .filter(|cap| cap.name == requirement.name)
+            .find(|cap| requirement.check(std::slice::from_ref(*cap)).is_ok())
+            .and_then(|cap| cap.attributes.get("path"))
+    {
+        set(env, "ANDROID_HOME", path);
+    }
 }
 
 /// The default shell that runs a `Shell` command without one of its own.
@@ -249,6 +282,28 @@ mod tests {
         assert!(!env.contains_key("SECRET_TOKEN"));
         assert!(!env.contains_key("BELLA_CONTROLLER_URL"));
         assert!(!env.contains_key("LD_PRELOAD"));
+    }
+
+    #[test]
+    fn android_jobs_receive_the_verified_sdk_unless_the_recipe_overrides_it() {
+        let mut env = BTreeMap::new();
+        let requires = [CapabilityRequirement::named("android-sdk")];
+        let mut sdk = Capability {
+            name: "android-sdk".into(),
+            version: Some("37.0.1".into()),
+            state: bella_core::platform::CapabilityState::Unhealthy,
+            attributes: BTreeMap::from([("path".into(), "/sdk".into())]),
+        };
+        add_android_home(&mut env, &requires, std::slice::from_ref(&sdk));
+        assert!(env.is_empty());
+        sdk.state = bella_core::platform::CapabilityState::Installed;
+        add_android_home(&mut env, &[], std::slice::from_ref(&sdk));
+        assert!(env.is_empty());
+        add_android_home(&mut env, &requires, std::slice::from_ref(&sdk));
+        assert_eq!(env["ANDROID_HOME"], "/sdk");
+        let mut override_env = BTreeMap::from([("ANDROID_SDK_ROOT".into(), "/other".into())]);
+        add_android_home(&mut override_env, &requires, &[sdk]);
+        assert!(!override_env.contains_key("ANDROID_HOME"));
     }
 
     #[test]
