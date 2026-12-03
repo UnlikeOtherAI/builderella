@@ -799,6 +799,31 @@ fn waiting_for_capacity_names_the_short_dimension() {
 }
 
 #[test]
+fn rounded_capacity_explains_the_remaining_byte_shortfall() {
+    let p = project("app");
+    let mut m = machine("box", 8, 64);
+    let mut budget = vector(8, 42);
+    budget.memory_bytes -= 48_640_000;
+    m.effective_budget = Some(budget);
+    m.reserved = vector(1, 32);
+    let found = sole_blocker(m, job("build", &p, 0, spec(3, 10)));
+    assert_eq!(found.code, Code::WaitingForCapacity);
+    assert!(
+        found
+            .message
+            .contains("10 GiB free (32 GiB of 42 GiB reserved) (46.4 MiB short)")
+    );
+
+    let mut m = machine("box", 8, 64);
+    m.managed_ceiling.disk_bytes = 10 * GIB - 1;
+    let mut build = spec(1, 1);
+    build.envelope.peak.disk_bytes = 10 * GIB;
+    let found = sole_blocker(m, job("build", &p, 0, build));
+    assert_eq!(found.code, Code::MachineTooSmall);
+    assert!(found.message.ends_with("10 GiB (1 B short)"));
+}
+
+#[test]
 fn the_protection_budget_narrows_the_ceiling() {
     let p = project("app");
     let queued = job("build", &p, 0, spec(2, 8));
