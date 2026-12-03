@@ -717,6 +717,66 @@ fn a_cancelled_job_cannot_start() {
 }
 
 #[test]
+fn a17_due_permits_commit_together_and_only_for_deliverable_attempts() {
+    let f = fixture();
+    let ready = f.machine("ready");
+    let reconciling = f.machine("reconciling");
+    let first = f.start(&f.submit("app"), &ready);
+    let second = f.start(&f.submit("app"), &ready);
+    let unavailable = f.start(&f.submit("app"), &reconciling);
+    let cancelled_job = f.submit("app");
+    let cancelled = f.start(&cancelled_job, &ready);
+    f.ledger.request_cancel(&cancelled_job).unwrap();
+    let permit = |a: &AttemptRef| f.ledger.attempt(&a.attempt_id).unwrap().authority.unwrap();
+    let original = permit(&first);
+    f.advance_secs(40);
+    let renew = |epoch| {
+        f.ledger
+            .renew_due_authorities(f.now().plus_secs(30), epoch, |m| m == &ready)
+    };
+    let epoch = f.ledger.epoch();
+    assert!(matches!(
+        renew(epoch + 1),
+        Err(LedgerError::StaleEpoch { .. })
+    ));
+
+    // Fail the second update. A per-attempt commit would leave the first
+    // permit extended even though neither worker received a renewal.
+    f.ledger.with_transaction(|tx| {
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER fail_second BEFORE UPDATE OF authority ON attempts
+             WHEN EXISTS (SELECT 1 FROM attempts WHERE authority_valid_until > OLD.authority_valid_until)
+             BEGIN SELECT RAISE(ABORT, 'injected renewal failure'); END;"
+        )?;
+        Ok::<_, LedgerError>(())
+    }).unwrap();
+    assert!(renew(epoch).is_err());
+    assert_eq!(permit(&first), original);
+    assert_eq!(permit(&second), original);
+    f.ledger
+        .with_transaction(|tx| {
+            tx.execute_batch("DROP TRIGGER fail_second")?;
+            Ok::<_, LedgerError>(())
+        })
+        .unwrap();
+    let renewed = renew(epoch).unwrap();
+    assert_eq!(renewed.len(), 2);
+    for a in [&first, &second] {
+        let stored = permit(a);
+        assert_eq!(stored.valid_until, f.now().plus_secs(60));
+        assert_eq!(stored.hard_deadline, original.hard_deadline);
+        assert!(
+            renewed
+                .iter()
+                .any(|r| &r.target.attempt == a && r.authority == stored)
+        );
+    }
+    for a in [&unavailable, &cancelled] {
+        assert_eq!(permit(a), original);
+    }
+}
+
+#[test]
 fn authority_is_renewed_in_windows_up_to_the_hard_deadline() {
     let f = fixture();
     let machine = f.machine("builder");

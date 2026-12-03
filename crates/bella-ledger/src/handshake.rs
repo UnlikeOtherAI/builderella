@@ -451,7 +451,7 @@ fn commit_start(c: &Ctx<'_>, reference: &AttemptRef, epoch: u64) -> Result<Start
 fn renew_authority(c: &Ctx<'_>, reference: &AttemptRef, epoch: u64) -> Result<ExecutionAuthority> {
     check_epoch(c, epoch)?;
     let (attempt, job) = current(c, reference)?;
-    let Some(mut authority) = attempt.authority.filter(|_| attempt.held) else {
+    let Some(authority) = attempt.authority.filter(|_| attempt.held) else {
         return Err(LedgerError::InvalidState(format!(
             "attempt {} holds no start permit to renew",
             attempt.id
@@ -463,6 +463,14 @@ fn renew_authority(c: &Ctx<'_>, reference: &AttemptRef, epoch: u64) -> Result<Ex
             job.id
         )));
     }
+    extend_authority(c, &attempt.id, authority)
+}
+
+fn extend_authority(
+    c: &Ctx<'_>,
+    attempt: &AttemptId,
+    mut authority: ExecutionAuthority,
+) -> Result<ExecutionAuthority> {
     authority.valid_until = c.now.plus(AUTHORITY_WINDOW).min(authority.hard_deadline);
     exec(
         c.conn,
@@ -470,10 +478,38 @@ fn renew_authority(c: &Ctx<'_>, reference: &AttemptRef, epoch: u64) -> Result<Ex
         params![
             to_json(&authority)?,
             ms(authority.valid_until),
-            attempt.id.as_str()
+            attempt.as_str()
         ],
     )?;
     Ok(authority)
+}
+
+fn due_authorities(c: &Ctx<'_>, before: UnixMillis) -> Result<Vec<AuthorityDue>> {
+    all_rows(
+        c.conn,
+        "SELECT a.id, a.generation, a.job_id, a.machine_id, a.authority FROM attempts a
+         JOIN machines m ON m.id = a.machine_id
+         JOIN jobs j ON j.id = a.job_id
+         WHERE a.held = 1 AND a.start_committed_at IS NOT NULL
+           AND a.authority IS NOT NULL AND a.authority_valid_until <= ?1
+           AND a.phase IN ('offered', 'preparing', 'executing', 'collecting')
+           AND m.connected = 1 AND j.cancel_requested = 0 AND a.generation = j.generation
+         ORDER BY a.authority_valid_until, a.id",
+        params![ms(before)],
+        |row| {
+            Ok(AuthorityDue {
+                target: AttemptTarget {
+                    attempt: AttemptRef {
+                        attempt_id: id(row, 0)?,
+                        generation: crate::db::uint32(row, 1)?,
+                    },
+                    job_id: id(row, 2)?,
+                    machine_id: id(row, 3)?,
+                },
+                authority: crate::db::json(row, 4)?,
+            })
+        },
+    )
 }
 
 impl Ledger {
@@ -627,31 +663,27 @@ impl Ledger {
     /// Started, unreleased attempts on connected machines whose authority
     /// lapses at or before `before` and whose job is not being cancelled.
     pub fn attempts_needing_renewal(&self, before: UnixMillis) -> Result<Vec<AuthorityDue>> {
-        self.read(|c| {
-            let due = all_rows(
-                c.conn,
-                "SELECT a.id FROM attempts a
-                 JOIN machines m ON m.id = a.machine_id
-                 JOIN jobs j ON j.id = a.job_id
-                 WHERE a.held = 1 AND a.start_committed_at IS NOT NULL
-                   AND a.authority_valid_until <= ?1
-                   AND a.phase IN ('offered', 'preparing', 'executing', 'collecting')
-                   AND m.connected = 1 AND j.cancel_requested = 0
-                 ORDER BY a.authority_valid_until, a.id",
-                params![ms(before)],
-                |row| id::<AttemptId, _>(row, 0),
-            )?;
-            let mut out = Vec::with_capacity(due.len());
-            for attempt in due {
-                let attempt = attempts::load(c, &attempt)?;
-                if let Some(authority) = attempt.authority {
-                    out.push(AuthorityDue {
-                        target: attempt.target(),
-                        authority,
-                    });
-                }
+        self.read(|c| due_authorities(c, before))
+    }
+
+    /// Renew deliverable permits in a single durable commit. The time, job
+    /// generation and cancellation decision all come from that transaction.
+    /// The caller sends the returned permits only after the commit succeeds.
+    pub fn renew_due_authorities(
+        &self,
+        before: UnixMillis,
+        epoch: u64,
+        deliverable: impl Fn(&MachineId) -> bool,
+    ) -> Result<Vec<AuthorityDue>> {
+        self.write(|c| {
+            check_epoch(c, epoch)?;
+            let mut due = due_authorities(c, before)?;
+            due.retain(|item| deliverable(&item.target.machine_id));
+            for item in &mut due {
+                item.authority =
+                    extend_authority(c, &item.target.attempt.attempt_id, item.authority)?;
             }
-            Ok(out)
+            Ok(due)
         })
     }
 }

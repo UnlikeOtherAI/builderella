@@ -29,18 +29,30 @@ fn interval(period: Duration) -> tokio::time::Interval {
 
 /// The frequent sweeps. Each runs on its own interval.
 pub(crate) async fn run(app: App) {
-    let mut sweep = interval(app.tuning.sweep_interval);
+    tokio::join!(run_sweeps(&app), run_renewals(&app));
+}
+
+async fn run_renewals(app: &App) {
     let mut authority = interval(app.tuning.authority_renew_interval);
     loop {
         tokio::select! {
             () = app.shutdown.cancelled() => return,
+            _ = authority.tick() => report("authority renewal", renew_authority(app).await),
+        }
+    }
+}
+
+async fn run_sweeps(app: &App) {
+    let mut sweep = interval(app.tuning.sweep_interval);
+    loop {
+        tokio::select! {
+            () = app.shutdown.cancelled() => return,
             _ = sweep.tick() => {
-                report("offer expiry", expire_offers(&app).await);
-                report("liveness", liveness(&app).await);
-                report("cancellation", cancellations(&app).await);
-                report("environment leases", environment_leases(&app).await);
+                report("offer expiry", expire_offers(app).await);
+                report("liveness", liveness(app).await);
+                report("cancellation", cancellations(app).await);
+                report("environment leases", environment_leases(app).await);
             }
-            _ = authority.tick() => report("authority renewal", renew_authority(&app).await),
         }
     }
 }
@@ -108,24 +120,13 @@ async fn renew_authority(app: &App) -> Result<(), LedgerError> {
     let shared = app.clone();
     let renewed = app
         .db(move |ledger| {
-            let mut renewed = Vec::new();
-            for due in ledger.attempts_needing_renewal(before)? {
-                // A renewal that cannot be delivered would only make the
-                // ledger believe in authority the worker does not have.
-                if shared.hub.ready(&due.target.machine_id).is_none() {
-                    continue;
-                }
-                match ledger.renew_authority(&due.target.attempt, epoch) {
-                    Ok(authority) => renewed.push((due.target, authority)),
-                    Err(error) => {
-                        debug!(attempt_id = %due.target.attempt.attempt_id, %error, "authority not renewed");
-                    }
-                }
-            }
-            Ok(renewed)
+            ledger
+                .renew_due_authorities(before, epoch, |machine| shared.hub.ready(machine).is_some())
         })
         .await?;
-    for (target, authority) in renewed {
+    for due in renewed {
+        let target = due.target;
+        let authority = due.authority;
         debug!(
             job_id = %target.job_id,
             attempt_id = %target.attempt.attempt_id,
