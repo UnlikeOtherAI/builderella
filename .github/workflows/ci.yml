@@ -36,6 +36,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+        env:
+          # Each CLI end-to-end fixture starts its own controller and worker.
+          # Give the macOS lifecycle fixture the runner while it waits for admission.
+          BELLA_E2E_PARALLEL: ${{ matrix.os == 'macos-latest' && '1' || '' }}
 
   msrv:
     runs-on: ubuntu-latest
