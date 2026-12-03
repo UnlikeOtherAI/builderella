@@ -1,8 +1,7 @@
 [project]
 name = "builderella"
 
-# Workers build each step's environment from scratch, so every recipe puts
-# the user's Rust toolchain on PATH itself.
+# The platform-specific release recipes add the user's Rust toolchain to PATH.
 
 [recipes.check]
 description = "CI's Rust gate on Windows: rustfmt, clippy with warnings as errors, the whole test suite"
@@ -29,6 +28,20 @@ steps = [
   { name = "fmt", run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo fmt --all --check" },
   { name = "clippy", needs = ["fmt"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy -j 1 -p bella-probe -p bella-worker -p bella-contain --all-targets -- -D warnings" },
   { name = "test", needs = ["clippy"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo test -j 1 -p bella-probe -p bella-worker --lib" },
+]
+
+[recipes.check-controller]
+description = "Check the native controller and its ledger on workers with Rust and Cargo"
+hosts = ["any"]
+requires = ["rust>=1.89", "cargo"]
+cpu = 2
+memory = "4GiB"
+disk = "10GiB"
+timeout = "60m"
+steps = [
+  { name = "fmt", run = ["cargo", "fmt", "--all", "--check"] },
+  { name = "test", needs = ["fmt"], run = ["cargo", "test", "--locked", "-j", "2", "-p", "bella-ledger", "-p", "bella-controller"] },
+  { name = "lint", needs = ["test"], run = ["cargo", "clippy", "--locked", "-j", "2", "-p", "bella-ledger", "-p", "bella-controller", "--all-targets", "--", "-D", "warnings"] },
 ]
 
 [recipes.release-linux]
