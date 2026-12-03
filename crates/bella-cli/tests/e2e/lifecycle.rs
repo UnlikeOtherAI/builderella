@@ -88,13 +88,17 @@ fn a16_a_worker_killed_mid_job_releases_the_attempt_only_after_its_restart() {
     let marker = fleet.path().join("first-child-started");
     let run = script(
         r#"if test -f "$RESTART_MARKER"; then exit 0; fi; echo ready > "$RESTART_MARKER" && exec sleep 300"#,
-        r#"if exist "%RESTART_MARKER%" exit /b 0 & echo ready>"%RESTART_MARKER%" & ping -n 301 127.0.0.1 >nul"#,
+        "restart.cmd",
     );
     let recipe = format!(
         "[project]\nname = \"restart\"\n\n[recipes.sleep]\nmax_attempts = 2\ncpu = 1\nmemory = \"128MiB\"\nrun = {run}\nenv = {{ RESTART_MARKER = {} }}\n",
         toml_str(marker.to_str().unwrap())
     );
-    let repo = fleet.repo("restart", &[("builderella.toml", &recipe)]);
+    let batch = "@echo off\r\nif exist \"%RESTART_MARKER%\" exit /b 0\r\n>\"%RESTART_MARKER%\" echo ready\r\nif errorlevel 1 exit /b 1\r\nping -n 301 127.0.0.1 >nul\r\n";
+    let repo = fleet.repo(
+        "restart",
+        &[("builderella.toml", &recipe), ("restart.cmd", batch)],
+    );
     let id = submit(&fleet, &repo);
     eventually("the first restart-test child to start", PATIENCE, || {
         let job = fleet.job(&id);
