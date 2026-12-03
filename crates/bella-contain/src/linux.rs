@@ -797,9 +797,15 @@ impl Scope for CgroupScope {
             .ok()
             .flatten()
             .unwrap_or(0);
-        Ok(self
-            .oom_kills()
-            .map(|memory| crate::LimitHits { memory, processes }))
+        let memory = local_memory_limit_kills(&self.path);
+        Ok(memory
+            .map(|memory| crate::LimitHits { memory, processes })
+            .or_else(|| {
+                (processes > 0).then_some(crate::LimitHits {
+                    memory: 0,
+                    processes,
+                })
+            }))
     }
 
     /// `detail` is the cgroup directory and never changes.
@@ -1274,6 +1280,19 @@ fn parse_pids(text: &str) -> Vec<u32> {
         .collect()
 }
 
+/// A nested sandbox can exhaust its own limit while the enclosing build has
+/// ample memory. Local OOM events identify pressure at this boundary; the
+/// victim can live anywhere in its subtree. Without local evidence the
+/// controller cannot attribute a kill to this limit.
+fn local_memory_limit_kills(scope: &Path) -> Option<u64> {
+    let local_oom = read_kv(&scope.join("memory.events.local"), "oom").ok()??;
+    if local_oom == 0 {
+        return Some(0);
+    }
+    let kills = read_kv(&scope.join("memory.events"), "oom_kill").ok()??;
+    Some(local_oom.min(kills))
+}
+
 fn read_kv(path: &Path, key: &str) -> io::Result<Option<u64>> {
     Ok(parse_kv(&fs::read_to_string(path)?, key))
 }
@@ -1361,6 +1380,21 @@ fn wait_bounded(child: &mut dyn Child, limit: Duration) -> Option<ExitInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_oom_does_not_count_as_the_builds_own_memory_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        fs::write(path.join("memory.events"), "oom 14\noom_kill 14\n").unwrap();
+        assert_eq!(local_memory_limit_kills(path), None);
+        fs::write(path.join("memory.events.local"), "oom 0\noom_kill 0\n").unwrap();
+        assert_eq!(local_memory_limit_kills(path), Some(0));
+        // This time the outer limit was hit and the victim was in a child.
+        fs::write(path.join("memory.events.local"), "oom 1\noom_kill 0\n").unwrap();
+        assert_eq!(local_memory_limit_kills(path), Some(1));
+        fs::write(path.join("memory.events"), "oom 1\noom_kill 0\n").unwrap();
+        assert_eq!(local_memory_limit_kills(path), Some(0));
+    }
 
     #[test]
     fn own_cgroup_is_the_unified_line() {
