@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Check a staged bella executable's fleet access from a temporary LaunchAgent."""
+
+import argparse
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+def launchctl(*args):
+    return subprocess.run(
+        ["/bin/launchctl", *args], capture_output=True, timeout=10, check=False
+    )
+
+
+def check(binary, machine_id, credentials):
+    if sys.platform != "darwin":
+        raise ValueError("run this on the Mac where the worker LaunchAgent is installed")
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError("the staged executable is missing or cannot be executed")
+
+    domain = f"gui/{os.getuid()}"
+    label = f"org.builderella.upgrade-check.{uuid.uuid4().hex}"
+    target = f"{domain}/{label}"
+    args = [str(binary.resolve())]
+    if credentials:
+        args.extend(["--credentials", str(credentials.resolve())])
+    args.extend(["machine", "show", machine_id])
+    with tempfile.TemporaryDirectory() as directory:
+        plist = Path(directory) / "probe.plist"
+        with plist.open("wb") as dest:
+            plistlib.dump(
+                {
+                    "Label": label,
+                    "ProgramArguments": args,
+                    "RunAtLoad": True,
+                    "StandardOutPath": os.devnull,
+                    "StandardErrorPath": os.devnull,
+                },
+                dest,
+            )
+        try:
+            if launchctl("bootstrap", domain, str(plist)).returncode:
+                raise RuntimeError("could not load the probe in the worker's login session")
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                status = launchctl("print", target)
+                if status.returncode:
+                    raise RuntimeError("launchd could not report the probe's status")
+                exit_code = re.search(rb"^\s*last exit code = (\d+)\s*$", status.stdout, re.M)
+                if exit_code:
+                    code = int(exit_code[1])
+                    if code:
+                        raise RuntimeError(f"fleet lookup from the LaunchAgent exited with {code}")
+                    return
+                time.sleep(0.25)
+            raise RuntimeError("fleet lookup from the LaunchAgent timed out")
+        finally:
+            if launchctl("bootout", target).returncode and not launchctl("print", target).returncode:
+                raise RuntimeError("could not remove the temporary LaunchAgent")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help="staged bella executable at its final path")
+    parser.add_argument("machine_id", help="worker's enrolled machine ID on the target fleet")
+    parser.add_argument(
+        "--credentials", type=Path, help="existing credentials for reading the fleet"
+    )
+    args = parser.parse_args()
+    try:
+        check(args.binary, args.machine_id, args.credentials)
+    except subprocess.TimeoutExpired:
+        parser.exit(1, "Upgrade check failed: launchctl timed out.\n")
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"Upgrade check failed: {error}\n")
+    print("Staged bella read the enrolled machine from the LaunchAgent.")
+
+
+if __name__ == "__main__":
+    main()
