@@ -85,6 +85,7 @@ impl Call<'_> {
 
 /// A successful result: text for the model and the same facts as JSON.
 pub(crate) struct Output {
+    pub is_error: bool,
     pub text: String,
     pub structured: Value,
 }
@@ -92,6 +93,7 @@ pub(crate) struct Output {
 impl Output {
     pub(crate) fn new(lines: Vec<String>, fields: Map<String, Value>) -> Self {
         Self {
+            is_error: false,
             text: lines.join("\n"),
             structured: Value::Object(fields),
         }

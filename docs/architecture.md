@@ -585,10 +585,8 @@ reply. The submit receipt identifies created jobs, idempotent replays and
 reused results. Cache reads use the latest terminal evidence for the exact
 component, specification and caller-declared external context. The ledger
 compares the producer's recorded inventory with its connected worker before
-reusing a released success and records a reuse event. Fresh jobs are private
-to their request and publish no reusable result.
+reusing a released success and records a reuse event. Fresh jobs publish no reusable result. A subsequent failure of the same project, principal, source, specification and origin invalidates earlier successes.
 
-`POST /jobs/{id}/cancel-session` checks authenticated ownership and
-recorded session. An explicit replacement also checks project, recipe,
+`POST /jobs/{id}/cancel-session` checks authenticated ownership. Replacement requires the original recorded session. An explicit replacement also checks project, recipe,
 submission order and the caller's confirmation that consumers were checked.
-The existing cleanup and release protocol handles every accepted cancellation.
+Direct cancellation via the dashboard or CLI requires the submitting principal or a fleet administrator. The existing cleanup and release protocol handles every accepted cancellation.

@@ -136,7 +136,7 @@ pub(crate) fn finish(
     )?;
     exec(
         c.conn,
-        "UPDATE jobs SET finished_seq = ?1 WHERE id = ?2 AND result_cache_key IS NOT NULL",
+        "UPDATE jobs SET finished_seq = ?1 WHERE id = ?2",
         params![crate::db::int(finished_seq)?, job.id.as_str()],
     )?;
     Ok(())
@@ -347,7 +347,19 @@ fn submit(
         value.submission = Some(kind);
         Ok(value)
     };
-    let request_digest = Digest::of_bytes(to_json(request)?.as_bytes());
+    // Reconnecting an MCP client changes its session label, not its build intent.
+    // The original job retains the session that actually submitted it.
+    let digest_request;
+    let identity = if request.build.is_some() {
+        digest_request = SubmitJobRequest {
+            session: None,
+            ..request.clone()
+        };
+        &digest_request
+    } else {
+        request
+    };
+    let request_digest = Digest::of_bytes(to_json(identity)?.as_bytes());
     if let Some(key) = idempotency_key {
         if key.is_empty() || key.len() > 255 {
             return Err(LedgerError::Invalid(
@@ -452,6 +464,11 @@ fn submit(
                                     WHERE a.job_id=j.id AND a.generation=j.generation
                                     AND a.cache_inventory=m.inventory AND m.connected=1
                                     AND m.retired_at IS NULL)
+                        AND NOT EXISTS (SELECT 1 FROM jobs later WHERE later.project_id=j.project_id
+                            AND later.principal_id=j.principal_id AND later.snapshot_id=j.snapshot_id
+                            AND later.spec=j.spec AND later.origin_platform=j.origin_platform
+                            AND later.phase='finished' AND later.finished_seq>j.finished_seq
+                            AND later.outcome!=?4)
                  FROM jobs j WHERE j.project_id=?1 AND j.principal_id=?2 AND j.result_cache_key=?3
                    AND j.phase='finished' ORDER BY j.finished_seq DESC LIMIT 1",
                 params![

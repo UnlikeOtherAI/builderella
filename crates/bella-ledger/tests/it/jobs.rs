@@ -558,7 +558,9 @@ fn a11_session_replacement_checks_ownership_order_and_consumers() {
         replacement: Some(newer.clone()),
         confirmed_no_consumers: false,
     };
-    let cancel = |job, guard| f.ledger.cancel_for_principal(job, &f.dev, Some(guard));
+    let cancel = |job: &JobId, guard: &SessionCancellation| {
+        f.ledger.cancel_for_principal(job, &f.dev, Some(guard))
+    };
     assert!(cancel(&old, &guard).is_err());
     guard.confirmed_no_consumers = true;
     guard.replacement = Some(old.clone());
@@ -574,4 +576,93 @@ fn a11_session_replacement_checks_ownership_order_and_consumers() {
         Some(Outcome::Cancelled)
     );
     assert!(!f.ledger.job(&newer).unwrap().cancel_requested);
+}
+
+#[test]
+fn fresh_failure_invalidates_a_green_for_the_same_execution() {
+    let f = fixture();
+    let mut r = f.request("app", spec());
+    r.cache_context = Some("locked".into());
+    let send =
+        |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap().id;
+    let green = send(&r);
+    let m = f.machine("worker");
+    f.finish(&f.start(&green, &m), Outcome::Succeeded);
+    let mut fresh = r.clone();
+    fresh.cache_context = None;
+    let failed = send(&fresh);
+    f.finish(
+        &f.start(&failed, &m),
+        Outcome::Failed {
+            step: None,
+            exit_code: Some(1),
+        },
+    );
+    assert_ne!(send(&r), green);
+}
+
+#[test]
+fn a11_plain_cancel_after_reconnect_requires_authenticated_ownership() {
+    use bella_core::api::{Role, SessionCancellation};
+    let f = fixture();
+    let old = f.submit("app");
+    let other = f
+        .ledger
+        .create_principal("other", Role::Developer, "other-hash")
+        .unwrap();
+    let guard = SessionCancellation {
+        session_id: bella_core::SessionId::generate(),
+        replacement: None,
+        confirmed_no_consumers: false,
+    };
+    assert!(
+        f.ledger
+            .cancel_for_principal(&old, &other.id, None)
+            .is_err()
+    );
+    assert!(
+        f.ledger
+            .cancel_for_principal(&old, &other.id, Some(&guard))
+            .is_err()
+    );
+    assert!(!f.ledger.job(&old).unwrap().cancel_requested);
+    f.ledger
+        .cancel_for_principal(&old, &f.dev, Some(&guard))
+        .unwrap();
+    assert_eq!(
+        f.ledger.job(&old).unwrap().outcome,
+        Some(Outcome::Cancelled)
+    );
+}
+
+/// A21: retry a partly accepted component selection after the MCP process restarts.
+#[test]
+fn a21_component_retry_keeps_the_original_job_and_its_owner_session() {
+    use bella_core::api::{BuildClaim, SessionInfo, SubmissionKind};
+    let f = fixture();
+    let mut request = f.request("site", spec());
+    request.build = Some(BuildClaim {
+        key: "component-set-1".into(),
+        digest: bella_core::Digest::of_bytes(b"source and selection"),
+    });
+    let mut session = SessionInfo {
+        id: bella_core::SessionId::generate(),
+        label: None,
+        agent: None,
+        origin_machine: None,
+        thread_ref: None,
+    };
+    request.session = Some(session.clone());
+    let submit =
+        |r: &bella_core::api::SubmitJobRequest, key| f.ledger.submit_job(&f.dev, Some(key), r);
+    let original = submit(&request, "part-1").unwrap();
+    session.id = bella_core::SessionId::generate();
+    request.session = Some(session);
+    let resumed = submit(&request, "part-1").unwrap();
+    assert_eq!(resumed.id, original.id);
+    assert_eq!(resumed.session, original.session);
+    assert_eq!(resumed.submission, Some(SubmissionKind::ReplayedRequest));
+    request.build.as_mut().unwrap().digest = bella_core::Digest::of_bytes(b"other source");
+    assert!(submit(&request, "part-2").is_err());
+    assert_eq!(f.ledger.list_jobs(&Default::default()).unwrap().len(), 1);
 }

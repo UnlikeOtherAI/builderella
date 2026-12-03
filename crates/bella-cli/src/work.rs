@@ -364,6 +364,9 @@ pub fn submit(
     session: Option<SessionInfo>,
 ) -> Result<Submitted, WorkError> {
     let prepared = prepare(client, request)?;
+    if request.cache_context.is_some() {
+        require_component_support(client)?;
+    }
     let pinned = capture(&prepared)?;
     let full_snapshot = pinned.source.snapshot_id.clone();
     let mut captured = pinned.source;
@@ -550,6 +553,13 @@ fn publish(
     })
 }
 
+pub(super) fn require_component_support(client: &BlockingClient) -> Result<(), WorkError> {
+    if client.version()?["component_builds_v1"].as_bool() != Some(true) {
+        return Err(WorkError::Local("upgrade the controller to use component builds, result reuse and ownership-checked agent cancellation".into()));
+    }
+    Ok(())
+}
+
 /// Validate every component before queueing the first. All components use the same local spool.
 pub fn submit_build(
     client: &BlockingClient,
@@ -572,6 +582,7 @@ pub fn submit_build(
             "select between one and 32 independent components".into(),
         ));
     }
+    require_component_support(client)?;
     let selection_bytes =
         serde_json::to_vec(&build).map_err(|e| WorkError::Local(e.to_string()))?;
     let mut seen = BTreeSet::new();

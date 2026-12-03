@@ -261,13 +261,19 @@ pub(super) fn build(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResu
             inline(recipe, 128)
         ));
     }
-    Ok(Output::new(
+    let partial = receipt.error.is_some();
+    if let Some(error) = &receipt.error {
+        lines.push(inline(&error.message, 512));
+    }
+    let mut output = Output::new(
         lines,
         as_map(
             serde_json::to_value(receipt)
                 .map_err(|_| Failure::Other("cannot encode build receipt".into()))?,
         ),
-    ))
+    );
+    output.is_error = partial;
+    Ok(output)
 }
 
 pub(super) fn submit_input() -> Value {

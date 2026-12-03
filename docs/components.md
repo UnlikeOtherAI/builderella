@@ -46,7 +46,7 @@ use one captured source tree, including uncommitted changes. Additional
 capture roots use logical paths prefixed with their mount. Bella validates
 all selected input paths before publishing any jobs. Check `stopped_at`
 and `error` in the receipt. On a partial submission retry the identical
-document and source from the original session. A changed source or selection
+document and source, including after reconnecting. A changed source or selection
 requires a new build key. The CLI also returns nonzero on a partial receipt.
 
 Use a reproducible recipe and require the toolchain and platform named by
@@ -64,7 +64,7 @@ must still be connected with the inventory recorded for that attempt. This
 includes platform, worker version and advertised capabilities. A portable
 recipe's cached result proves the original worker only. Select a platform
 in the recipe for a required platform check. Bump the cache context to start
-a new generation after an external input changes. A hit still captures
+a new generation after an external input changes. A later failed fresh check of the same inputs and specification also invalidates an earlier green. A hit still captures
 and hashes the source. Independent in-flight jobs keep their own IDs.
 Read the receipt's `submission` and job ID. A reused result keeps its
 original execution time, artifacts and worker. A retry with the same
@@ -78,7 +78,7 @@ when it already verifies the intended inputs, platform and target. When a new
 version is needed, keep its receipt first. Ask who needs the old revision,
 including other sessions, PR checks and release consumers. Only after
 confirming ownership and that the old result is obsolete, call `cancel_job`
-with **the old ID**, `replacement_job_id` and `confirmed_no_consumers: true`. The controller checks the newer job, authenticated principal, session, project and recipe before accepting cancellation. MCP cancellation of jobs with different or missing session attribution is refused. Watch that job through cleanup and reservation release.
+with **the old ID**, `replacement_job_id` and `confirmed_no_consumers: true`. The controller checks the newer job, authenticated principal, session, project and recipe before accepting cancellation. Plain MCP cancellation remains available to the submitting principal after a reconnect or for a CLI job. Replacement requires the original recorded session. The administrative cancellation endpoint also permits a fleet administrator. Watch that job through cleanup and reservation release.
 Other sessions and merge batches may still need the original result. Bella
 does not infer supersession from submission order.
 

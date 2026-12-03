@@ -129,6 +129,7 @@ impl FleetOps for Fleet {
         id: &JobId,
         guard: &bella_core::api::SessionCancellation,
     ) -> Result<JobView, ApiError> {
+        work::require_component_support(&self.client).map_err(work::WorkError::into_api_error)?;
         self.client
             .cancel_session_job(id, guard)
             .map_err(|e| e.into_api_error())

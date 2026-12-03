@@ -168,7 +168,12 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
     );
     assert_eq!(replay["components"][1]["submission"], "replayed_request");
     std::fs::write(repo.join("source.txt"), "new revision").unwrap();
-    let mismatch = session.call("submit_build", selection);
+    let failed = session.request(
+        "tools/call",
+        json!({"name":"submit_build","arguments":selection}),
+    );
+    assert_eq!(failed["isError"], true);
+    let mismatch = &failed["structuredContent"];
     assert_eq!(mismatch["stopped_at"], "build");
     assert!(mismatch["components"].as_array().unwrap().is_empty());
     assert!(mismatch["error"].is_object());

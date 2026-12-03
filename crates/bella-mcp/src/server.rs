@@ -864,7 +864,7 @@ fn list_result(revision: Revision) -> Map<String, Value> {
 fn tool_result(revision: Revision, finished: Finished) -> Map<String, Value> {
     let mut result = Map::new();
     let (text, structured, is_error) = match finished {
-        Finished::Success(output) => (output.text, Some(output.structured), false),
+        Finished::Success(output) => (output.text, Some(output.structured), output.is_error),
         Finished::Error(text) => (text, None, true),
         Finished::Abandoned => (String::new(), None, true),
     };

@@ -129,6 +129,7 @@ async fn version(_: Reader) -> Json<serde_json::Value> {
         "version": CONTROLLER_VERSION,
         "protocol_version": PROTOCOL_VERSION,
         "api_prefix": API_PREFIX,
+        "component_builds_v1": true,
     }))
 }
 

@@ -802,25 +802,33 @@ impl Ledger {
         guard: Option<&bella_core::api::SessionCancellation>,
     ) -> Result<CancelOutcome> {
         self.write(|c| {
-            let actor=crate::identity::load_principal(c,principal)?;
-            let old=jobs::view(c,job,false)?;
-            if actor.revoked_at.is_some() || actor.role < bella_core::api::Role::Developer ||
-                (old.principal_id != *principal && (guard.is_some() || actor.role != bella_core::api::Role::Admin)) {
-                return Err(LedgerError::PolicyDenied("only the submitting principal or a fleet administrator can cancel this job".into()));
+            let actor = crate::identity::load_principal(c, principal)?;
+            let old = jobs::view(c, job, false)?;
+            let administrative = guard.is_none() && actor.role == Role::Admin;
+            if actor.revoked_at.is_some() || actor.role < Role::Developer
+                || (old.principal_id != *principal && !administrative) {
+                return Err(LedgerError::PolicyDenied(
+                    "only the submitting principal or a fleet administrator can cancel this job".into(),
+                ));
             }
-            if let Some(guard)=guard {
-                if old.session.as_ref().map(|s|&s.id)!=Some(&guard.session_id) {
-                    return Err(LedgerError::PolicyDenied("the job belongs to another or unknown session".into()));
+            if let Some(guard) = guard && let Some(replacement) = &guard.replacement {
+                if !guard.confirmed_no_consumers || old.recipe == "(ad-hoc)"
+                    || old.session.as_ref().map(|s| &s.id) != Some(&guard.session_id) {
+                    return Err(LedgerError::PolicyDenied(
+                        "replacement needs a named recipe owned by this session and confirmation that its consumers were checked".into(),
+                    ));
                 }
-                if let Some(replacement)=&guard.replacement {
-                    let valid=crate::db::count(c.conn,"SELECT COUNT(*) FROM jobs n JOIN jobs o ON o.id=?1
-                        WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
-                        AND o.session_id=n.session_id AND o.project_id=n.project_id AND o.recipe=n.recipe
-                        AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
-                        params![job.as_str(),replacement.as_str(),to_json(&Outcome::Succeeded)?])?;
-                    if !guard.confirmed_no_consumers || valid==0 {
-                        return Err(LedgerError::PolicyDenied("replacement requires a newer viable job of the same owner, session, project and recipe, and explicit confirmation that the old result has no remaining consumers".into()));
-                    }
+                let valid = count(c.conn,
+                    "SELECT COUNT(*) FROM jobs n JOIN jobs o ON o.id=?1
+                     WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
+                       AND o.session_id=n.session_id AND o.project_id=n.project_id AND o.recipe=n.recipe
+                       AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
+                    params![job.as_str(), replacement.as_str(), to_json(&Outcome::Succeeded)?],
+                )?;
+                if valid == 0 {
+                    return Err(LedgerError::PolicyDenied(
+                        "replacement must identify a newer viable job of the same owner, session, project and recipe".into(),
+                    ));
                 }
             }
             request_cancel(c,job)
