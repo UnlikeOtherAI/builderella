@@ -1,7 +1,7 @@
 //! Jobs across cancellation and restarts of the worker and the controller,
 //! and the machine owner's offline pause.
 
-use crate::support::{Fleet, Options, PATIENCE, eventually, sleep_script};
+use crate::support::{Fleet, Options, PATIENCE, eventually, script, sleep_script, toml_str};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,55 @@ fn wait_until_running(fleet: &Fleet, id: &str) -> Value {
             .any(|step| step["state"] == "running");
         running.then_some(job)
     })
+}
+
+/// The first child signals that it started, then waits for the test to
+/// release it or for the worker to stop it. A retry uses the same marker
+/// in the private fixture directory and can finish immediately.
+fn start_gated_job(
+    fleet: &Fleet,
+    project: &str,
+    max_attempts: u32,
+) -> (String, std::path::PathBuf) {
+    let started = fleet.path().join("child-started");
+    let finish = fleet.path().join("child-finish");
+    let run = script(
+        r#"if test -f "$START_MARKER"; then exit 0; fi
+echo ready > "$START_MARKER" || exit 1
+while ! test -f "$FINISH_MARKER"; do sleep 1; done"#,
+        "gate.cmd",
+    );
+    let batch = concat!(
+        "@echo off\r\n",
+        "if exist \"%START_MARKER%\" exit /b 0\r\n",
+        ">\"%START_MARKER%\" echo ready\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        ":wait\r\n",
+        "if exist \"%FINISH_MARKER%\" exit /b 0\r\n",
+        "ping -n 2 127.0.0.1 >nul\r\n",
+        "goto wait\r\n",
+    );
+    let recipe = format!(
+        "[project]\nname = \"{project}\"\n\n[recipes.gate]\nmax_attempts = {max_attempts}\ncpu = 1\nmemory = \"128MiB\"\ntimeout = \"5m\"\nrun = {run}\nenv = {{ START_MARKER = {}, FINISH_MARKER = {} }}\n",
+        toml_str(started.to_str().unwrap()),
+        toml_str(finish.to_str().unwrap())
+    );
+    let repo = fleet.repo(
+        project,
+        &[("builderella.toml", &recipe), ("gate.cmd", batch)],
+    );
+    let id = submit(fleet, &repo);
+    eventually("the fixture child to start", PATIENCE, || {
+        let job = fleet.job(&id);
+        assert_ne!(
+            job["phase"], "finished",
+            "fixture exited before the test action: {}",
+            job["outcome"]["type"]
+        );
+        let running = job["attempts"].as_array()?.last()?["started_at"].is_number();
+        (started.is_file() && running).then_some(())
+    });
+    (id, finish)
 }
 
 /// A11/A13-style cancellation end to end: cancelling a running job is a
@@ -82,14 +131,7 @@ fn a11_cancel_of_a_running_job_ends_after_the_workers_cleanup() {
 #[test]
 fn a16_a_worker_killed_mid_job_releases_the_attempt_only_after_its_restart() {
     let mut fleet = Fleet::start(Options::default());
-    let repo = sleeper_repo(
-        &fleet,
-        "restart",
-        6,
-        "max_attempts = 2\ncpu = 1\nmemory = \"128MiB\"\n",
-    );
-    let id = submit(&fleet, &repo);
-    wait_until_running(&fleet, &id);
+    let (id, _) = start_gated_job(&fleet, "restart", 2);
 
     fleet.kill_worker(0);
     // Without the worker, nothing can prove the process is gone: the
@@ -139,15 +181,14 @@ fn a16_a_worker_killed_mid_job_releases_the_attempt_only_after_its_restart() {
 #[test]
 fn a60_a_restarted_controller_reconciles_before_any_new_offer() {
     let mut fleet = Fleet::start(Options::default());
-    let repo = sleeper_repo(&fleet, "reconcile", 6, "");
-    let id = submit(&fleet, &repo);
-    wait_until_running(&fleet, &id);
+    let (id, finish) = start_gated_job(&fleet, "reconcile", 1);
     let epoch_before = fleet.fleet_view()["controller_epoch"].as_u64().unwrap();
 
     fleet.restart_controller();
     let view = fleet.fleet_view();
     assert_eq!(view["controller_epoch"].as_u64().unwrap(), epoch_before + 1);
     fleet.wait_for_connected(1);
+    std::fs::write(finish, b"finish").unwrap();
 
     let waited = fleet.bella(&["--json", "wait", &id, "--timeout", "2m"]);
     assert_eq!(waited.code, 0, "{}\n{}", waited.stderr, fleet.daemon_logs());
@@ -212,9 +253,7 @@ fn a_pause_made_offline_stops_new_offers_after_the_worker_reconnects() {
 #[test]
 fn a21_ctrl_c_during_a_wait_stops_waiting_and_cancels_nothing() {
     let fleet = Fleet::start(Options::default());
-    let repo = sleeper_repo(&fleet, "interrupt", 5, "");
-    let id = submit(&fleet, &repo);
-    wait_until_running(&fleet, &id);
+    let (id, finish) = start_gated_job(&fleet, "interrupt", 1);
 
     let mut waiting = fleet.spawn("wait", &["wait", &id]);
     std::thread::sleep(Duration::from_secs(1));
@@ -227,6 +266,7 @@ fn a21_ctrl_c_during_a_wait_stops_waiting_and_cancels_nothing() {
 
     let job = fleet.job(&id);
     assert_eq!(job["cancel_requested"], false, "{job}");
+    std::fs::write(finish, b"finish").unwrap();
     let waited = fleet.bella(&["--json", "wait", &id, "--timeout", "1m"]);
     assert_eq!(waited.code, 0, "{}", waited.stderr);
     assert_eq!(waited.json()["job"]["outcome"]["type"], "succeeded");

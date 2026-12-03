@@ -652,11 +652,11 @@ impl Core {
         }
         // Released attempts whose events or logs are still owed.
         for record in self.journal.attempts().unwrap_or_default() {
-            if record.state == LocalAttemptState::Released {
-                if record.last_event_seq > record.acked_event_seq {
-                    self.events_pending(&record.attempt.attempt_id);
-                }
-                self.logs.open(&record.attempt, &self.journal);
+            if record.state == LocalAttemptState::Released
+                && record.last_event_seq > record.acked_event_seq
+            {
+                self.events_pending(&record.attempt.attempt_id);
+                self.logs.open(&record.attempt, &self.journal).close();
             }
         }
     }
@@ -1136,9 +1136,24 @@ impl Core {
                 continue;
             };
             let mut conn = self.conn();
-            let sent = conn.event_sent.entry(attempt).or_insert(0);
+            let sent = conn.event_sent.entry(attempt.clone()).or_insert(0);
             for event in events {
                 if event.seq > *sent {
+                    // The ledger seals output when it processes Released. The
+                    // preceding events and control traffic can flow while log
+                    // acknowledgements make room for the rest of the spool.
+                    if matches!(event.event, AttemptEvent::Released { .. })
+                        && self
+                            .logs
+                            .get(&attempt)
+                            .is_some_and(|logs| logs.awaiting_delivery())
+                    {
+                        self.pending_events
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(attempt.clone());
+                        break;
+                    }
                     *sent = event.seq;
                     out.push(WorkerMsg::AttemptEvent { event });
                 }
@@ -1650,6 +1665,11 @@ impl Core {
                 // Released here, not wanted there: its events get this
                 // connection to be delivered, then it is forgotten.
                 (ReconcileAction::Abort, LocalAttemptState::Released) => {
+                    // An older worker may have sent Released before its log
+                    // tail. Replaying the proof must work even when the
+                    // controller already sealed the stream and cannot advance
+                    // its log offset. Keep the local bytes for retention.
+                    self.logs.retire(id);
                     let old = record
                         .released_at
                         .is_some_and(|at| now.since(at) >= self.tuning.released_retention);

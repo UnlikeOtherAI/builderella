@@ -111,6 +111,72 @@ fn the_log_allowance_truncates_with_a_marker_and_the_step_still_finishes() {
 }
 
 #[test]
+fn release_waits_for_the_log_tail_across_send_windows() {
+    let mut h = Harness::new();
+    h.tuning.max_unacked_log_bytes = 4096;
+    h.start_connected();
+    h.ctl.auto_ack = false;
+    let offer = h.launch(spec(vec![helper("flood", "flood|64000")]));
+    let id = offer.attempt.attempt_id;
+    // The child has exited with more bytes than the connection can send.
+    assert_eq!(h.ctl.wait_outcome(&id), Outcome::Succeeded);
+    h.ctl.auto_ack = true;
+    h.ctl.ack_everything();
+    h.ctl.wait_released(&id);
+    assert!(
+        h.ctl
+            .log(&id, "flood", LogStream::Stdout)
+            .contains("flood-done")
+    );
+}
+
+#[test]
+fn restart_preserves_a_legacy_sealed_tail_without_sending_it_again() {
+    let mut h = Harness::new();
+    h.start_connected();
+    let old = h
+        .launch(spec(vec![helper("build", "lines|1|0")]))
+        .attempt
+        .attempt_id;
+    h.ctl.wait_released(&old);
+    wait_until("the controller's release acknowledgement", || {
+        let record = h.journal().attempt(&old).unwrap().unwrap();
+        record.acked_event_seq == record.last_event_seq
+    });
+    h.stop().unwrap();
+
+    // Earlier workers could persist a release acknowledgement while bytes
+    // still remained on disk past the controller's sealed log offset.
+    let spool = h
+        .data_dir()
+        .join(bella_worker::SPOOL_DIR)
+        .join(old.as_str());
+    std::fs::create_dir_all(&spool).unwrap();
+    let tail = spool.join("legacy.stdout.00000000000000000000.log");
+    std::fs::write(&tail, [b'x'; 8192]).unwrap();
+    h.journal()
+        .record_log_produced(&old, "legacy", LogStream::Stdout, 8192)
+        .unwrap();
+    h.tuning.max_unacked_log_bytes = 4096;
+    h.start_connected();
+    let next = h
+        .launch(spec(vec![helper("after", "lines|1|0")]))
+        .attempt
+        .attempt_id;
+    h.ctl.wait_released(&next);
+    assert!(!h.ctl.log(&next, "after", LogStream::Stdout).is_empty());
+    assert!(h.ctl.log(&old, "legacy", LogStream::Stdout).is_empty());
+    assert_eq!(
+        h.journal()
+            .log_offsets(&old, "legacy", LogStream::Stdout)
+            .unwrap()
+            .acked,
+        0
+    );
+    assert_eq!(std::fs::metadata(tail).unwrap().len(), 8192);
+}
+
+#[test]
 fn a68_a_log_flood_does_not_delay_commands_or_heartbeats() {
     let mut h = Harness::new();
     h.start_connected();

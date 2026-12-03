@@ -64,6 +64,8 @@ struct Stream {
     acked: u64,
     /// Bytes handed to the current connection.
     sent: u64,
+    /// A read or journal failure prevents sending this stream on this connection.
+    unavailable: bool,
     /// The producer hit the allowance; `produced` is final.
     truncated: bool,
     /// The final, truncated chunk went out on the current connection.
@@ -71,6 +73,13 @@ struct Stream {
     /// What the journal was told.
     journal_produced: u64,
     journal_truncated: bool,
+}
+
+impl Stream {
+    fn has_unsent(&self) -> bool {
+        !self.unavailable
+            && (self.sent < self.produced || (self.truncated && !self.truncation_sent))
+    }
 }
 
 struct Inner {
@@ -326,8 +335,16 @@ impl AttemptLogs {
     fn reset_sent(&self) {
         for stream in self.lock().streams.values_mut() {
             stream.sent = stream.acked;
+            stream.unavailable = false;
             stream.truncation_sent = false;
         }
+    }
+
+    pub(crate) fn awaiting_delivery(&self) -> bool {
+        self.lock()
+            .streams
+            .values()
+            .any(|s| !s.unavailable && (s.acked < s.produced || s.has_unsent()))
     }
 
     fn outstanding(&self) -> u64 {
@@ -358,16 +375,15 @@ impl AttemptLogs {
     /// first. Returns the chunk and the number of bytes it carries.
     fn next_chunk(&self, journal: &Journal, max: usize) -> Option<(LogChunk, u64)> {
         let mut inner = self.lock();
-        let pending = |stream: &Stream| {
-            stream.sent < stream.produced || (stream.truncated && !stream.truncation_sent)
-        };
         let key = {
             let turn = inner.turn.as_ref();
-            let later = inner
+            let later = inner.streams.iter().filter(|(key, stream)| {
+                turn.is_some_and(|turn| *key > turn) && stream.has_unsent()
+            });
+            let wrapped = inner
                 .streams
                 .iter()
-                .filter(|(key, stream)| turn.is_some_and(|turn| *key > turn) && pending(stream));
-            let wrapped = inner.streams.iter().filter(|(_, stream)| pending(stream));
+                .filter(|(_, stream)| stream.has_unsent());
             later.chain(wrapped).next().map(|(key, _)| key.clone())?
         };
         inner.turn = Some(key.clone());
@@ -378,6 +394,8 @@ impl AttemptLogs {
                 Ok(_) => stream.journal_produced = stream.produced,
                 Err(error) => {
                     tracing::warn!(attempt = %id, %error, "could not journal a log offset");
+                    stream.unavailable = true;
+                    self.wake.notify_one();
                     return None;
                 }
             }
@@ -387,6 +405,8 @@ impl AttemptLogs {
                 Ok(_) => stream.journal_truncated = true,
                 Err(error) => {
                     tracing::warn!(attempt = %id, %error, "could not journal a log truncation");
+                    stream.unavailable = true;
+                    self.wake.notify_one();
                     return None;
                 }
             }
@@ -399,7 +419,8 @@ impl AttemptLogs {
                     // The bytes are gone from disk; nothing more of this
                     // stream can be delivered.
                     tracing::warn!(attempt = %id, step = %key.0, offset, "log spool segment is unreadable");
-                    stream.sent = stream.produced;
+                    stream.unavailable = true;
+                    self.wake.notify_one();
                     return None;
                 }
             }
@@ -534,6 +555,13 @@ impl LogHub {
 
     pub(crate) fn get(&self, attempt: &AttemptId) -> Option<Arc<AttemptLogs>> {
         self.attempts().get(attempt).cloned()
+    }
+
+    /// The controller disowned this locally released attempt. Preserve its
+    /// files and offsets without counting them in the transport window.
+    pub(crate) fn retire(&self, attempt: &AttemptId) {
+        self.attempts().remove(attempt);
+        self.wake.notify_one();
     }
 
     /// Drop an attempt's spool, files included.
