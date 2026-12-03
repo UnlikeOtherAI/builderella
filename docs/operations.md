@@ -123,12 +123,30 @@ Everything the controller knows is in its data directory: `ledger.sqlite`
 
 ## Upgrades
 
-All machines in a fleet must speak the same protocol version; a worker with
-another one is refused at connection time with the reason. To upgrade:
+All machines in a fleet must speak the same protocol version. The controller
+refuses a worker with another version and reports the reason.
+
+For a macOS worker, check the staged executable from the worker's login
+session before draining it. A binary can reach the LAN from Terminal and
+lose access when launched as a LaunchAgent. With CLI read access to the
+fleet, run the following as the worker's account. Set `machine_id` to the
+enrolled ID from `bella worker status`.
+
+```sh
+python3 scripts/dev/check-macos-worker-upgrade.py /absolute/path/to/staged/bella "$machine_id"
+```
+
+This starts a temporary LaunchAgent that asks the controller for that machine.
+Use `--credentials <file>` if the read credentials are outside the account's
+default location. If the check fails, keep the current service running and
+verify access to the controller from that login session.
 
 1. `bella worker drain --data-dir …` on each worker (or `bella machine drain`
    from an admin), and wait until it runs nothing.
-2. Stop the worker service, replace the binary, start it, then `undrain`.
+2. Stop the worker service, retain its previous executable, and start the
+   replacement. Confirm in `bella fleet` that the same machine has reconnected
+   with fresh telemetry before clearing the maintenance drain. If it fails
+   to reconnect, restore the previous executable and verify the connection.
 3. For the controller: stop it, replace the binary, start it. Workers
    reconnect, and nothing is offered to a worker until it has reconciled.
 
