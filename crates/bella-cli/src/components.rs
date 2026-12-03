@@ -6,7 +6,7 @@ use bella_core::api::{JobView, ListJobsQuery};
 use bella_core::job::{JobPhase, JobSpec};
 use bella_core::snapshot::Manifest;
 
-fn includes(root: &str, path: &str) -> bool {
+pub(super) fn includes(root: &str, path: &str) -> bool {
     path == root
         || path
             .strip_prefix(root)

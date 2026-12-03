@@ -106,7 +106,23 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
         );
     }
     assert_eq!(fleet.job(blocked_id)["phase"], "queued");
-    let stopped = session.call("cancel_job", json!({"job_id":blocked_id}));
+    let next = session.call(
+        "submit_job",
+        json!({"cacheable":false,"recipe":"needs-tool"}),
+    );
+    let next_id = next["job_id"].as_str().unwrap();
+    let premature = session.request(
+        "tools/call",
+        json!({"name":"cancel_job","arguments":{"job_id":blocked_id,"replacement_job_id":next_id}}),
+    );
+    assert_eq!(premature["isError"], true);
+    assert!(!fleet.job(blocked_id)["cancel_requested"].as_bool().unwrap());
+    let stopped = session.call(
+        "cancel_job",
+        json!({"job_id":blocked_id,"replacement_job_id":next_id,"confirmed_no_consumers":true}),
+    );
+    assert_eq!(fleet.job(next_id)["phase"], "queued");
+    session.call("cancel_job", json!({"job_id":next_id}));
     assert_eq!(stopped["outcome"]["type"], "cancelled");
     assert!(
         session.call("list_job_reports", json!({}))["findings"]

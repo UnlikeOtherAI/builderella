@@ -822,12 +822,13 @@ impl Ledger {
                     "SELECT COUNT(*) FROM jobs n JOIN jobs o ON o.id=?1
                      WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
                        AND o.session_id=n.session_id AND o.project_id=n.project_id AND o.recipe=n.recipe
+                       AND n.spec=o.spec AND n.origin_platform=o.origin_platform
                        AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
                     params![job.as_str(), replacement.as_str(), to_json(&Outcome::Succeeded)?],
                 )?;
                 if valid == 0 {
                     return Err(LedgerError::PolicyDenied(
-                        "replacement must identify a newer viable job of the same owner, session, project and recipe".into(),
+                        "replacement must identify a newer viable job of the same owner, session, project, recipe and execution specification".into(),
                     ));
                 }
             }

@@ -205,17 +205,17 @@ pub(super) fn plan(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
 pub(super) fn build_input() -> Value {
     let component = object_schema(
         as_map(json!({
-            "recipe": {"type":"string","minLength":1},
-            "cacheable": {"type":"boolean"},
-            "cache_context": {"type":"string","minLength":1,"maxLength":256}
+            "recipe": {"type":"string","minLength":1,"description":"Named recipe defining this component's execution and captured inputs."},
+            "cacheable": {"type":"boolean","description":"Choose true to reuse verified reproducible output, or false to require a fresh execution."},
+            "cache_context": {"type":"string","minLength":1,"maxLength":256,"description":"Required only when cacheable. Give the pinned toolchain and other external input versions in at most 256 bytes."}
         })),
         &["recipe", "cacheable"],
     );
     object_schema(
         as_map(json!({
             "workspace":work::properties()["workspace"],
-            "build_key":{"type":"string","minLength":8,"maxLength":128},
-            "components":{"type":"array","minItems":1,"maxItems":32,"items":component}
+            "build_key":{"type":"string","minLength":8,"maxLength":128,"description":"Stable key for retrying the same source and selection, including after reconnect. Use a new key for a changed selection."},
+            "components":{"type":"array","minItems":1,"maxItems":32,"items":component,"description":"Independent named recipes from this workspace. Include every component affected by changed shared inputs."}
         })),
         &["build_key", "components"],
     )

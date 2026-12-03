@@ -370,7 +370,7 @@ pub fn submit(
     let pinned = capture(&prepared)?;
     let full_snapshot = pinned.source.snapshot_id.clone();
     let mut captured = pinned.source;
-    scope(&mut captured, &prepared)?;
+    scope(&mut captured, &prepared.inputs)?;
     publish(
         client,
         prepared,
@@ -416,9 +416,9 @@ fn capture(prepared: &Prepared) -> Result<PinnedCapture, WorkError> {
     })
 }
 
-fn scope(captured: &mut CaptureResult, prepared: &Prepared) -> Result<(), WorkError> {
-    if !prepared.inputs.is_empty() {
-        crate::components::scope(&mut captured.manifest, &prepared.inputs)?;
+fn scope(captured: &mut CaptureResult, inputs: &[String]) -> Result<(), WorkError> {
+    if !inputs.is_empty() {
+        crate::components::scope(&mut captured.manifest, inputs)?;
         captured.snapshot_id = captured.manifest.id();
         captured
             .meta
@@ -443,12 +443,21 @@ fn scope(captured: &mut CaptureResult, prepared: &Prepared) -> Result<(), WorkEr
             .find_map(|path| bella_core::snapshot::windows_incompatibility(path));
         captured.meta.case_sensitive_only =
             !bella_core::snapshot::find_collisions(paths.iter().map(String::as_str)).is_empty();
-        captured.meta.has_symlinks = captured
+        captured.stats.files = captured.manifest.file_count();
+        captured.stats.bytes = captured.manifest.total_bytes();
+        captured.excluded_secrets.retain(|path| {
+            inputs
+                .iter()
+                .any(|input| crate::components::includes(input, path))
+        });
+        captured.stats.symlinks = captured
             .manifest
             .roots
             .iter()
             .flat_map(|r| &r.entries)
-            .any(|entry| matches!(entry, Entry::Symlink { .. }));
+            .filter(|entry| matches!(entry, Entry::Symlink { .. }))
+            .count() as u64;
+        captured.meta.has_symlinks = captured.stats.symlinks > 0;
     }
     Ok(())
 }
@@ -678,7 +687,7 @@ pub fn submit_build(
             )
         );
         let mut captured = pinned.source.clone();
-        scope(&mut captured, &prepared)?;
+        scope(&mut captured, &prepared.inputs)?;
         let params = Submission {
             build: Some(claim.clone()),
             cache_context: context,
@@ -720,5 +729,61 @@ fn store_error(error: bella_core::store::StoreError) -> WorkError {
             WorkError::Client(ClientError::Transport { message })
         }
         other => WorkError::Local(format!("uploading the snapshot failed: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod component_tests {
+    use super::*;
+    use bella_core::snapshot::{Consistency, Manifest, RootManifest, SnapshotMeta};
+
+    #[test]
+    fn a27_component_metadata_describes_only_the_materialized_tree() {
+        let file = |path: &str| Entry::File {
+            path: path.into(),
+            digest: Digest::of_bytes(b"a"),
+            size: 1,
+            executable: false,
+        };
+        let manifest = Manifest::new(vec![RootManifest {
+            mount: ".".into(),
+            entries: vec![
+                file("web/a"),
+                file("elsewhere/README"),
+                file("elsewhere/readme"),
+                file("elsewhere/aux.txt"),
+                Entry::Symlink {
+                    path: "elsewhere/link".into(),
+                    target: "README".into(),
+                },
+            ],
+        }]);
+        let mut capture = CaptureResult {
+            snapshot_id: manifest.id(),
+            manifest,
+            meta: SnapshotMeta {
+                consistency: Consistency::BestEffort,
+                captured_at: bella_core::UnixMillis(1),
+                roots: vec![],
+                windows_incompatible: Some("reserved name".into()),
+                case_sensitive_only: true,
+                has_symlinks: true,
+            },
+            stats: Default::default(),
+            excluded_secrets: vec!["web/.env".into(), "elsewhere/.env".into()],
+            warnings: vec![],
+        };
+        scope(&mut capture, &["web".into()]).unwrap();
+        assert!(capture.meta.windows_incompatible.is_none());
+        assert!(!capture.meta.has_symlinks && !capture.meta.case_sensitive_only);
+        assert_eq!(
+            (
+                capture.stats.files,
+                capture.stats.bytes,
+                capture.stats.symlinks
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(capture.excluded_secrets, ["web/.env"]);
     }
 }

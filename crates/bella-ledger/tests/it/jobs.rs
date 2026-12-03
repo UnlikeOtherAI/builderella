@@ -666,3 +666,19 @@ fn a21_component_retry_keeps_the_original_job_and_its_owner_session() {
     assert!(submit(&request, "part-2").is_err());
     assert_eq!(f.ledger.list_jobs(&Default::default()).unwrap().len(), 1);
 }
+
+#[test]
+fn changed_worker_inventory_requires_a_new_execution() {
+    let f = fixture();
+    let mut r = f.request("app", spec());
+    r.cache_context = Some("pinned".into());
+    let put = || f.ledger.submit_job(&f.dev, None, &r).unwrap().id;
+    let first = put();
+    let worker = f.machine("builder");
+    f.finish(&f.start(&first, &worker), Outcome::Succeeded);
+    assert_eq!(put(), first);
+    let mut inventory = f.ledger.machine_view(&worker).unwrap().inventory;
+    inventory.worker_version.push_str("-upgrade");
+    f.ledger.update_inventory(&worker, &inventory).unwrap();
+    assert_ne!(put(), first);
+}

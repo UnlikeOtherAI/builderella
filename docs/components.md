@@ -78,7 +78,7 @@ when it already verifies the intended inputs, platform and target. When a new
 version is needed, keep its receipt first. Ask who needs the old revision,
 including other sessions, PR checks and release consumers. Only after
 confirming ownership and that the old result is obsolete, call `cancel_job`
-with **the old ID**, `replacement_job_id` and `confirmed_no_consumers: true`. The controller checks the newer job, authenticated principal, session, project and recipe before accepting cancellation. Plain MCP cancellation remains available to the submitting principal after a reconnect or for a CLI job. Replacement requires the original recorded session. The administrative cancellation endpoint also permits a fleet administrator. Watch that job through cleanup and reservation release.
+with **the old ID**, `replacement_job_id` and `confirmed_no_consumers: true`. The controller checks the newer job, authenticated principal, session, project, named recipe, resolved execution specification and origin platform before accepting cancellation. Plain MCP cancellation remains available to the submitting principal after a reconnect or for a CLI job. Replacement requires the original recorded session. The administrative cancellation endpoint also permits a fleet administrator. Watch that job through cleanup and reservation release.
 Other sessions and merge batches may still need the original result. Bella
 does not infer supersession from submission order.
 
@@ -92,7 +92,7 @@ Print the bundled configuration with `bella mergify-config`. For a repository
 opting in, install Mergify, enable Merge Protections, verify required reviews
 and check names, and save the configuration as `.mergify.yml`. Assign
 merge ownership to Mergify and disable competing native auto-merge for
-these PRs. Apply the queue label only after outstanding holds are cleared.
+these PRs. Apply the queue label only after outstanding holds are cleared. Validate the saved file with the Mergify CLI before enabling the queue. [Configuration validation](https://docs.mergify.com/cli/config/)
 Keep checks on Mergify's draft batch PRs enabled. A component receipt carries
 evidence about its inputs. A required GitHub check still belongs to the exact
 candidate revision. Keep LAN credentials out of hosted PR workflows.
