@@ -94,7 +94,7 @@ For browser tests that use a preinstalled Playwright Chromium headless shell, ad
 
 Agents can call **`list_job_reports`** or read **`bella --json reports`** for active findings. The report includes:
 
-- **Missing dependencies.** The job, worker and requirement Bella skipped during placement.
+- **Missing dependencies.** While a job is queued, the report lists otherwise eligible workers missing a required tool. After placement, `get_job` retains the last placement assessment.
 - **Quiet attempts.** Two minutes from a confirmed child start without received output, or ten minutes since the last observed child output or step transition. Queue time and runner heartbeats do not advance these clocks. Stale telemetry is identified separately, and a truncated stream cannot establish silence.
 - **Resource use.** A fresh worker measurement reached 90% of reserved CPU or memory. Older workers without timestamped samples show usage as unknown. A compiler can legitimately use its full CPU budget.
 
