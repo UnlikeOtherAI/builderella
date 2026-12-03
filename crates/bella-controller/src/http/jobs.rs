@@ -202,9 +202,26 @@ pub(crate) async fn submit(
             let policy = project_policy(app, &request.project)?;
             apply_project_policy(&mut request.spec, &policy, &request.project)?;
             ensure_complete(app, &request.snapshot_id)?;
+            let warnings = if request.spec.compatibility.requires.is_empty() {
+                Vec::new()
+            } else {
+                let mut state = fleet_state(app, &app.ledger)?;
+                let project = planned_project(&mut state, &request.project);
+                let mut job = planning_job(
+                    project.id,
+                    request.spec.clone(),
+                    request.origin_platform,
+                    state.now,
+                );
+                let meta = app.ledger.snapshot(&request.snapshot_id)?.meta;
+                job.snapshot_windows_incompatible = meta.windows_incompatible;
+                job.snapshot_case_sensitive_only = meta.case_sensitive_only;
+                job.snapshot_has_symlinks = meta.has_symlinks;
+                bella_scheduler::dependency_warnings(&state, &job)
+            };
             Ok(app
                 .ledger
-                .submit_job(&submitter, key.as_deref(), &request)?)
+                .submit_with_warnings(&submitter, key.as_deref(), &request, &warnings)?)
         })
         .await?;
     app.changed();
@@ -487,6 +504,47 @@ pub(crate) async fn explain(
     Ok(Json(response))
 }
 
+fn planned_project(
+    state: &mut bella_scheduler::FleetState,
+    project: &str,
+) -> bella_scheduler::ProjectState {
+    let known = state
+        .projects
+        .iter()
+        .find(|candidate| candidate.name == project)
+        .cloned();
+    match known {
+        Some(project) => project,
+        None => {
+            let project = unborn_project(project);
+            state.projects.push(project.clone());
+            project
+        }
+    }
+}
+
+fn planning_job(
+    project: bella_core::ProjectId,
+    spec: JobSpec,
+    origin_platform: bella_core::platform::Platform,
+    now: bella_core::UnixMillis,
+) -> QueuedJob {
+    QueuedJob {
+        id: JobId::generate(),
+        project,
+        session: None,
+        spec: Arc::new(spec),
+        origin_platform,
+        queued_at: now,
+        attempts_made: 0,
+        snapshot_windows_incompatible: None,
+        snapshot_case_sensitive_only: false,
+        snapshot_has_symlinks: false,
+        has_unresolved_attempt: false,
+        recently_rejected_by: Vec::new(),
+    }
+}
+
 /// `POST /plan`: where a job could run, without submitting it.
 pub(crate) async fn plan(
     State(app): State<App>,
@@ -506,36 +564,11 @@ pub(crate) async fn plan(
                 issues.push(invalid.message().to_string());
             }
             let mut state = fleet_state(app, &app.ledger)?;
-            let known = state
-                .projects
-                .iter()
-                .find(|candidate| candidate.name == project)
-                .cloned();
-            let project = match known {
-                Some(project) => project,
-                None => {
-                    let project = unborn_project(&project);
-                    state.projects.push(project.clone());
-                    project
-                }
-            };
+            let project = planned_project(&mut state, &project);
             if let Err(denied) = apply_project_policy(&mut spec, &project.policy, &project.name) {
                 issues.push(denied.message().to_string());
             }
-            let job = QueuedJob {
-                id: JobId::generate(),
-                project: project.id,
-                session: None,
-                spec: Arc::new(spec),
-                origin_platform,
-                queued_at: state.now,
-                attempts_made: 0,
-                snapshot_windows_incompatible: None,
-                snapshot_case_sensitive_only: false,
-                snapshot_has_symlinks: false,
-                has_unresolved_attempt: false,
-                recently_rejected_by: Vec::new(),
-            };
+            let job = planning_job(project.id, spec, origin_platform, state.now);
             let names = machine_names(&state);
             let placements: Vec<PlacementOption> = bella_scheduler::evaluate(&state, &job)
                 .into_iter()

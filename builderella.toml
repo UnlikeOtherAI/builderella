@@ -54,7 +54,8 @@ run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 6
 
 [recipes.dashboard]
 description = "CI's dashboard gate: install, typecheck, unit tests and production build"
-hosts = ["windows"]
+hosts = ["any"]
+requires = ["node>=22.12", "npm"]
 cpu = 4
 memory = "8GiB"
 disk = "5GiB"
@@ -62,10 +63,10 @@ timeout = "20m"
 cwd = "dashboard"
 artifacts = ["dashboard/dist/**"]
 steps = [
-  { name = "install", run = "npm ci; exit $LASTEXITCODE" },
-  { name = "typecheck", needs = ["install"], run = "npm run typecheck; exit $LASTEXITCODE" },
-  { name = "test", needs = ["install"], run = "npm test -- --run; exit $LASTEXITCODE" },
-  { name = "build", needs = ["typecheck", "test"], run = "npm run build; exit $LASTEXITCODE" },
+  { name = "install", run = "npm ci" },
+  { name = "typecheck", needs = ["install"], run = "npm run typecheck" },
+  { name = "test", needs = ["install"], run = "npm test -- --run" },
+  { name = "build", needs = ["typecheck", "test"], run = "npm run build" },
 ]
 
 [recipes.release-macos-arm64]

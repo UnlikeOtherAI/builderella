@@ -550,9 +550,9 @@ fn record_event(c: &Ctx<'_>, msg: &AttemptEventMsg) -> Result<EventDisposition> 
         AttemptEvent::Started { scope } => {
             exec(
                 c.conn,
-                "UPDATE attempts SET scope = ?1, started_at = COALESCE(started_at, ?2)
-                 WHERE id = ?3",
-                params![to_json(scope)?, at, attempt.id.as_str()],
+                "UPDATE attempts SET scope = ?1, started_at = COALESCE(started_at, ?2),
+                    observation_started_at = COALESCE(observation_started_at, ?4) WHERE id = ?3",
+                params![to_json(scope)?, at, attempt.id.as_str(), ms(c.now)],
             )?;
             advance(c, &attempt, &job, JobPhase::Executing)?;
         }
@@ -561,6 +561,12 @@ fn record_event(c: &Ctx<'_>, msg: &AttemptEventMsg) -> Result<EventDisposition> 
             state,
             exit_code,
         } => {
+            exec(
+                c.conn,
+                "UPDATE attempts SET last_step_progress_at=?1 WHERE id=?2 AND NOT EXISTS
+                 (SELECT 1 FROM attempt_steps WHERE attempt_id=?2 AND name=?3 AND state=?4)",
+                params![ms(c.now), attempt.id.as_str(), step, enum_text(state)?],
+            )?;
             apply_step(c, &attempt, step, *state, *exit_code, at)?;
             if matches!(state, StepState::Running | StepState::Ready) {
                 advance(c, &attempt, &job, JobPhase::Executing)?;

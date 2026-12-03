@@ -13,7 +13,10 @@ pub(crate) const LEDGER: &str = "ledger";
 
 /// The ledger's migrations, in order. A released migration is never edited;
 /// changes are appended.
-pub(crate) const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+pub(crate) const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_reports.sql"),
+];
 
 /// Bring `component` up to `migrations.len()`. Must run inside a
 /// transaction so that a failing migration leaves the database untouched.

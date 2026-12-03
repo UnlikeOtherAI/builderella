@@ -306,6 +306,9 @@ pub struct JobView {
     /// Present while the job is queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_reason: Option<QueueReason>,
+    /// Dependencies unavailable on otherwise compatible workers when this job was placed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_warnings: Vec<crate::job::MachineBlocker>,
     pub envelope: ResourceEnvelope,
     pub created_at: UnixMillis,
     pub updated_at: UnixMillis,
@@ -447,6 +450,35 @@ pub struct PlanResponse {
     pub placements: Vec<PlacementOption>,
     #[serde(default)]
     pub issues: Vec<String>,
+}
+
+/// Deterministic observations from the controller. Reading the report never changes a job.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetReports {
+    pub findings: Vec<JobFinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobFinding {
+    pub job_id: JobId,
+    pub project: String,
+    pub recipe: String,
+    pub machine: String,
+    pub attempt_id: Option<AttemptId>,
+    pub kind: FindingKind,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    MissingDependency,
+    NoFirstOutput,
+    QuietAttempt,
+    CleanupUnverified,
+    HighCpu,
+    HighMemory,
+    TelemetryUnavailable,
 }
 
 // ------------------------------------------------------------ environments

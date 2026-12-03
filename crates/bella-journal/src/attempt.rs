@@ -1086,6 +1086,7 @@ impl JournalTx<'_> {
                 state,
                 last_event_seq,
                 reserved,
+                usage_sampled_at: None,
                 usage: opt_from_json(raw.usage, "usage summary")?,
             });
         }

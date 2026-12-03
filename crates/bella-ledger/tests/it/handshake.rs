@@ -126,6 +126,7 @@ fn a04_an_idle_reservation_counts_in_full() {
         state: LocalAttemptState::OfferHeld,
         last_event_seq: 0,
         reserved: vector(1000, 8),
+        usage_sampled_at: None,
         usage: Some(UsageSummary::default()),
     }];
     f.ledger.record_heartbeat(&hb).unwrap();

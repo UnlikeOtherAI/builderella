@@ -752,6 +752,7 @@ fn job(key: &str, project: &Project, spec: JobSpec, phase: JobPhase, age_secs: u
         outcome: None,
         cleanup: CleanupState::NotStarted,
         cancel_requested: false,
+        dependency_warnings: Vec::new(),
         queue_reason: None,
         envelope: spec.envelope.clone(),
         created_at: ago(age_secs),

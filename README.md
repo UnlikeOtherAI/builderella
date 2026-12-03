@@ -1,6 +1,6 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # Builderella
+
+<img src="assets/builderella-sticker.png" width="220" alt="Builderella, a ballerina en pointe in a pink tutu, wearing a hard hat and carrying a claw hammer on her tool belt.">
 
 Builderella turns the computers you already have into one build-and-test
 pool for coding agents and the people who work with them. An agent (or you)
@@ -73,6 +73,32 @@ bella worker run --data-dir ~/.bella-worker
 # developer machine, in a project with a builderella.toml
 bella submit test --wait --follow
 ```
+
+## Placement and job reports
+
+For a portable web build, declare the tools it uses and let Bella choose among macOS, Linux and Windows workers. This recipe runs each command in the project directory.
+
+```toml
+[recipes.web]
+hosts = ["any"]
+requires = ["node>=22.12", "npm"]
+steps = [
+  { name = "install", run = "npm ci" },
+  { name = "build", needs = ["install"], run = "npm run build" },
+]
+```
+
+The submission receipt names otherwise eligible workers missing a declared dependency. Bella keeps the same job ID and looks for a worker that satisfies the requirements. When every suitable worker is busy or missing a tool, the job waits. Use `explain_queue` for its current placement or read the warnings again with `get_job`. An iOS archive with `hosts = ["macos"]` and `requires = ["xcode"]` waits for a capable Mac. Other operating systems generate no dependency warning for that archive.
+
+For browser tests that use a preinstalled Playwright Chromium headless shell, add `"playwright-chromium=1255"` to `requires`, using the browser revision your project pins. Workers check whether that executable can load and report a missing Linux shared library when the loader identifies it. Install project dependencies from the lockfile inside the job as usual.
+
+Agents can call **`list_job_reports`** or read **`bella --json reports`** for active findings. The report includes:
+
+- **Missing dependencies.** The job, worker and requirement Bella skipped during placement.
+- **Quiet attempts.** Two minutes from a confirmed child start without received output, or ten minutes since the last observed child output or step transition. Queue time and runner heartbeats do not advance these clocks. Stale telemetry is identified separately, and a truncated stream cannot establish silence.
+- **Resource use.** A fresh worker measurement reached 90% of reserved CPU or memory. Older workers without timestamped samples show usage as unknown. A compiler can legitimately use its full CPU budget.
+
+Inspect the job ID with `get_job` and review its output before deciding to stop it. To stop that job, call `cancel_job` with its ID, or run `bella cancel <job-id>`. Follow it with `wait_job` or `bella wait <job-id>` to verify the terminal outcome and released reservation. An unreachable worker keeps its reservation until it reconnects and proves cleanup.
 
 ## Documentation
 

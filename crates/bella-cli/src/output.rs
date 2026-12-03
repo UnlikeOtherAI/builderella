@@ -158,6 +158,12 @@ pub fn job_detail(job: &JobView) -> String {
         format!("priority  {}", wire_name(&job.priority)),
         format!("phase     {}", wire_name(&job.phase)),
     ];
+    for warning in &job.dependency_warnings {
+        lines.push(format!(
+            "dependency warning on {}: {}",
+            warning.machine, warning.message
+        ));
+    }
     if let Some(outcome) = &job.outcome {
         lines.push(format!("outcome   {}", outcome_text(outcome)));
     }

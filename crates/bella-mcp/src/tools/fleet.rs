@@ -234,3 +234,29 @@ pub(super) fn list(call: &Call<'_>, _arguments: &Map<String, Value>) -> ToolResu
     fields.insert("machines_omitted".into(), json!(omitted));
     Ok(Output::new(lines, fields))
 }
+
+pub(super) fn reports_output() -> Value {
+    json!({"type":"object","properties":{"findings":{"type":"array","items":{"type":"object"}}}, "required":["findings"]})
+}
+
+pub(super) fn reports(call: &Call<'_>, _arguments: &Map<String, Value>) -> ToolResult {
+    let report = call.fleet.reports()?;
+    let mut lines: Vec<String> = report
+        .findings
+        .iter()
+        .map(|f| {
+            format!(
+                "{} on {}: {}",
+                f.job_id,
+                name(&f.machine),
+                super::render::message(&f.message)
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("No active job findings.".into());
+    }
+    let mut fields = Map::new();
+    fields.insert("findings".into(), json!(report.findings));
+    Ok(Output::new(lines, fields))
+}

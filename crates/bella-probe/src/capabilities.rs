@@ -95,6 +95,7 @@ const DETECTORS: &[Detector] = &[
     detect_node,
     detect_npm,
     detect_pnpm,
+    detect_playwright_chromium,
     detect_yarn,
     detect_bun,
     detect_python,
@@ -430,6 +431,91 @@ fn detect_npm(context: &Context) -> Vec<Capability> {
     tool(context, "npm", &["npm"], &["--version"], |o| {
         parse::bare(&o.stdout)
     })
+}
+
+/// Probe the native loader of each installed Playwright headless shell. Run from the
+/// same account as the worker, using the cache layout Playwright uses on each host.
+fn detect_playwright_chromium(context: &Context) -> Vec<Capability> {
+    let cache = match std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+        Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
+        Some(_) => return Vec::new(), // Package-local or relative to a particular workspace.
+        None => {
+            let root = if cfg!(windows) {
+                std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+            } else if cfg!(target_os = "macos") {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"))
+            } else {
+                std::env::var_os("XDG_CACHE_HOME")
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            };
+            let Some(root) = root else { return Vec::new() };
+            root.join("ms-playwright")
+        }
+    };
+    let Ok(versions) = cache.read_dir() else {
+        return Vec::new();
+    };
+    let mut caps = Vec::new();
+    for entry in versions.flatten() {
+        let name = entry.file_name();
+        let Some(revision) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("chromium_headless_shell-"))
+            .filter(|r| !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let dirs: &[&str] = if cfg!(windows) {
+            &[
+                "chrome-headless-shell-win64/chrome-headless-shell.exe",
+                "chrome-win/headless_shell.exe",
+            ]
+        } else if cfg!(target_os = "macos") {
+            &[
+                "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+                "chrome-headless-shell-mac-x64/chrome-headless-shell",
+                "chrome-mac/headless_shell",
+            ]
+        } else {
+            &[
+                "chrome-headless-shell-linux64/chrome-headless-shell",
+                "chrome-linux/headless_shell",
+            ]
+        };
+        let Some(exe) = dirs
+            .iter()
+            .map(|p| entry.path().join(p))
+            .find(|p| p.is_file())
+        else {
+            continue;
+        };
+        let result = context.runner.run(&exe, &["--version"]);
+        let version = Some(revision.to_owned());
+        let mut cap = capability("playwright-chromium", version, CapabilityState::Unhealthy);
+        if let Ok(output) = result {
+            if output.success {
+                cap.state = CapabilityState::Installed;
+            } else if let Some(library) = missing_library(&output.stderr) {
+                set(&mut cap, "missing_library", library);
+            }
+        }
+        caps.push(cap);
+    }
+    caps
+}
+
+fn missing_library(stderr: &str) -> Option<&str> {
+    let (_, after) = stderr.split_once("error while loading shared libraries: ")?;
+    let (lib, _) = after.split_once(": cannot open shared object file")?;
+    (lib.len() <= 100
+        && lib.starts_with("lib")
+        && lib.contains(".so")
+        && lib
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c)))
+    .then_some(lib)
 }
 
 fn detect_pnpm(context: &Context) -> Vec<Capability> {

@@ -173,6 +173,26 @@ impl<'a> Fleet<'a> {
     }
 
     fn permanent_blocker(&self, job: &QueuedJob, machine: &MachineState) -> Option<MachineBlocker> {
+        if let Some(blocker) = self.host_blocker(job, machine) {
+            return Some(blocker);
+        }
+        for requirement in &job.spec.compatibility.requires {
+            if let Err(mismatch) = requirement.check(&machine.capabilities)
+                && mismatch_is_permanent(&mismatch)
+            {
+                return Some(blocker(
+                    machine,
+                    Code::MissingCapability,
+                    true,
+                    mismatch.to_string(),
+                ));
+            }
+        }
+
+        None
+    }
+
+    fn host_blocker(&self, job: &QueuedJob, machine: &MachineState) -> Option<MachineBlocker> {
         let spec = &*job.spec;
         let compat = &spec.compatibility;
         let here = describe(machine);
@@ -294,19 +314,6 @@ impl<'a> Fleet<'a> {
             ));
         }
 
-        for requirement in &compat.requires {
-            if let Err(mismatch) = requirement.check(&machine.capabilities)
-                && mismatch_is_permanent(&mismatch)
-            {
-                return Some(blocker(
-                    machine,
-                    Code::MissingCapability,
-                    true,
-                    mismatch.to_string(),
-                ));
-            }
-        }
-
         // Machine and project policy.
         if !machine.policy.accept_builds || machine.flags.contains(&Flag::BuildsDisabled) {
             return Some(blocker(
@@ -372,6 +379,60 @@ impl<'a> Fleet<'a> {
         }
 
         None
+    }
+
+    pub(crate) fn dependency_warnings(&self, job: &QueuedJob) -> Vec<MachineBlocker> {
+        let mut warnings = Vec::new();
+        for &machine in &self.machines {
+            if !machine.connected
+                || !machine.reconciled
+                || machine
+                    .flags
+                    .iter()
+                    .any(|f| matches!(f, Flag::Unreachable | Flag::Stale | Flag::Sleeping))
+                || machine
+                    .telemetry_age_ms
+                    .is_none_or(|age| age > self.state.config.stale_telemetry_ms)
+                || self.host_blocker(job, machine).is_some()
+            {
+                continue;
+            }
+            for requirement in &job.spec.compatibility.requires {
+                if let Err(mismatch) = requirement.check(&machine.capabilities) {
+                    let mut message = mismatch.to_string();
+                    if requirement.name == "playwright-chromium"
+                        && matches!(&mismatch, CapabilityMismatch::NotUsable { .. })
+                    {
+                        for cap in machine
+                            .capabilities
+                            .iter()
+                            .filter(|c| c.name == requirement.name)
+                        {
+                            if requirement.version.as_ref().is_none_or(|v| {
+                                bella_core::version::satisfies(
+                                    cap.version.as_deref().unwrap_or(""),
+                                    v,
+                                )
+                            }) && let Some(lib) = cap.attributes.get("missing_library")
+                            {
+                                message.push_str(&format!(
+                                    "; revision {} needs {}",
+                                    cap.version.as_deref().unwrap_or("unknown"),
+                                    lib
+                                ));
+                            }
+                        }
+                    }
+                    warnings.push(blocker(
+                        machine,
+                        Code::MissingCapability,
+                        mismatch_is_permanent(&mismatch),
+                        message,
+                    ));
+                }
+            }
+        }
+        warnings
     }
 
     fn temporary_blocker(&self, job: &QueuedJob, machine: &MachineState) -> Option<MachineBlocker> {

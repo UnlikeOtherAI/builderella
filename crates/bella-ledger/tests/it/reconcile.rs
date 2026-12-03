@@ -15,6 +15,7 @@ fn report(attempt: &AttemptRef, job: &JobId, state: LocalAttemptState) -> Attemp
         state,
         last_event_seq: 0,
         reserved: vector(1000, 1),
+        usage_sampled_at: None,
         usage: None,
     }
 }

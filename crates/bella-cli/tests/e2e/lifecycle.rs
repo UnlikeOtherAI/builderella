@@ -96,6 +96,8 @@ fn a11_cancel_of_a_running_job_ends_after_the_workers_cleanup() {
     let id = submit(&fleet, &repo);
     wait_until_running(&fleet, &id);
 
+    assert!(fleet.bella_json(&["reports"])["findings"].is_array());
+    assert_eq!(fleet.job(&id)["cancel_requested"], false);
     let cancelled = fleet.bella_json(&["cancel", &id]);
     assert_eq!(cancelled["cancel_requested"], true);
 

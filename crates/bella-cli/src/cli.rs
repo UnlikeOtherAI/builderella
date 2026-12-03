@@ -62,6 +62,8 @@ pub enum Command {
     Env(EnvCmd),
     /// Machines, their state and capacity.
     Fleet,
+    /// List running jobs with output or resource findings and active placement warnings.
+    Reports,
     /// Queued jobs and fair-share standing.
     Queue,
     /// Inspect and administer one machine.

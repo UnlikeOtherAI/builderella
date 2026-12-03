@@ -91,6 +91,7 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
         Command::Artifacts(args) => jobs::artifacts(ctx, args),
         Command::Explain(args) => jobs::explain(ctx, args),
         Command::Env(command) => jobs::env(ctx, command),
+        Command::Reports => admin::reports(ctx),
         Command::Fleet => admin::fleet(ctx),
         Command::Queue => admin::queue(ctx),
         Command::Machine(command) => admin::machine(ctx, command),

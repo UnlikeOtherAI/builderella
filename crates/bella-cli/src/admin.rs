@@ -211,6 +211,22 @@ fn machine_line(machine: &MachineView) -> String {
     )
 }
 
+pub fn reports(ctx: &Ctx) -> CliResult<Exit> {
+    let report = ctx.blocking()?.reports()?;
+    ctx.out.emit(&report, || {
+        if report.findings.is_empty() {
+            return "No active job findings.".into();
+        }
+        report
+            .findings
+            .iter()
+            .map(|f| format!("{}  {}  {}  {}", f.job_id, f.recipe, f.machine, f.message))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    Ok(Exit::Success)
+}
+
 pub fn fleet(ctx: &Ctx) -> CliResult<Exit> {
     let client = ctx.blocking()?;
     let fleet = client.fleet()?;

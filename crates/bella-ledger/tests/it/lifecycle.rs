@@ -869,6 +869,7 @@ fn a14_an_uncertain_attempt_keeps_its_reservation() {
         state: bella_core::protocol::LocalAttemptState::Running,
         last_event_seq: 1,
         reserved: vector(1000, 1),
+        usage_sampled_at: None,
         usage: None,
     };
     f.ledger.reconcile(&machine, &boot(1), &[report]).unwrap();
@@ -879,4 +880,79 @@ fn a14_an_uncertain_attempt_keeps_its_reservation() {
         vector(1000, 1),
         "the unstarted offer was dropped"
     );
+}
+
+#[test]
+fn job_reports_distinguish_child_output_contact_and_scope_usage() {
+    use bella_core::api::FindingKind::*;
+    use bella_core::protocol::{AttemptReport, LocalAttemptState, LogChunk, LogStream};
+
+    let f = fixture();
+    let machine = f.machine("builder");
+    let job = f.submit("app");
+    f.advance_secs(900);
+    assert!(f.ledger.reports().unwrap().findings.is_empty());
+    let attempt = f.start(&job, &machine);
+    f.events(&attempt, 1, vec![AttemptEvent::Started { scope: scope() }]);
+    let beat = |seq: u64, sampled: bool| {
+        let mut hb = crate::common::heartbeat(&machine, &boot(1), 1, seq);
+        hb.sent_at = f.now();
+        hb.attempts.push(AttemptReport {
+            attempt: attempt.clone(),
+            job_id: job.clone(),
+            state: LocalAttemptState::Running,
+            last_event_seq: 1,
+            reserved: vector(1000, 1),
+            usage_sampled_at: sampled.then_some(f.now()),
+            usage: Some(bella_core::protocol::UsageSummary {
+                cpu_time_ms: seq * 30_000,
+                memory_current_bytes: 1 << 30,
+                ..Default::default()
+            }),
+        });
+        f.ledger.record_heartbeat(&hb).unwrap();
+    };
+    let kinds = || {
+        f.ledger
+            .reports()
+            .unwrap()
+            .findings
+            .into_iter()
+            .map(|f| f.kind)
+            .collect::<Vec<_>>()
+    };
+    let log = |stream, data: &[u8]| {
+        f.ledger
+            .append_log(&LogChunk {
+                attempt: attempt.clone(),
+                step: "compile".into(),
+                stream,
+                offset: 0,
+                data_b64: crate::common::base64(data),
+                truncated: false,
+            })
+            .unwrap()
+    };
+    beat(1, true);
+    assert_eq!(kinds(), [HighMemory]);
+    log(LogStream::System, b"runner message");
+    for seq in 2..=5 {
+        f.advance_secs(30);
+        beat(seq, true);
+    }
+    assert_eq!(kinds(), [NoFirstOutput, HighCpu, HighMemory]);
+    log(LogStream::Stdout, b"compiler output");
+    assert_eq!(kinds(), [HighCpu, HighMemory]);
+    for seq in 6..=25 {
+        f.advance_secs(30);
+        beat(seq, true);
+    }
+    assert_eq!(kinds(), [QuietAttempt, HighCpu, HighMemory]);
+    assert!(!f.ledger.job(&job).unwrap().cancel_requested);
+    f.advance_secs(31);
+    assert_eq!(kinds(), [TelemetryUnavailable]);
+    beat(26, false);
+    assert_eq!(kinds(), [TelemetryUnavailable]);
+    f.events(&attempt, 2, vec![exited(Outcome::Succeeded), released()]);
+    assert!(kinds().is_empty());
 }

@@ -242,6 +242,18 @@ fn append(c: &Ctx<'_>, chunk: &LogChunk) -> Result<LogAppend> {
             params![int(keep)?, attempt.id.as_str()],
         )?;
     }
+    if len > 0
+        && matches!(
+            chunk.stream,
+            bella_core::protocol::LogStream::Stdout | bella_core::protocol::LogStream::Stderr
+        )
+    {
+        exec(
+            c.conn,
+            "UPDATE attempts SET last_child_output_at = ?1 WHERE id = ?2",
+            params![crate::db::ms(c.now), attempt.id.as_str()],
+        )?;
+    }
     let over_allowance = keep < len;
     if (over_allowance || chunk.truncated) && !attempt.log_truncated {
         exec(

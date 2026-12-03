@@ -175,7 +175,7 @@ pub(crate) fn requeue(
 const JOB_VIEW: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
      j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
-     j.environment_id, j.last_event, j.spec \
+     j.environment_id, j.last_event, j.spec, j.dependency_warnings \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
@@ -198,6 +198,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         } else {
             None
         },
+        dependency_warnings: json(row, "dependency_warnings")?,
         envelope: json(row, "envelope")?,
         created_at: time(row, "created_at")?,
         updated_at: time(row, "updated_at")?,
@@ -303,6 +304,7 @@ fn submit(
     principal: &PrincipalId,
     idempotency_key: Option<&str>,
     request: &SubmitJobRequest,
+    warnings: &[bella_core::job::MachineBlocker],
 ) -> Result<JobView> {
     let submitter = load_principal(c, principal)?;
     if submitter.revoked_at.is_some() {
@@ -358,9 +360,9 @@ fn submit(
         "INSERT INTO jobs
              (id, project_id, principal_id, session_id, session, snapshot_id, origin_platform,
               recipe, priority, spec, envelope, retry_class, max_attempts, max_log_bytes, phase,
-              cleanup, created_at, queued_at, updated_at)
+              cleanup, created_at, queued_at, updated_at, dependency_warnings)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued',
-                 'not_started', ?15, ?15, ?15)",
+                 'not_started', ?15, ?15, ?15, ?16)",
         params![
             job.as_str(),
             project.id.as_str(),
@@ -379,7 +381,8 @@ fn submit(
             enum_text(&spec.retry_class)?,
             spec.max_attempts.max(1),
             clamp_int(spec.outputs.max_log_bytes),
-            ms(c.now)
+            ms(c.now),
+            to_json(&warnings)?
         ],
     )?;
     if let Some(key) = idempotency_key {
@@ -453,7 +456,48 @@ impl Ledger {
         idempotency_key: Option<&str>,
         request: &SubmitJobRequest,
     ) -> Result<JobView> {
-        self.write(|c| submit(c, principal, idempotency_key, request))
+        self.submit_with_warnings(principal, idempotency_key, request, &[])
+    }
+
+    /// Save the placement assessment with the receipt in the same transaction.
+    pub fn submit_with_warnings(
+        &self,
+        principal: &PrincipalId,
+        idempotency_key: Option<&str>,
+        request: &SubmitJobRequest,
+        warnings: &[bella_core::job::MachineBlocker],
+    ) -> Result<JobView> {
+        self.write(|c| submit(c, principal, idempotency_key, request, warnings))
+    }
+
+    /// Publish newly observed dependency changes while the original job is still in the queue.
+    pub fn update_dependency_warnings(
+        &self,
+        updates: &[(JobId, Vec<bella_core::job::MachineBlocker>)],
+    ) -> Result<bool> {
+        self.write(|c| {
+            let mut changed = false;
+            for (job, warnings) in updates {
+                let rows = exec(
+                    c.conn,
+                    "UPDATE jobs SET dependency_warnings=?2
+                     WHERE id=?1 AND phase='queued' AND dependency_warnings<>?2",
+                    params![job.as_str(), to_json(warnings)?],
+                )?;
+                if rows > 0 {
+                    emit(
+                        c,
+                        EntityKind::Job,
+                        job.as_str(),
+                        Some(job),
+                        "job.dependencies_changed",
+                        json!({"count": warnings.len()}),
+                    )?;
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })
     }
 
     /// One job with its attempts, steps and specification.

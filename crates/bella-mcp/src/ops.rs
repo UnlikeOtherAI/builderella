@@ -118,5 +118,7 @@ pub trait FleetOps: Send + Sync {
 
     fn explain(&self, id: &JobId) -> Result<ExplainResponse, ApiError>;
 
+    fn reports(&self) -> Result<bella_core::api::FleetReports, ApiError>;
+
     fn fleet(&self) -> Result<FleetOverview, ApiError>;
 }

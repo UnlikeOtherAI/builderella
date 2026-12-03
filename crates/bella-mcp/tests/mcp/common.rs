@@ -55,6 +55,7 @@ pub fn job_view(id: &JobId, phase: JobPhase) -> JobView {
         outcome: None,
         cleanup: CleanupState::NotStarted,
         cancel_requested: false,
+        dependency_warnings: Vec::new(),
         queue_reason: (phase == JobPhase::Queued).then(|| {
             QueueReason::new(
                 QueueReasonCode::WaitingForCapacity,
@@ -569,6 +570,10 @@ impl FleetOps for FakeFleet {
     fn explain(&self, _id: &JobId) -> Result<ExplainResponse, ApiError> {
         let state = self.enter("explain")?;
         state.explain.clone().ok_or_else(|| not_found("job"))
+    }
+
+    fn reports(&self) -> Result<bella_core::api::FleetReports, ApiError> {
+        Ok(Default::default())
     }
 
     fn fleet(&self) -> Result<FleetOverview, ApiError> {

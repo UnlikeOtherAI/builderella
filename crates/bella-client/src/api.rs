@@ -275,6 +275,12 @@ impl Client {
         self.json(&Call::new(Method::POST, url).retry()).await
     }
 
+    /// `GET /reports`: dependency, output and resource findings.
+    pub async fn reports(&self) -> Result<bella_core::api::FleetReports, ClientError> {
+        self.json(&Call::new(Method::GET, self.endpoint(&["reports"])?))
+            .await
+    }
+
     /// `GET /fleet`.
     pub async fn fleet(&self) -> Result<FleetOverview, ClientError> {
         self.json(&Call::new(Method::GET, self.endpoint(&["fleet"])?))

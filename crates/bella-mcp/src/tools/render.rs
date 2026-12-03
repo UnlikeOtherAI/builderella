@@ -220,6 +220,15 @@ pub(crate) fn job_summary(job: &JobView, config: &Config) -> (Map<String, Value>
     phase_line.push_str(&format!(" (attempts: {})", job.attempts.len()));
     lines.push(phase_line);
 
+    if !job.dependency_warnings.is_empty() {
+        let warnings: Vec<_> = job
+            .dependency_warnings
+            .iter()
+            .map(|w| format!("{}: {}", name(&w.machine), message(&w.message)))
+            .collect();
+        lines.extend(warnings.iter().map(|w| format!("dependency warning: {w}")));
+        fields.insert("dependency_warnings".into(), json!(warnings));
+    }
     let mut notes: Vec<&str> = Vec::new();
     match &job.outcome {
         Some(result) => {
@@ -328,6 +337,7 @@ pub(crate) fn job_summary_properties() -> Map<String, Value> {
         "settled": {"type": "boolean", "description": "Finished, with its resources released."},
         "machine": {"type": "string", "description": "Machine of the current attempt."},
         "attempts": {"type": "integer"},
+        "dependency_warnings": {"type":"array","items":{"type":"string"}},
         "outcome": {
             "type": "object",
             "description": "Present once the result is known.",

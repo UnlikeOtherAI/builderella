@@ -472,6 +472,13 @@ impl Ledger {
                  WHERE id = ?3",
                 params![int(connection_generation)?, ms(c.now), machine.as_str()],
             )?;
+            // A new control connection starts a new observation window.
+            exec(
+                c.conn,
+                "UPDATE attempts SET measured_cpu_milli=NULL, usage_sample_at=NULL,
+                 usage_sent_at=NULL, attempt_contact_at=NULL, observation_resumed_at=?2 WHERE machine_id=?1 AND held=1",
+                params![machine.as_str(), ms(c.now)],
+            )?;
             emit(
                 c,
                 EntityKind::Machine,
@@ -564,18 +571,34 @@ impl Ledger {
                     machine.as_str()
                 ],
             )?;
+            let valid_sample = !boot_changed && !regressed && !new_connection && row.reconciled_epoch == Some(c.epoch);
             for report in &heartbeat.attempts {
+                exec(c.conn,
+                    "UPDATE attempts SET observation_resumed_at=CASE WHEN NOT ?5 OR
+                       (?4 - COALESCE(attempt_contact_at, observation_started_at, ?4)) NOT BETWEEN 0 AND 30000
+                       THEN ?4 ELSE observation_resumed_at END,
+                       attempt_contact_at=CASE WHEN ?5 THEN ?4 END
+                     WHERE id=?1 AND machine_id=?2 AND generation=?3 AND held=1",
+                    params![report.attempt.attempt_id.as_str(), machine.as_str(), report.attempt.generation, ms(c.now), valid_sample],
+                )?;
                 if let Some(usage) = &report.usage {
-                    exec(
-                        c.conn,
-                        "UPDATE attempts SET usage = ?1
-                         WHERE id = ?2 AND machine_id = ?3 AND generation = ?4 AND held = 1",
-                        params![
-                            to_json(usage)?,
-                            report.attempt.attempt_id.as_str(),
-                            machine.as_str(),
-                            report.attempt.generation
-                        ],
+                    let sampled = report.usage_sampled_at.filter(|t| valid_sample &&
+                        t.0 <= heartbeat.sent_at.0 && heartbeat.sent_at.0 - t.0 <= 30_000);
+                    let observed = sampled.map(|t| crate::db::clamp_int(c.now.0.saturating_sub(heartbeat.sent_at.0 - t.0)));
+                    exec(c.conn,
+                        "UPDATE attempts SET measured_cpu_milli = CASE
+                           WHEN ?7 IS NULL THEN NULL
+                           WHEN ?7=usage_sent_at THEN measured_cpu_milli
+                           WHEN (?7 - usage_sent_at) BETWEEN 1000 AND 30000
+                             AND (?5 - usage_sample_at) BETWEEN 0 AND 30000
+                             AND ?6 >= json_extract(usage,'$.cpu_time_ms')
+                           THEN CAST((?6 - json_extract(usage,'$.cpu_time_ms')) * 1000.0
+                                 / (?7 - usage_sent_at) AS INTEGER) END,
+                         usage_sample_at=CASE WHEN ?7=usage_sent_at THEN usage_sample_at ELSE ?5 END,
+                         usage_sent_at=?7, usage=?1
+                         WHERE id=?2 AND machine_id=?3 AND generation=?4 AND held=1",
+                        params![to_json(usage)?, report.attempt.attempt_id.as_str(), machine.as_str(),
+                                report.attempt.generation, observed, crate::db::clamp_int(usage.cpu_time_ms), sampled.map(ms)],
                     )?;
                 }
             }

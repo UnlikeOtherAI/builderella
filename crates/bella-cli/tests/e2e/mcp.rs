@@ -19,7 +19,7 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
         &[(
             "builderella.toml",
             &format!(
-                "[project]\nname = \"agent\"\n\n[recipes.build]\nartifacts = [\"out/a.txt\"]\nrun = {build}\n"
+                "[project]\nname = \"agent\"\n\n[recipes.build]\nartifacts = [\"out/a.txt\"]\nrun = {build}\n\n[recipes.needs-tool]\nhosts = [\"any\"]\nrequires = [\"bella-test-uninstalled-tool\"]\nrun = {build}\n"
             ),
         )],
     );
@@ -50,9 +50,66 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
         "read_logs",
         "get_artifacts",
         "cancel_job",
+        "list_job_reports",
     ] {
         assert!(names.contains(&wanted), "{wanted} is offered: {names:?}");
     }
+
+    let reports = session.call("list_job_reports", json!({}));
+    assert_eq!(reports["findings"], json!([]));
+    // The same queued job appears in the submission receipt, CLI and MCP. Only an
+    // explicit decision to cancel changes its state.
+    crate::support::eventually(
+        "a fresh worker to assess dependencies",
+        crate::support::PATIENCE,
+        || {
+            let fleet = fleet.fleet_view();
+            fleet["machines"]
+                .as_array()?
+                .iter()
+                .any(|m| {
+                    m["last_seen_at"].is_number()
+                        && m["effective_budget"].is_object()
+                        && m["connected"] == true
+                })
+                .then_some(())
+        },
+    );
+    let blocked = session.call("submit_job", json!({"recipe":"needs-tool"}));
+    let blocked_id = blocked["job_id"].as_str().unwrap();
+    assert!(
+        blocked["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| warning
+                .as_str()
+                .unwrap()
+                .contains("bella-test-uninstalled-tool")),
+        "{blocked}"
+    );
+    for report in [
+        session.call("list_job_reports", json!({})),
+        fleet.bella_json(&["reports"]),
+    ] {
+        assert!(
+            report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["job_id"] == blocked_id && f["kind"] == "missing_dependency"),
+            "{report}"
+        );
+    }
+    assert_eq!(fleet.job(blocked_id)["phase"], "queued");
+    let stopped = session.call("cancel_job", json!({"job_id":blocked_id}));
+    assert_eq!(stopped["outcome"]["type"], "cancelled");
+    assert!(
+        session.call("list_job_reports", json!({}))["findings"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let plan = session.call("plan_job", json!({ "recipe": "build" }));
     assert_eq!(plan["feasible"], true, "{plan}");

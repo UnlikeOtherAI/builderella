@@ -131,6 +131,7 @@ fn reopening_preserves_everything_and_bumps_the_epoch() {
             state: LocalAttemptState::Running,
             last_event_seq: 1,
             reserved: vector(1000, 1),
+            usage_sampled_at: None,
             usage: None,
         },
         AttemptReport {
@@ -139,6 +140,7 @@ fn reopening_preserves_everything_and_bumps_the_epoch() {
             state: LocalAttemptState::OfferHeld,
             last_event_seq: 0,
             reserved: vector(1000, 1),
+            usage_sampled_at: None,
             usage: None,
         },
     ];
