@@ -283,7 +283,7 @@ static TOOLS: [Tool; 13] = [
         name: "list_job_reports",
         title: "Inspect job diagnostics",
         description: "List active job IDs with missing dependencies, quiet child output, high measured CPU or memory use, or unavailable telemetry. Review evidence and use get_job before deciding whether to call cancel_job. Cancellation is always explicit.",
-        input: fleet::input,
+        input: fleet::reports_input,
         output: fleet::reports_output,
         hints: READ,
         run: fleet::reports,

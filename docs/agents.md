@@ -105,7 +105,7 @@ on its standard input and output. Standard error carries diagnostics only.
 | `finish_environment` | Requests teardown of an environment. | Requests a stop |
 | `explain_queue` | Why a job is waiting: permanent and temporary blockers per machine, suggestions. | No |
 | `list_fleet` | Machines with availability flags, free and reserved CPU and memory, enforcement strength. | No |
-| `list_job_reports` | Active dependency warnings, quiet builds, per-attempt CPU or memory findings and unverified cleanup. | No |
+| `list_job_reports` | Active dependency warnings, quiet builds, per-attempt CPU or memory findings and unverified cleanup. Pass `next_offset` as `offset` to continue past the first 20 findings. | No |
 
 Every tool returns compact text and, for clients that support it, the same
 facts as structured JSON described by an output schema.

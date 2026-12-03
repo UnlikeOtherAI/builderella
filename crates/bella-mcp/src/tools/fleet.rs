@@ -235,28 +235,101 @@ pub(super) fn list(call: &Call<'_>, _arguments: &Map<String, Value>) -> ToolResu
     Ok(Output::new(lines, fields))
 }
 
-pub(super) fn reports_output() -> Value {
-    json!({"type":"object","properties":{"findings":{"type":"array","items":{"type":"object"}}}, "required":["findings"]})
+const REPORT_PAGE: usize = 20;
+
+pub(super) fn reports_input() -> Value {
+    json!({"type":"object","additionalProperties":false,"properties":{
+        "offset":{"type":"integer","minimum":0,"description":"Pass next_offset from the previous page of current findings."}
+    }})
 }
 
-pub(super) fn reports(call: &Call<'_>, _arguments: &Map<String, Value>) -> ToolResult {
-    let report = call.fleet.reports()?;
-    let mut lines: Vec<String> = report
-        .findings
-        .iter()
-        .map(|f| {
-            format!(
-                "{} on {}: {}",
-                f.job_id,
-                name(&f.machine),
-                super::render::message(&f.message)
-            )
-        })
-        .collect();
+pub(super) fn reports_output() -> Value {
+    json!({"type":"object","properties":{
+        "findings":{"type":"array","items":{"type":"object","required":["job_id","project","recipe","machine","kind","message"],
+            "properties":{"job_id":{"type":"string"},"project":{"type":"string"},"recipe":{"type":"string"},"machine":{"type":"string"},
+                "attempt_id":{"type":["string","null"]},"kind":{"type":"string"},"message":{"type":"string"}}}},
+        "total":{"type":"integer"},"next_offset":{"type":"integer"}
+    },"required":["findings","total"]})
+}
+
+fn report_page(report: bella_core::api::FleetReports, offset: usize) -> Output {
+    let total = report.findings.len();
+    let mut lines = Vec::new();
+    let mut findings = Vec::new();
+    for finding in report.findings.into_iter().skip(offset).take(REPORT_PAGE) {
+        let machine = name(&finding.machine);
+        let message = super::render::message(&finding.message);
+        lines.push(format!("{} on {machine}: {message}", finding.job_id));
+        findings.push(
+            json!({"job_id":finding.job_id,"attempt_id":finding.attempt_id,
+            "project":name(&finding.project),"recipe":name(&finding.recipe),"machine":machine,
+            "kind":finding.kind,"message":message}),
+        );
+    }
     if lines.is_empty() {
-        lines.push("No active job findings.".into());
+        lines.push(
+            if total == 0 {
+                "No active job findings."
+            } else {
+                "No findings on this page."
+            }
+            .into(),
+        );
     }
     let mut fields = Map::new();
-    fields.insert("findings".into(), json!(report.findings));
-    Ok(Output::new(lines, fields))
+    let next = offset.saturating_add(findings.len());
+    if next < total {
+        fields.insert("next_offset".into(), json!(next));
+        lines.push(format!("More findings are available from offset {next}."));
+    }
+    fields.insert("total".into(), json!(total));
+    fields.insert("findings".into(), Value::Array(findings));
+    Output::new(lines, fields)
+}
+
+pub(super) fn reports(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResult {
+    let offset = super::count_arg(arguments, "offset").unwrap_or_default();
+    Ok(report_page(
+        call.fleet.reports()?,
+        usize::try_from(offset).unwrap_or(usize::MAX),
+    ))
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use bella_core::JobId;
+    use bella_core::api::{FindingKind, FleetReports, JobFinding};
+
+    #[test]
+    fn reports_bound_both_representations_and_page_to_the_last_finding() {
+        let report = FleetReports {
+            findings: (0..=REPORT_PAGE)
+                .map(|i| JobFinding {
+                    job_id: JobId::derive(&i.to_le_bytes()),
+                    project: "web".into(),
+                    recipe: "test".into(),
+                    machine: format!("worker-{i}"),
+                    attempt_id: None,
+                    kind: FindingKind::MissingDependency,
+                    message: "x".repeat(2000),
+                })
+                .collect(),
+        };
+        let first = report_page(report.clone(), 0);
+        let rows = first.structured["findings"].as_array().unwrap();
+        assert_eq!(rows.len(), REPORT_PAGE);
+        assert!(
+            rows[0]["message"].as_str().unwrap().chars().count()
+                <= super::super::render::MAX_MESSAGE_CHARS + 1
+        );
+        assert!(!first.text.contains(&"x".repeat(500)));
+        assert_eq!(first.structured["next_offset"], REPORT_PAGE);
+        let last = report_page(report, REPORT_PAGE);
+        assert_eq!(
+            last.structured["findings"][0]["machine"],
+            format!("worker-{REPORT_PAGE}")
+        );
+        assert!(last.structured.get("next_offset").is_none());
+    }
 }

@@ -433,26 +433,29 @@ fn detect_npm(context: &Context) -> Vec<Capability> {
     })
 }
 
-/// Probe the native loader of each installed Playwright headless shell. Run from the
-/// same account as the worker, using the cache layout Playwright uses on each host.
+/// The worker account's shared Playwright browser cache. A package-local
+/// installation is specific to the captured project and cannot be advertised.
+pub fn playwright_cache() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
+        let path = PathBuf::from(path);
+        return path.is_absolute().then_some(path);
+    }
+    let root = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    }?;
+    Some(root.join("ms-playwright"))
+}
+
 fn detect_playwright_chromium(context: &Context) -> Vec<Capability> {
-    let cache = match std::env::var_os("PLAYWRIGHT_BROWSERS_PATH") {
-        Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
-        Some(_) => return Vec::new(), // Package-local or relative to a particular workspace.
-        None => {
-            let root = if cfg!(windows) {
-                std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-            } else if cfg!(target_os = "macos") {
-                std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"))
-            } else {
-                std::env::var_os("XDG_CACHE_HOME")
-                    .filter(|p| !p.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-            };
-            let Some(root) = root else { return Vec::new() };
-            root.join("ms-playwright")
-        }
+    let Some(cache) = playwright_cache() else {
+        return Vec::new();
     };
     let Ok(versions) = cache.read_dir() else {
         return Vec::new();
