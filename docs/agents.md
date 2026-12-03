@@ -115,9 +115,13 @@ Arguments worth knowing:
 * `submit_job` and `plan_job` take exactly one of `recipe` (a name from
   `builderella.toml`) or `command`. A `command` string is a shell script; an
   array is an argument vector run without a shell.
-* `platform` is an operating system, optionally with an architecture:
-  `linux`, `macos-aarch64`, `windows-x86_64`. It is a preference unless
-  `require` is `true`. `machine` pins the job to one machine instead.
+* A bare `command` defaults to the submitting machine's OS and architecture.
+  For a portable command, pass `"platform": "any", "require": true` to
+  `plan_job` and `submit_job`. Use a narrower selector such as `linux` or
+  `macos-aarch64` when the command needs that platform. Without `require`,
+  the selector ranks workers already eligible for the job. A recipe's
+  declared `hosts` and capabilities still apply. Use `machine` when the
+  job needs a particular worker.
 * `cpu` (a number of CPUs) and `memory` (`512MiB`, `8GiB`) set the
   reservation of a `command` (1 CPU and 1 GiB by default). A recipe's
   reservation is part of the recipe and cannot be overridden per job; `bella

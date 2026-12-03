@@ -219,8 +219,17 @@ working tree (tracked files and untracked files that git does not ignore,
 from the bytes on disk), uploads the objects the controller lacks, registers
 the snapshot, resolves the recipe against the project's policy and submits
 it. A recipe file with a single recipe needs no name. A command after `--`
-runs instead of a recipe, without a shell, pinned to this machine's platform
-unless `--platform` or `--machine` says otherwise.
+runs without a shell and defaults to the submitting machine's OS and
+architecture. A platform preference ranks eligible workers within that set.
+For a command that works on every OS and architecture, use
+`--platform any --require` to include all compatible workers. To target
+Linux, use `--platform linux --require`. For recurring work, declare the
+recipe's supported platforms in `hosts` and its tools in `requires`.
+
+For example, `bella plan --platform any --require -- node --version`
+shows which workers can take the portable command. Use the same arguments
+with `bella submit` to run it. Use `--machine` when the command needs a
+particular machine.
 
 Untracked files that look like secrets (`.env`, `*.pem`, `*.key`, …) are left
 out and listed on standard error; a tracked one stops the capture. `-v` also
@@ -241,7 +250,8 @@ where it stopped when the same command is run again.
 | `--project <name>` | Project name; default the recipe file's. |
 | `-C`, `--dir <dir>` | Work in this directory instead of the current one. |
 | `--priority <band>` | `maintenance`, `background`, `normal`, `interactive`, `urgent`. |
-| `--platform <platform>` | Preferred platform, such as `linux` or `macos-aarch64`; with `--require` a hard requirement. |
+| `--platform <platform>` | Prefer a platform among eligible workers. Accepts selectors such as `any`, `linux` and `macos-aarch64`. |
+| `--require` | Use the selected platform as a requirement. For a bare command this replaces the submitting-platform default. A recipe's declared host and capability requirements still apply. |
 | `--machine <id or name>` | Run only on this machine. Leave it out unless the build needs that exact machine; a pinned job waits for it while other machines sit idle. |
 | `--env KEY=VALUE` | Extra environment variable for the steps; repeatable. Stored with the job, so no secrets. |
 | `--timeout <duration>` | Job timeout, within policy. |
