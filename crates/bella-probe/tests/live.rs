@@ -94,11 +94,18 @@ fn detected_capabilities_are_well_formed() {
     let mut sorted = names.clone();
     sorted.sort();
     assert_eq!(names, sorted);
-    // Only the capabilities that may have several versions repeat.
+    // Python can report one installation for each command name.
+    let mut python_commands = std::collections::BTreeSet::new();
+    for cap in found.iter().filter(|cap| cap.name == "python") {
+        let command = cap.attributes.get("command").map(String::as_str);
+        assert!(matches!(command, Some("python" | "python3")), "{cap:?}");
+        assert!(python_commands.insert(command), "{cap:?}");
+    }
+    // Only capabilities with multiple installations or commands may repeat.
     for pair in found.windows(2) {
         if pair[0].name == pair[1].name {
             assert!(
-                ["jdk", "ios-simulator", "msvc"].contains(&pair[0].name.as_str()),
+                ["jdk", "ios-simulator", "msvc", "python"].contains(&pair[0].name.as_str()),
                 "duplicate {}",
                 pair[0].name
             );

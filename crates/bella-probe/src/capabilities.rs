@@ -540,13 +540,19 @@ fn detect_bun(context: &Context) -> Vec<Capability> {
 }
 
 fn detect_python(context: &Context) -> Vec<Capability> {
-    tool(
-        context,
-        "python",
-        &["python3", "python"],
-        &["--version"],
-        |o| parse::python(&o.combined()),
-    )
+    let mut capabilities = Vec::new();
+    for command in ["python3", "python"] {
+        let found = tool(context, "python", &[command], &["--version"], |output| {
+            parse::python(&output.combined())
+        });
+        for mut capability in found {
+            capability
+                .attributes
+                .insert("command".to_string(), command.to_string());
+            capabilities.push(capability);
+        }
+    }
+    capabilities
 }
 
 fn detect_go(context: &Context) -> Vec<Capability> {
@@ -1152,6 +1158,43 @@ mod tests {
         let path = PathBuf::from(&found[0].attributes["path"]);
         assert_eq!(path.parent(), Some(dir.path()));
         assert!(!found[0].attributes.contains_key("error"));
+    }
+
+    #[test]
+    fn python_command_requirement_matches_the_named_interpreters_version() {
+        use bella_core::platform::CapabilityRequirement;
+
+        let (python3_dir, python3_only) = fake_tool("python3", "echo Python 3.12.5");
+        let (python_dir, python_only) = fake_tool("python", "echo Python 2.7.18");
+        let requirement = |command: &str| CapabilityRequirement {
+            name: "python".to_string(),
+            version: Some(">=3".to_string()),
+            attributes: [("command".to_string(), command.to_string())].into(),
+        };
+
+        let only_three = detect_python(&python3_only);
+        assert!(requirement("python3").check(&only_three).is_ok());
+        assert!(requirement("python").check(&only_three).is_err());
+        let generic = CapabilityRequirement {
+            attributes: Default::default(),
+            ..requirement("python")
+        };
+        assert!(generic.check(&only_three).is_ok());
+        let only_two = detect_python(&python_only);
+        assert!(requirement("python3").check(&only_two).is_err());
+
+        let both = Context::new(Runner::with_dirs(
+            Duration::from_secs(20),
+            vec![python3_dir.path().to_owned(), python_dir.path().to_owned()],
+        ));
+        let found = detect_python(&both);
+        assert!(requirement("python3").check(&found).is_ok());
+        assert!(requirement("python").check(&found).is_err());
+        let python_two = CapabilityRequirement {
+            version: Some("2".to_string()),
+            ..requirement("python")
+        };
+        assert!(python_two.check(&found).is_ok());
     }
 
     #[test]

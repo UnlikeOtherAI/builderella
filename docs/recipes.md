@@ -163,6 +163,25 @@ A **requirement** is a string or a table:
 | `"xcode>=16,<17"` | Every comma-separated term must hold. |
 | `{ name = "xcode", version = ">=16", attributes = { sdk = "iphoneos18.0" } }` | The table form can also require attributes, such as an installed SDK or compilation target. |
 
+A step that calls a specific Python command can require its name and version together.
+
+```toml
+[project]
+name = "python-app"
+
+[recipes.test]
+hosts = ["any"]
+cpu = 1
+memory = "256MiB"
+requires = [{ name = "python", version = ">=3", attributes = { command = "python" } }]
+run = ["python", "-m", "unittest", "discover"]
+```
+
+Use `command = "python3"` for a step that calls `python3`. Bella checks the version
+reported by that command. A plain `"python>=3"` requirement accepts either command.
+Workers running an older probe must update their inventory before they can satisfy
+a command-specific requirement.
+
 Capability names are the ones workers report, for example `rust`, `cargo`,
 `node`, `pnpm`, `jdk`, `gradle`, `xcode`, `swift`, `msvc`, `cmake`, `ninja`,
 `docker`, `android-sdk` and `git`.
