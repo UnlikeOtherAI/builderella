@@ -371,9 +371,10 @@ impl<'a> Fleet<'a> {
                 Code::MachineTooSmall,
                 true,
                 format!(
-                    "needs {}; this machine can grant at most {}",
+                    "needs {}; this machine can grant at most {}{}",
                     units::amount(&short.dimension, short.requested),
-                    units::bare(&short.dimension, short.available)
+                    units::bare(&short.dimension, short.available),
+                    rounded_shortfall(&short.dimension, short.requested, short.available)
                 ),
             ));
         }
@@ -614,18 +615,20 @@ pub(crate) fn load_blocker(
 
     let mut message = if wanted == 0 {
         format!(
-            "{} is over-committed: {} reserved of {} grantable",
+            "{} is over-committed: {} reserved of {} grantable{}",
             dim.strip_prefix("token:").unwrap_or(dim),
             units::bare(dim, reserved),
-            units::bare(dim, capacity)
+            units::bare(dim, capacity),
+            rounded_shortfall(dim, reserved, capacity)
         )
     } else {
         format!(
-            "needs {}; {} free ({} of {} reserved)",
+            "needs {}; {} free ({} of {} reserved){}",
             units::amount(dim, wanted),
             units::bare(dim, free),
             units::bare(dim, reserved),
-            units::bare(dim, capacity)
+            units::bare(dim, capacity),
+            rounded_shortfall(dim, wanted, free)
         )
     };
     let ceiling = units::dimension_of(&machine.managed_ceiling, dim);
@@ -637,6 +640,18 @@ pub(crate) fn load_blocker(
         ));
     }
     Some(blocker(machine, Code::WaitingForCapacity, false, message))
+}
+
+/// Two different byte counts can round to the same display value.
+fn rounded_shortfall(dimension: &str, needed: u64, available: u64) -> String {
+    if matches!(dimension, "memory" | "disk")
+        && needed > available
+        && units::bytes(needed) == units::bytes(available)
+    {
+        format!(" ({} short)", units::bytes(needed - available))
+    } else {
+        String::new()
+    }
 }
 
 /// A blocker for a machine that is being kept free for another job.

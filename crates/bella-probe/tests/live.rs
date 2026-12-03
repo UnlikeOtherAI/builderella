@@ -101,11 +101,28 @@ fn detected_capabilities_are_well_formed() {
         assert!(matches!(command, Some("python" | "python3")), "{cap:?}");
         assert!(python_commands.insert(command), "{cap:?}");
     }
+    // Recipes select a cached Chromium headless shell by its Playwright revision.
+    let mut chromium_revisions = std::collections::BTreeSet::new();
+    for cap in found.iter().filter(|cap| cap.name == "playwright-chromium") {
+        let revision = cap.version.as_deref().expect("Playwright browser revision");
+        assert!(!revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit()));
+        assert!(
+            chromium_revisions.insert(revision),
+            "duplicate Playwright Chromium revision {revision}"
+        );
+    }
     // Only capabilities with multiple installations or commands may repeat.
     for pair in found.windows(2) {
         if pair[0].name == pair[1].name {
             assert!(
-                ["jdk", "ios-simulator", "msvc", "python"].contains(&pair[0].name.as_str()),
+                [
+                    "jdk",
+                    "ios-simulator",
+                    "msvc",
+                    "playwright-chromium",
+                    "python"
+                ]
+                .contains(&pair[0].name.as_str()),
                 "duplicate {}",
                 pair[0].name
             );
