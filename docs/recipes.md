@@ -166,7 +166,13 @@ A **requirement** is a string or a table:
 A step that calls a specific Python command can require its name and version together.
 
 ```toml
+[project]
+name = "python-app"
+
+[recipes.test]
+hosts = ["any"]
 requires = [{ name = "python", version = ">=3", attributes = { command = "python" } }]
+run = ["python", "-m", "unittest", "discover"]
 ```
 
 Use `command = "python3"` for a step that calls `python3`. Bella checks the version
