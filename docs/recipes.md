@@ -171,6 +171,8 @@ name = "python-app"
 
 [recipes.test]
 hosts = ["any"]
+cpu = 1
+memory = "256MiB"
 requires = [{ name = "python", version = ">=3", attributes = { command = "python" } }]
 run = ["python", "-m", "unittest", "discover"]
 ```
