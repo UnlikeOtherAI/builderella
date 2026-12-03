@@ -591,12 +591,23 @@ fn the_job_timeout_ends_the_attempt_as_timed_out() {
     spec.timeout_secs = 1;
     let offer = h.launch(spec);
     let id = offer.attempt.attempt_id.clone();
-    h.ctl.wait_released(&id);
+    let proof = h.ctl.wait_released(&id);
+    assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
     assert_eq!(h.ctl.outcome(&id), Some(Outcome::TimedOut { step: None }));
-    assert_eq!(
-        h.ctl.step_states(&id, "slow"),
-        [StepState::Running, StepState::Stopped]
-    );
+
+    // The job deadline includes preparation. Check the step history against
+    // whether the worker actually launched the first process.
+    let started = h
+        .ctl
+        .events_of(&id)
+        .into_iter()
+        .any(|event| matches!(event, AttemptEvent::Started { .. }));
+    let expected: &[StepState] = if started {
+        &[StepState::Running, StepState::Stopped]
+    } else {
+        &[StepState::Skipped]
+    };
+    assert_eq!(h.ctl.step_states(&id, "slow"), expected);
     assert_eq!(h.ctl.step_states(&id, "never"), [StepState::Skipped]);
 }
 
