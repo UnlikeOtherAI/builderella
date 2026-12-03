@@ -3,7 +3,7 @@
 
 use bella_contain::Containment;
 use bella_core::machine::{ExecutorInfo, Inventory, OsInfo};
-use bella_core::platform::IsolationLevel;
+use bella_core::platform::{Capability, IsolationLevel};
 use bella_core::resources::EnforcementReport;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -112,6 +112,26 @@ pub(crate) fn build(
     inventory
 }
 
+/// Publish only observed changes. The last revision is also used by the next
+/// worker process, including when no controller is connected during a refresh.
+pub(crate) fn update_capabilities(
+    data_dir: &Path,
+    current: &tokio::sync::watch::Sender<Inventory>,
+    capabilities: Vec<Capability>,
+) {
+    let previous = current.borrow().clone();
+    if capabilities == previous.capabilities {
+        return;
+    }
+    let updated = Inventory {
+        revision: previous.revision.saturating_add(1),
+        capabilities,
+        ..previous
+    };
+    write_json(&data_dir.join(INVENTORY_FILE), &updated);
+    current.send_replace(updated);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +178,53 @@ mod tests {
         let mut os = bella_probe::os_info();
         os.os_version = version.to_string();
         os
+    }
+
+    #[test]
+    fn capability_recovery_is_published_once_and_survives_restart() {
+        use bella_core::platform::CapabilityState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut pnpm = Capability {
+            name: "pnpm".into(),
+            version: None,
+            state: CapabilityState::Unhealthy,
+            attributes: Default::default(),
+        };
+        let initial = Inventory {
+            revision: 4,
+            hardware: bella_core::machine::Hardware {
+                logical_cpus: 4,
+                physical_cpus: None,
+                cpu_model: String::new(),
+                memory_bytes: 4 << 30,
+                disks: vec![],
+                gpus: vec![],
+            },
+            os: OsInfo {
+                platform: bella_core::platform::Platform::current().unwrap(),
+                os_version: "test".into(),
+                kernel: String::new(),
+                hostname: "test".into(),
+            },
+            capabilities: vec![pnpm.clone()],
+            executors: vec![],
+            worker_version: "test".into(),
+        };
+        let (current, mut changes) = tokio::sync::watch::channel(initial);
+        pnpm.state = CapabilityState::Installed;
+        pnpm.version = Some("10.12.4".into());
+        update_capabilities(dir.path(), &current, vec![pnpm.clone()]);
+        assert!(changes.has_changed().unwrap());
+        let updated = changes.borrow_and_update().clone();
+        assert_eq!(updated.revision, 5);
+        assert_eq!(updated.capabilities, vec![pnpm.clone()]);
+        assert_eq!(read_json(&dir.path().join(INVENTORY_FILE)), Some(updated));
+        update_capabilities(dir.path(), &current, vec![pnpm]);
+        assert!(!changes.has_changed().unwrap());
+        update_capabilities(dir.path(), &current, vec![]);
+        assert_eq!(changes.borrow().revision, 6);
+        assert!(changes.borrow().capabilities.is_empty());
     }
 
     #[test]

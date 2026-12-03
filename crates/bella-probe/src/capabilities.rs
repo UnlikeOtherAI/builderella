@@ -89,6 +89,7 @@ type Detector = fn(&Context) -> Vec<Capability>;
 const DETECTORS: &[Detector] = &[
     detect_git,
     detect_git_lfs,
+    detect_tar,
     detect_rust,
     detect_cargo,
     detect_node,
@@ -282,6 +283,12 @@ fn tool(
 fn detect_git(context: &Context) -> Vec<Capability> {
     tool(context, "git", &["git"], &["--version"], |o| {
         parse::git(&o.stdout)
+    })
+}
+
+fn detect_tar(context: &Context) -> Vec<Capability> {
+    tool(context, "tar", &["tar"], &["--version"], |o| {
+        parse::tar(&o.stdout)
     })
 }
 

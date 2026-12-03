@@ -419,7 +419,7 @@ pub(crate) struct Core {
     pub machine_id: MachineId,
     pub fleet_id: FleetId,
     pub boot_id: BootId,
-    pub inventory: Inventory,
+    pub inventory: tokio::sync::watch::Sender<Inventory>,
     pub system_env: BTreeMap<String, String>,
     state: Mutex<State>,
     conn: Mutex<ConnState>,
@@ -500,7 +500,7 @@ impl Core {
             machine_id: enrollment.machine_id,
             fleet_id: enrollment.fleet_id,
             boot_id,
-            inventory,
+            inventory: tokio::sync::watch::Sender::new(inventory),
             system_env: crate::env::system_env(),
             state: Mutex::new(State {
                 policy: enrollment.policy,
@@ -553,7 +553,7 @@ impl Core {
 
     /// The operating system this daemon runs on, for platform checks.
     pub(crate) fn os(&self) -> Os {
-        self.inventory.os.platform.os
+        self.inventory.borrow().os.platform.os
     }
 
     /// Run journal operations as one transaction. When the volume is full
@@ -791,7 +791,7 @@ impl Core {
             effective.draining |= state.controller_drain;
             let input = Input {
                 policy: &state.policy,
-                hardware: &self.inventory.hardware,
+                hardware: &self.inventory.borrow().hardware,
                 telemetry: state.telemetry.as_ref(),
                 now,
                 grants: &grants,
@@ -997,7 +997,7 @@ impl Core {
             boot_id: self.boot_id.clone(),
             connection_generation: generation,
             known_epoch,
-            inventory: Box::new(self.inventory.clone()),
+            inventory: Box::new(self.inventory.borrow().clone()),
             policy_revision: self.state().policy.revision,
             local_control,
             attempts,
@@ -1089,7 +1089,9 @@ impl Core {
         }
         let effective_budget = match &state.budget {
             Some(budget) => budget.ceiling.clone(),
-            None => state.policy.managed_ceiling(&self.inventory.hardware),
+            None => state
+                .policy
+                .managed_ceiling(&self.inventory.borrow().hardware),
         };
         let mut local_control = state.control;
         local_control.draining |= state.controller_drain;
@@ -1099,7 +1101,7 @@ impl Core {
             connection_generation: generation,
             seq,
             sent_at: now,
-            inventory_revision: self.inventory.revision,
+            inventory_revision: self.inventory.borrow().revision,
             policy_revision: state.policy.revision,
             last_applied_command: state.last_applied_command.clone(),
             telemetry: state.telemetry.clone().unwrap_or_default(),
@@ -1423,7 +1425,7 @@ impl Core {
             control.draining |= state.controller_drain;
             let input = Input {
                 policy: &state.policy,
-                hardware: &self.inventory.hardware,
+                hardware: &self.inventory.borrow().hardware,
                 telemetry: state.telemetry.as_ref(),
                 now,
                 grants: &grants,
