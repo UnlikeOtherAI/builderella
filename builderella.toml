@@ -129,3 +129,18 @@ steps = [
   { name = "dashboard", needs = ["node"], cwd = "dashboard", run = "set -eu; PATH=\"$PWD/../.node/bin:$PATH\"; npm ci; npm run build" },
   { name = "bella", needs = ["dashboard"], run = "PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\" nice -n 10 cargo build --release --locked -j 2 -p bella-cli" },
 ]
+
+[recipes.check-linux-containment]
+description = "Verify the Linux worker against a delegated cgroup v2 hierarchy"
+hosts = ["linux"]
+requires = ["rust>=1.89", "cargo"]
+cpu = 2
+memory = "3GiB"
+disk = "8GiB"
+timeout = "30m"
+env = { BELLA_REQUIRE_CGROUP = "1" }
+steps = [
+  { name = "format", run = ["cargo", "fmt", "--all", "--check"] },
+  { name = "lint", needs = ["format"], run = ["cargo", "clippy", "--locked", "-j", "2", "-p", "bella-contain", "--all-targets", "--", "-D", "warnings"] },
+  { name = "test", needs = ["lint"], run = ["cargo", "test", "--locked", "-j", "2", "-p", "bella-contain"] },
+]

@@ -793,10 +793,7 @@ impl CgroupScope {
 
 impl Scope for CgroupScope {
     fn limit_hits(&self) -> Result<Option<crate::LimitHits>, ContainError> {
-        let processes = read_kv(&self.path.join("pids.events"), "max")
-            .ok()
-            .flatten()
-            .unwrap_or(0);
+        let processes = local_process_limit_hits(&self.path).unwrap_or(0);
         let memory = local_memory_limit_kills(&self.path);
         Ok(memory
             .map(|memory| crate::LimitHits { memory, processes })
@@ -837,8 +834,22 @@ impl Scope for CgroupScope {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let procs = self.procs.clone();
+        let supervisor = cstring(&self.path.join(SUPERVISOR).join("cgroup.procs"))?;
         let enter = move || -> io::Result<()> {
-            join_cgroup(&procs)?;
+            match join_cgroup(&procs) {
+                // A nested Bella worker vacates this cgroup and enables subtree
+                // controllers. Its supervisor leaf is still inside this attempt.
+                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+                    if let Err(leaf_error) = join_cgroup(&supervisor) {
+                        return Err(if leaf_error.kind() == io::ErrorKind::NotFound {
+                            error
+                        } else {
+                            leaf_error
+                        });
+                    }
+                }
+                result => result?,
+            }
             // SAFETY: setsid takes no arguments and is async-signal-safe.
             if unsafe { libc::setsid() } < 0 {
                 return Err(io::Error::last_os_error());
@@ -1293,6 +1304,18 @@ fn local_memory_limit_kills(scope: &Path) -> Option<u64> {
     Some(local_oom.min(kills))
 }
 
+/// Newer kernels propagate descendant limit events to `pids.events`.
+/// Kernels predating the local counter reported local fork failures there.
+fn local_process_limit_hits(scope: &Path) -> Option<u64> {
+    match read_kv(&scope.join("pids.events.local"), "max") {
+        Ok(count) => count,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            read_kv(&scope.join("pids.events"), "max").ok().flatten()
+        }
+        Err(_) => None,
+    }
+}
+
 fn read_kv(path: &Path, key: &str) -> io::Result<Option<u64>> {
     Ok(parse_kv(&fs::read_to_string(path)?, key))
 }
@@ -1394,6 +1417,18 @@ mod tests {
         assert_eq!(local_memory_limit_kills(path), Some(1));
         fs::write(path.join("memory.events"), "oom 1\noom_kill 0\n").unwrap();
         assert_eq!(local_memory_limit_kills(path), Some(0));
+    }
+
+    #[test]
+    fn nested_pid_limit_hits_are_attributed_to_the_limiting_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        fs::write(path.join("pids.events"), "max 3\n").unwrap();
+        assert_eq!(local_process_limit_hits(path), Some(3)); // older kernel
+        fs::write(path.join("pids.events.local"), "max 0\n").unwrap();
+        assert_eq!(local_process_limit_hits(path), Some(0));
+        fs::write(path.join("pids.events.local"), "max 1\n").unwrap();
+        assert_eq!(local_process_limit_hits(path), Some(1));
     }
 
     #[test]

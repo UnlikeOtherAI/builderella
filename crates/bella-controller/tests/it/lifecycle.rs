@@ -468,8 +468,22 @@ async fn a13_expired_or_rejected_offers_requeue_and_late_accepts_start_nothing()
 
     // After the back-off the job is offered again, with a new generation;
     // this time it is rejected and goes back to the queue once more.
-    harness.advance(Duration::from_secs(31));
-    worker.heartbeat().await;
+    // Keep the worker connected during the 30-second offer back-off. A
+    // single 31-second jump also crosses the unreachable-worker deadline
+    // and can require a new Hello before the second offer.
+    for seconds in [10, 10, 11] {
+        harness.advance(Duration::from_secs(seconds));
+        let now = harness.clock.now_millis();
+        worker.heartbeat().await;
+        harness
+            .machine_until(&worker.machine_id, "the back-off heartbeat", |machine| {
+                machine
+                    .telemetry
+                    .as_ref()
+                    .is_some_and(|t| t.sampled_at == now)
+            })
+            .await;
+    }
     let (command_id, second) = worker.expect_offer().await;
     assert_eq!(second.job_id, job.id);
     assert!(second.attempt.generation > offer.attempt.generation);
