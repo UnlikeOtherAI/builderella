@@ -43,6 +43,7 @@ pub fn snapshot_id() -> SnapshotId {
 
 pub fn job_view(id: &JobId, phase: JobPhase) -> JobView {
     JobView {
+        submission: None,
         id: id.clone(),
         project_id: ProjectId::derive(b"project"),
         project_name: "demo".into(),
@@ -421,6 +422,7 @@ impl FleetOps for FakeFleet {
         let mut state = self.enter("plan")?;
         state.plans.push(req);
         Ok(state.plan.clone().unwrap_or(PlanResponse {
+            advice: Vec::new(),
             feasible: true,
             placements: Vec::new(),
             issues: Vec::new(),
@@ -443,6 +445,7 @@ impl FleetOps for FakeFleet {
         };
         state.submits.push(req);
         Ok(SubmitOutcome {
+            source_snapshot_id: snapshot_id(),
             job: state.jobs[&id].clone(),
             snapshot_id: snapshot_id(),
             consistency: Consistency::BestEffort,

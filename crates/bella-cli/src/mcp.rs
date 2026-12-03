@@ -39,6 +39,7 @@ fn request(
         recipe,
         command,
         project: None,
+        cache_context: None,
         overrides,
         resources,
     }
@@ -72,13 +73,14 @@ impl FleetOps for Fleet {
     }
 
     fn submit(&self, req: SubmitArgs) -> Result<SubmitOutcome, ApiError> {
-        let request = request(
+        let mut request = request(
             req.workspace,
             req.recipe,
             req.command,
             overrides(req.priority, req.placement, req.env),
             req.resources,
         );
+        request.cache_context = req.cache_context;
         let submitted = work::submit(
             &self.client,
             &request,
@@ -87,6 +89,7 @@ impl FleetOps for Fleet {
         )
         .map_err(work::WorkError::into_api_error)?;
         Ok(SubmitOutcome {
+            source_snapshot_id: submitted.source_snapshot_id,
             job: submitted.job,
             snapshot_id: submitted.snapshot.id,
             consistency: submitted.capture.meta.consistency,

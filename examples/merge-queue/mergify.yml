@@ -1,0 +1,15 @@
+# Opt in per PR after completing repository-specific branch protection setup.
+queue_rules:
+  - name: builderella
+    batch_size: 2
+    queue_conditions:
+      - base=main
+      - label=queue-with-mergify
+      - -draft
+    merge_conditions:
+      - check-success=lint
+      - check-success=msrv
+      - check-success=dashboard
+      - check-success=test (ubuntu-latest)
+      - check-success=test (macos-latest)
+      - check-success=test (windows-latest)

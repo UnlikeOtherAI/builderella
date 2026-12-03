@@ -70,6 +70,7 @@ pub(super) fn plan_output() -> Value {
     let properties = json!({
         "feasible": {"type": "boolean", "description": "At least one enrolled machine could ever run this."},
         "eligible_now": {"type": "integer", "description": "Machines that could start it right now."},
+        "advice": {"type":"array","items":{"type":"string"}},
         "machines_considered": {"type": "integer"},
         "placements": {
             "type": "array",
@@ -182,6 +183,14 @@ pub(super) fn plan(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
     lines.push("Nothing was uploaded, queued or reserved.".into());
 
     let mut fields = Map::new();
+    let advice: Vec<_> = response
+        .advice
+        .iter()
+        .take(10)
+        .map(|item| message(item))
+        .collect();
+    lines.extend(advice.iter().cloned());
+    fields.insert("advice".into(), json!(advice));
     fields.insert("feasible".into(), json!(response.feasible));
     fields.insert("eligible_now".into(), json!(eligible));
     fields.insert("machines_considered".into(), json!(considered));
@@ -204,7 +213,9 @@ pub(super) fn submit_input() -> Value {
             "description": "Optional. Repeating a submission of unchanged files with the same key returns the existing job instead of creating another, which makes a retry after a lost reply safe. Letters, digits, `.`, `_`, `:` and `-` only. A fresh key is generated for each call when omitted."
         }),
     );
-    object_schema(properties, &[])
+    properties.insert("cacheable".into(), json!({"type":"boolean","description":"Choose true only for a reproducible, side-effect-free component with pinned external inputs. False always requests fresh execution and publishes no reusable result."}));
+    properties.insert("cache_context".into(), json!({"type":"string","minLength":1,"maxLength":256,"description":"Required with cacheable=true. Non-secret identity of the pinned toolchain, dependencies and other external inputs. Change it when any changes."}));
+    object_schema(properties, &["cacheable"])
 }
 
 pub(super) fn submit_output() -> Value {
@@ -217,6 +228,8 @@ pub(super) fn submit_output() -> Value {
             "required": ["code", "message"]
         },
         "snapshot_id": {"type": "string", "description": "The immutable snapshot that was captured for this job."},
+        "submission": {"type":"string","enum":["created","replayed_request","reused_success","unknown"]},
+        "source_snapshot_id": {"type":"string","description":"Full source capture before component input selection."},
         "consistency": {"type": "string", "description": "best_effort, filesystem_snapshot or coordinated."},
         "excluded_secrets": {"type": "array", "items": {"type": "string"}, "description": "Paths left out of the snapshot because they match a secret pattern."},
         "excluded_secrets_omitted": {"type": "integer"},
@@ -270,7 +283,27 @@ pub(super) fn submit(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
         env,
         resources,
     } = work::parse(call, arguments)?;
+    let cache_context = match (
+        flag_arg(arguments, "cacheable"),
+        text_arg(arguments, "cache_context"),
+    ) {
+        (Some(false), None) => None,
+        (Some(true), Some(value))
+            if !value.trim().is_empty()
+                && value.len() <= 256
+                && !value.chars().any(char::is_control) =>
+        {
+            Some(value.to_owned())
+        }
+        _ => {
+            return Err(Failure::Invalid(
+                "choose cacheable true with a pinned cache_context, or false without a context"
+                    .into(),
+            ));
+        }
+    };
     let outcome = call.fleet.submit(SubmitArgs {
+        cache_context,
         workspace,
         recipe,
         command,
@@ -298,6 +331,16 @@ pub(super) fn submit(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
             message(&reason.message)
         ));
     }
+    let disposition = job
+        .submission
+        .map(|kind| tag(&kind))
+        .unwrap_or_else(|| "unknown".into());
+    fields.insert(
+        "source_snapshot_id".into(),
+        json!(outcome.source_snapshot_id),
+    );
+    fields.insert("submission".into(), json!(disposition));
+    lines.push(format!("submission: {disposition}"));
     fields.insert("snapshot_id".into(), json!(snapshot));
     fields.insert("consistency".into(), json!(consistency));
     lines.push(format!("snapshot: {snapshot} (consistency: {consistency})"));
@@ -338,8 +381,13 @@ pub(super) fn submit(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
         lines.push(format!("dashboard: {link}"));
         fields.insert("dashboard_url".into(), json!(link));
     }
-    lines.push(SUBMIT_NOTE.into());
-    fields.insert("note".into(), json!(SUBMIT_NOTE));
+    let note = if job.is_settled() {
+        "Existing terminal job returned. Inspect its outcome with get_job and retrieve its artifacts with get_artifacts."
+    } else {
+        SUBMIT_NOTE
+    };
+    lines.push(note.into());
+    fields.insert("note".into(), json!(note));
     Ok(Output::new(lines, fields))
 }
 

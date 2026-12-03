@@ -61,6 +61,7 @@ fn blocker(machine: &str, code: QueueReasonCode, permanent: bool) -> MachineBloc
 fn plan_job_reports_feasibility_and_blockers() {
     let mut f = fixture();
     f.fleet.set_plan(PlanResponse {
+        advice: Vec::new(),
         feasible: true,
         placements: vec![
             PlacementOption {
@@ -109,6 +110,8 @@ fn plan_and_submit_keep_the_explicit_any_platform_requirement() {
     let mut f = fixture();
     let args = json!({"command": ["node", "--version"], "platform": "any", "require": true});
     f.client.call_ok("plan_job", args.clone());
+    let mut args = args;
+    args["cacheable"] = json!(false);
     f.client.call_ok("submit_job", args);
     let required = Some(PlacementChoice::Require {
         platform: Default::default(),
@@ -159,6 +162,10 @@ fn plan_and_submit_reject_contradictory_arguments() {
     ];
     for tool in ["plan_job", "submit_job"] {
         for (arguments, expected) in &cases {
+            let mut arguments = arguments.clone();
+            if tool == "submit_job" {
+                arguments["cacheable"] = json!(false);
+            }
             let error = f.client.call_err(tool, arguments.clone());
             assert!(
                 error.starts_with(&format!("Invalid arguments for {tool}")),
@@ -170,7 +177,7 @@ fn plan_and_submit_reject_contradictory_arguments() {
     }
     let error = f.client.call_err(
         "submit_job",
-        json!({"recipe": "a", "idempotency_key": "has space!"}),
+        json!({"cacheable": false, "recipe": "a", "idempotency_key": "has space!"}),
     );
     assert!(
         error.contains("`idempotency_key` may contain only"),
@@ -194,7 +201,7 @@ fn submit_job_returns_at_once_with_everything_the_agent_needs() {
 
     let result = f.client.call_ok(
         "submit_job",
-        json!({
+        json!({"cacheable": false,
             "workspace": path_text(&workspace),
             "command": ["cargo", "test", "--workspace"],
             "priority": "interactive",
@@ -265,16 +272,17 @@ fn submit_job_returns_at_once_with_everything_the_agent_needs() {
 fn submit_job_maps_commands_placement_and_keys() {
     let mut f = fixture();
 
-    let first = f
-        .client
-        .call_ok("submit_job", json!({"command": "make test && echo done"}));
+    let first = f.client.call_ok(
+        "submit_job",
+        json!({"cacheable": false, "command": "make test && echo done"}),
+    );
     let second = f.client.call_ok(
         "submit_job",
-        json!({"recipe": "build", "platform": "macOS", "memory": "512MiB"}),
+        json!({"cacheable": false, "recipe": "build", "platform": "macOS", "memory": "512MiB"}),
     );
     let third = f.client.call_ok(
         "submit_job",
-        json!({"recipe": "build", "machine": " mini "}),
+        json!({"cacheable": false, "recipe": "build", "machine": " mini "}),
     );
     let submits = f.fleet.submits();
 
@@ -323,7 +331,7 @@ fn submit_job_maps_commands_placement_and_keys() {
     assert_ne!(ids[0], ids[1]);
 
     // The same caller-supplied key gives the same job.
-    let again = json!({"recipe": "build", "idempotency_key": "same-key-1"});
+    let again = json!({"cacheable": false, "recipe": "build", "idempotency_key": "same-key-1"});
     let a = f.client.call_ok("submit_job", again.clone());
     let b = f.client.call_ok("submit_job", again);
     assert_eq!(structured(&a)["job_id"], structured(&b)["job_id"]);
@@ -339,7 +347,7 @@ fn submit_job_surfaces_fleet_errors_as_tool_errors() {
     );
     let error = f.client.call_err(
         "submit_job",
-        json!({"recipe": "a", "idempotency_key": "same-key-1"}),
+        json!({"cacheable": false, "recipe": "a", "idempotency_key": "same-key-1"}),
     );
     assert!(
         error.contains("submit_job failed (idempotency_mismatch): key reused"),
@@ -355,7 +363,9 @@ fn submit_job_surfaces_fleet_errors_as_tool_errors() {
         ErrorCode::Unavailable,
         "controller is reconciling",
     );
-    let error = f.client.call_err("submit_job", json!({"recipe": "a"}));
+    let error = f
+        .client
+        .call_err("submit_job", json!({"cacheable": false, "recipe": "a"}));
     assert!(error.contains("infrastructure problem"), "{error}");
     assert!(
         error.contains("do not fall back to running an unbounded build or test locally"),

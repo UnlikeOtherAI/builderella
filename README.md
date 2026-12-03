@@ -131,3 +131,7 @@ plus `cargo check --workspace --all-targets` on Rust 1.89.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+Agents can plan independent build components, see their shared inputs, and
+choose whether a check needs fresh execution. The guide includes example MCP
+requests and an optional Mergify queue configuration. [Scheduling components](docs/components.md)

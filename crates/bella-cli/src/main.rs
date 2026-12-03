@@ -5,6 +5,7 @@
 
 mod admin;
 mod cli;
+mod components;
 mod controller;
 mod ctx;
 mod error;

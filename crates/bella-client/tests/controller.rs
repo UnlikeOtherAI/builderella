@@ -238,6 +238,7 @@ async fn client_and_controller_agree_on_the_wire() {
     let mut events = developer.events(Some(0));
 
     let request = SubmitJobRequest {
+        cache_context: None,
         project: "wire".into(),
         snapshot_id: snapshot.id.clone(),
         spec: spec(),

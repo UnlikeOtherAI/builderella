@@ -397,6 +397,12 @@ pub enum PriorityArg {
 pub struct SubmitArgs {
     #[command(flatten)]
     pub work: WorkArgs,
+    /// Allow reuse of a successful build with identical component inputs and execution context.
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
+    pub cacheable: bool,
+    /// Identity of the pinned toolchain and external inputs, required for cacheable work.
+    #[arg(long)]
+    pub cache_context: Option<String>,
     /// Wait until the job has finished; the exit status follows its outcome.
     #[arg(long)]
     pub wait: bool,

@@ -947,6 +947,18 @@ fn recipe(ctx: &mut Ctx<'_>, name: &str, f: &Field<'_, '_>, defaults: &Settings)
     let description = table
         .take(ctx, "description")
         .and_then(|f| as_str(ctx, &f).map(str::to_string));
+    let inputs = if let Some(field) = table.take(ctx, "inputs") {
+        let paths = string_list(ctx, &field, text::check_mount).unwrap_or_default();
+        if paths.is_empty() || paths.len() > 128 {
+            ctx.error(
+                &field.path,
+                "declare between 1 and 128 literal component input paths",
+            );
+        }
+        paths
+    } else {
+        Vec::new()
+    };
     let own = settings(ctx, &mut table);
     let run = table.take(ctx, "run");
     let steps_field = table.take(ctx, "steps");
@@ -1083,6 +1095,7 @@ fn recipe(ctx: &mut Ctx<'_>, name: &str, f: &Field<'_, '_>, defaults: &Settings)
 
     Some(Recipe {
         name: name.to_string(),
+        inputs,
         description,
         steps: ordered,
         envelope,

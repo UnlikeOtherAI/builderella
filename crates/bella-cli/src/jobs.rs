@@ -117,6 +117,7 @@ pub fn work_request(args: &WorkArgs) -> CliResult<WorkRequest> {
     };
     Ok(WorkRequest {
         workspace,
+        cache_context: None,
         recipe: args.recipe.clone(),
         command,
         project: args.project.clone(),
@@ -196,6 +197,7 @@ pub fn plan(ctx: &Ctx, args: &PlanArgs) -> CliResult<Exit> {
                 .iter()
                 .map(|issue| format!("issue: {issue}")),
         );
+        lines.extend(response.advice.iter().cloned());
         lines.join("\n")
     });
     Ok(Exit::Success)
@@ -203,7 +205,10 @@ pub fn plan(ctx: &Ctx, args: &PlanArgs) -> CliResult<Exit> {
 
 pub fn submit(ctx: &Ctx, args: &SubmitArgs) -> CliResult<Exit> {
     let client = ctx.blocking()?;
-    let request = work_request(&args.work)?;
+    let mut request = work_request(&args.work)?;
+    request.cache_context =
+        crate::components::cache_context(args.cacheable, args.cache_context.as_deref())
+            .map_err(CliError::local)?;
     let wait_timeout = args
         .wait_timeout
         .as_deref()
@@ -263,6 +268,7 @@ pub fn submit(ctx: &Ctx, args: &SubmitArgs) -> CliResult<Exit> {
     let mut document = json!({
         "job": job,
         "snapshot_id": submitted.snapshot.id,
+        "source_snapshot_id": submitted.source_snapshot_id,
         "idempotency_key": key,
         "dashboard": link,
         "excluded_secrets": submitted.capture.excluded_secrets,

@@ -479,3 +479,42 @@ fn counts_follow_the_phases() {
     assert_eq!(counts.active(), 2);
     assert_eq!(f.ledger.fleet_overview("0.1.0", true).unwrap().running, 1);
 }
+
+#[test]
+fn component_cache_requires_matching_opt_in_and_released_success() {
+    use bella_core::api::SubmissionKind;
+    let f = fixture();
+    let mut req = f.request("project-a", spec());
+    req.cache_context = Some("locked-toolchain-v1".into());
+    let put = |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap();
+    let original = put(&req);
+    let other = put(&req);
+    assert_ne!(original.id, other.id);
+    let m = f.machine("builder");
+    let a = f.start(&original.id, &m);
+    f.finish(&a, Outcome::Succeeded);
+    let reused = f
+        .ledger
+        .submit_job(&f.dev, Some("cache-hit"), &req)
+        .unwrap();
+    assert_eq!(reused.id, original.id);
+    assert_eq!(reused.submission, Some(SubmissionKind::ReusedSuccess));
+    assert_eq!(
+        f.ledger
+            .submit_job(&f.dev, Some("cache-hit"), &req)
+            .unwrap()
+            .submission,
+        Some(SubmissionKind::ReplayedRequest)
+    );
+    let mut changed = req.clone();
+    changed.cache_context = None;
+    assert_ne!(put(&changed).id, original.id);
+    changed.cache_context = Some("new-toolchain".into());
+    assert_ne!(put(&changed).id, original.id);
+    changed = req.clone();
+    changed.project = "project-b".into();
+    assert_ne!(put(&changed).id, original.id);
+    changed = req.clone();
+    changed.spec.env.insert("TARGET".into(), "other".into());
+    assert_ne!(put(&changed).id, original.id);
+}

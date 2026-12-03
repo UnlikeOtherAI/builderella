@@ -593,6 +593,7 @@ pub(crate) async fn plan(
                 issues.push(reason.message);
             }
             Ok(PlanResponse {
+                advice: Vec::new(),
                 feasible,
                 placements,
                 issues,

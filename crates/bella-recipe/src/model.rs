@@ -56,6 +56,8 @@ pub struct CaptureSection {
 pub struct Recipe {
     /// The key of the recipe's table: `[a-z0-9_-]+`.
     pub name: String,
+    /// Literal source-set paths available to this component. Empty means the full capture.
+    pub inputs: Vec<String>,
     /// One line for listings.
     pub description: Option<String>,
     /// In execution order: every step after the steps it needs, otherwise

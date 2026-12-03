@@ -42,6 +42,7 @@ pub struct WorkRequest {
     /// Reservation of a bare command. Dimensions left at zero take the
     /// default.
     pub resources: Option<ResourceVector>,
+    pub cache_context: Option<String>,
 }
 
 /// Why preparing or submitting work failed.
@@ -100,6 +101,8 @@ pub struct Prepared {
     pub warnings: Vec<String>,
     pub recipe_file: Option<PathBuf>,
     roots: Vec<RootSpec>,
+    pub inputs: Vec<String>,
+    pub shared_inputs: Vec<String>,
     pub capture_policy: CapturePolicy,
 }
 
@@ -107,6 +110,7 @@ pub struct Prepared {
 pub struct Submitted {
     pub job: JobView,
     pub snapshot: SnapshotView,
+    pub source_snapshot_id: bella_core::SnapshotId,
     pub capture: CaptureResult,
     pub uploaded_objects: u64,
     pub uploaded_bytes: u64,
@@ -300,7 +304,18 @@ pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepare
             .extend(capture.allow_secrets.iter().cloned());
     }
 
+    let inputs = found
+        .as_ref()
+        .and_then(|(_, file)| file.recipes.get(&resolved.spec.recipe))
+        .map(|recipe| recipe.inputs.clone())
+        .unwrap_or_default();
+    let shared_inputs = found
+        .as_ref()
+        .map(|(_, file)| crate::components::shared_inputs(&inputs, file, &resolved.spec.recipe))
+        .unwrap_or_default();
     Ok(Prepared {
+        shared_inputs,
+        inputs,
         project,
         spec: resolved.spec,
         warnings,
@@ -316,11 +331,21 @@ pub fn plan(
     request: &WorkRequest,
 ) -> Result<(Prepared, PlanResponse), WorkError> {
     let prepared = prepare(client, request)?;
-    let response = client.plan(&PlanRequest {
+    let mut response = client.plan(&PlanRequest {
         project: prepared.project.clone(),
         spec: prepared.spec.clone(),
         origin_platform: origin_platform()?,
     })?;
+    response.advice = crate::components::related(client, &prepared.project, &prepared.spec, None);
+    if !prepared.inputs.is_empty() {
+        response.advice.insert(0, format!("Component inputs: {}. A change to any captured input invalidates this component snapshot.", prepared.inputs.join(", ")));
+    }
+    if !prepared.shared_inputs.is_empty() {
+        response.advice.push(format!(
+            "Shared component inputs: {}",
+            prepared.shared_inputs.join(", ")
+        ));
+    }
     Ok((prepared, response))
 }
 
@@ -351,8 +376,15 @@ pub fn submit(
     };
     let local = bella_store::FsStore::open_with(spool.path().join("objects"), options)
         .map_err(|error| WorkError::Local(format!("cannot open the capture spool: {error}")))?;
-    let captured = bella_capture::capture(&prepared.roots, &prepared.capture_policy, &local, None)
-        .map_err(|error| WorkError::Local(format!("capture failed: {error}")))?;
+    let mut captured =
+        bella_capture::capture(&prepared.roots, &prepared.capture_policy, &local, None)
+            .map_err(|error| WorkError::Local(format!("capture failed: {error}")))?;
+
+    let full_snapshot = captured.snapshot_id.clone();
+    if !prepared.inputs.is_empty() {
+        crate::components::scope(&mut captured.manifest, &prepared.inputs)?;
+        captured.snapshot_id = captured.manifest.id();
+    }
 
     let mut digests = Vec::new();
     let mut seen = BTreeSet::new();
@@ -386,6 +418,7 @@ pub fn submit(
     })?;
     let job = client.submit_job(
         &SubmitJobRequest {
+            cache_context: request.cache_context.clone(),
             project: prepared.project.clone(),
             snapshot_id: snapshot.id.clone(),
             spec: prepared.spec.clone(),
@@ -395,6 +428,21 @@ pub fn submit(
         idempotency_key,
     )?;
     let mut warnings = prepared.warnings;
+    if !prepared.inputs.is_empty() {
+        warnings.push(format!("Component {} uses {} declared inputs ({} entries with file content); full source capture {}, component snapshot {}.", prepared.spec.recipe, prepared.inputs.len(), captured.manifest.file_count(), full_snapshot, captured.snapshot_id));
+    }
+    if job.is_settled() {
+        warnings.push(format!(
+            "Existing terminal job {} returned; inspect its recorded outcome and artifacts.",
+            job.id
+        ));
+    }
+    warnings.extend(crate::components::related(
+        client,
+        &prepared.project,
+        &prepared.spec,
+        Some(&job),
+    ));
     warnings.extend(job.dependency_warnings.iter().map(|warning| {
         format!(
             "{} skipped: {}. Bella keeps this job on its eligible hosts.",
@@ -410,6 +458,7 @@ pub fn submit(
     Ok(Submitted {
         job,
         snapshot,
+        source_snapshot_id: full_snapshot,
         uploaded_objects: missing.len() as u64,
         uploaded_bytes,
         capture: captured,

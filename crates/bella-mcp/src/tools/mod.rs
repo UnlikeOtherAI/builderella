@@ -44,7 +44,7 @@ pub const TOOL_NAMES: [&str; 13] = [
 pub(crate) const INSTRUCTIONS: &str = "\
 Builderella runs builds, tests and other heavy commands on a shared fleet of machines. Use these tools for that work instead of running it on this machine.
 
-Workflow: plan_job (optional dry run) -> submit_job (returns a job id at once) -> wait_job and read_logs -> get_artifacts. Use list_job_reports for active dependency, quiet-output and resource findings. Use cancel_job only when the job should stop.
+Workflow: select each independently verifiable component by recipe. Use plan_job to see declared shared inputs and earlier active jobs. Use cacheable=true only for reproducible work with a pinned cache_context; use false for live, deployment or side-effecting work. Review the owner and consumers before cancelling an older job. Workflow: plan_job (optional dry run) -> submit_job (returns a job id at once) -> wait_job and read_logs -> get_artifacts. Use list_job_reports for active dependency, quiet-output and resource findings. Use cancel_job only when the job should stop.
 
 Rules:
 - submit_job snapshots the workspace as it is on disk at that moment. Later edits are not part of the job, and a result applies only to the snapshot it reports.
@@ -163,7 +163,7 @@ static TOOLS: [Tool; 13] = [
     Tool {
         name: "submit_job",
         title: "Submit a fleet job",
-        description: "Run a build, a test suite or another heavy command on the fleet instead of on this machine. Snapshots the workspace as it is on disk right now (uncommitted changes included; files matching secret patterns are left out and listed), uploads it and creates the job. Returns as soon as the job exists, with its job id; it never waits for the build. Follow it with wait_job and read_logs. Edits made after this call are not part of the job. Give exactly one of `recipe` (a name from builderella.toml) or `command`. If the job later fails for infrastructure reasons, report that; do not fall back to an unbounded local build.",
+        description: "For each selected component, submit its named recipe and explicitly choose cacheable. Run a build, a test suite or another heavy command on the fleet instead of on this machine. Snapshots the workspace as it is on disk right now (uncommitted changes included; files matching secret patterns are left out and listed), uploads it and creates the job. Returns as soon as the job exists, with its job id; it never waits for the build. Follow it with wait_job and read_logs. Edits made after this call are not part of the job. Give exactly one of `recipe` (a name from builderella.toml) or `command`. If the job later fails for infrastructure reasons, report that; do not fall back to an unbounded local build.",
         input: jobs::submit_input,
         output: jobs::submit_output,
         hints: Hints {

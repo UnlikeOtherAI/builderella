@@ -9,7 +9,7 @@ use crate::events::emit;
 use crate::identity::load_principal;
 use crate::{JobCounts, Ledger, LedgerError, QueuedJob, Result, phase, projects};
 use bella_core::api::{
-    AttemptView, EntityKind, JobView, ListJobsQuery, StepView, SubmitJobRequest,
+    AttemptView, EntityKind, JobView, ListJobsQuery, StepView, SubmissionKind, SubmitJobRequest,
 };
 use bella_core::ids::{Digest, JobId, PrincipalId, ProjectId, SnapshotId};
 use bella_core::job::{
@@ -181,6 +181,7 @@ const JOB_VIEW: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.pri
 fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let phase: JobPhase = enumeration(row, "phase")?;
     Ok(JobView {
+        submission: None,
         id: id(row, "id")?,
         project_id: id(row, "project_id")?,
         project_name: text(row, "project_name")?,
@@ -299,6 +300,30 @@ pub(crate) fn views_where(
     Ok(views)
 }
 
+fn bind_request_key(
+    c: &Ctx<'_>,
+    principal: &PrincipalId,
+    idempotency_key: Option<&str>,
+    request_digest: &Digest,
+    job: &JobId,
+) -> Result<()> {
+    if let Some(key) = idempotency_key {
+        exec(
+            c.conn,
+            "INSERT INTO idempotency_keys (principal_id, key, request_digest, job_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                principal.as_str(),
+                key,
+                request_digest.as_str(),
+                job.as_str(),
+                ms(c.now)
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn submit(
     c: &Ctx<'_>,
     principal: &PrincipalId,
@@ -312,6 +337,11 @@ fn submit(
             "principal {principal} is revoked"
         )));
     }
+    let receipt = |job: &JobId, kind| -> Result<JobView> {
+        let mut value = view(c, job, false)?;
+        value.submission = Some(kind);
+        Ok(value)
+    };
     let request_digest = Digest::of_bytes(to_json(request)?.as_bytes());
     if let Some(key) = idempotency_key {
         if key.is_empty() || key.len() > 255 {
@@ -332,7 +362,7 @@ fn submit(
                     key: key.to_string(),
                 });
             }
-            return view(c, &job, false);
+            return receipt(&job, SubmissionKind::ReplayedRequest);
         }
     }
 
@@ -354,15 +384,62 @@ fn submit(
     }
     projects::snapshot(c, &request.snapshot_id)?;
 
+    let cache_key = match &request.cache_context {
+        Some(context) => {
+            if context.trim().is_empty()
+                || context.len() > 256
+                || context.chars().any(char::is_control)
+            {
+                return Err(LedgerError::Invalid("cache_context must be a nonblank toolchain or external-input identity of at most 256 bytes".into()));
+            }
+            if spec.environment.is_some()
+                || spec
+                    .steps
+                    .iter()
+                    .any(|s| s.kind == bella_core::job::StepKind::Service)
+            {
+                return Err(LedgerError::Invalid(
+                    "service and environment jobs require fresh execution".into(),
+                ));
+            }
+            let identity = to_json(&(
+                &request.snapshot_id,
+                spec,
+                &request.origin_platform,
+                context,
+            ))?;
+            let digest = Digest::of_bytes(identity.as_bytes());
+            let previous = opt_row(
+                c.conn,
+                "SELECT id FROM jobs WHERE project_id = ?1 AND principal_id = ?2
+                 AND result_cache_key = ?3 AND phase = 'finished' AND cleanup = 'released'
+                 AND cancel_requested = 0 AND outcome = ?4 ORDER BY seq DESC LIMIT 1",
+                params![
+                    project.id.as_str(),
+                    principal.as_str(),
+                    digest.as_str(),
+                    to_json(&Outcome::Succeeded)?
+                ],
+                |row| id::<JobId, _>(row, 0),
+            )?;
+            if let Some(job) = previous {
+                bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
+                return receipt(&job, SubmissionKind::ReusedSuccess);
+            }
+            Some(digest)
+        }
+        None => None,
+    };
+
     let job = JobId::generate();
     exec(
         c.conn,
         "INSERT INTO jobs
              (id, project_id, principal_id, session_id, session, snapshot_id, origin_platform,
               recipe, priority, spec, envelope, retry_class, max_attempts, max_log_bytes, phase,
-              cleanup, created_at, queued_at, updated_at, dependency_warnings)
+              cleanup, created_at, queued_at, updated_at, dependency_warnings, result_cache_key)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued',
-                 'not_started', ?15, ?15, ?15, ?16)",
+                 'not_started', ?15, ?15, ?15, ?16, ?17)",
         params![
             job.as_str(),
             project.id.as_str(),
@@ -382,23 +459,11 @@ fn submit(
             spec.max_attempts.max(1),
             clamp_int(spec.outputs.max_log_bytes),
             ms(c.now),
-            to_json(&warnings)?
+            to_json(&warnings)?,
+            cache_key.as_ref().map(Digest::as_str),
         ],
     )?;
-    if let Some(key) = idempotency_key {
-        exec(
-            c.conn,
-            "INSERT INTO idempotency_keys (principal_id, key, request_digest, job_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                principal.as_str(),
-                key,
-                request_digest.as_str(),
-                job.as_str(),
-                ms(c.now)
-            ],
-        )?;
-    }
+    bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
     emit(
         c,
         EntityKind::Job,
@@ -413,7 +478,7 @@ fn submit(
             "priority": spec.priority,
         }),
     )?;
-    view(c, &job, false)
+    receipt(&job, SubmissionKind::Created)
 }
 
 fn queued_from(row: &Row<'_>) -> Result<QueuedJob> {

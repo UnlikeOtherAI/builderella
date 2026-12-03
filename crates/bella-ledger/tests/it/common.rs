@@ -297,6 +297,7 @@ impl Fixture {
 
     pub fn request(&self, project: &str, spec: JobSpec) -> SubmitJobRequest {
         SubmitJobRequest {
+            cache_context: None,
             project: project.into(),
             snapshot_id: self.snapshot(project, project),
             spec,

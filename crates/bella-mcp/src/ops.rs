@@ -38,6 +38,7 @@ pub struct PlanArgs {
 /// One submission. Exactly one of `recipe` and `command` is set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmitArgs {
+    pub cache_context: Option<String>,
     /// Canonical directory inside one of the server's allowed roots. This is
     /// the only directory the implementation may capture and upload.
     pub workspace: PathBuf,
@@ -57,6 +58,7 @@ pub struct SubmitArgs {
 /// What `submit` reports once the job exists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmitOutcome {
+    pub source_snapshot_id: SnapshotId,
     pub job: JobView,
     pub snapshot_id: SnapshotId,
     /// How coherent the capture was.

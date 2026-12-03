@@ -328,6 +328,7 @@ async fn launch(
 
 pub fn request(project: &str, snapshot_id: SnapshotId, spec: JobSpec) -> SubmitJobRequest {
     SubmitJobRequest {
+        cache_context: None,
         project: project.to_string(),
         snapshot_id,
         spec,
