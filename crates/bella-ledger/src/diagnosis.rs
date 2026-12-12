@@ -8,6 +8,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("bun", "bun"),
     ("cargo", "cargo"),
     ("rustc", "rust"),
+    ("rustfmt", "rustfmt"),
+    ("cargo-clippy", "clippy"),
     ("cmake", "cmake"),
     ("ninja", "ninja"),
     ("make", "make"),
@@ -35,6 +37,27 @@ pub(crate) fn classify(
 ) -> Option<(&'static str, Option<&'static str>, String)> {
     let child = child.to_ascii_lowercase();
     let system = system.to_ascii_lowercase();
+    for (program, component) in [
+        ("cargo-fmt", "rustfmt"),
+        ("rustfmt", "rustfmt"),
+        ("cargo-clippy", "clippy"),
+        ("clippy-driver", "clippy"),
+    ] {
+        let message = format!("'{program}' is not installed for the toolchain");
+        if child.lines().any(|line| {
+            line.trim()
+                .strip_prefix("error: ")
+                .is_some_and(|s| s.starts_with(&message))
+        }) {
+            return Some((
+                "worker_tool",
+                Some(component),
+                format!(
+                    "The selected Rust toolchain on this worker lacks {component}. Check the active toolchain under the worker account, add {component} to that toolchain and refresh inventory. Declare {component} in requires."
+                ),
+            ));
+        }
+    }
     let launch = code.is_none()
         && system.contains("could not be started")
         && [
@@ -146,6 +169,14 @@ mod tests {
                 .0,
             "dependency_access"
         );
+        for (missing, cap) in [("cargo-fmt", "rustfmt"), ("cargo-clippy", "clippy")] {
+            let line = format!(
+                "error: '{missing}' is not installed for the toolchain 'private-toolchain'."
+            );
+            let (_, capability, message) = classify(Some("cargo"), Some(1), "", &line).unwrap();
+            assert_eq!(capability, Some(cap));
+            assert!(!message.contains("private-toolchain"));
+        }
         let native = classify(
             None,
             Some(1),

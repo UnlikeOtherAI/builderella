@@ -92,6 +92,8 @@ const DETECTORS: &[Detector] = &[
     detect_tar,
     detect_rust,
     detect_cargo,
+    detect_rustfmt,
+    detect_clippy,
     detect_sccache,
     detect_nextest,
     detect_node,
@@ -415,6 +417,30 @@ fn sysroot_targets(sysroot: &Path) -> Vec<String> {
         .collect();
     targets.sort();
     targets
+}
+
+fn detect_rustfmt(context: &Context) -> Vec<Capability> {
+    tool(context, "rustfmt", &["rustfmt"], &["--version"], |o| {
+        parse::bare(
+            o.stdout
+                .trim()
+                .strip_prefix("rustfmt ")?
+                .split_whitespace()
+                .next()?,
+        )
+    })
+}
+
+fn detect_clippy(context: &Context) -> Vec<Capability> {
+    tool(context, "clippy", &["cargo-clippy"], &["--version"], |o| {
+        parse::bare(
+            o.stdout
+                .trim()
+                .strip_prefix("clippy ")?
+                .split_whitespace()
+                .next()?,
+        )
+    })
 }
 
 fn detect_sccache(context: &Context) -> Vec<Capability> {
@@ -1184,6 +1210,25 @@ mod tests {
         let path = PathBuf::from(&found[0].attributes["path"]);
         assert_eq!(path.parent(), Some(dir.path()));
         assert!(!found[0].attributes.contains_key("error"));
+    }
+
+    #[test]
+    fn rust_components_are_checked_separately_from_cargo() {
+        let (_dir, context) = fake_tool("rustfmt", "echo rustfmt 1.8.0-stable build");
+        assert_eq!(
+            detect_rustfmt(&context)[0].version.as_deref(),
+            Some("1.8.0-stable")
+        );
+        let (_dir, context) = fake_tool("cargo-clippy", "echo clippy 0.1.93 build");
+        assert_eq!(
+            detect_clippy(&context)[0].version.as_deref(),
+            Some("0.1.93")
+        );
+        let (_dir, context) = fake_tool("rustfmt", "echo component missing >&2; exit 1");
+        assert_eq!(
+            detect_rustfmt(&context)[0].state,
+            CapabilityState::Unhealthy
+        );
     }
 
     #[test]

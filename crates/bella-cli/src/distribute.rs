@@ -170,7 +170,9 @@ fn resolve(
     for tool in task.command.iter().take(tools).map(String::as_str) {
         let capability = match tool {
             "rustc" => Some("rust"),
-            "python3" => Some("python"),
+            "python3" | "python" => Some("python"),
+            "rustfmt" => Some("rustfmt"),
+            "cargo-clippy" => Some("clippy"),
             "java" => Some("jdk"),
             "xcodebuild" => Some("xcode"),
             "pnpm" | "npm" | "node" | "cargo" | "git" | "yarn" | "bun" | "go" | "swift"
@@ -185,12 +187,23 @@ fn resolve(
             requires.push(cap.to_owned());
         }
     }
-    if matches!(task.runner, Some(ShardRunner::Nextest))
-        && !requires.iter().any(|r| {
-            bella_recipe::parse_requirement(r).is_ok_and(|parsed| parsed.name == "cargo-nextest")
-        })
-    {
-        requires.push("cargo-nextest".into());
+    let component = match task.command.as_slice() {
+        [program, subcommand, ..] if program == "cargo" => match subcommand.as_str() {
+            "fmt" => Some("rustfmt"),
+            "clippy" => Some("clippy"),
+            "nextest" => Some("cargo-nextest"),
+            _ => None,
+        },
+        _ => None,
+    };
+    let runner = matches!(task.runner, Some(ShardRunner::Nextest)).then_some("cargo-nextest");
+    for name in [component, runner].into_iter().flatten() {
+        if !requires
+            .iter()
+            .any(|r| bella_recipe::parse_requirement(r).is_ok_and(|p| p.name == name))
+        {
+            requires.push(name.into());
+        }
     }
     let fields = serde_json::json!({"run":task.command,"hosts":task.hosts,"target":task.target,"requires":requires,
         "inputs":task.inputs,"artifacts":task.artifacts,"cpu":cpu,"memory":memory,"disk":task.disk,"timeout":task.timeout});
@@ -204,7 +217,7 @@ fn resolve(
     }
     let recipe_error = |issues| WorkError::Recipe { file: None, issues };
     let parsed = bella_recipe::parse(&body).map_err(recipe_error)?;
-    bella_recipe::resolve(
+    let mut resolved = bella_recipe::resolve(
         &parsed,
         &task.name,
         &Overrides {
@@ -213,7 +226,15 @@ fn resolve(
         },
         limits,
     )
-    .map_err(recipe_error)
+    .map_err(recipe_error)?;
+    if let Some(cmd @ ("python" | "python3")) = task.command.first().map(String::as_str) {
+        for req in &mut resolved.spec.compatibility.requires {
+            if req.name == "python" {
+                req.attributes.insert("command".into(), cmd.into());
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 pub(crate) fn units(
@@ -368,6 +389,29 @@ mod tests {
             assert!(spec.compatibility.requires.iter().any(|r| r.name == name));
         }
     }
+    #[test]
+    fn a40_capabilities_follow_the_actual_subcommand_and_interpreter() {
+        for (command, cap) in [
+            (json!(["cargo", "fmt"]), "rustfmt"),
+            (json!(["cargo", "clippy"]), "clippy"),
+            (json!(["python3", "run.py"]), "python"),
+        ] {
+            let task: BuildTask =
+                serde_json::from_value(json!({"name":"check","command":command,"cacheable":false}))
+                    .unwrap();
+            let spec = resolve(&task, None, &PolicyLimits::default()).unwrap().spec;
+            let req = spec
+                .compatibility
+                .requires
+                .iter()
+                .find(|r| r.name == cap)
+                .unwrap();
+            if cap == "python" {
+                assert_eq!(req.attributes["command"], "python3");
+            }
+        }
+    }
+
     #[test]
     fn a21_validate_entire_graph_before_submitting() {
         let mut tasks:Vec<BuildTask>=serde_json::from_value(json!([

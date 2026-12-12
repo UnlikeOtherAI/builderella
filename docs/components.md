@@ -27,7 +27,7 @@ Call `plan_job` for the components that could be affected. The plan names their
 inputs, overlaps with other declared boundaries, and active jobs with the same
 recipe. A change under `web` changes the web snapshot. A change under `shared`
 changes both. Use one JSON selection for the components this change needs. Omit unaffected components.
-Keep steps that consume one another's generated files together in a single recipe.
+Keep steps that need the same workspace in one recipe. For separate compile and link jobs, use [explicit artifact imports](distributed-builds.md).
 
 ```json
 {
@@ -71,7 +71,7 @@ includes platform, worker version and advertised capabilities. A portable
 recipe's cached result proves the original worker only. Select a platform
 in the recipe for a required platform check. Bump the cache context to start
 a new generation after an external input changes. A later failed fresh check of the same inputs and specification also invalidates an earlier green. A hit still captures
-and hashes the source. Independent in-flight jobs keep their own IDs.
+and hashes the source. Independent in-flight jobs keep their own IDs by default. Pure cacheable producers can opt into [shared execution](distributed-builds.md#sharing-caching-and-cancellation) with `share: true`.
 Read the receipt's `submission` and job ID. A reused result keeps its
 original execution time, artifacts and worker. A retry with the same
 idempotency key returns the original receipt's job, including a failed job.

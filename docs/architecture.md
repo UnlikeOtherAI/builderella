@@ -576,7 +576,7 @@ Real AWS/GCP adapters and paid provisioning; container, VM and WSL
 executors; GUI and device runners; signing lanes; pooled shared-service
 adapters; remote Streamable-HTTP MCP; signed installers and automatic
 updates; S3/GCS object stores; controller high availability; chunk-level
-deduplication; distributed compilation.
+deduplication and automatic interception of arbitrary compiler calls.
 
 ### Component submissions
 
@@ -592,3 +592,35 @@ reusing a released success and records a reuse event. Fresh jobs publish no reus
 `POST /jobs/{id}/cancel-session` checks authenticated ownership. Replacement requires the original recorded session. An explicit replacement also checks project, recipe,
 submission order and the caller's confirmation that consumers were checked.
 Direct cancellation via the dashboard or CLI requires the submitting principal or a fleet administrator. The existing cleanup and release protocol handles every accepted cancellation.
+
+### Agent-defined distributed builds
+
+The CLI and local MCP bridge expand a bounded, acyclic task list into
+ordinary job specifications from one capture. Each consumer references
+literal artifact paths on older job IDs. The controller advertises
+`distributed_builds_v1` and accepts these claims at `POST /distributed-jobs`.
+The ledger verifies project and principal identity, persists the edges,
+and excludes unresolved jobs from both dispatch and the atomic offer check.
+A waiting consumer owns no worker capacity.
+
+The controller reads the canonical generation only. After successful release
+it registers a derived snapshot with the imported file digests under the
+object-store GC fence. A ledger transaction rechecks the parents, consumer
+phase and original snapshot before enabling dispatch. Failure rejects the
+consumer. A restart before commit repeats the derivation. The input rows
+and job event retain the association with the original source.
+
+Sharing requires explicit consent on both submissions. Each build key
+has its own durable subscription. Detaching one leaves all other consumers
+intact. A shared job can start cancellation only after its last subscription
+and pending dependent have gone. Jobs remain subject to the normal release
+proof, including after disconnection.
+
+An optional physical host ID groups guests with their enrolled root.
+The scheduler simulates each offer against both budgets. The ledger
+rechecks held attempts on the host and all siblings in the reservation
+transaction. The physical host must be admitting and current. Older
+clients replacing an unrelated policy preserve the grouping.
+
+See [distributed builds](distributed-builds.md) for examples, diagnostics,
+the conditions on historical estimates and the rollout order.
