@@ -442,6 +442,8 @@ pub(crate) struct Core {
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// CPU time of scopes that are gone, so the managed total only grows.
     finished_cpu_ms: AtomicU64,
+    /// Prevents overlapping background cache GC passes.
+    cache_gc_running: Arc<AtomicBool>,
     stopping: Mutex<bool>,
     stopping_changed: Condvar,
     _lock: InstanceLock,
@@ -537,6 +539,7 @@ impl Core {
             pending_events: Mutex::new(BTreeSet::new()),
             threads: Mutex::new(Vec::new()),
             finished_cpu_ms: AtomicU64::new(0),
+            cache_gc_running: Arc::new(AtomicBool::new(false)),
             stopping: Mutex::new(false),
             stopping_changed: Condvar::new(),
             _lock: lock,
@@ -1032,8 +1035,29 @@ impl Core {
             }
             let _ = self.journal.prune(now, self.tuning.command_retention);
         }
-        if cache_due && let Err(error) = self.cache.gc(self.tuning.cache_retention) {
-            tracing::warn!(%error, "object cache collection failed");
+        if cache_due
+            && self
+                .cache_gc_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let cache = self.cache.clone();
+            let retention = self.tuning.cache_retention;
+            let running = self.cache_gc_running.clone();
+            let spawned = std::thread::Builder::new()
+                .name("bella-cache-gc".into())
+                .spawn(move || {
+                    if let Err(error) = cache.gc(retention) {
+                        tracing::warn!(%error, "object cache collection failed");
+                    }
+                    running.store(false, Ordering::Release);
+                });
+            if spawned.is_err() {
+                self.cache_gc_running.store(false, Ordering::Release);
+                if let Err(error) = self.cache.gc(self.tuning.cache_retention) {
+                    tracing::warn!(%error, "object cache collection failed");
+                }
+            }
         }
     }
 
@@ -1348,10 +1372,15 @@ impl Core {
                             } else {
                                 conn.event_in_flight_since.remove(&attempt_id);
                             }
-                        } else if sent > through_seq {
+                        } else if sent > through_seq.saturating_add(1) {
                             // The controller answered a SequenceGap with the
-                            // highest contiguous sequence it holds. Rewind
-                            // `event_sent` (coalesced per stall_timeout) so
+                            // highest contiguous sequence it holds. A real
+                            // SequenceGap requires an event at `seq >= through_seq + 2`
+                            // to have been sent; when `sent == through_seq + 1`, a
+                            // duplicate `EventsAcked(through_seq)` simply raced with
+                            // `through_seq + 1` still in flight (and if that single
+                            // event was dropped, `recover_stalled_delivery` resends it).
+                            // Rewind `event_sent` (coalesced per stall_timeout) so
                             // missing events resend on this connection.
                             let recently_rewound = conn
                                 .event_last_rewind

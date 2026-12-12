@@ -195,6 +195,22 @@ impl FleetOps for Fleet {
         })
     }
 
+    fn fetch_artifact_view(
+        &self,
+        _id: &JobId,
+        artifact: &ArtifactView,
+        dest: &Path,
+    ) -> Result<PathBuf, ApiError> {
+        download_artifact(&self.client, dest, artifact).map_err(|(exists, message)| {
+            let code = if exists {
+                ErrorCode::Conflict
+            } else {
+                ErrorCode::Internal
+            };
+            ApiError::new(code, message)
+        })
+    }
+
     fn environment(&self, id: &EnvironmentId) -> Result<EnvironmentView, ApiError> {
         self.client.environment(id).map_err(|e| e.into_api_error())
     }

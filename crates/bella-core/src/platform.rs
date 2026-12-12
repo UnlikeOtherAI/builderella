@@ -118,7 +118,7 @@ impl FromStr for Platform {
 }
 
 /// A set of acceptable platforms. Unset fields match anything.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PlatformSelector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<Os>,
@@ -196,7 +196,7 @@ pub struct Capability {
     pub attributes: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CapabilityRequirement {
     pub name: String,
     /// Version requirement (see [`crate::version`]); `None` accepts any version.
@@ -261,25 +261,92 @@ impl CapabilityRequirement {
 
     /// Check this requirement against a machine's capability inventory.
     pub fn check(&self, capabilities: &[Capability]) -> Result<(), CapabilityMismatch> {
-        let candidates: Vec<&Capability> = capabilities
-            .iter()
-            .filter(|c| c.name == self.name)
-            .collect();
-        if candidates.is_empty() {
-            return Err(CapabilityMismatch::Missing {
-                name: self.name.clone(),
-            });
+        let mut last: Option<&Capability> = None;
+        for cap in capabilities {
+            if cap.name != self.name {
+                continue;
+            }
+            if self.matches_one(cap) {
+                return Ok(());
+            }
+            last = Some(cap);
         }
-        let mut last = CapabilityMismatch::Missing {
-            name: self.name.clone(),
-        };
-        for cap in candidates {
-            match self.check_one(cap) {
-                Ok(()) => return Ok(()),
-                Err(mismatch) => last = mismatch,
+        match last {
+            None => Err(CapabilityMismatch::Missing {
+                name: self.name.clone(),
+            }),
+            Some(cap) => self.check_one(cap),
+        }
+    }
+
+    /// Check this requirement against a pre-filtered slice of capabilities
+    /// sharing `self.name`. Zero allocations on success.
+    pub fn check_candidates(&self, candidates: &[&Capability]) -> Result<(), CapabilityMismatch> {
+        let mut last: Option<&Capability> = None;
+        for &cap in candidates {
+            if self.matches_one(cap) {
+                return Ok(());
+            }
+            last = Some(cap);
+        }
+        match last {
+            None => Err(CapabilityMismatch::Missing {
+                name: self.name.clone(),
+            }),
+            Some(cap) => self.check_one(cap),
+        }
+    }
+
+    /// Returns whether `cap` satisfies this requirement without allocating.
+    pub fn matches_one(&self, cap: &Capability) -> bool {
+        if cap.state != CapabilityState::Installed {
+            return false;
+        }
+        if let Some(need) = &self.version {
+            let have = cap.version.as_deref().unwrap_or("");
+            if !version::satisfies(have, need) {
+                return false;
             }
         }
-        Err(last)
+        for (attribute, need) in &self.attributes {
+            let have = cap
+                .attributes
+                .get(attribute)
+                .map(String::as_str)
+                .unwrap_or("");
+            if !have.split(',').any(|item| item.trim() == need) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns whether any capability in `candidates` satisfies this requirement,
+    /// and if not, whether the mismatch is permanent (missing, unauthorized,
+    /// wrong version, or missing attribute) vs temporary (occupied, unhealthy,
+    /// unverified). Zero heap allocations.
+    pub fn evaluate_candidates(&self, candidates: &[&Capability]) -> Option<bool> {
+        let mut last: Option<&Capability> = None;
+        for &cap in candidates {
+            if self.matches_one(cap) {
+                return None;
+            }
+            last = Some(cap);
+        }
+        let Some(cap) = last else {
+            return Some(true); // Missing => permanent
+        };
+        if cap.state != CapabilityState::Installed {
+            let temporary = matches!(
+                cap.state,
+                CapabilityState::Occupied
+                    | CapabilityState::Unhealthy
+                    | CapabilityState::Unverified
+            );
+            return Some(!temporary);
+        }
+        // WrongVersion or MissingAttribute => permanent
+        Some(true)
     }
 
     fn check_one(&self, cap: &Capability) -> Result<(), CapabilityMismatch> {
@@ -290,11 +357,11 @@ impl CapabilityRequirement {
             });
         }
         if let Some(need) = &self.version {
-            let have = cap.version.clone().unwrap_or_default();
-            if !version::satisfies(&have, need) {
+            let have = cap.version.as_deref().unwrap_or("");
+            if !version::satisfies(have, need) {
                 return Err(CapabilityMismatch::WrongVersion {
                     name: cap.name.clone(),
-                    have,
+                    have: have.to_string(),
                     need: need.clone(),
                 });
             }
@@ -331,7 +398,7 @@ pub enum IsolationLevel {
 }
 
 /// The four-field compatibility declaration of a recipe.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Compatibility {
     /// Where the compiler and build tools may run. Empty means the recipe
     /// declared no portability, so the job is pinned to the platform of the
@@ -354,7 +421,7 @@ pub struct Compatibility {
 }
 
 /// The user-facing platform choice for one submission.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlacementChoice {
     /// Any combination the recipe declares valid.

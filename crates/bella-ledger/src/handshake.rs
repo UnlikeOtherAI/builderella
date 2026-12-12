@@ -5,7 +5,7 @@
 //! sends the offer, and commits the start permit in a later transaction.
 
 use crate::attempts::{self, Release, fence};
-use crate::db::{Ctx, all_rows, enum_text, exec, id, ms, to_json};
+use crate::db::{Ctx, all_rows, enum_text, exec, id, ms, opt_row, to_json};
 use crate::events::emit;
 use crate::jobs::{self, JobRow};
 use crate::{
@@ -658,6 +658,22 @@ impl Ledger {
         })
     }
 
+    /// Fast read-only check: are any offers due to expire at or before `now`?
+    pub fn has_expiring_offers(&self, now: UnixMillis) -> Result<bool> {
+        self.read_single(|c| {
+            let found = opt_row(
+                c.conn,
+                "SELECT 1 FROM attempts
+                 WHERE held = 1 AND start_committed_at IS NULL AND phase = 'offered'
+                   AND offer_expires_at <= ?1
+                 LIMIT 1",
+                params![ms(now)],
+                |_| Ok(()),
+            )?;
+            Ok(found.is_some())
+        })
+    }
+
     /// Withdraw every offer that expired at or before `now` without a
     /// start permit, returning their jobs to the queue. Offers with a
     /// start permit, and quarantined ones, are never touched. Returns the withdrawn attempts so
@@ -740,6 +756,22 @@ impl Ledger {
     /// lapses at or before `before` and whose job is not being cancelled.
     pub fn attempts_needing_renewal(&self, before: UnixMillis) -> Result<Vec<AuthorityDue>> {
         self.read(|c| due_authorities(c, before))
+    }
+
+    /// Fast read-only check: are any running attempts due for authority renewal?
+    pub fn has_due_authorities(&self, before: UnixMillis) -> Result<bool> {
+        self.read_single(|c| {
+            let found = opt_row(
+                c.conn,
+                "SELECT 1 FROM attempts
+                 WHERE held = 1 AND start_committed_at IS NOT NULL
+                   AND authority_valid_until <= ?1
+                 LIMIT 1",
+                params![ms(before)],
+                |_| Ok(()),
+            )?;
+            Ok(found.is_some())
+        })
     }
 
     /// Renew deliverable permits in a single durable commit. The time, job

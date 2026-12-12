@@ -10,36 +10,76 @@
 
 use std::cmp::Ordering;
 
-fn parse(version: &str) -> Vec<u64> {
-    let end = version
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(version.len());
-    version[..end]
-        .split('.')
-        .filter(|part| !part.is_empty())
-        .map(|part| part.parse::<u64>().unwrap_or(u64::MAX))
-        .collect()
+/// Zero-allocation iterator over the dotted numeric prefix of a version string.
+struct Parts<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Parts<'a> {
+    fn new(version: &'a str) -> Self {
+        let bytes = version.as_bytes();
+        let mut end = 0;
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+            end += 1;
+        }
+        Self {
+            rest: &version[..end],
+        }
+    }
+}
+
+impl Iterator for Parts<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        loop {
+            if self.rest.is_empty() {
+                return None;
+            }
+            let (part, next_rest) = match self.rest.split_once('.') {
+                Some((p, r)) => (p, r),
+                None => (self.rest, ""),
+            };
+            self.rest = next_rest;
+            if !part.is_empty() {
+                return Some(part.parse::<u64>().unwrap_or(u64::MAX));
+            }
+        }
+    }
 }
 
 /// Compare two versions numerically; missing components count as zero.
 pub fn compare(a: &str, b: &str) -> Ordering {
-    let (a, b) = (parse(a), parse(b));
-    for i in 0..a.len().max(b.len()) {
-        let (x, y) = (
-            a.get(i).copied().unwrap_or(0),
-            b.get(i).copied().unwrap_or(0),
-        );
-        match x.cmp(&y) {
-            Ordering::Equal => continue,
-            other => return other,
+    let mut ia = Parts::new(a);
+    let mut ib = Parts::new(b);
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (x, y) => {
+                let cmp = x.unwrap_or(0).cmp(&y.unwrap_or(0));
+                if cmp != Ordering::Equal {
+                    return cmp;
+                }
+            }
         }
     }
-    Ordering::Equal
 }
 
 fn has_prefix(version: &str, prefix: &str) -> bool {
-    let (v, p) = (parse(version), parse(prefix));
-    !p.is_empty() && v.len() >= p.len() && v[..p.len()] == p[..]
+    let mut iv = Parts::new(version);
+    let mut ip = Parts::new(prefix);
+    let Some(first_p) = ip.next() else {
+        return false;
+    };
+    if iv.next() != Some(first_p) {
+        return false;
+    }
+    for p in ip {
+        if iv.next() != Some(p) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Does `version` satisfy `requirement`? An empty requirement always holds.

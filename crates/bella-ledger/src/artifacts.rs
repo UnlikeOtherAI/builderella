@@ -135,9 +135,13 @@ impl Ledger {
             let snapshot_manifests = all_rows(
                 c.conn,
                 "SELECT DISTINCT s.manifest_digest FROM snapshots s
-                 JOIN jobs j ON j.snapshot_id = s.id
-                 WHERE j.phase != 'finished'
-                    OR EXISTS (SELECT 1 FROM attempts a WHERE a.job_id = j.id AND a.held = 1)",
+                 JOIN (
+                     SELECT snapshot_id FROM jobs WHERE phase != 'finished'
+                     UNION
+                     SELECT j.snapshot_id FROM attempts a
+                     CROSS JOIN jobs j ON j.id = a.job_id
+                     WHERE a.held = 1
+                 ) live ON live.snapshot_id = s.id",
                 params![],
                 |row| digest(row, 0),
             )?;

@@ -1,16 +1,15 @@
 //! Building the scheduler's input from the ledger and the hub.
 
-use crate::state::{JobMeta, Shared, lock};
+use crate::state::{Shared, lock};
 use bella_core::api::ProjectPolicy;
 use bella_core::ids::{JobId, MachineId, ProjectId};
 use bella_core::job::JobPhase;
-use bella_core::machine::{Inventory, MachineLifecycle, MachineProfile};
+use bella_core::machine::{Inventory, MachineProfile};
 use bella_core::platform::{CapabilityState, Os};
 use bella_core::resources::ResourceVector;
 use bella_ledger::{Ledger, LedgerError, MachineStatus};
 use bella_scheduler::{FleetState, HeldAttempt, MachineState, ProjectState, QueuedJob};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
 
 /// A capability a worker reports when its work volume tells names apart
 /// that differ only by case. Without it the operating system's usual
@@ -86,58 +85,48 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
     }
 }
 
-fn job_meta(shared: &Shared, ledger: &Ledger, job: &JobId) -> Result<JobMeta, LedgerError> {
-    if let Some(meta) = lock(&shared.job_meta).get(job) {
-        return Ok(meta.clone());
-    }
-    let view = ledger.job(job)?;
-    let meta = JobMeta {
-        project: view.project_id,
-        session: view.session.map(|session| session.id),
-        priority: view.priority,
-    };
-    lock(&shared.job_meta).insert(job.clone(), meta.clone());
-    Ok(meta)
+/// Everything one scheduling decision depends on, read from the ledger in a
+/// single consistent snapshot.
+pub(crate) fn fleet_state(shared: &Shared, ledger: &Ledger) -> Result<FleetState, LedgerError> {
+    build_fleet_state(shared, ledger, Some(shared.tuning.max_queue_scan))
 }
 
-/// Everything one scheduling decision depends on, read from the ledger.
-///
-/// The reads are separate transactions, so the state can be slightly out of
-/// step with itself. That costs at most a refused offer: the ledger checks
-/// capacity again inside the transaction that reserves.
-pub(crate) fn fleet_state(shared: &Shared, ledger: &Ledger) -> Result<FleetState, LedgerError> {
+/// Fleet state without loading the queue — for `POST /plan` and submission-time
+/// dependency warnings, neither of which inspects queued jobs.
+pub(crate) fn fleet_state_for_planning(
+    shared: &Shared,
+    ledger: &Ledger,
+) -> Result<FleetState, LedgerError> {
+    build_fleet_state(shared, ledger, None)
+}
+
+fn build_fleet_state(
+    shared: &Shared,
+    ledger: &Ledger,
+    queue_limit: Option<u32>,
+) -> Result<FleetState, LedgerError> {
     let now = shared.now();
-    let statuses = ledger.machine_statuses()?;
+    let snapshot = ledger.scheduler_snapshot(queue_limit)?;
 
-    let mut held = Vec::new();
-    let mut held_jobs = HashSet::new();
+    let mut held = Vec::with_capacity(snapshot.held_attempts.len());
     let mut per_project: HashMap<ProjectId, (u32, ResourceVector)> = HashMap::new();
-    for status in &statuses {
-        for attempt in &status.view.attempts {
-            let meta = job_meta(shared, ledger, &attempt.job_id)?;
-            held_jobs.insert(attempt.job_id.clone());
-            let entry = per_project
-                .entry(meta.project.clone())
-                .or_insert((0, ResourceVector::ZERO));
-            entry.0 += 1;
-            entry.1 = entry.1.saturating_add(&attempt.reserved);
-            held.push(HeldAttempt {
-                project: meta.project,
-                session: meta.session,
-                priority: meta.priority,
-                reserved: attempt.reserved.clone(),
-            });
-        }
-    }
-    lock(&shared.job_meta).retain(|job, _| held_jobs.contains(job));
-
-    let mut environments: HashMap<ProjectId, u32> = HashMap::new();
-    for environment in ledger.environments(false)? {
-        *environments.entry(environment.project_id).or_default() += 1;
+    for attempt in snapshot.held_attempts {
+        let entry = per_project
+            .entry(attempt.project_id.clone())
+            .or_insert((0, ResourceVector::ZERO));
+        entry.0 += 1;
+        entry.1.add_assign_saturating(&attempt.reserved);
+        held.push(HeldAttempt {
+            project: attempt.project_id,
+            session: attempt.session_id,
+            priority: attempt.priority,
+            reserved: attempt.reserved,
+        });
     }
 
-    let projects = ledger
-        .projects()?
+    let environments = snapshot.live_environments;
+    let projects = snapshot
+        .projects
         .into_iter()
         .map(|project| {
             let (held_attempts, reserved) = per_project
@@ -154,44 +143,56 @@ pub(crate) fn fleet_state(shared: &Shared, ledger: &Ledger) -> Result<FleetState
         })
         .collect();
 
-    let machines = statuses
+    let machines = snapshot
+        .machines
         .into_iter()
-        .filter(|status| status.view.lifecycle == MachineLifecycle::Ready)
         .map(|status| machine_state(shared, status))
         .collect();
 
-    let queued = ledger.queued_jobs(shared.tuning.max_queue_scan)?;
-    // Setbacks expire by time only. One is noted before its job is queued
-    // again, so dropping those of jobs not queued right now would lose it.
-    let rejections = {
-        let mut rejections = lock(&shared.rejections);
-        rejections.retain(|_, machines| {
-            machines.retain(|(_, until, _)| *until > now);
-            !machines.is_empty()
-        });
-        rejections.clone()
+    let queue = if snapshot.queued.is_empty() {
+        Vec::new()
+    } else {
+        // Expire old setbacks and look up only the queued jobs without cloning the whole map.
+        let mut per_job_rejections: HashMap<JobId, Vec<crate::state::Setback>> = HashMap::new();
+        {
+            let mut rejections = lock(&shared.rejections);
+            rejections.retain(|_, machines| {
+                machines.retain(|(_, until, _)| *until > now);
+                !machines.is_empty()
+            });
+            if !rejections.is_empty() {
+                for job in &snapshot.queued {
+                    if let Some(list) = rejections.get(&job.job_id) {
+                        per_job_rejections.insert(job.job_id.clone(), list.clone());
+                    }
+                }
+            }
+        }
+        let queue: Vec<QueuedJob> = snapshot
+            .queued
+            .into_iter()
+            .map(|job| {
+                let recently_rejected_by =
+                    per_job_rejections.remove(&job.job_id).unwrap_or_default();
+                QueuedJob {
+                    service_ms: Default::default(),
+                    recently_rejected_by,
+                    id: job.job_id,
+                    project: job.project_id,
+                    session: job.session_id,
+                    spec: job.spec,
+                    origin_platform: job.origin_platform,
+                    queued_at: job.queued_at,
+                    attempts_made: job.started_attempts,
+                    snapshot_windows_incompatible: job.snapshot_meta.windows_incompatible.clone(),
+                    snapshot_case_sensitive_only: job.snapshot_meta.case_sensitive_only,
+                    snapshot_has_symlinks: job.snapshot_meta.has_symlinks,
+                    has_unresolved_attempt: false,
+                }
+            })
+            .collect();
+        queue
     };
-    let queue = queued
-        .into_iter()
-        .map(|job| QueuedJob {
-            service_ms: Default::default(),
-            recently_rejected_by: rejections.get(&job.job_id).cloned().unwrap_or_default(),
-            id: job.job_id,
-            project: job.project_id,
-            session: job.session_id,
-            spec: Arc::new(job.spec),
-            origin_platform: job.origin_platform,
-            queued_at: job.queued_at,
-            attempts_made: job.started_attempts,
-            snapshot_windows_incompatible: job.snapshot_meta.windows_incompatible,
-            snapshot_case_sensitive_only: job.snapshot_meta.case_sensitive_only,
-            snapshot_has_symlinks: job.snapshot_meta.has_symlinks,
-            // The ledger returns a job to the queue only once its previous
-            // attempt's reservation is released, and checks again when the
-            // offer is created.
-            has_unresolved_attempt: false,
-        })
-        .collect();
 
     Ok(FleetState {
         now,

@@ -6,12 +6,12 @@ use crate::error::Failure;
 use crate::hub::Hub;
 use crate::ratelimit::EnrollLimiter;
 use bella_core::api::EventRecord;
-use bella_core::ids::{AttemptId, FleetId, JobId, MachineId, ProjectId, SessionId, SnapshotId};
-use bella_core::job::Priority;
+use bella_core::ids::{AttemptId, FleetId, JobId, MachineId, SnapshotId};
 use bella_core::{Clock, UnixMillis};
-use bella_ledger::{AttemptTarget, Ledger, LedgerError};
+use bella_ledger::{AttemptTarget, Authenticated, Ledger, LedgerError};
 use bella_net::{ControllerUrl, Fingerprint};
 use bella_scheduler::OfferSetback;
+use bytes::Bytes;
 
 /// A machine that did not take a job's offer, until when the job stays off
 /// it, and why.
@@ -31,6 +31,22 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// An event paired with its pre-rendered SSE wire frame so fanning out to
+/// many dashboard/client streams serializes JSON once instead of once per client.
+pub(crate) struct PublishedEvent {
+    pub record: EventRecord,
+    pub sse_frame: Option<Bytes>,
+}
+
+pub(crate) fn format_sse_frame(event: &EventRecord) -> Option<Bytes> {
+    let data = serde_json::to_string(event).ok()?;
+    let kind: String = event.kind.chars().filter(|c| !c.is_control()).collect();
+    Some(Bytes::from(format!(
+        "id: {}\nevent: {kind}\ndata: {data}\n\n",
+        event.seq
+    )))
+}
+
 /// Fan-out of ledger events to event streams and long polls.
 ///
 /// One pump task reads new events from the ledger and broadcasts them, so a
@@ -39,7 +55,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// ledger, which remains the only source of truth.
 pub(crate) struct EventBus {
     wake: Notify,
-    sender: broadcast::Sender<Arc<EventRecord>>,
+    sender: broadcast::Sender<Arc<PublishedEvent>>,
 }
 
 impl EventBus {
@@ -56,7 +72,7 @@ impl EventBus {
         self.wake.notify_one();
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<EventRecord>> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<PublishedEvent>> {
         self.sender.subscribe()
     }
 
@@ -65,8 +81,14 @@ impl EventBus {
     }
 
     pub(crate) fn publish(&self, event: EventRecord) {
-        // An error only means that nobody is listening.
-        let _ = self.sender.send(Arc::new(event));
+        if self.sender.receiver_count() == 0 {
+            return;
+        }
+        let sse_frame = format_sse_frame(&event);
+        let _ = self.sender.send(Arc::new(PublishedEvent {
+            record: event,
+            sse_frame,
+        }));
     }
 }
 
@@ -78,15 +100,6 @@ pub(crate) struct PendingCommand {
     pub reason: String,
     /// When it was last sent, on the controller's clock.
     pub last_sent: Option<UnixMillis>,
-}
-
-/// What ordering in the scheduler needs to know about a held attempt's job.
-/// None of it changes after submission, so it is cached by job.
-#[derive(Clone, Debug)]
-pub(crate) struct JobMeta {
-    pub project: ProjectId,
-    pub session: Option<SessionId>,
-    pub priority: Priority,
 }
 
 pub(crate) struct Shared {
@@ -123,7 +136,9 @@ pub(crate) struct Shared {
     pub last_frame: Mutex<HashMap<MachineId, UnixMillis>>,
     /// Attempts for which a worker's refusal already forced one reconcile.
     pub forced_reconciles: Mutex<HashSet<AttemptId>>,
-    pub job_meta: Mutex<HashMap<JobId, JobMeta>>,
+    /// Bounded bearer-token auth cache keyed by token hash, tagged with
+    /// `ledger.auth_generation()` so any revocation invalidates immediately.
+    pub auth_cache: Mutex<(u64, HashMap<String, Authenticated>)>,
     /// Held shared while a snapshot or job that relies on stored objects is
     /// checked and committed, and exclusively while objects are collected,
     /// so a collection never removes what a concurrent commit just relied on.
@@ -167,7 +182,7 @@ impl Shared {
             out_of_contact: Mutex::new(HashSet::new()),
             last_frame: Mutex::new(HashMap::new()),
             forced_reconciles: Mutex::new(HashSet::new()),
-            job_meta: Mutex::new(HashMap::new()),
+            auth_cache: Mutex::new((0, HashMap::new())),
             gc_gate: RwLock::new(()),
             complete_snapshots: Mutex::new(HashSet::new()),
             shutdown: CancellationToken::new(),

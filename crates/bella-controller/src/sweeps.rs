@@ -84,6 +84,13 @@ fn report(sweep: &str, result: Result<(), LedgerError>) {
 /// Withdraw offers nobody answered in time and tell their workers.
 async fn expire_offers(app: &App) -> Result<(), LedgerError> {
     let now = app.now();
+    // Skip acquiring the exclusive SQLite writer lock when nothing is due.
+    if !app
+        .db(move |ledger| ledger.has_expiring_offers(now))
+        .await?
+    {
+        return Ok(());
+    }
     let expired = app.db(move |ledger| ledger.expire_offers(now)).await?;
     if expired.is_empty() {
         return Ok(());
@@ -116,6 +123,13 @@ async fn expire_offers(app: &App) -> Result<(), LedgerError> {
 /// that can be told about it.
 async fn renew_authority(app: &App) -> Result<(), LedgerError> {
     let before = app.now().plus(AUTHORITY_WINDOW);
+    // Avoid acquiring the global SQLite writer lock on idle 10s ticks.
+    if !app
+        .db(move |ledger| ledger.has_due_authorities(before))
+        .await?
+    {
+        return Ok(());
+    }
     let epoch = app.epoch;
     let shared = app.clone();
     let renewed = app
@@ -153,11 +167,17 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
     let unreachable_after = app.tuning.unreachable_after;
     let started_at = app.started_at;
     let shared = app.clone();
-    let frames = lock(&app.last_frame).clone();
+    let mut frames = lock(&app.last_frame).clone();
+    for (id, at) in app.hub.last_frames() {
+        frames
+            .entry(id)
+            .and_modify(|prev| *prev = (*prev).max(at))
+            .or_insert(at);
+    }
     let changed = app
         .db(move |ledger| {
             let mut changed = false;
-            for view in ledger.machine_views()? {
+            for view in ledger.machine_liveness()? {
                 if view.lifecycle != MachineLifecycle::Ready {
                     continue;
                 }
@@ -176,10 +196,13 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
                 let silent = now.since(seen.max(started_at));
                 let stale = silent >= stale_after;
                 let unreachable = silent >= unreachable_after;
-                let flagged_stale = view.flags.contains(&AvailabilityFlag::Stale);
-                let flagged_unreachable = view.flags.contains(&AvailabilityFlag::Unreachable);
+                let flagged_stale = view.has_stale_flag;
+                let flagged_unreachable = view.has_unreachable_flag;
                 if stale || unreachable {
-                    lock(&shared.out_of_contact).insert(view.id.clone());
+                    let mut out = lock(&shared.out_of_contact);
+                    if !out.contains(&view.id) {
+                        out.insert(view.id.clone());
+                    }
                 }
                 if stale && !flagged_stale {
                     changed |= ledger.set_machine_condition(&view.id, AvailabilityFlag::Stale, true)?;
@@ -191,7 +214,7 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
                     warn!(
                         machine_id = %view.id,
                         silent_ms = silent.as_millis() as u64,
-                        held_attempts = view.attempts.len(),
+                        has_held_attempts = view.has_held_attempts,
                         "machine is unreachable: its reservations stay held and its attempts are uncertain"
                     );
                 }

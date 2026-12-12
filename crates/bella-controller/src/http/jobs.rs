@@ -4,7 +4,7 @@ use super::snapshots::ensure_complete;
 use super::{ApiJson, ApiPath, ApiQuery, parse_id, validate_project_name};
 use crate::auth::{Developer, Viewer};
 use crate::error::{ApiResult, Failure};
-use crate::fleet::{fleet_state, machine_names, unborn_project};
+use crate::fleet::{fleet_state, fleet_state_for_planning, machine_names, unborn_project};
 use crate::state::App;
 use crate::sweeps::send_cancel;
 use axum::Json;
@@ -205,7 +205,7 @@ pub(crate) async fn submit(
             let warnings = if request.spec.compatibility.requires.is_empty() {
                 Vec::new()
             } else {
-                let mut state = fleet_state(app, &app.ledger)?;
+                let mut state = fleet_state_for_planning(app, &app.ledger)?;
                 let project = planned_project(&mut state, &request.project);
                 let mut job = planning_job(
                     project.id,
@@ -224,7 +224,11 @@ pub(crate) async fn submit(
                 .submit_with_warnings(&submitter, key.as_deref(), &request, &warnings)?)
         })
         .await?;
-    app.changed();
+    match view.submission {
+        Some(bella_core::api::SubmissionKind::ReplayedRequest) => {}
+        Some(bella_core::api::SubmissionKind::ReusedSuccess) => app.events.touch(),
+        _ => app.changed(),
+    }
     info!(
         job_id = %view.id,
         project_id = %view.project_id,
@@ -293,7 +297,7 @@ pub(crate) async fn wait(
                     return Ok(Json(WaitResponse { job, timed_out: true }));
                 }
                 received = events.recv() => match received {
-                    Ok(event) if event.job_id.as_ref() == Some(&id) => break,
+                    Ok(event) if event.record.job_id.as_ref() == Some(&id) => break,
                     Ok(_) => {}
                     // Too far behind to know what was missed: look again.
                     Err(RecvError::Lagged(_)) => break,
@@ -586,7 +590,7 @@ pub(crate) async fn plan(
             if let Err(invalid) = validate_spec(&spec) {
                 issues.push(invalid.message().to_string());
             }
-            let mut state = fleet_state(app, &app.ledger)?;
+            let mut state = fleet_state_for_planning(app, &app.ledger)?;
             let project = planned_project(&mut state, &project);
             if let Err(denied) = apply_project_policy(&mut spec, &project.policy, &project.name) {
                 issues.push(denied.message().to_string());

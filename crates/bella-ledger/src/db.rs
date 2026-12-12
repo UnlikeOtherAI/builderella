@@ -48,8 +48,10 @@ pub(crate) fn enum_text<T: Serialize>(value: &T) -> Result<String> {
 }
 
 pub(crate) fn enum_parse<T: DeserializeOwned>(text: &str) -> Result<T> {
-    serde_json::from_value(serde_json::Value::String(text.to_string()))
-        .map_err(|e| LedgerError::Corrupt(format!("unknown stored enum value `{text}`: {e}")))
+    use serde::de::IntoDeserializer;
+    T::deserialize(text.into_deserializer()).map_err(|e: serde::de::value::Error| {
+        LedgerError::Corrupt(format!("unknown stored enum value `{text}`: {e}"))
+    })
 }
 
 pub(crate) fn parse_id<T: FromStr<Err = IdError>>(text: &str) -> Result<T> {
@@ -162,35 +164,63 @@ pub(crate) fn opt_time<I: RowIndex>(row: &Row<'_>, col: I) -> Result<Option<Unix
 }
 
 pub(crate) fn json<T: DeserializeOwned, I: RowIndex>(row: &Row<'_>, col: I) -> Result<T> {
-    from_json(&text(row, col)?)
+    let raw = row
+        .get_ref(col)?
+        .as_str()
+        .map_err(|e| LedgerError::Corrupt(format!("expected text column for JSON value: {e}")))?;
+    from_json(raw)
 }
 
 pub(crate) fn opt_json<T: DeserializeOwned, I: RowIndex>(
     row: &Row<'_>,
     col: I,
 ) -> Result<Option<T>> {
-    match opt_text(row, col)? {
-        Some(value) => from_json(&value).map(Some),
-        None => Ok(None),
+    match row.get_ref(col)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes)
+                .map_err(|e| LedgerError::Corrupt(format!("invalid UTF-8 in JSON column: {e}")))?;
+            from_json(s).map(Some)
+        }
+        other => Err(LedgerError::Corrupt(format!(
+            "expected text or null for JSON column, got {:?}",
+            other.data_type()
+        ))),
     }
 }
 
 pub(crate) fn id<T: FromStr<Err = IdError>, I: RowIndex>(row: &Row<'_>, col: I) -> Result<T> {
-    parse_id(&text(row, col)?)
+    let raw = row
+        .get_ref(col)?
+        .as_str()
+        .map_err(|e| LedgerError::Corrupt(format!("expected text column for id: {e}")))?;
+    parse_id(raw)
 }
 
 pub(crate) fn opt_id<T: FromStr<Err = IdError>, I: RowIndex>(
     row: &Row<'_>,
     col: I,
 ) -> Result<Option<T>> {
-    match opt_text(row, col)? {
-        Some(value) => parse_id(&value).map(Some),
-        None => Ok(None),
+    match row.get_ref(col)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes)
+                .map_err(|e| LedgerError::Corrupt(format!("invalid UTF-8 in id column: {e}")))?;
+            parse_id(s).map(Some)
+        }
+        other => Err(LedgerError::Corrupt(format!(
+            "expected text or null for id column, got {:?}",
+            other.data_type()
+        ))),
     }
 }
 
 pub(crate) fn digest<I: RowIndex>(row: &Row<'_>, col: I) -> Result<Digest> {
-    Digest::parse(&text(row, col)?).map_err(|e| LedgerError::Corrupt(e.to_string()))
+    let raw = row
+        .get_ref(col)?
+        .as_str()
+        .map_err(|e| LedgerError::Corrupt(format!("expected text column for digest: {e}")))?;
+    Digest::parse(raw).map_err(|e| LedgerError::Corrupt(e.to_string()))
 }
 
 pub(crate) fn snapshot_id<I: RowIndex>(row: &Row<'_>, col: I) -> Result<SnapshotId> {
@@ -198,5 +228,9 @@ pub(crate) fn snapshot_id<I: RowIndex>(row: &Row<'_>, col: I) -> Result<Snapshot
 }
 
 pub(crate) fn enumeration<T: DeserializeOwned, I: RowIndex>(row: &Row<'_>, col: I) -> Result<T> {
-    enum_parse(&text(row, col)?)
+    let raw = row
+        .get_ref(col)?
+        .as_str()
+        .map_err(|e| LedgerError::Corrupt(format!("expected text column for enum: {e}")))?;
+    enum_parse(raw)
 }

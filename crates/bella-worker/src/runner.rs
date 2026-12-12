@@ -169,6 +169,10 @@ impl ObjectStore for StopAware<'_> {
     fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
         self.store.size(digest)
     }
+
+    fn verifies_on_open(&self) -> bool {
+        self.store.verifies_on_open()
+    }
 }
 
 /// The random tail of an attempt id: short enough for a workspace path.

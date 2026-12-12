@@ -8,27 +8,109 @@
 //! crash in between leaves only unreferenced bytes at the end of a file.
 
 use crate::db::{
-    Ctx, all_rows, count, enum_text, enumeration, exec, flag, int, opt_row, opt_uint, text, uint,
+    Ctx, all_rows, count, enum_text, enumeration, exec, flag, id, int, opt_row, opt_uint, text,
+    uint, uint32,
 };
 use crate::events::emit;
-use crate::{
-    AttemptRecord, Ledger, LedgerError, LogAppend, LogAppendStatus, Result, attempts, jobs,
-};
+use crate::{Ledger, LedgerError, LogAppend, LogAppendStatus, Result, jobs};
 use bella_core::api::{EntityKind, LogEntry, LogPage, LogQuery};
 use bella_core::ids::JobId;
 use bella_core::job::JobPhase;
 use bella_core::protocol::{LogChunk, LogStream};
 use rusqlite::params;
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::PoisonError;
 
 const DEFAULT_PAGE_BYTES: u64 = 64 * 1024;
 const MAX_PAGE_BYTES: u64 = 1024 * 1024;
 /// Index rows fetched per query while assembling a page.
-const INDEX_BATCH: i64 = 64;
+const INDEX_BATCH: i64 = 256;
+/// Maximum cached open append handles for active attempt log files.
+const MAX_OPEN_LOG_FILES: usize = 64;
+
+struct OpenLogFile {
+    file: File,
+    pos: u64,
+    last_used: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct LogFilePool {
+    dir_ready: bool,
+    tick: u64,
+    files: HashMap<String, OpenLogFile>,
+}
+
+impl LogFilePool {
+    fn append(
+        &mut self,
+        dir: &Path,
+        attempt: &str,
+        bytes: &[u8],
+        flush_now: bool,
+    ) -> std::io::Result<u64> {
+        if !self.dir_ready {
+            if !dir.is_dir() {
+                fs::create_dir_all(dir)?;
+                if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    sync_dir(parent)?;
+                }
+            }
+            self.dir_ready = true;
+        }
+        self.tick += 1;
+        let now_tick = self.tick;
+        if !self.files.contains_key(attempt) {
+            if self.files.len() >= MAX_OPEN_LOG_FILES
+                && let Some(oldest) = self
+                    .files
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                self.files.remove(&oldest);
+            }
+            let path = log_file(dir, attempt);
+            let is_new = !path.exists();
+            let file = OpenOptions::new().create(true).append(true).open(path)?;
+            let pos = file.metadata()?.len();
+            if is_new {
+                sync_dir(dir)?;
+            }
+            self.files.insert(
+                attempt.to_string(),
+                OpenLogFile {
+                    file,
+                    pos,
+                    last_used: now_tick,
+                },
+            );
+        }
+        let entry = self
+            .files
+            .get_mut(attempt)
+            .expect("inserted log file handle");
+        entry.last_used = now_tick;
+        let position = entry.pos;
+        entry.file.write_all(bytes)?;
+        entry.pos = position + bytes.len() as u64;
+        if flush_now {
+            flush(&entry.file)?;
+        }
+        Ok(position)
+    }
+
+    fn flush_attempt(&mut self, attempt: &str) -> std::io::Result<()> {
+        if let Some(entry) = self.files.get(attempt) {
+            flush(&entry.file)?;
+        }
+        Ok(())
+    }
+}
 
 /// Decode standard-alphabet base64, with or without `=` padding.
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
@@ -120,39 +202,51 @@ fn flush(file: &File) -> std::io::Result<()> {
     file.sync_data()
 }
 
-/// Append bytes to an attempt's log file, durably, and return where they
-/// start. Only called with the ledger lock held, so there is one writer.
-fn append_to_file(dir: &Path, attempt: &str, bytes: &[u8]) -> std::io::Result<u64> {
-    if !dir.is_dir() {
-        fs::create_dir_all(dir)?;
-        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            sync_dir(parent)?;
-        }
-    }
-    let path = log_file(dir, attempt);
-    let is_new = !path.exists();
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let position = file.metadata()?.len();
-    file.write_all(bytes)?;
-    flush(&file)?;
-    if is_new {
-        // The index must never point at a file whose name a crash could lose.
-        sync_dir(dir)?;
-    }
-    Ok(position)
+struct AttemptLogMeta {
+    job_id: JobId,
+    generation: u32,
+    held: bool,
+    log_bytes: u64,
+    log_truncated: bool,
+    max_log_bytes: u64,
 }
 
+fn load_attempt_log_meta(c: &Ctx<'_>, attempt_id: &str) -> Result<AttemptLogMeta> {
+    opt_row(
+        c.conn,
+        "SELECT a.job_id, a.generation, a.held, a.log_bytes, a.log_truncated, j.max_log_bytes
+         FROM attempts a JOIN jobs j ON j.id = a.job_id
+         WHERE a.id = ?1",
+        params![attempt_id],
+        |row| {
+            Ok(AttemptLogMeta {
+                job_id: id(row, 0)?,
+                generation: uint32(row, 1)?,
+                held: flag(row, 2)?,
+                log_bytes: uint(row, 3)?,
+                log_truncated: flag(row, 4)?,
+                max_log_bytes: uint(row, 5)?,
+            })
+        },
+    )?
+    .ok_or_else(|| LedgerError::NotFound(format!("attempt {attempt_id}")))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn store(
     c: &Ctx<'_>,
-    attempt: &AttemptRecord,
+    pool: &mut LogFilePool,
+    job_id: &JobId,
+    attempt_id: &str,
     step: &str,
     stream: &str,
     stream_offset: u64,
     bytes: &[u8],
+    flush_now: bool,
 ) -> Result<()> {
     let (file_offset, inline) = match c.log_dir {
         Some(dir) => {
-            let position = append_to_file(dir, attempt.id.as_str(), bytes)?;
+            let position = pool.append(dir, attempt_id, bytes, flush_now)?;
             (Some(int(position)?), None)
         }
         None => (None, Some(bytes)),
@@ -163,8 +257,8 @@ fn store(
              (job_id, attempt_id, step, stream, stream_offset, len, file_offset, data)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            attempt.job_id.as_str(),
-            attempt.id.as_str(),
+            job_id.as_str(),
+            attempt_id,
             step,
             stream,
             int(stream_offset)?,
@@ -176,31 +270,36 @@ fn store(
     Ok(())
 }
 
-fn append(c: &Ctx<'_>, chunk: &LogChunk) -> Result<LogAppend> {
-    let attempt = attempts::load(c, &chunk.attempt.attempt_id)?;
-    if chunk.attempt.generation != attempt.generation {
+fn append_decoded(
+    c: &Ctx<'_>,
+    pool: &mut LogFilePool,
+    chunk: &LogChunk,
+    bytes: &[u8],
+    flush_now: bool,
+) -> Result<LogAppend> {
+    let attempt_str = chunk.attempt.attempt_id.as_str();
+    let meta = load_attempt_log_meta(c, attempt_str)?;
+    if chunk.attempt.generation != meta.generation {
         return Err(LedgerError::StaleGeneration {
-            attempt: attempt.id,
+            attempt: chunk.attempt.attempt_id.clone(),
             got: chunk.attempt.generation,
-            current: attempt.generation,
+            current: meta.generation,
         });
     }
     if chunk.step.is_empty() {
         return Err(LedgerError::Invalid("a log chunk needs a step name".into()));
     }
-    let bytes = decode_base64(&chunk.data_b64)
-        .ok_or_else(|| LedgerError::Invalid("log chunk data is not valid base64".into()))?;
     let stream = enum_text(&chunk.stream)?;
     let (next_offset, stream_truncated) = opt_row(
         c.conn,
         "SELECT next_offset, truncated FROM log_streams
          WHERE attempt_id = ?1 AND step = ?2 AND stream = ?3",
-        params![attempt.id.as_str(), chunk.step, stream],
+        params![attempt_str, chunk.step, stream],
         |row| Ok((uint(row, 0)?, flag(row, 1)?)),
     )?
     .unwrap_or((0, false));
 
-    if !attempt.held {
+    if !meta.held {
         return Ok(LogAppend {
             through_offset: next_offset,
             status: LogAppendStatus::Sealed,
@@ -223,54 +322,57 @@ fn append(c: &Ctx<'_>, chunk: &LogChunk) -> Result<LogAppend> {
     let end = next_offset
         .checked_add(len)
         .ok_or_else(|| LedgerError::Invalid("log offset overflow".into()))?;
-    let job = jobs::load_row(c, &attempt.job_id)?;
-    let allowance = job.max_log_bytes.saturating_sub(attempt.log_bytes);
+    let allowance = meta.max_log_bytes.saturating_sub(meta.log_bytes);
     let keep = len.min(allowance);
     if keep > 0 {
-        // `keep <= len`, the length of a slice, so it fits in `usize`.
         store(
             c,
-            &attempt,
+            pool,
+            &meta.job_id,
+            attempt_str,
             &chunk.step,
             &stream,
             next_offset,
             &bytes[..keep as usize],
-        )?;
-        exec(
-            c.conn,
-            "UPDATE attempts SET log_bytes = log_bytes + ?1 WHERE id = ?2",
-            params![int(keep)?, attempt.id.as_str()],
+            flush_now,
         )?;
     }
-    if len > 0
+
+    let child_output = len > 0
         && matches!(
             chunk.stream,
             bella_core::protocol::LogStream::Stdout | bella_core::protocol::LogStream::Stderr
-        )
-    {
+        );
+    let over_allowance = keep < len;
+    let newly_truncated = (over_allowance || chunk.truncated) && !meta.log_truncated;
+    if keep > 0 || child_output || newly_truncated {
         exec(
             c.conn,
-            "UPDATE attempts SET last_child_output_at = ?1 WHERE id = ?2",
-            params![crate::db::ms(c.now), attempt.id.as_str()],
+            "UPDATE attempts
+             SET log_bytes = log_bytes + ?1,
+                 last_child_output_at = CASE WHEN ?2 THEN ?3 ELSE last_child_output_at END,
+                 log_truncated = CASE WHEN ?4 THEN 1 ELSE log_truncated END
+             WHERE id = ?5",
+            params![
+                int(keep)?,
+                child_output,
+                crate::db::ms(c.now),
+                newly_truncated,
+                attempt_str
+            ],
         )?;
     }
-    let over_allowance = keep < len;
-    if (over_allowance || chunk.truncated) && !attempt.log_truncated {
-        exec(
-            c.conn,
-            "UPDATE attempts SET log_truncated = 1 WHERE id = ?1",
-            params![attempt.id.as_str()],
-        )?;
+    if newly_truncated {
         emit(
             c,
             EntityKind::Attempt,
-            attempt.id.as_str(),
-            Some(&attempt.job_id),
+            attempt_str,
+            Some(&meta.job_id),
             "attempt.log_truncated",
             json!({
                 "step": chunk.step,
                 "stream": chunk.stream,
-                "max_log_bytes": job.max_log_bytes,
+                "max_log_bytes": meta.max_log_bytes,
                 "by_producer": chunk.truncated,
             }),
         )?;
@@ -282,7 +384,7 @@ fn append(c: &Ctx<'_>, chunk: &LogChunk) -> Result<LogAppend> {
          ON CONFLICT (attempt_id, step, stream)
          DO UPDATE SET next_offset = excluded.next_offset, truncated = excluded.truncated",
         params![
-            attempt.id.as_str(),
+            attempt_str,
             chunk.step,
             stream,
             int(end)?,
@@ -336,24 +438,53 @@ struct IndexRow {
 }
 
 fn index_rows(c: &Ctx<'_>, job: &JobId, step: Option<&str>, from: u64) -> Result<Vec<IndexRow>> {
-    all_rows(
-        c.conn,
-        "SELECT id, attempt_id, step, stream, len, file_offset, data FROM log_chunks
-         WHERE job_id = ?1 AND id >= ?2 AND (?3 IS NULL OR step = ?3)
-         ORDER BY id LIMIT ?4",
-        params![job.as_str(), int(from)?, step, INDEX_BATCH],
-        |row| {
-            Ok(IndexRow {
-                id: uint(row, "id")?,
-                attempt_id: text(row, "attempt_id")?,
-                step: text(row, "step")?,
-                stream: enumeration(row, "stream")?,
-                len: uint(row, "len")?,
-                file_offset: opt_uint(row, "file_offset")?,
-                data: row.get::<_, Option<Vec<u8>>>("data")?,
-            })
-        },
-    )
+    let map = |row: &rusqlite::Row<'_>| {
+        Ok(IndexRow {
+            id: uint(row, 0)?,
+            attempt_id: text(row, 1)?,
+            step: text(row, 2)?,
+            stream: enumeration(row, 3)?,
+            len: uint(row, 4)?,
+            file_offset: opt_uint(row, 5)?,
+            data: row.get::<_, Option<Vec<u8>>>(6)?,
+        })
+    };
+    match step {
+        Some(step) => all_rows(
+            c.conn,
+            "SELECT id, attempt_id, step, stream, len, file_offset, data FROM log_chunks
+             WHERE job_id = ?1 AND step = ?2 AND id >= ?3
+             ORDER BY id LIMIT ?4",
+            params![job.as_str(), step, int(from)?, INDEX_BATCH],
+            map,
+        ),
+        None => all_rows(
+            c.conn,
+            "SELECT id, attempt_id, step, stream, len, file_offset, data FROM log_chunks
+             WHERE job_id = ?1 AND id >= ?2
+             ORDER BY id LIMIT ?3",
+            params![job.as_str(), int(from)?, INDEX_BATCH],
+            map,
+        ),
+    }
+}
+
+fn has_more_chunks(c: &Ctx<'_>, job: &JobId, step: Option<&str>, from: u64) -> Result<bool> {
+    let found = match step {
+        Some(step) => opt_row(
+            c.conn,
+            "SELECT 1 FROM log_chunks WHERE job_id = ?1 AND step = ?2 AND id >= ?3 LIMIT 1",
+            params![job.as_str(), step, int(from)?],
+            |_| Ok(()),
+        )?,
+        None => opt_row(
+            c.conn,
+            "SELECT 1 FROM log_chunks WHERE job_id = ?1 AND id >= ?2 LIMIT 1",
+            params![job.as_str(), int(from)?],
+            |_| Ok(()),
+        )?,
+    };
+    Ok(found.is_some())
 }
 
 /// The cursor that leaves about `limit` bytes before the end of the log.
@@ -364,11 +495,30 @@ fn tail_start(
     limit: u64,
     attempt: Option<&str>,
 ) -> Result<Cursor> {
-    let mut stmt = c.conn.prepare_cached(
-        "SELECT id, len FROM log_chunks
-         WHERE job_id = ?1 AND (?2 IS NULL OR step = ?2) AND (?3 IS NULL OR attempt_id=?3) ORDER BY id DESC",
-    )?;
-    let mut rows = stmt.query(params![job.as_str(), step, attempt])?;
+    let mut stmt = match (step, attempt) {
+        (Some(_), Some(_)) => c.conn.prepare_cached(
+            "SELECT id, len FROM log_chunks
+             WHERE job_id = ?1 AND step = ?2 AND attempt_id = ?3 ORDER BY id DESC",
+        )?,
+        (Some(_), None) => c.conn.prepare_cached(
+            "SELECT id, len FROM log_chunks
+             WHERE job_id = ?1 AND step = ?2 ORDER BY id DESC",
+        )?,
+        (None, Some(_)) => c.conn.prepare_cached(
+            "SELECT id, len FROM log_chunks
+             WHERE job_id = ?1 AND attempt_id = ?2 ORDER BY id DESC",
+        )?,
+        (None, None) => c.conn.prepare_cached(
+            "SELECT id, len FROM log_chunks
+             WHERE job_id = ?1 ORDER BY id DESC",
+        )?,
+    };
+    let mut rows = match (step, attempt) {
+        (Some(step), Some(attempt)) => stmt.query(params![job.as_str(), step, attempt])?,
+        (Some(step), None) => stmt.query(params![job.as_str(), step])?,
+        (None, Some(attempt)) => stmt.query(params![job.as_str(), attempt])?,
+        (None, None) => stmt.query(params![job.as_str()])?,
+    };
     let mut start = Cursor::default();
     let mut total = 0u64;
     while let Some(row) = rows.next()? {
@@ -481,8 +631,7 @@ fn read(c: &Ctx<'_>, job: &JobId, query: &LogQuery) -> Result<LogPage> {
             }
         }
     }
-    let more =
-        !reached_end && (cursor.skip > 0 || !index_rows(c, job, step, cursor.chunk)?.is_empty());
+    let more = !reached_end && (cursor.skip > 0 || has_more_chunks(c, job, step, cursor.chunk)?);
     let complete = !more && job_row.phase == JobPhase::Finished;
 
     // Do not cut a multi-byte character in half at the end of a page while
@@ -547,7 +696,57 @@ impl Ledger {
     /// sealed: later chunks are dropped (`Sealed`), so a completed log
     /// never grows. Stored bytes are durable when this returns.
     pub fn append_log(&self, chunk: &LogChunk) -> Result<LogAppend> {
-        self.write(|c| append(c, chunk))
+        let bytes = decode_base64(&chunk.data_b64)
+            .ok_or_else(|| LedgerError::Invalid("log chunk data is not valid base64".into()))?;
+        self.write(|c| {
+            let mut pool = self
+                .log_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            append_decoded(c, &mut pool, chunk, &bytes, true)
+        })
+    }
+
+    /// Append a batch of log chunks in one durable commit, flushing each
+    /// touched attempt log file once before the SQLite transaction commits.
+    pub fn append_logs_batch(&self, chunks: &[LogChunk]) -> Result<Vec<Result<LogAppend>>> {
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Decode all base64 payloads before taking the database writer lock.
+        let decoded: Vec<Option<Vec<u8>>> = chunks
+            .iter()
+            .map(|chunk| decode_base64(&chunk.data_b64))
+            .collect();
+        self.write(|c| {
+            let mut pool = self
+                .log_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut results = Vec::with_capacity(chunks.len());
+            let mut touched: HashSet<String> = HashSet::new();
+            for (chunk, bytes) in chunks.iter().zip(&decoded) {
+                let outcome = match bytes {
+                    Some(bytes) => {
+                        let res = append_decoded(c, &mut pool, chunk, bytes, false);
+                        if res.is_ok() && !bytes.is_empty() {
+                            touched.insert(chunk.attempt.attempt_id.as_str().to_string());
+                        }
+                        res
+                    }
+                    None => Err(LedgerError::Invalid(
+                        "log chunk data is not valid base64".into(),
+                    )),
+                };
+                results.push(outcome);
+            }
+            if c.log_dir.is_some() {
+                for attempt in &touched {
+                    pool.flush_attempt(attempt)?;
+                }
+            }
+            Ok(results)
+        })
     }
 
     /// A bounded page of a job's log output, across its attempts, in the

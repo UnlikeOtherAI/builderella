@@ -1,7 +1,7 @@
 // One job: a header with its status, key times and the Cancel action, then
 // tabs for the summary, the steps, the log, the artifacts and the details.
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { useArtifacts, useCancelJob, useJob, useNow, useWhoAmI } from '../api/hooks';
 import type { ArtifactView, AttemptView, JobView, StepView } from '../api/schemas';
@@ -67,8 +67,12 @@ export function JobDetailView() {
   );
 }
 
-function JobBody({ job }: { job: JobView }) {
+function LiveAgo({ at }: { at: number }) {
   const now = useNow(1000);
+  return <Ago at={at} now={now} />;
+}
+
+function JobBody({ job }: { job: JobView }) {
   const [params, setParams] = useSearchParams();
   const asked = params.get('tab');
   const tab: JobTab = (JOB_TABS as readonly string[]).includes(asked ?? '') ? (asked as JobTab) : 'overview';
@@ -77,9 +81,13 @@ function JobBody({ job }: { job: JobView }) {
   const [logStep, setLogStep] = useState('');
   const current = currentAttempt(job);
   const artifacts = useArtifacts(job.id);
-  const stepNames = job.spec
-    ? job.spec.steps.map((step) => step.name)
-    : [...new Set(job.attempts.flatMap((attempt) => attempt.steps.map((step) => step.name)))];
+  const stepNames = useMemo(
+    () =>
+      job.spec
+        ? job.spec.steps.map((step) => step.name)
+        : [...new Set(job.attempts.flatMap((attempt) => attempt.steps.map((step) => step.name)))],
+    [job.spec, job.attempts],
+  );
 
   const select = (next: string) => {
     const merged = new URLSearchParams(params);
@@ -105,13 +113,13 @@ function JobBody({ job }: { job: JobView }) {
         <span>{priorityLabel(job.priority)} priority</span>
         <span className="meta-sep" aria-hidden="true" />
         <span>
-          submitted <Ago at={job.created_at} now={now} />
+          submitted <LiveAgo at={job.created_at} />
         </span>
         {current?.started_at ? (
           <>
             <span className="meta-sep" aria-hidden="true" />
             <span>
-              started <Ago at={current.started_at} now={now} />
+              started <LiveAgo at={current.started_at} />
             </span>
           </>
         ) : null}
@@ -119,7 +127,7 @@ function JobBody({ job }: { job: JobView }) {
           <>
             <span className="meta-sep" aria-hidden="true" />
             <span>
-              finished <Ago at={current.exited_at} now={now} />
+              finished <LiveAgo at={current.exited_at} />
             </span>
           </>
         ) : null}
@@ -144,8 +152,8 @@ function JobBody({ job }: { job: JobView }) {
         }))}
       />
       <TabPanel idBase="job" id={tab}>
-        {tab === 'overview' ? <OverviewTab job={job} now={now} /> : null}
-        {tab === 'steps' ? <StepsTab job={job} now={now} onDetails={() => select('details')} /> : null}
+        {tab === 'overview' ? <LiveOverviewTab job={job} /> : null}
+        {tab === 'steps' ? <LiveStepsTab job={job} onDetails={() => select('details')} /> : null}
         {tab === 'log' ? (
           <Card flush>
             <div className="card-body">
@@ -172,10 +180,25 @@ function JobBody({ job }: { job: JobView }) {
           </Card>
         ) : null}
         {tab === 'artifacts' ? <ArtifactsTab job={job} artifacts={artifacts} /> : null}
-        {tab === 'details' ? <DetailsTab job={job} now={now} /> : null}
+        {tab === 'details' ? <LiveDetailsTab job={job} /> : null}
       </TabPanel>
     </>
   );
+}
+
+function LiveOverviewTab({ job }: { job: JobView }) {
+  const now = useNow(1000);
+  return <OverviewTab job={job} now={now} />;
+}
+
+function LiveStepsTab({ job, onDetails }: { job: JobView; onDetails: () => void }) {
+  const now = useNow(1000);
+  return <StepsTab job={job} now={now} onDetails={onDetails} />;
+}
+
+function LiveDetailsTab({ job }: { job: JobView }) {
+  const now = useNow(1000);
+  return <DetailsTab job={job} now={now} />;
 }
 
 // ------------------------------------------------------------------ cancel

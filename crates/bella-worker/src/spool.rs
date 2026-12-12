@@ -58,6 +58,8 @@ struct Stream {
     segments: VecDeque<Segment>,
     /// Open handle on the last segment.
     writer: Option<File>,
+    /// Cached read handle for `(segment.start, File)` to avoid per-chunk open.
+    reader: Option<(u64, File)>,
     /// End of the stream: bytes written to the spool so far.
     produced: u64,
     /// Total bytes received from the step pipe, including bytes discarded after
@@ -361,6 +363,7 @@ impl AttemptLogs {
         inner.closed = true;
         for stream in inner.streams.values_mut() {
             stream.writer = None;
+            stream.reader = None;
         }
     }
 
@@ -430,14 +433,25 @@ impl AttemptLogs {
             .sum()
     }
 
-    fn read_at(stream: &Stream, offset: u64, max: usize) -> Option<Vec<u8>> {
+    fn read_at(stream: &mut Stream, offset: u64, max: usize) -> Option<Vec<u8>> {
         let segment = stream
             .segments
             .iter()
             .find(|segment| segment.start <= offset && offset < segment.start + segment.len)?;
-        let within = offset - segment.start;
+        let seg_start = segment.start;
+        let within = offset - seg_start;
         let len = max.min(usize::try_from(segment.len - within).unwrap_or(usize::MAX));
-        let mut file = File::open(&segment.path).ok()?;
+        let path = segment.path.clone();
+
+        let reuse = stream
+            .reader
+            .as_ref()
+            .is_some_and(|(start, _)| *start == seg_start);
+        if !reuse {
+            let file = File::open(&path).ok()?;
+            stream.reader = Some((seg_start, file));
+        }
+        let (_, file) = stream.reader.as_mut()?;
         file.seek(SeekFrom::Start(within)).ok()?;
         let mut data = vec![0u8; len];
         file.read_exact(&mut data).ok()?;
@@ -454,71 +468,108 @@ impl AttemptLogs {
         max: usize,
         now: UnixMillis,
     ) -> Option<(LogChunk, u64)> {
-        let mut inner = self.lock();
-        let key = {
-            let turn = inner.turn.as_ref();
-            let later = inner.streams.iter().filter(|(key, stream)| {
-                turn.is_some_and(|turn| *key > turn) && stream.has_unsent()
-            });
-            let wrapped = inner
-                .streams
-                .iter()
-                .filter(|(_, stream)| stream.has_unsent());
-            later.chain(wrapped).next().map(|(key, _)| key.clone())?
-        };
-        inner.turn = Some(key.clone());
         let id = &self.attempt.attempt_id;
-        let stream = inner.streams.get_mut(&key)?;
-        if stream.journal_produced < stream.produced {
-            match journal.record_log_produced(id, &key.0, key.1, stream.produced) {
-                Ok(_) => stream.journal_produced = stream.produced,
+        // Phase 1: select the next stream and check whether the journal needs updating.
+        let (key, need_produced, need_truncated) = {
+            let mut inner = self.lock();
+            let key = {
+                let turn = inner.turn.as_ref();
+                let later = inner.streams.iter().filter(|(key, stream)| {
+                    turn.is_some_and(|turn| *key > turn) && stream.has_unsent()
+                });
+                let wrapped = inner
+                    .streams
+                    .iter()
+                    .filter(|(_, stream)| stream.has_unsent());
+                later.chain(wrapped).next().map(|(key, _)| key.clone())?
+            };
+            inner.turn = Some(key.clone());
+            let stream = inner.streams.get(&key)?;
+            let need_produced =
+                (stream.journal_produced < stream.produced).then_some(stream.produced);
+            let need_truncated = stream.truncated && !stream.journal_truncated;
+            (key, need_produced, need_truncated)
+        };
+
+        // Phase 2: commit journal updates WITHOUT holding `self.inner` so child
+        // process pipe pumps (`append`) are never stalled by SQLite fsyncs.
+        if need_produced.is_some() || need_truncated {
+            let res = journal.with_transaction(|tx| {
+                if let Some(produced) = need_produced {
+                    tx.record_log_produced(id, &key.0, key.1, produced)?;
+                }
+                if need_truncated {
+                    tx.mark_log_truncated(id, &key.0, key.1)?;
+                }
+                Ok(())
+            });
+            match res {
+                Ok(()) => {
+                    let mut inner = self.lock();
+                    if let Some(stream) = inner.streams.get_mut(&key) {
+                        if let Some(produced) = need_produced {
+                            stream.journal_produced = stream.journal_produced.max(produced);
+                        }
+                        if need_truncated {
+                            stream.journal_truncated = true;
+                        }
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(attempt = %id, %error, "could not journal a log offset");
-                    stream.unavailable = true;
+                    let mut inner = self.lock();
+                    if let Some(stream) = inner.streams.get_mut(&key) {
+                        stream.unavailable = true;
+                    }
+                    drop(inner);
                     self.wake.notify_one();
                     return None;
                 }
             }
         }
-        if stream.truncated && !stream.journal_truncated {
-            match journal.mark_log_truncated(id, &key.0, key.1) {
-                Ok(_) => stream.journal_truncated = true,
-                Err(error) => {
-                    tracing::warn!(attempt = %id, %error, "could not journal a log truncation");
-                    stream.unavailable = true;
-                    self.wake.notify_one();
-                    return None;
-                }
+
+        // Phase 3: read chunk bytes under the lock (using the cached segment fd),
+        // then base64-encode outside the lock.
+        let (offset, data, last) = {
+            let mut inner = self.lock();
+            let stream = inner.streams.get_mut(&key)?;
+            if !stream.has_unsent() {
+                return None;
             }
-        }
-        let offset = stream.sent;
-        let data = if stream.sent < stream.produced {
-            match Self::read_at(stream, offset, max) {
-                Some(data) => data,
-                None => {
-                    // The bytes are gone from disk; nothing more of this
-                    // stream can be delivered.
-                    tracing::warn!(attempt = %id, step = %key.0, offset, "log spool segment is unreadable");
-                    stream.unavailable = true;
-                    self.wake.notify_one();
-                    return None;
+            let readable_end = stream.journal_produced.min(stream.produced);
+            let offset = stream.sent;
+            let data = if offset < readable_end {
+                let avail = usize::try_from(readable_end - offset).unwrap_or(usize::MAX);
+                let want = max.min(avail);
+                match Self::read_at(stream, offset, want) {
+                    Some(data) => data,
+                    None => {
+                        tracing::warn!(attempt = %id, step = %key.0, offset, "log spool segment is unreadable");
+                        stream.unavailable = true;
+                        drop(inner);
+                        self.wake.notify_one();
+                        return None;
+                    }
                 }
+            } else {
+                Vec::new()
+            };
+            let len = data.len() as u64;
+            stream.sent += len;
+            let last = stream.truncated && stream.sent == stream.produced;
+            if last {
+                stream.truncation_sent = true;
             }
-        } else {
-            Vec::new()
+            if stream.sent > stream.acked && stream.in_flight_since.is_none() {
+                stream.in_flight_since = Some(now);
+            }
+            (offset, data, last)
         };
+
         let len = data.len() as u64;
-        stream.sent += len;
-        let last = stream.truncated && stream.sent == stream.produced;
-        if last {
-            stream.truncation_sent = true;
-        }
-        if stream.sent > stream.acked && stream.in_flight_since.is_none() {
-            stream.in_flight_since = Some(now);
-        }
         let chunk = LogChunk {
             attempt: self.attempt.clone(),
-            step: key.0.clone(),
+            step: key.0,
             stream: key.1,
             offset,
             data_b64: b64::encode(&data),
@@ -544,57 +595,85 @@ impl AttemptLogs {
         stall_timeout: Duration,
     ) {
         let id = &self.attempt.attempt_id;
-        let mut inner = self.lock();
-        let closed = inner.closed;
-        let Some(entry) = inner.streams.get_mut(&(step.to_string(), stream)) else {
-            return;
-        };
-        let through = through.min(entry.produced);
-        if through <= entry.acked {
-            if entry.sent > entry.acked {
-                let recently_rewound = entry.last_rewind.is_some_and(|(at_acked, at_time)| {
-                    at_acked == entry.acked && now.since(at_time) < stall_timeout
-                });
-                if !recently_rewound {
-                    tracing::warn!(
-                        attempt = %id,
-                        step,
-                        ?stream,
-                        acked = entry.acked,
-                        sent = entry.sent,
-                        through,
-                        "rewinding log stream after gap acknowledgement"
-                    );
-                    entry.sent = entry.acked;
-                    entry.truncation_sent = false;
-                    entry.in_flight_since = None;
-                    entry.last_rewind = Some((entry.acked, now));
+        let key = (step.to_string(), stream);
+        let (through, need_produced) = {
+            let mut inner = self.lock();
+            let Some(entry) = inner.streams.get_mut(&key) else {
+                return;
+            };
+            let through = through.min(entry.produced);
+            if through <= entry.acked {
+                if entry.sent > entry.acked {
+                    let recently_rewound = entry.last_rewind.is_some_and(|(at_acked, at_time)| {
+                        at_acked == entry.acked && now.since(at_time) < stall_timeout
+                    });
+                    if !recently_rewound {
+                        tracing::warn!(
+                            attempt = %id,
+                            step,
+                            ?stream,
+                            acked = entry.acked,
+                            sent = entry.sent,
+                            through,
+                            "rewinding log stream after gap acknowledgement"
+                        );
+                        entry.sent = entry.acked;
+                        entry.truncation_sent = false;
+                        entry.in_flight_since = None;
+                        entry.last_rewind = Some((entry.acked, now));
+                    }
                 }
+                return;
             }
-            return;
-        }
-        if entry.journal_produced < through {
-            match journal.record_log_produced(id, step, stream, entry.produced) {
-                Ok(_) => entry.journal_produced = entry.produced,
-                Err(_) => return,
+            let need_produced = (entry.journal_produced < through).then_some(entry.produced);
+            (through, need_produced)
+        };
+
+        let res = journal.with_transaction(|tx| {
+            if let Some(produced) = need_produced {
+                tx.record_log_produced(id, step, stream, produced)?;
             }
-        }
-        if let Err(error) = journal.ack_log(id, step, stream, through) {
+            tx.ack_log(id, step, stream, through)?;
+            Ok(())
+        });
+        if let Err(error) = res {
             tracing::warn!(attempt = %id, %error, "could not journal a log acknowledgement");
             return;
         }
-        entry.acked = through;
-        entry.sent = entry.sent.max(through);
-        entry.last_rewind = None;
-        entry.in_flight_since = (entry.sent > entry.acked).then_some(now);
-        while let Some(first) = entry.segments.front() {
-            let end = first.start + first.len;
-            let active = entry.segments.len() == 1 && entry.writer.is_some() && !closed;
-            if end > through || active {
-                break;
+        let mut to_remove = Vec::new();
+        {
+            let mut inner = self.lock();
+            let closed = inner.closed;
+            let Some(entry) = inner.streams.get_mut(&key) else {
+                return;
+            };
+            if let Some(produced) = need_produced {
+                entry.journal_produced = entry.journal_produced.max(produced);
             }
-            let _ = fs::remove_file(&first.path);
-            entry.segments.pop_front();
+            entry.acked = entry.acked.max(through);
+            entry.sent = entry.sent.max(entry.acked);
+            entry.last_rewind = None;
+            entry.in_flight_since = (entry.sent > entry.acked).then_some(now);
+            while let Some(first) = entry.segments.front() {
+                let end = first.start + first.len;
+                let active = entry.segments.len() == 1 && entry.writer.is_some() && !closed;
+                if end > entry.acked || active {
+                    break;
+                }
+                if entry
+                    .reader
+                    .as_ref()
+                    .is_some_and(|(start, _)| *start == first.start)
+                {
+                    entry.reader = None;
+                }
+                if let Some(seg) = entry.segments.pop_front() {
+                    to_remove.push(seg.path);
+                }
+            }
+        }
+        for path in to_remove {
+            let _ = fs::remove_file(&path);
         }
     }
 

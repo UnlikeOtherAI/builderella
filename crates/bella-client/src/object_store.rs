@@ -197,13 +197,143 @@ impl HttpObjectStore {
         let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
         let result = self
             .download(digest, true, &mut file)
-            .and_then(|len| file.sync_all().map(|()| len).map_err(StoreError::Io));
+            .and_then(|len| flush_file(&file).map(|()| len).map_err(StoreError::Io));
         drop(file);
         if result.is_err() {
             // Best effort: the error being returned is the one that matters.
             let _ = std::fs::remove_file(path);
         }
         result
+    }
+
+    /// Uploads a batch of already-compressed `BOBJ` objects concurrently,
+    /// skipping redundant per-object `POST /objects/missing` checks and
+    /// avoiding decompress+recompress round-trips. Returns the total
+    /// uncompressed byte count of the uploaded objects.
+    pub fn put_compressed_batch<F>(
+        &self,
+        digests: &[Digest],
+        concurrency: usize,
+        open_compressed: F,
+    ) -> Result<u64, StoreError>
+    where
+        F: Fn(&Digest) -> Result<(File, u64), StoreError> + Send + Sync,
+    {
+        self.guard()?;
+        if digests.is_empty() {
+            return Ok(0);
+        }
+        let workers = concurrency.clamp(1, 32).min(digests.len());
+        let mem_limit = self.options.memory_spool_bytes;
+        let client = self.client.clone();
+        let open_ref = &open_compressed;
+
+        let upload_all = async {
+            use tokio::sync::Semaphore;
+            let sem = Arc::new(Semaphore::new(workers));
+            let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let first_err: Arc<Mutex<Option<StoreError>>> = Arc::new(Mutex::new(None));
+
+            // Prepare URLs up front so async tasks only own plain data.
+            let mut prepared = Vec::with_capacity(digests.len());
+            for digest in digests {
+                prepared.push((digest.clone(), self.object_url(digest)?));
+            }
+
+            // Use scoped blocking + async concurrency via `futures_util::stream`
+            // without requiring `F: 'static`.
+            use futures_util::stream::{self, StreamExt};
+            let results: Vec<Result<u64, StoreError>> = stream::iter(prepared)
+                .map(|(digest, url)| {
+                    let sem = sem.clone();
+                    let client = client.clone();
+                    let first_err = first_err.clone();
+                    async move {
+                        let _permit = sem
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| StoreError::Unavailable("upload cancelled".into()))?;
+                        if first_err
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .is_some()
+                        {
+                            return Ok(0);
+                        }
+                        let (mut file, stored_len) = open_ref(&digest)?;
+                        let header =
+                            format::Header::read_from(&mut file).map_err(StoreError::Io)?;
+                        let source = if stored_len <= mem_limit as u64 {
+                            let mut buf = Vec::with_capacity(stored_len as usize);
+                            buf.extend_from_slice(&header.encode());
+                            file.read_to_end(&mut buf).map_err(StoreError::Io)?;
+                            UploadSource::Memory(Bytes::from(buf))
+                        } else {
+                            file.seek(SeekFrom::Start(0)).map_err(StoreError::Io)?;
+                            UploadSource::File(Arc::new(Mutex::new(file)))
+                        };
+                        upload_source_async(&client, &url, &digest, stored_len, &source)
+                            .await
+                            .map_err(|e| store_error(e, Some(&digest)))?;
+                        Ok(header.len)
+                    }
+                })
+                .buffer_unordered(workers)
+                .collect()
+                .await;
+
+            for res in results {
+                match res {
+                    Ok(len) => {
+                        total_bytes.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        let mut slot = first_err.lock().unwrap_or_else(PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                return Err(err);
+            }
+            Ok(total_bytes.load(std::sync::atomic::Ordering::Relaxed))
+        };
+
+        self.handle.block_on(upload_all)
+    }
+
+    /// Downloads the stored `BOBJ` compressed representation of `digest`
+    /// straight into `sink` without decompressing it (the caller's `FsStore::put_compressed`
+    /// verifies both the zstd frame and the SHA-256 digest while storing).
+    pub fn download_compressed_bytes(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
+        self.guard()?;
+        let url = self.object_url(digest)?;
+        let client = &self.client;
+        let fut = async {
+            let call = Call::new(Method::GET, url.clone()).accept(OBJECT_CONTENT_TYPE);
+            let mut response = client.open(&call).await?;
+            let cap = response
+                .content_length()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0)
+                .min(16 * 1024 * 1024);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(chunk) = response.chunk().await.map_err(|e| ClientError::Transport {
+                message: e.to_string(),
+            })? {
+                out.extend_from_slice(&chunk);
+            }
+            Ok::<_, ClientError>(out)
+        };
+        self.handle
+            .block_on(fut)
+            .map_err(|e| store_error(e, Some(digest)))
     }
 
     /// Refuses to block a thread that belongs to a runtime.
@@ -240,46 +370,14 @@ impl HttpObjectStore {
             SpoolContent::Memory(bytes) => UploadSource::Memory(Bytes::from(bytes)),
             SpoolContent::File(file) => UploadSource::File(Arc::new(Mutex::new(file))),
         };
-        let client = &self.client;
-        let upload = async {
-            let mut attempts = Attempts::new(&client.options().retry);
-            loop {
-                let call = Call::new(Method::PUT, url.clone())
-                    .header(CONTENT_TYPE, HeaderValue::from_static(OBJECT_CONTENT_TYPE))
-                    .header(CONTENT_LENGTH, HeaderValue::from(stored_len));
-                let progress = Arc::new(Progress::new());
-                let body = source.body(stored_len, progress.clone());
-                let answer = tokio::select! {
-                    answer = client.upload_once(&call, body) => answer,
-                    () = progress.stalled(client.options().stream_idle_timeout, stored_len) => {
-                        Err(Failure::from(ClientError::Timeout))
-                    }
-                };
-                let failure = match answer {
-                    Ok(_) => return Ok(()),
-                    Err(failure) => failure,
-                };
-                if !failure.transient {
-                    return Err(failure.error);
-                }
-                let delay = attempts.next_delay();
-                if let Some(delay) = delay {
-                    tracing::debug!(error = %failure.error, %digest, "repeating an object upload");
-                    tokio::time::sleep(delay).await;
-                }
-                // The upload may have arrived although its answer did not:
-                // a controller that already has an object answers without
-                // reading the rest of the body.
-                if is_stored(client, digest).await {
-                    return Ok(());
-                }
-                if delay.is_none() {
-                    return Err(failure.error);
-                }
-            }
-        };
         self.handle
-            .block_on(upload)
+            .block_on(upload_source_async(
+                &self.client,
+                &url,
+                digest,
+                stored_len,
+                &source,
+            ))
             .map_err(|e| store_error(e, Some(digest)))
     }
 
@@ -450,6 +548,56 @@ impl ObjectStore for HttpObjectStore {
             ))),
         }
     }
+
+    fn verifies_on_open(&self) -> bool {
+        true
+    }
+}
+
+async fn upload_source_async(
+    client: &Client,
+    url: &Url,
+    digest: &Digest,
+    stored_len: u64,
+    source: &UploadSource,
+) -> Result<(), ClientError> {
+    let mut attempts = Attempts::new(&client.options().retry);
+    loop {
+        let call = Call::new(Method::PUT, url.clone())
+            .header(CONTENT_TYPE, HeaderValue::from_static(OBJECT_CONTENT_TYPE))
+            .header(CONTENT_LENGTH, HeaderValue::from(stored_len));
+        let progress = Arc::new(Progress::new());
+        let body = source.body(stored_len, progress.clone());
+        let answer = tokio::select! {
+            answer = client.upload_once(&call, body) => answer,
+            () = progress.stalled(client.options().stream_idle_timeout, stored_len) => {
+                Err(Failure::from(ClientError::Timeout))
+            }
+        };
+        let failure = match answer {
+            Ok(_) => return Ok(()),
+            Err(failure) => failure,
+        };
+        if !failure.transient {
+            return Err(failure.error);
+        }
+        let delay = attempts.next_delay();
+        if let Some(delay) = delay {
+            tracing::debug!(error = %failure.error, %digest, "repeating an object upload");
+            tokio::time::sleep(delay).await;
+        }
+        if is_stored(client, digest).await {
+            return Ok(());
+        }
+        if delay.is_none() {
+            return Err(failure.error);
+        }
+    }
+}
+
+fn flush_file(file: &File) -> io::Result<()> {
+    // Avoid F_FULLFSYNC stalls on macOS for downloaded build artifacts.
+    file.sync_data()
 }
 
 /// Asks once whether the controller has the object. Any failure is `false`.

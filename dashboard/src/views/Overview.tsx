@@ -2,7 +2,7 @@
 // and what just happened. It only reads, and each part fails on its own.
 
 import type { UseQueryResult } from '@tanstack/react-query';
-import { useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { useEnvironments, useFleet, useJobs, useNow, useQueue } from '../api/hooks';
 import { useActivity, useLive } from '../api/live';
@@ -52,16 +52,14 @@ export function OverviewView() {
   const recent = useJobs({ limit: RECENT_LIMIT });
   const queue = useQueue();
   const environments = useEnvironments();
-  const activity = useActivity();
 
-  const rows = fleet.data ? attemptRows(fleet.data, active.data, activity.phases) : undefined;
-  const attention = attentionItems(fleet.data, queue.data);
+  const attention = useMemo(() => attentionItems(fleet.data, queue.data), [fleet.data, queue.data]);
 
   return (
     <div className="overview">
       <PageHeader title="Overview" description="Your build fleet at a glance: machines, what runs, what waits." />
       <Attention items={attention} />
-      <Headlines fleet={fleet} queue={queue} recent={recent} rows={rows} />
+      <Headlines fleet={fleet} queue={queue} recent={recent} active={active} />
 
       <div className="grid-2 overview-grid">
         <div className="stack-gap">
@@ -97,18 +95,7 @@ export function OverviewView() {
             flush
           >
             <Loadable query={fleet} what="running jobs" lines={4}>
-              {() => (
-                <>
-                  {active.error ? (
-                    <ErrorPanel
-                      error={active.error}
-                      onRetry={() => void active.refetch()}
-                      context="The job list could not be read, so times may be missing."
-                    />
-                  ) : null}
-                  <NowList rows={rows ? [...rows.launching, ...rows.running] : []} />
-                </>
-              )}
+              {(data) => <RunningCardBody fleet={data} active={active} />}
             </Loadable>
           </Card>
 
@@ -129,6 +116,29 @@ export function OverviewView() {
         </div>
       </div>
     </div>
+  );
+}
+
+function RunningCardBody({
+  fleet,
+  active,
+}: {
+  fleet: FleetOverview;
+  active: UseQueryResult<JobView[]>;
+}) {
+  const { phases } = useActivity();
+  const rows = useMemo(() => attemptRows(fleet, active.data, phases), [fleet, active.data, phases]);
+  return (
+    <>
+      {active.error ? (
+        <ErrorPanel
+          error={active.error}
+          onRetry={() => void active.refetch()}
+          context="The job list could not be read, so times may be missing."
+        />
+      ) : null}
+      <NowList rows={[...rows.launching, ...rows.running]} />
+    </>
   );
 }
 
@@ -210,13 +220,18 @@ function Headlines({
   fleet,
   queue,
   recent,
-  rows,
+  active,
 }: {
   fleet: UseQueryResult<FleetOverview>;
   queue: UseQueryResult<QueueView>;
   recent: UseQueryResult<JobView[]>;
-  rows: ReturnType<typeof attemptRows> | undefined;
+  active: UseQueryResult<JobView[]>;
 }) {
+  const { phases } = useActivity();
+  const rows = useMemo(
+    () => (fleet.data ? attemptRows(fleet.data, active.data, phases) : undefined),
+    [fleet.data, active.data, phases],
+  );
   const now = useNow(5000);
   const machines = fleet.data?.machines ?? [];
   const statuses = machines.map(machineStatus).filter((status) => status.key !== 'retired');

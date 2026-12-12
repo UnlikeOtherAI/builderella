@@ -19,6 +19,7 @@ use crate::schema;
 use bella_core::api::SessionInfo;
 use bella_core::{ApiError, EnvironmentId, ErrorCode, JobId};
 use serde_json::{Map, Value, json};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -334,18 +335,34 @@ pub(crate) fn find(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
+static CACHED_SCHEMAS: OnceLock<Vec<(Value, Value)>> = OnceLock::new();
+
+fn cached_schemas() -> &'static [(Value, Value)] {
+    CACHED_SCHEMAS.get_or_init(|| {
+        TOOLS
+            .iter()
+            .map(|tool| ((tool.input)(), (tool.output)()))
+            .collect()
+    })
+}
+
 impl Tool {
+    fn index(&self) -> usize {
+        TOOLS.iter().position(|t| t.name == self.name).unwrap_or(0)
+    }
+
     /// The `tools/list` entry, limited to what `revision` defines.
     pub(crate) fn descriptor(&self, revision: Revision) -> Value {
+        let (input_schema, output_schema) = &cached_schemas()[self.index()];
         let mut entry = Map::new();
         entry.insert("name".into(), json!(self.name));
         if revision.has_structured_output() {
             entry.insert("title".into(), json!(self.title));
         }
         entry.insert("description".into(), json!(self.description));
-        entry.insert("inputSchema".into(), (self.input)());
+        entry.insert("inputSchema".into(), input_schema.clone());
         if revision.has_structured_output() {
-            entry.insert("outputSchema".into(), (self.output)());
+            entry.insert("outputSchema".into(), output_schema.clone());
         }
         if revision.has_annotations() {
             entry.insert(
@@ -364,7 +381,8 @@ impl Tool {
 
     /// Validate the arguments against the published schema, then run.
     pub(crate) fn invoke(&self, call: &Call<'_>, arguments: &Map<String, Value>) -> Finished {
-        let checked = schema::validate(&(self.input)(), &Value::Object(arguments.clone()))
+        let (input_schema, _) = &cached_schemas()[self.index()];
+        let checked = schema::validate(input_schema, &Value::Object(arguments.clone()))
             .map_err(Failure::Invalid)
             .and_then(|()| (self.run)(call, arguments));
         match checked {

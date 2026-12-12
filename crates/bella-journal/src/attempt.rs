@@ -285,17 +285,6 @@ fn read_record(row: &Row<'_>) -> rusqlite::Result<RawRecord> {
     })
 }
 
-struct RawReport {
-    attempt_id: String,
-    generation: i64,
-    job_id: String,
-    state: String,
-    last_event_seq: i64,
-    acked_event_seq: i64,
-    reservation: String,
-    usage: Option<String>,
-}
-
 pub(crate) fn generation_from_db(value: i64) -> Result<u32> {
     u32::try_from(value).map_err(|_| JournalError::corrupt("generation", "it is out of range"))
 }
@@ -1014,9 +1003,7 @@ impl JournalTx<'_> {
 
     /// Every attempt that still holds resources, oldest first.
     pub fn active_attempts(&self) -> Result<Vec<AttemptRecord>> {
-        let mut records = self.attempts()?;
-        records.retain(|record| record.state.holds_resources());
-        Ok(records)
+        self.records("WHERE state != 'released'", None)
     }
 
     /// What this machine has promised to attempts: the sum of the
@@ -1027,17 +1014,14 @@ impl JournalTx<'_> {
     /// measured use never reduces the figure.
     pub fn held_resources(&self) -> Result<ResourceVector> {
         let rows = self.all(
-            "SELECT state, reservation FROM attempts",
+            "SELECT reservation FROM attempts WHERE state != 'released'",
             params![],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| row.get::<_, String>(0),
         )?;
         let mut held = ResourceVector::ZERO;
-        for (state, reservation) in rows {
-            let state: LocalAttemptState = from_text(&state, "attempt state")?;
-            if state.holds_resources() {
-                let reservation: ResourceVector = from_json(&reservation, "reservation")?;
-                held = held.saturating_add(&reservation);
-            }
+        for reservation in rows {
+            let reservation: ResourceVector = from_json(&reservation, "reservation")?;
+            held.add_assign_saturating(&reservation);
         }
         Ok(held)
     }
@@ -1046,48 +1030,63 @@ impl JournalTx<'_> {
     /// plus released ones whose events the controller has not acknowledged
     /// in full. A released attempt reports nothing reserved.
     pub fn reports(&self) -> Result<Vec<AttemptReport>> {
-        let rows = self.all(
+        let mut stmt = self.db(self.conn.prepare_cached(
             "SELECT attempt_id, generation, job_id, state, last_event_seq, acked_event_seq, \
-             reservation, usage FROM attempts ORDER BY rowid",
-            params![],
-            |row| {
-                Ok(RawReport {
-                    attempt_id: row.get(0)?,
-                    generation: row.get(1)?,
-                    job_id: row.get(2)?,
-                    state: row.get(3)?,
-                    last_event_seq: row.get(4)?,
-                    acked_event_seq: row.get(5)?,
-                    reservation: row.get(6)?,
-                    usage: row.get(7)?,
-                })
-            },
-        )?;
+             reservation, usage FROM attempts \
+             WHERE state != 'released' OR acked_event_seq < last_event_seq \
+             ORDER BY rowid",
+        ))?;
+        let mut rows = self.db(stmt.query(params![]))?;
         let mut reports = Vec::new();
-        for raw in rows {
-            let state: LocalAttemptState = from_text(&raw.state, "attempt state")?;
-            let last_event_seq = from_db(raw.last_event_seq, "event sequence")?;
-            let acked_event_seq = from_db(raw.acked_event_seq, "event sequence")?;
+        while let Some(row) = self.db(rows.next())? {
+            let state_str = self
+                .db(row.get_ref(3))?
+                .as_str()
+                .map_err(|e| JournalError::corrupt("attempt state", e))?;
+            let state: LocalAttemptState = from_text(state_str, "attempt state")?;
+            let last_event_seq = from_db(self.db(row.get(4))?, "event sequence")?;
+            let acked_event_seq = from_db(self.db(row.get(5))?, "event sequence")?;
             if !state.holds_resources() && acked_event_seq >= last_event_seq {
                 continue;
             }
             let reserved = if state.holds_resources() {
-                from_json(&raw.reservation, "reservation")?
+                let res_str = self
+                    .db(row.get_ref(6))?
+                    .as_str()
+                    .map_err(|e| JournalError::corrupt("reservation", e))?;
+                from_json(res_str, "reservation")?
             } else {
                 ResourceVector::ZERO
             };
+            let usage = match self.db(row.get_ref(7))? {
+                rusqlite::types::ValueRef::Null => None,
+                v => {
+                    let s = v
+                        .as_str()
+                        .map_err(|e| JournalError::corrupt("usage summary", e))?;
+                    Some(from_json(s, "usage summary")?)
+                }
+            };
+            let attempt_str = self
+                .db(row.get_ref(0))?
+                .as_str()
+                .map_err(|e| JournalError::corrupt("attempt id", e))?;
+            let job_str = self
+                .db(row.get_ref(2))?
+                .as_str()
+                .map_err(|e| JournalError::corrupt("job id", e))?;
             reports.push(AttemptReport {
                 attempt: AttemptRef {
-                    attempt_id: attempt_id_from_db(&raw.attempt_id)?,
-                    generation: generation_from_db(raw.generation)?,
+                    attempt_id: attempt_id_from_db(attempt_str)?,
+                    generation: generation_from_db(self.db(row.get(1))?)?,
                 },
-                job_id: JobId::parse(&raw.job_id)
+                job_id: JobId::parse(job_str)
                     .map_err(|error| JournalError::corrupt("job id", error))?,
                 state,
                 last_event_seq,
                 reserved,
                 usage_sampled_at: None,
-                usage: opt_from_json(raw.usage, "usage summary")?,
+                usage,
             });
         }
         Ok(reports)

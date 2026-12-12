@@ -37,7 +37,7 @@ pub(crate) struct OwnedRuntime {
 impl OwnedRuntime {
     fn new() -> Result<Self, ClientError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+            .worker_threads(4)
             .thread_name("bella-client")
             .enable_io()
             .enable_time()

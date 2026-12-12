@@ -5,7 +5,7 @@
 //! been written, how far the controller has confirmed, and whether the
 //! stream was cut off at its allowance.
 
-use crate::codec::{from_db, from_text, to_db, to_text};
+use crate::codec::{from_db, from_text, to_db};
 use crate::error::{JournalError, Result};
 use crate::tx::JournalTx;
 use bella_core::AttemptId;
@@ -32,9 +32,25 @@ pub struct LogCursor {
     pub offsets: LogOffsets,
 }
 
+fn stream_name(stream: LogStream) -> &'static str {
+    match stream {
+        LogStream::Stdout => "stdout",
+        LogStream::Stderr => "stderr",
+        LogStream::System => "system",
+    }
+}
+
 impl JournalTx<'_> {
     fn require_attempt(&self, attempt: &AttemptId) -> Result<()> {
-        self.require(attempt).map(|_| ())
+        let exists = self.one(
+            "SELECT 1 FROM attempts WHERE attempt_id = ?1",
+            params![attempt.as_str()],
+            |_| Ok(()),
+        )?;
+        if exists.is_none() {
+            return Err(JournalError::NotFound(attempt.clone()));
+        }
+        Ok(())
     }
 
     fn read_offsets(
@@ -46,7 +62,7 @@ impl JournalTx<'_> {
         let row = self.one(
             "SELECT produced, acked, truncated FROM log_offsets \
              WHERE attempt_id = ?1 AND step = ?2 AND stream = ?3",
-            params![attempt.as_str(), step, to_text(&stream, "log stream")?],
+            params![attempt.as_str(), step, stream_name(stream)],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -80,7 +96,7 @@ impl JournalTx<'_> {
             params![
                 attempt.as_str(),
                 step,
-                to_text(&stream, "log stream")?,
+                stream_name(stream),
                 to_db(offsets.produced, "log offset")?,
                 to_db(offsets.acked, "log offset")?,
                 offsets.truncated,
@@ -191,6 +207,30 @@ impl JournalTx<'_> {
         offsets.acked = through_offset;
         self.write_offsets(attempt, step, stream, offsets)?;
         Ok(offsets)
+    }
+
+    /// Records multiple produced offsets in one transaction.
+    pub fn record_log_produced_batch(
+        &self,
+        entries: &[(&AttemptId, &str, LogStream, u64)],
+    ) -> Result<Vec<LogOffsets>> {
+        let mut out = Vec::with_capacity(entries.len());
+        for &(attempt, step, stream, produced) in entries {
+            out.push(self.record_log_produced(attempt, step, stream, produced)?);
+        }
+        Ok(out)
+    }
+
+    /// Records multiple controller acknowledgements in one transaction.
+    pub fn ack_log_batch(
+        &self,
+        entries: &[(&AttemptId, &str, LogStream, u64)],
+    ) -> Result<Vec<LogOffsets>> {
+        let mut out = Vec::with_capacity(entries.len());
+        for &(attempt, step, stream, through_offset) in entries {
+            out.push(self.ack_log(attempt, step, stream, through_offset)?);
+        }
+        Ok(out)
     }
 
     /// Marks the stream as cut off at its current `produced` offset. The

@@ -42,6 +42,13 @@ pub trait ObjectStore: Send + Sync {
 
     /// Uncompressed size, or `None` when absent.
     fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError>;
+
+    /// Whether [`ObjectStore::open`] already wraps its returned reader with a
+    /// streaming SHA-256 verification that fails at EOF on mismatch. Callers
+    /// that read to EOF can avoid computing a duplicate SHA-256 hash.
+    fn verifies_on_open(&self) -> bool {
+        false
+    }
 }
 
 pub fn put_bytes(store: &dyn ObjectStore, bytes: &[u8]) -> Result<Digest, StoreError> {

@@ -2,7 +2,7 @@
 // machine explanation one click away. Below it what is in progress, and the
 // fair share between projects for whoever wants it.
 
-import { Fragment, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { useFleet, useJobSpec, useJobs, useNow, useQueue } from '../api/hooks';
 import { useActivity } from '../api/live';
@@ -125,11 +125,13 @@ export function QueueView() {
 
 // ----------------------------------------------------------------- waiting
 
+function LiveWait({ waitingMs, readAt }: { waitingMs: number; readAt: number }) {
+  const now = useNow(1000);
+  return <>{formatDuration(waitingMs + Math.max(now - readAt, 0))}</>;
+}
+
 function WaitingTable({ entries, readAt }: { entries: QueueEntry[]; readAt: number }) {
-  useNow(1000);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
-  // `waiting_ms` was true when the queue was read; it has grown since.
-  const age = Math.max(Date.now() - readAt, 0);
   const toggle = (id: string) =>
     setOpen((previous) => {
       const next = new Set(previous);
@@ -187,7 +189,7 @@ function WaitingTable({ entries, readAt }: { entries: QueueEntry[]; readAt: numb
                     <Chip tone={PRIORITY_TONE[job.priority] ?? 'neutral'}>{priorityLabel(job.priority)}</Chip>
                   </td>
                   <td data-label="Waiting" className="nowrap">
-                    {formatDuration(entry.waiting_ms + age)}
+                    <LiveWait waitingMs={entry.waiting_ms} readAt={readAt} />
                   </td>
                   <td data-label="Why it waits" className="cell-reason">
                     <span className={`reason-line tone-${line.tone}`}>
@@ -351,8 +353,8 @@ function InProgress({
 
 // -------------------------------------------------------------- fair share
 
-/** The larger of a project's CPU and memory share of the fleet's managed ceiling. */
-function dominantShare(share: ProjectShare, fleet: FleetOverview | undefined): number | null {
+/** Fleet-wide managed CPU and memory ceiling across ready build machines. */
+function fleetCeiling(fleet: FleetOverview | undefined): { cpu: number; memory: number } | null {
   if (!fleet) return null;
   let cpu = 0;
   let memory = 0;
@@ -362,11 +364,21 @@ function dominantShare(share: ProjectShare, fleet: FleetOverview | undefined): n
     memory += machine.managed_ceiling.memory_bytes;
   }
   if (cpu === 0 || memory === 0) return null;
-  return Math.max(share.reserved.cpu_milli / cpu, share.reserved.memory_bytes / memory);
+  return { cpu, memory };
+}
+
+/** The larger of a project's CPU and memory share of the fleet's managed ceiling. */
+function dominantShare(
+  share: ProjectShare,
+  ceiling: { cpu: number; memory: number } | null,
+): number | null {
+  if (!ceiling) return null;
+  return Math.max(share.reserved.cpu_milli / ceiling.cpu, share.reserved.memory_bytes / ceiling.memory);
 }
 
 function FairShare({ queue, fleet }: { queue: Queue; fleet: FleetOverview | undefined }) {
-  const totalWeight = queue.shares.reduce((sum, share) => sum + share.weight, 0);
+  const totalWeight = useMemo(() => queue.shares.reduce((sum, share) => sum + share.weight, 0), [queue.shares]);
+  const ceiling = useMemo(() => fleetCeiling(fleet), [fleet]);
   return (
     <details className="card disclosure-card">
       <summary>
@@ -406,7 +418,7 @@ function FairShare({ queue, fleet }: { queue: Queue; fleet: FleetOverview | unde
               </thead>
               <tbody>
                 {queue.shares.map((share) => {
-                  const dominant = dominantShare(share, fleet);
+                  const dominant = dominantShare(share, ceiling);
                   return (
                     <tr key={share.project_id}>
                       <th scope="row" data-label="Project">

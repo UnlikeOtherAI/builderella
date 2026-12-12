@@ -384,20 +384,49 @@ async fn write_loop(app: &App, conn: &Arc<Conn>, sink: &mut Sink, mut outbox: Ou
 /// controller close the connection.
 async fn read_loop(mut session: Session, stream: &mut Stream) {
     let (ahead, mut queued) = mpsc::channel::<WorkerMsg>(READ_AHEAD);
-    let receiver = receive(
-        session.app.clone(),
-        session.machine().clone(),
-        stream,
-        ahead,
-    );
+    let receiver = receive(session.app.clone(), session.conn.clone(), stream, ahead);
     let conn = session.conn.clone();
     // Handles every frame read so far, in order; true once the connection
-    // is closing.
+    // is closing. Contiguous log chunks already in the channel are batched
+    // into one durable flush+commit while preserving exact message order.
     let handler = async move {
-        while let Some(message) = queued.recv().await {
-            let kind = message_kind(&message);
+        let mut pending: Option<WorkerMsg> = None;
+        loop {
+            let message = match pending.take() {
+                Some(m) => m,
+                None => match queued.recv().await {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
             let started = Instant::now();
-            let flow = session.handle(message).await;
+            let (kind, flow) = match message {
+                WorkerMsg::Log { chunk } => {
+                    let mut batch = vec![chunk];
+                    while batch.len() < 64 {
+                        match queued.try_recv() {
+                            Ok(WorkerMsg::Log { chunk }) => batch.push(chunk),
+                            Ok(other) => {
+                                pending = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if batch.len() == 1 {
+                        if let Some(chunk) = batch.pop() {
+                            session.log(chunk).await;
+                        }
+                    } else {
+                        session.log_batch(batch).await;
+                    }
+                    ("log", Flow::Continue)
+                }
+                other => {
+                    let kind = message_kind(&other);
+                    (kind, session.handle(other).await)
+                }
+            };
             let took = started.elapsed();
             if took >= SLOW_HANDLING {
                 warn!(
@@ -450,7 +479,7 @@ fn message_kind(message: &WorkerMsg) -> &'static str {
 /// connection ends. Returns why it ended.
 async fn receive(
     app: App,
-    machine: MachineId,
+    conn: Arc<Conn>,
     stream: &mut Stream,
     ahead: mpsc::Sender<WorkerMsg>,
 ) -> String {
@@ -471,7 +500,7 @@ async fn receive(
             Message::Close(_) => return "the worker closed the connection".to_string(),
             Message::Binary(_) => return "binary frames are not part of the protocol".to_string(),
         };
-        lock(&app.last_frame).insert(machine.clone(), app.now());
+        conn.touch_frame(app.now());
         let message = match serde_json::from_str::<WorkerMsg>(text.as_str()) {
             Ok(message) => message,
             Err(error) => return format!("a message could not be understood: {error}"),
@@ -642,7 +671,11 @@ impl Session {
                     debug!(revision = policy.revision, "worker policy is out of date");
                     self.command(ControllerCommand::UpdatePolicy { policy });
                 }
-                self.app.changed();
+                if outcome.events_emitted || was_out_of_contact {
+                    self.app.changed();
+                } else {
+                    self.app.kick_dispatch();
+                }
                 Flow::Continue
             }
             Err(error @ (LedgerError::StaleConnection { .. } | LedgerError::Unauthorized(_))) => {
@@ -979,6 +1012,88 @@ impl Session {
         };
         // Waits while this worker's acknowledgement queue is full.
         let _ = self.conn.send_ack(ack).await;
+    }
+
+    async fn log_batch(&mut self, chunks: Vec<LogChunk>) {
+        // Pre-filter ownership before entering the single durable batch commit.
+        let mut owned_chunks = Vec::with_capacity(chunks.len());
+        let mut owned_meta = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let reference = LogRef {
+                attempt: chunk.attempt.clone(),
+                step: chunk.step.clone(),
+                stream: chunk.stream,
+            };
+            let end = chunk.offset.saturating_add(decoded_len(&chunk.data_b64));
+            match self.ownership(&chunk.attempt.attempt_id).await {
+                Ownership::Mine => {
+                    owned_meta.push((reference, end));
+                    owned_chunks.push(chunk);
+                }
+                Ownership::Foreign => {
+                    warn!(attempt_id = %chunk.attempt.attempt_id, "log for another machine's attempt dropped");
+                }
+                Ownership::Unknown => {
+                    self.ack_log(&reference, end).await;
+                }
+            }
+        }
+        if owned_chunks.is_empty() {
+            return;
+        }
+        let batch_res = self
+            .app
+            .db(move |ledger| ledger.append_logs_batch(&owned_chunks))
+            .await;
+        let results = match batch_res {
+            Ok(r) => r,
+            Err(error) => {
+                warn!(%error, count = owned_meta.len(), "log chunk batch refused");
+                return;
+            }
+        };
+        let mut any_truncated = false;
+        // Collapse consecutive acks for the same `(attempt, step, stream)` to the
+        // highest acknowledged offset to cut wire traffic and worker journal commits.
+        let mut latest_acks: Vec<(LogRef, u64)> = Vec::new();
+        for ((reference, end), outcome) in owned_meta.into_iter().zip(results) {
+            let ack_offset = match outcome {
+                Ok(append) => {
+                    if append.status == LogAppendStatus::Truncated {
+                        any_truncated = true;
+                    }
+                    Some(append.through_offset)
+                }
+                Err(LedgerError::LogGap { expected, .. }) => Some(expected),
+                Err(LedgerError::StaleGeneration { .. }) => Some(end),
+                Err(error) => {
+                    warn!(
+                        attempt_id = %reference.attempt.attempt_id,
+                        step = %reference.step,
+                        %error,
+                        "log chunk refused"
+                    );
+                    None
+                }
+            };
+            if let Some(offset) = ack_offset {
+                if let Some((prev_ref, prev_off)) = latest_acks.last_mut()
+                    && prev_ref.attempt.attempt_id == reference.attempt.attempt_id
+                    && prev_ref.step == reference.step
+                    && prev_ref.stream == reference.stream
+                {
+                    *prev_off = offset;
+                } else {
+                    latest_acks.push((reference, offset));
+                }
+            }
+        }
+        if any_truncated {
+            self.app.events.touch();
+        }
+        for (reference, offset) in latest_acks {
+            self.ack_log(&reference, offset).await;
+        }
     }
 
     async fn log(&mut self, chunk: LogChunk) {

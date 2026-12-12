@@ -6,7 +6,7 @@
 //! inside the token.
 
 use crate::error::Failure;
-use crate::state::App;
+use crate::state::{App, lock};
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
@@ -15,8 +15,10 @@ use bella_core::ids::MachineId;
 use bella_ledger::{Authenticated, LedgerError, Principal};
 use bella_net::{TokenHash, TokenKind};
 
-/// Extract the bearer token of a request, if it has a well-formed one.
-fn bearer(parts: &Parts) -> Result<&str, Failure> {
+const MAX_AUTH_CACHE: usize = 512;
+
+/// Extract the bearer token and its kind, if it has a well-formed one.
+fn bearer(parts: &Parts) -> Result<(&str, TokenKind), Failure> {
     let header = parts
         .headers
         .get(AUTHORIZATION)
@@ -35,17 +37,52 @@ fn bearer(parts: &Parts) -> Result<&str, Failure> {
     let token = token.trim();
     // Rejects anything that is not shaped like a token before the ledger is
     // asked, so junk costs no query.
-    if TokenKind::from_secret(token).is_err() {
-        return Err(Failure::unauthorized("the token is not valid"));
-    }
-    Ok(token)
+    let kind = TokenKind::from_secret(token)
+        .map_err(|_| Failure::unauthorized("the token is not valid"))?;
+    Ok((token, kind))
 }
 
-/// Whoever a valid token belongs to.
+/// Whoever a valid token belongs to. Cached in memory per `auth_generation`
+/// so revocations take effect synchronously on the very next request while
+/// steady-state HTTP traffic avoids blocking SQLite lookups.
 pub(crate) async fn authenticate(parts: &Parts, app: &App) -> Result<Authenticated, Failure> {
-    let hash = TokenHash::of(bearer(parts)?).to_hex();
-    match app.db(move |ledger| ledger.authenticate(&hash)).await {
-        Ok(who) => Ok(who),
+    let (token, kind) = bearer(parts)?;
+    let hash = TokenHash::of(token).to_hex();
+    let generation = app.ledger.auth_generation();
+    {
+        let mut cache = lock(&app.auth_cache);
+        if cache.0 != generation {
+            cache.0 = generation;
+            cache.1.clear();
+        } else if let Some(who) = cache.1.get(&hash) {
+            return Ok(who.clone());
+        }
+    }
+
+    let lookup_hash = hash.clone();
+    let res = app
+        .db(move |ledger| match kind {
+            TokenKind::Machine => ledger.authenticate_machine(&lookup_hash),
+            TokenKind::Admin | TokenKind::Developer | TokenKind::Viewer => {
+                ledger.authenticate_principal(&lookup_hash)
+            }
+        })
+        .await;
+    match res {
+        Ok(who) => {
+            // Re-check generation before inserting so a concurrent revocation
+            // cannot be overwritten by an in-flight lookup.
+            if app.ledger.auth_generation() == generation {
+                let mut cache = lock(&app.auth_cache);
+                if cache.0 == generation {
+                    if cache.1.len() >= MAX_AUTH_CACHE {
+                        cache.1.clear();
+                    }
+                    cache.1.insert(hash, who.clone());
+                }
+            }
+            Ok(who)
+        }
         // One message for every way a token can be wrong.
         Err(LedgerError::Unauthorized(_)) => Err(Failure::unauthorized("the token is not valid")),
         Err(error) => Err(error.into()),

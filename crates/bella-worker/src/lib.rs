@@ -225,7 +225,7 @@ impl Default for Tuning {
             materialize: MaterializeOptions {
                 max_total_bytes: u64::MAX,
                 max_files: 5_000_000,
-                threads: 4,
+                threads: 8,
             },
         }
     }

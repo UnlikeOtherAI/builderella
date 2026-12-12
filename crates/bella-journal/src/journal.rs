@@ -73,8 +73,13 @@ fn prepare(conn: &mut Connection, file_backed: bool, upgrade: Upgrade) -> Result
     if file_backed && !mode.eq_ignore_ascii_case("wal") {
         return Err(JournalError::WalUnavailable(mode));
     }
-    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")
-        .map_err(JournalError::sqlite)?;
+    conn.execute_batch(
+        "PRAGMA synchronous = FULL; \
+         PRAGMA foreign_keys = ON; \
+         PRAGMA cache_size = -8192; \
+         PRAGMA temp_store = MEMORY;",
+    )
+    .map_err(JournalError::sqlite)?;
     schema::migrate(conn, upgrade)
 }
 
@@ -198,6 +203,60 @@ impl Journal {
         Ok(value)
     }
 
+    /// Runs a read-only single-statement operation without starting a write
+    /// transaction.
+    fn with_read_single<T>(&self, work: impl FnOnce(&JournalTx<'_>) -> Result<T>) -> Result<T> {
+        let inner = self.lock();
+        let tx = JournalTx {
+            conn: &inner.conn,
+            now: self.clock.now(),
+            boot: RefCell::new(inner.boot.clone()),
+            failure: RefCell::new(None),
+        };
+        work(&tx)
+    }
+
+    /// Runs a multi-statement read-only operation in a deferred read snapshot.
+    fn with_read_tx<T>(&self, work: impl FnOnce(&JournalTx<'_>) -> Result<T>) -> Result<T> {
+        let mut inner = self.lock();
+        let Inner { conn, boot } = &mut *inner;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(JournalError::sqlite)?;
+        let tx = JournalTx {
+            conn: &transaction,
+            now: self.clock.now(),
+            boot: RefCell::new(boot.clone()),
+            failure: RefCell::new(None),
+        };
+        work(&tx)
+    }
+
+    /// Runs [`JournalTx::expire`] without opening a write transaction when
+    /// nothing is due to expire.
+    pub fn expire(&self, now: UnixMillis) -> Result<ExpireReport> {
+        if !self.with_read_single(|tx| tx.has_expirable(now))? {
+            return Ok(ExpireReport::default());
+        }
+        self.with_transaction(|tx| tx.expire(now))
+    }
+
+    /// Records multiple produced log offsets in one durable commit.
+    pub fn record_log_produced_batch(
+        &self,
+        entries: &[(&AttemptId, &str, LogStream, u64)],
+    ) -> Result<Vec<LogOffsets>> {
+        self.with_transaction(|tx| tx.record_log_produced_batch(entries))
+    }
+
+    /// Records multiple controller log acknowledgements in one durable commit.
+    pub fn ack_log_batch(
+        &self,
+        entries: &[(&AttemptId, &str, LogStream, u64)],
+    ) -> Result<Vec<LogOffsets>> {
+        self.with_transaction(|tx| tx.ack_log_batch(entries))
+    }
+
     /// The reserve file of this journal, or `None` when this handle does
     /// not manage one (in-memory, or opened with
     /// [`open_existing`](Journal::open_existing)).
@@ -255,17 +314,64 @@ macro_rules! in_own_transaction {
     };
 }
 
-in_own_transaction! {
+macro_rules! in_read_single {
+    ($( fn $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
+        impl Journal {
+            $(
+                #[doc = concat!(
+                    "Runs [`JournalTx::", stringify!($name),
+                    "`] as a read-only query without acquiring a write transaction."
+                )]
+                pub fn $name(&self $(, $arg: $ty)*) -> Result<$ret> {
+                    self.with_read_single(|tx| tx.$name($($arg),*))
+                }
+            )*
+        }
+    };
+}
+
+macro_rules! in_read_tx {
+    ($( fn $name:ident ( $( $arg:ident : $ty:ty ),* ) -> $ret:ty; )*) => {
+        impl Journal {
+            $(
+                #[doc = concat!(
+                    "Runs [`JournalTx::", stringify!($name),
+                    "`] in a read-only snapshot transaction."
+                )]
+                pub fn $name(&self $(, $arg: $ty)*) -> Result<$ret> {
+                    self.with_read_tx(|tx| tx.$name($($arg),*))
+                }
+            )*
+        }
+    };
+}
+
+in_read_single! {
+    fn policy() -> Option<MachinePolicy>;
+    fn connection_generation() -> u64;
+    fn known_epoch() -> u64;
+    fn local_control() -> LocalControl;
+    fn held_resources() -> ResourceVector;
+    fn reports() -> Vec<AttemptReport>;
+    fn command_result(command: &CommandId) -> Option<CommandResult>;
+}
+
+in_read_tx! {
     fn enrollment() -> Option<Enrollment>;
+    fn attempt(attempt: &AttemptId) -> Option<AttemptRecord>;
+    fn attempts() -> Vec<AttemptRecord>;
+    fn active_attempts() -> Vec<AttemptRecord>;
+    fn unacked_events(attempt: &AttemptId) -> Vec<AttemptEventMsg>;
+    fn log_offsets(attempt: &AttemptId, step: &str, stream: LogStream) -> LogOffsets;
+    fn log_cursors(attempt: &AttemptId) -> Vec<LogCursor>;
+}
+
+in_own_transaction! {
     fn set_enrollment(enrollment: &Enrollment) -> bool;
     fn set_controller_endpoint(controller_url: &str, fingerprint: &str) -> bool;
-    fn policy() -> Option<MachinePolicy>;
     fn set_policy(policy: &MachinePolicy) -> bool;
-    fn connection_generation() -> u64;
     fn next_connection_generation() -> u64;
-    fn known_epoch() -> u64;
     fn observe_epoch(epoch: u64) -> ();
-    fn local_control() -> LocalControl;
     fn set_local_control(control: LocalControl) -> ();
 
     fn hold_offer(offer: &Offer) -> HoldOutcome;
@@ -279,27 +385,17 @@ in_own_transaction! {
     fn set_step_state(attempt: &AttemptId, step: &str, state: StepState, exit_code: Option<i32>) -> ();
     fn record_outcome(attempt: &AttemptId, outcome: &Outcome, usage: &UsageSummary) -> bool;
     fn release(attempt: &AttemptRef, proof: ReleaseProof) -> AttemptEventMsg;
-    fn attempt(attempt: &AttemptId) -> Option<AttemptRecord>;
-    fn attempts() -> Vec<AttemptRecord>;
-    fn active_attempts() -> Vec<AttemptRecord>;
-    fn held_resources() -> ResourceVector;
-    fn reports() -> Vec<AttemptReport>;
 
     fn append_event(attempt: &AttemptRef, event: AttemptEvent) -> AttemptEventMsg;
-    fn unacked_events(attempt: &AttemptId) -> Vec<AttemptEventMsg>;
     fn ack_events(attempt: &AttemptId, through_seq: u64) -> ();
-    fn command_result(command: &CommandId) -> Option<CommandResult>;
     fn record_command(command: &CommandId, result: &CommandResult) -> bool;
     fn prune(now: UnixMillis, keep: Duration) -> usize;
 
-    fn log_offsets(attempt: &AttemptId, step: &str, stream: LogStream) -> LogOffsets;
-    fn log_cursors(attempt: &AttemptId) -> Vec<LogCursor>;
     fn record_log_produced(attempt: &AttemptId, step: &str, stream: LogStream, produced: u64) -> LogOffsets;
     fn ack_log(attempt: &AttemptId, step: &str, stream: LogStream, through_offset: u64) -> LogOffsets;
     fn mark_log_truncated(attempt: &AttemptId, step: &str, stream: LogStream) -> LogOffsets;
 
     fn recover(current_boot: &BootId) -> Vec<RecoveredAttempt>;
-    fn expire(now: UnixMillis) -> ExpireReport;
     fn garbage_collect(now: UnixMillis, keep: Duration) -> Vec<AttemptId>;
     fn forget_attempt(attempt: &AttemptId) -> ();
 }
