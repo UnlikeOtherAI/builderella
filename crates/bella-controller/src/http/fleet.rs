@@ -82,6 +82,7 @@ pub(crate) async fn update_machine(
 ) -> ApiResult<Json<MachineView>> {
     let id: MachineId = parse_id(&id)?;
     let UpdateMachineRequest {
+        change_physical_host,
         name,
         policy,
         drain,
@@ -110,7 +111,12 @@ pub(crate) async fn update_machine(
                 ledger.rename_machine(&machine, name.trim())?;
             }
             let new_policy = match policy {
-                Some(policy) => Some(ledger.replace_machine_policy(&actor, &machine, &policy)?),
+                Some(policy) => Some(ledger.update_machine_policy(
+                    &actor,
+                    &machine,
+                    &policy,
+                    change_physical_host == Some(true),
+                )?),
                 None => None,
             };
             if let Some(drain) = drain {

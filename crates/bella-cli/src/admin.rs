@@ -439,6 +439,7 @@ pub fn machine(ctx: &Ctx, command: &MachineCmd) -> CliResult<Exit> {
                 id,
                 UpdateMachineRequest {
                     policy: Some(policy),
+                    change_physical_host: args.physical_host.as_ref().map(|_| true),
                     ..UpdateMachineRequest::default()
                 },
             )

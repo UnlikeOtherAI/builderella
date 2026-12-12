@@ -126,6 +126,13 @@ pub(crate) fn finish(
          WHERE id = ?3",
         params![to_json(outcome)?, enum_text(&cleanup)?, job.id.as_str()],
     )?;
+    if job.phase == JobPhase::Queued {
+        exec(
+            c.conn,
+            "UPDATE build_inputs SET resolved=1 WHERE consumer=?1 AND resolved=0",
+            params![job.id.as_str()],
+        )?;
+    }
     let finished_seq = emit(
         c,
         EntityKind::Job,

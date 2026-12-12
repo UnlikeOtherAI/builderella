@@ -238,7 +238,7 @@ fn create_offer(
              (id, job_id, generation, machine_id, phase, cleanup, reserved, held,
               policy_revision, offer_epoch, offered_at, offer_expires_at, cache_inventory)
          VALUES (?1, ?2, ?3, ?4, 'offered', 'not_started', ?5, 1, ?6, ?7, ?8, ?9,
-                 (SELECT m.inventory FROM machines m JOIN jobs j ON j.id=?2 WHERE m.id=?4))",
+                 (SELECT inventory FROM machines WHERE id=?4))",
         params![
             attempt.attempt_id.as_str(),
             job_id.as_str(),

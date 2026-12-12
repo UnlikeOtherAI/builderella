@@ -637,6 +637,10 @@ pub struct FleetOverview {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateMachineRequest {
+    /// Opt in to editing physical host membership. A legacy client replacing
+    /// an unrelated policy cannot drop the shared reservation constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_physical_host: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Replaces the policy; the controller assigns the new revision.

@@ -899,6 +899,13 @@ fn a02_host_and_guest_cannot_both_claim_the_last_capacity() {
     f.ledger
         .replace_machine_policy(&f.admin, &guest, &p)
         .unwrap();
+    let mut legacy = p.clone();
+    legacy.physical_host = None;
+    let updated = f
+        .ledger
+        .update_machine_policy(&f.admin, &guest, &legacy, false)
+        .unwrap();
+    assert_eq!(updated.physical_host, Some(host.clone()));
     let mut reverse = f.ledger.machine_policy(&host).unwrap();
     reverse.physical_host = Some(guest.clone());
     assert!(

@@ -8,6 +8,7 @@ CREATE TABLE build_inputs (
     PRIMARY KEY(consumer, path)
 ) WITHOUT ROWID;
 CREATE INDEX waiting_inputs ON build_inputs(consumer, producer) WHERE resolved=0;
+CREATE INDEX waiting_producers ON build_inputs(producer) WHERE resolved=0;
 CREATE TABLE build_subscribers (
     job_id TEXT NOT NULL REFERENCES jobs(id),
     build_key TEXT NOT NULL,

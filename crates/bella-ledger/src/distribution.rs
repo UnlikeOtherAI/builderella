@@ -154,11 +154,18 @@ pub(crate) fn detach(
             json!({}),
         )?;
     }
+    // A downstream job also consumes this producer. Detaching the last
+    // named subscriber cannot cancel work that the graph still needs.
     Ok(count(
         c.conn,
-        "SELECT count(*) FROM build_subscribers WHERE job_id=?1 AND detached=0",
+        "SELECT count(*) FROM build_inputs WHERE producer=?1 AND resolved=0",
         params![job.as_str()],
-    )? > 0)
+    )? > 0
+        || count(
+            c.conn,
+            "SELECT count(*) FROM build_subscribers WHERE job_id=?1 AND detached=0",
+            params![job.as_str()],
+        )? > 0)
 }
 
 pub struct PendingInputs {

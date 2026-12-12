@@ -3,6 +3,23 @@
 use crate::support::{Fleet, McpSession, Options, script};
 use serde_json::{Value, json};
 
+fn initialized(fleet: &Fleet, repo: &std::path::Path) -> McpSession {
+    let mut session = McpSession::start(fleet, repo);
+
+    let init = session.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "bella-e2e", "version": "1" }
+        }),
+    );
+    assert_eq!(init["protocolVersion"], "2025-06-18");
+    session.notify("notifications/initialized", json!({}));
+
+    session
+}
+
 /// A21 and the MCP tools end to end: initialize, list the tools, plan,
 /// submit, wait, read the log and download the artifact into an allowed
 /// root. Standard output carries only JSON-RPC, and closing the session
@@ -24,19 +41,7 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
         )],
     );
     std::fs::write(repo.join("source.txt"), "first").unwrap();
-    let mut session = McpSession::start(&fleet, &repo);
-
-    let init = session.request(
-        "initialize",
-        json!({
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": { "name": "bella-e2e", "version": "1" }
-        }),
-    );
-    assert_eq!(init["protocolVersion"], "2025-06-18");
-    session.notify("notifications/initialized", json!({}));
-
+    let mut session = initialized(&fleet, &repo);
     let tools = session.request("tools/list", json!({}));
     let names: Vec<&str> = tools["tools"]
         .as_array()
@@ -257,7 +262,7 @@ fn a21_compile_tasks_supply_only_released_artifacts_to_a_fresh_join() {
     let repo = fleet.repo("units", &[("one.txt", "one"), ("two.txt", "two")]);
     let argv =
         |unix: &str, windows: &str| serde_json::from_str::<Value>(&script(unix, windows)).unwrap();
-    let mut session = McpSession::start(&fleet, &repo);
+    let mut session = initialized(&fleet, &repo);
     let build = json!({"build_key":"join-test-1","project":"units","tasks":[
         {"name":"combine","command":argv("cat one.o two.o > result","type one.o two.o > result"),"artifacts":["result"],
           "imports":[{"from":"one","path":"one.o"},{"from":"two","path":"two.o"}],"cacheable":false,"memory":"64MiB"},
@@ -281,4 +286,66 @@ fn a21_compile_tasks_supply_only_released_artifacts_to_a_fresh_join() {
     assert_eq!(status["successful"], true, "{status}");
     let listed = session.call("get_artifacts", json!({"job_id":id}));
     assert!(listed.to_string().contains("result"), "{listed}");
+}
+
+/// The C compiler is also a prerequisite of the bundled SQLite build.
+#[cfg(unix)]
+#[test]
+fn a21_native_compile_link_and_missing_dependency_through_mcp() {
+    let fleet = Fleet::start(Options {
+        workers: 2,
+        ..Default::default()
+    });
+    for worker in ["worker-0", "worker-1"] {
+        fleet
+            .bella(&["machine", "policy", worker, "--max-concurrent", "1"])
+            .ok();
+    }
+    let repo = fleet.repo(
+        "objects",
+        &[
+            (
+                "main.c",
+                "extern int answer(void);\nint main(void){return answer()!=42;}\n",
+            ),
+            ("answer.c", "int answer(void){return 42;}\n"),
+        ],
+    );
+    let mut session = initialized(&fleet, &repo);
+    let receipt=session.call("submit_build",json!({"build_key":"native-link-1","project":"objects","tasks":[
+        {"name":"main","command":["cc","-c","main.c","-o","main.o"],"inputs":["main.c"],"artifacts":["main.o"],"cacheable":false,"memory":"256MiB"},
+        {"name":"answer","command":["cc","-c","answer.c","-o","answer.o"],"inputs":["answer.c"],"artifacts":["answer.o"],"cacheable":false,"memory":"256MiB"},
+        {"name":"link","command":["/bin/sh","-c","cc main.o answer.o -o program && ./program"],"imports":[{"from":"main","path":"main.o"},{"from":"answer","path":"answer.o"}],"artifacts":["program"],"cacheable":false,"memory":"256MiB"}
+    ]}));
+    let jobs = receipt["components"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3, "{receipt}");
+    let link = fleet.wait_for_phase(jobs[2]["job_id"].as_str().unwrap(), &["finished"]);
+    for j in jobs {
+        let job = fleet.job(j["job_id"].as_str().unwrap());
+        assert_eq!(job["outcome"]["type"], "succeeded", "{job}");
+        assert_eq!(job["cleanup"], "released");
+        eprintln!(
+            "{} {} {}",
+            j["recipe"], j["job_id"], job["attempts"][0]["machine_name"]
+        );
+    }
+    let artifact = session.call("get_artifacts", json!({"job_id":link["id"]}));
+    assert!(artifact.to_string().contains("program"), "{artifact}");
+    let failure=session.call("submit_build",json!({"build_key":"native-link-2","project":"objects","tasks":[
+        {"name":"generate","command":["/bin/sh","-c","PATH=/nonexistent; export PATH; pnpm --version"],"artifacts":["gen.o"],"cacheable":false,"memory":"64MiB"},
+        {"name":"blocked","command":["cc","gen.o"],"imports":[{"from":"generate","path":"gen.o"}],"cacheable":false,"memory":"64MiB"}
+    ]}));
+    let jobs = &failure["components"];
+    let blocked = fleet.wait_for_phase(jobs[1]["job_id"].as_str().unwrap(), &["finished"]);
+    assert_eq!(blocked["outcome"]["type"], "rejected", "{blocked}");
+    assert!(blocked["attempts"].as_array().unwrap().is_empty());
+    let failed = session.call("get_job", json!({"job_id":jobs[0]["job_id"]}));
+    assert_eq!(failed["failure_help"]["capability"], "pnpm", "{failed}");
+    assert!(
+        failed["failure_help"]["machine"]
+            .as_str()
+            .unwrap()
+            .starts_with("worker-")
+    );
+    assert!(!failed["failure_help"].to_string().contains("/nonexistent"));
 }

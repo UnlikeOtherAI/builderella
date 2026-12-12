@@ -300,7 +300,7 @@ pub(super) fn plan_build(call: &Call<'_>, arguments: &Map<String, Value>) -> Too
 pub(super) fn status_input() -> Value {
     object_schema(
         as_map(
-            json!({"job_ids":{"type":"array","items":job_id_schema(),"minItems":1,"maxItems":128}}),
+            json!({"job_ids":{"type":"array","description":"All job IDs from the build receipt, including reused and shared jobs.","items":job_id_schema(),"minItems":1,"maxItems":128}}),
         ),
         &["job_ids"],
     )

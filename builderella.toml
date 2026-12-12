@@ -158,3 +158,24 @@ steps = [
   { name = "format", needs = ["tests"], run = ["cargo", "fmt", "--all", "--check"] },
   { name = "lint", needs = ["format"], run = ["cargo", "clippy", "--locked", "-j", "4", "--workspace", "--all-targets", "--", "-D", "warnings"] },
 ]
+
+[recipes.check-native-graph]
+description = "Exercise Unix C compilation, linking and missing tools through an isolated controller, two workers and MCP"
+hosts = ["linux", "macos"]
+requires = ["rust>=1.89", "cargo", "git"]
+cpu = 4
+memory = "6GiB"
+disk = "14GiB"
+timeout = "30m"
+run = ["cargo", "test", "--locked", "-j", "4", "-p", "bella-cli", "--test", "e2e", "mcp::", "--", "--nocapture"]
+
+[recipes.preview-macos-arm64]
+description = "Build the Apple silicon CLI for exercising a change without replacing the installed client"
+hosts = ["macos-aarch64"]
+requires = ["rust>=1.89", "cargo"]
+cpu = 4
+memory = "6GiB"
+disk = "14GiB"
+timeout = "30m"
+artifacts = ["target/debug/bella"]
+run = ["cargo", "build", "--locked", "-j", "4", "-p", "bella-cli"]

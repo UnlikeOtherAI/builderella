@@ -391,10 +391,24 @@ impl Ledger {
         machine: &MachineId,
         policy: &MachinePolicy,
     ) -> Result<MachinePolicy> {
+        self.update_machine_policy(actor, machine, policy, true)
+    }
+
+    /// Preserve membership atomically on ordinary policy edits.
+    pub fn update_machine_policy(
+        &self,
+        actor: &PrincipalId,
+        machine: &MachineId,
+        policy: &MachinePolicy,
+        change_physical_host: bool,
+    ) -> Result<MachinePolicy> {
         self.write(|c| {
             let actor = require_role(c, actor, Role::Admin)?;
             let row = load(c, machine)?;
             let mut next = policy.clone();
+            if !change_physical_host {
+                next.physical_host.clone_from(&row.policy.physical_host);
+            }
             next.revision = row.policy.revision;
             if next == row.policy {
                 return Ok(row.policy);
