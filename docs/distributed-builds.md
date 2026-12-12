@@ -105,12 +105,16 @@ Resolve its working directory, translate local absolute paths to workspace
 paths and include generated inputs. Review commands before submitting them.
 Never split a shell-quoted `command` string on spaces.
 
-For independent tests, add either of these tasks to a selection. Each
+For independent tests, add any of these tasks to a selection. Each
 workspace must have its own locked dependencies, test data and browser or
 runner. A wrapper that prepares dependencies must forward the shard flags.
 
 ```json
 [
+  {
+    "name": "unit", "command": ["node", "--test"], "hosts": ["any"],
+    "runner": "node", "shards": 2, "cpu": 1, "memory": "1GiB", "cacheable": false
+  },
   {
     "name": "web", "command": ["node", "scripts/run-playwright.mjs"],
     "requires": ["node>=22", "pnpm"], "hosts": ["any"],
@@ -122,6 +126,10 @@ runner. A wrapper that prepares dependencies must forward the shard flags.
   }
 ]
 ```
+
+For `node --test`, Bella inserts [Node's `--test-shard=i/n`](https://nodejs.org/api/cli.html#--test-shard)
+before any file arguments. This adapter targets Node 20.5 or later and
+preserves stricter project requirements.
 
 Bella appends [Playwright's `--shard=i/n`](https://playwright.dev/docs/test-sharding)
 or [nextest's `--partition hash:i/n`](https://nexte.st/docs/ci-features/partitioning/).

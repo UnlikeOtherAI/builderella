@@ -45,13 +45,22 @@ fn expand(tasks: &[BuildTask]) -> Result<Vec<BuildTask>, WorkError> {
             )));
         }
         if task.runner.is_some()
-            && task
-                .command
-                .iter()
-                .any(|a| a == "--" || a.starts_with("--shard") || a.starts_with("--partition"))
+            && task.command.iter().any(|a| {
+                a == "--"
+                    || a.starts_with("--shard")
+                    || a.starts_with("--partition")
+                    || a.starts_with("--test-shard")
+            })
         {
             return Err(invalid(
                 "let Bella append the shard flag before any test filters",
+            ));
+        }
+        if matches!(task.runner, Some(ShardRunner::Node))
+            && !matches!(task.command.as_slice(), [p, arg, ..] if p=="node" && arg=="--test")
+        {
+            return Err(invalid(
+                "the node runner needs a command starting with node --test",
             ));
         }
         if expanded.len() + count as usize > 128 {
@@ -62,6 +71,9 @@ fn expand(tasks: &[BuildTask]) -> Result<Vec<BuildTask>, WorkError> {
             if let Some(runner) = part.runner {
                 part.name = format!("{}-{index}-of-{count}", task.name);
                 match runner {
+                    ShardRunner::Node => part
+                        .command
+                        .insert(2, format!("--test-shard={index}/{count}")),
                     ShardRunner::Playwright => {
                         part.command.push(format!("--shard={index}/{count}"))
                     }
@@ -227,6 +239,17 @@ fn resolve(
         limits,
     )
     .map_err(recipe_error)?;
+    if matches!(task.runner, Some(ShardRunner::Node)) {
+        // Intersect the CLI feature floor with any user-specified version.
+        for req in &mut resolved.spec.compatibility.requires {
+            if req.name == "node" {
+                req.version = Some(match &req.version {
+                    Some(version) => format!("{version},>=20.5"),
+                    None => ">=20.5".into(),
+                });
+            }
+        }
+    }
     if let Some(cmd @ ("python" | "python3")) = task.command.first().map(String::as_str) {
         for req in &mut resolved.spec.compatibility.requires {
             if req.name == "python" {
@@ -389,6 +412,34 @@ mod tests {
             assert!(spec.compatibility.requires.iter().any(|r| r.name == name));
         }
     }
+    #[test]
+    fn a21_node_partitions_before_file_arguments_and_preserves_version_bounds() {
+        let mut task: BuildTask = serde_json::from_value(json!({
+            "name":"unit","command":["node","--test","tests/a.test.mjs"],
+            "runner":"node","shards":2,"requires":["node>=22"],"cacheable":false
+        }))
+        .unwrap();
+        let shards = expand(std::slice::from_ref(&task)).unwrap();
+        assert_eq!(
+            shards[1].command,
+            ["node", "--test", "--test-shard=2/2", "tests/a.test.mjs"]
+        );
+        let spec = resolve(&shards[1], None, &PolicyLimits::default())
+            .unwrap()
+            .spec;
+        let requirement = spec
+            .compatibility
+            .requires
+            .iter()
+            .find(|r| r.name == "node")
+            .unwrap();
+        assert_eq!(requirement.version.as_deref(), Some(">=22,>=20.5"));
+        task.command.push("--test-shard=1/2".into());
+        assert!(expand(std::slice::from_ref(&task)).is_err());
+        task.command = vec!["node".into(), "other.mjs".into()];
+        assert!(expand(&[task]).is_err());
+    }
+
     #[test]
     fn a40_capabilities_follow_the_actual_subcommand_and_interpreter() {
         for (command, cap) in [

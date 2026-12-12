@@ -181,7 +181,7 @@ static TOOLS: [Tool; 16] = [
     Tool {
         name: "submit_build",
         title: "Submit selected build components",
-        description: "Give a stable build_key and a list of tasks with argv, requirements, artifact imports and explicit cache decisions, or select named components. Independent compile tasks can run on different workers. Use imports for a final link and runner with shards for Playwright or nextest. Bella captures the workspace once. Follow each returned job ID, including accepted jobs in a partial receipt.",
+        description: "Give a stable build_key and a list of tasks with argv, requirements, artifact imports and explicit cache decisions, or select named components. Independent compile tasks can run on different workers. Use imports for a final link and runner with shards for node --test, Playwright or nextest. Bella captures the workspace once. Follow each returned job ID, including accepted jobs in a partial receipt.",
         input: jobs::build_input,
         output: jobs::build_output,
         hints: Hints {

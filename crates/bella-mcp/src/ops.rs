@@ -177,6 +177,7 @@ pub struct Import {
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShardRunner {
+    Node,
     Playwright,
     Nextest,
 }

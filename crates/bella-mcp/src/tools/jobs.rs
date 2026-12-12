@@ -221,7 +221,7 @@ pub(super) fn build_input() -> Value {
             "cache_context":{"type":"string","minLength":1,"maxLength":256},
             "share":{"type":"boolean","description":"Opt in to sharing an identical running cacheable producer. Detach with the build key."},
             "shards":{"type":"integer","minimum":2,"maximum":128},
-            "runner":{"type":"string","enum":["playwright","nextest"],"description":"Used with shards. Bella appends runner-native partition flags."}
+            "runner":{"type":"string","enum":["node","playwright","nextest"],"description":"Used with shards. Bella appends runner-native partition flags."}
         })),
         &["name", "command", "cacheable"],
     );
