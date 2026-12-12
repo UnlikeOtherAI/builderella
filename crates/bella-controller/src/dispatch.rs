@@ -97,7 +97,8 @@ async fn pass(
             let mut profiles = HashMap::new();
             for job in &mut state.queue {
                 // Bound speculative reads. Lack of history cannot block dispatch.
-                let Ok(bytes) = serde_json::to_vec(&(&job.project, &job.spec, job.origin_platform))
+                let Ok(bytes) =
+                    serde_json::to_vec(&(&job.project, job.spec.as_ref(), job.origin_platform))
                 else {
                     continue;
                 };
