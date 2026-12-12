@@ -1,4 +1,4 @@
-//! The thirteen tools: their published contracts and their implementations.
+//! The sixteen tools: their published contracts and their implementations.
 //!
 //! The list is fixed. There is deliberately no tool that changes machine
 //! policy, project policy, cloud budgets or enrollment.

@@ -97,13 +97,11 @@ async fn pass(
             let mut profiles = HashMap::new();
             for job in &mut state.queue {
                 // Bound speculative reads. Lack of history cannot block dispatch.
-                let key = (
-                    &job.project,
-                    &job.spec.recipe_digest,
-                    &job.spec.recipe,
-                    job.origin_platform,
-                    job.spec.priority,
-                );
+                let Ok(bytes) = serde_json::to_vec(&(&job.project, &job.spec, job.origin_platform))
+                else {
+                    continue;
+                };
+                let key = bella_core::Digest::of_bytes(&bytes);
                 if profiles.len() < 32 || profiles.contains_key(&key) {
                     job.service_ms = profiles
                         .entry(key)

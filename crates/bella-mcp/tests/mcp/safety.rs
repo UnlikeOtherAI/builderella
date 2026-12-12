@@ -428,7 +428,7 @@ fn too_many_concurrent_calls_are_refused_not_queued() {
 
 // ------------------------------------------------------- a61: no authority
 
-/// a61: the published tools are exactly the thirteen documented ones. None
+/// a61: the published tools are exactly the documented ones. None
 /// changes machine policy, project policy, cloud budgets or enrollment.
 #[test]
 fn a61_there_is_no_tool_for_policy_budgets_or_enrollment() {

@@ -6,6 +6,7 @@ use bella_core::job::{JobSpec, Outcome};
 use bella_core::platform::Platform;
 use bella_core::protocol::UsageSummary;
 use bella_core::{MachineId, ProjectId};
+use rusqlite::params;
 use std::collections::BTreeMap;
 
 #[derive(Default)]

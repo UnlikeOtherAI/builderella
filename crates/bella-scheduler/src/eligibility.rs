@@ -222,7 +222,7 @@ impl<'a> Fleet<'a> {
                     machine,
                     Code::MachineUnreachable,
                     false,
-                    "physical host is unavailable".into(),
+                    "physical host is unavailable",
                 ));
             };
             if !host.policy.accept_builds
@@ -236,7 +236,7 @@ impl<'a> Fleet<'a> {
                     machine,
                     Code::ProjectNotAllowed,
                     true,
-                    "physical host policy excludes this job".into(),
+                    "physical host policy excludes this job",
                 ));
             }
             if !host.connected
@@ -263,7 +263,7 @@ impl<'a> Fleet<'a> {
                     machine,
                     Code::MachineTooSmall,
                     true,
-                    "request exceeds the physical host ceiling".into(),
+                    "request exceeds the physical host ceiling",
                 ));
             }
         }
@@ -707,7 +707,7 @@ pub(crate) fn load_blocker(
                 machine,
                 Code::MachineConcurrencyLimit,
                 false,
-                "physical host concurrency limit reached".into(),
+                "physical host concurrency limit reached",
             ));
         }
         if let Some(short) = p.reserved.saturating_add(peak).first_shortfall(&p.capacity) {
