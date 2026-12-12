@@ -89,10 +89,33 @@ async fn pass(
     written: &mut HashMap<JobId, QueueReason>,
     reports: &mut HashMap<JobId, Vec<bella_core::job::MachineBlocker>>,
 ) -> Result<(), LedgerError> {
+    crate::http::snapshots::advance_builds(app).await?;
     let shared = app.clone();
     let (schedule, current_reports) = app
         .db(move |ledger| {
-            let state = fleet_state(&shared, ledger)?;
+            let mut state = fleet_state(&shared, ledger)?;
+            let mut profiles = HashMap::new();
+            for job in &mut state.queue {
+                // Bound speculative reads. Lack of history cannot block dispatch.
+                let key = (
+                    &job.project,
+                    &job.spec.recipe_digest,
+                    &job.spec.recipe,
+                    job.origin_platform,
+                    job.spec.priority,
+                );
+                if profiles.len() < 32 || profiles.contains_key(&key) {
+                    job.service_ms = profiles
+                        .entry(key)
+                        .or_insert_with(|| {
+                            ledger
+                                .execution_profile(&job.project, &job.spec, job.origin_platform)
+                                .unwrap_or_default()
+                                .service_ms
+                        })
+                        .clone();
+                }
+            }
             let current: HashMap<_, _> = state
                 .queue
                 .iter()

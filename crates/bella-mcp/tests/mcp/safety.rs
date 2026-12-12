@@ -446,6 +446,8 @@ fn a61_there_is_no_tool_for_policy_budgets_or_enrollment() {
             "plan_job",
             "submit_job",
             "submit_build",
+            "plan_build",
+            "build_status",
             "get_job",
             "wait_job",
             "read_logs",

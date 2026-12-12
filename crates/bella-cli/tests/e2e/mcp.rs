@@ -250,3 +250,35 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
     assert_eq!(job["cancel_requested"], false);
     assert_eq!(job["outcome"]["type"], "succeeded");
 }
+
+#[test]
+fn a21_compile_tasks_supply_only_released_artifacts_to_a_fresh_join() {
+    let fleet = Fleet::start(Options::default());
+    let repo = fleet.repo("units", &[("one.txt", "one"), ("two.txt", "two")]);
+    let argv =
+        |unix: &str, windows: &str| serde_json::from_str::<Value>(&script(unix, windows)).unwrap();
+    let mut session = McpSession::start(&fleet, &repo);
+    let build = json!({"build_key":"join-test-1","project":"units","tasks":[
+        {"name":"combine","command":argv("cat one.o two.o > result","type one.o two.o > result"),"artifacts":["result"],
+          "imports":[{"from":"one","path":"one.o"},{"from":"two","path":"two.o"}],"cacheable":false,"memory":"64MiB"},
+        {"name":"one","command":argv("cp one.txt one.o","copy one.txt one.o"),"inputs":["one.txt"],"artifacts":["one.o"],"cacheable":false,"memory":"64MiB"},
+        {"name":"two","command":argv("cp two.txt two.o","copy two.txt two.o"),"inputs":["two.txt"],"artifacts":["two.o"],"cacheable":false,"memory":"64MiB"}
+    ]});
+    let plan = session.call("plan_build", build.clone());
+    assert_eq!(plan["tasks"].as_array().unwrap().len(), 3);
+    let receipt = session.call("submit_build", build.clone());
+    let jobs = receipt["components"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3, "{receipt}");
+    let id = jobs[2]["job_id"].as_str().unwrap();
+    assert_eq!(jobs[2]["recipe"], "combine");
+    let joined = fleet.wait_for_phase(id, &["finished"]);
+    assert_eq!(joined["outcome"]["type"], "succeeded", "{joined}");
+    assert_ne!(joined["snapshot_id"], receipt["source_snapshot_id"]);
+    let replay = session.call("submit_build", build);
+    assert_eq!(replay["components"][2]["job_id"], id);
+    let ids: Vec<_> = jobs.iter().map(|j| j["job_id"].clone()).collect();
+    let status = session.call("build_status", json!({"job_ids":ids}));
+    assert_eq!(status["successful"], true, "{status}");
+    let listed = session.call("get_artifacts", json!({"job_id":id}));
+    assert!(listed.to_string().contains("result"), "{listed}");
+}

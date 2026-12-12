@@ -77,6 +77,74 @@ fn shortfall(
     None
 }
 
+/// Sum the original durable holds, including disconnected and quarantined
+/// siblings. There is no second counter to release or reconstruct.
+fn check_physical_budget(
+    c: &Ctx<'_>,
+    machine: &machines::MachineRow,
+    reservation: &ResourceVector,
+    local: &[AttemptRecord],
+    job: &JobRow,
+) -> Result<()> {
+    let host_id = machine.policy.physical_host.as_ref().unwrap_or(&machine.id);
+    let guests = machines::guests(c, host_id)?;
+    if guests.is_empty() && host_id == &machine.id {
+        return Ok(());
+    }
+    let host = machines::load(c, host_id)?;
+    let mut flags = host.worker_flags.iter().chain(&host.controller_flags);
+    if !host.is_live()
+        || !host.connected
+        || !host.admitting
+        || host.reconciled_epoch != Some(c.epoch)
+        || !host.policy.accept_builds
+        || host.local_control.paused
+        || host.local_control.draining
+        || host
+            .policy
+            .allowed_projects
+            .as_ref()
+            .is_some_and(|p| !p.contains(&job.project_id))
+        || flags.any(|f| *f != bella_core::machine::AvailabilityFlag::Quarantined)
+    {
+        return Err(LedgerError::PolicyDenied(
+            "physical host is not admitting work".into(),
+        ));
+    }
+    let Some(budget) = host.effective_budget else {
+        return Err(LedgerError::InvalidState(
+            "physical host has no fresh budget".into(),
+        ));
+    };
+    let ceiling = host
+        .policy
+        .managed_ceiling(&host.inventory.hardware)
+        .min(&budget);
+    let mut total = machines::reserved(local);
+    let mut n = local.len();
+    for id in guests
+        .iter()
+        .chain(std::iter::once(host_id))
+        .filter(|id| *id != &machine.id)
+    {
+        let held = attempts::held_on_machine(c, id)?;
+        total = total.saturating_add(&machines::reserved(&held));
+        n += held.len();
+    }
+    if let Some(shortfall) = shortfall(&total, reservation, &ceiling) {
+        return Err(LedgerError::Capacity { shortfall });
+    }
+    if let Some(limit) = host.policy.max_concurrent_attempts
+        && n >= limit as usize
+    {
+        return Err(LedgerError::ConcurrencyLimit {
+            limit,
+            held: u32::try_from(n).unwrap_or(u32::MAX),
+        });
+    }
+    Ok(())
+}
+
 fn create_offer(
     c: &Ctx<'_>,
     job_id: &JobId,
@@ -92,6 +160,9 @@ fn create_offer(
             "job {job_id} is {}, not queued",
             enum_text(&job.phase)?
         )));
+    }
+    if crate::distribution::pending(c, job_id)? {
+        return Err(LedgerError::InvalidState("waiting for build inputs".into()));
     }
     if job.cancel_requested {
         return Err(LedgerError::InvalidState(format!(
@@ -154,6 +225,7 @@ fn create_offer(
         });
     }
 
+    check_physical_budget(c, &machine, reservation, &held, &job)?;
     let spec = jobs::load_spec(c, job_id)?;
     let snapshot = projects::snapshot(c, &job.snapshot_id)?;
     let attempt = AttemptRef {

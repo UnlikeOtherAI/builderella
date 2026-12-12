@@ -228,7 +228,7 @@ impl<'a> Pass<'a> {
                 .machines
                 .iter()
                 .copied()
-                .map(MachineLoad::of)
+                .map(|m| fleet.load(m))
                 .collect(),
             projects,
             band_reserved,
@@ -423,13 +423,17 @@ impl<'a> Pass<'a> {
                 units::duration_ms(waited_ms),
                 label(fleet.machines[mi])
             ));
-            self.holds.insert(
-                mi,
-                Hold {
-                    job: job.id.clone(),
-                    waited_ms,
-                },
-            );
+            for (index, member) in fleet.machines.iter().enumerate() {
+                if member.host() == fleet.machines[mi].host() {
+                    self.holds.insert(
+                        index,
+                        Hold {
+                            job: job.id.clone(),
+                            waited_ms,
+                        },
+                    );
+                }
+            }
         }
         self.out.reasons.insert(job.id.clone(), reason);
     }
@@ -445,6 +449,12 @@ impl<'a> Pass<'a> {
     ) -> Option<usize> {
         let fleet = self.fleet;
         let peak = &job.spec.envelope.peak;
+        // Compare forecasts only with like-for-like evidence on every
+        // available candidate. Cold starts retain the existing ordering.
+        let measured = !urgent
+            && open
+                .iter()
+                .all(|&i| job.service_ms.contains_key(&fleet.machines[i].id));
         open.iter().copied().min_by_key(|&mi| {
             let machine = fleet.machines[mi];
             let misses_preference = match &job.spec.placement {
@@ -457,16 +467,14 @@ impl<'a> Pass<'a> {
             let own = u32::from(self.sole_machine[idx] == Some(mi));
             let depended_on = self.waiting_only_here[mi].saturating_sub(own);
             let load = &self.loads[mi];
-            let free_after = load
-                .capacity
-                .saturating_sub(&load.reserved)
-                .saturating_sub(peak);
+            let free_after = load.free().saturating_sub(peak);
             let headroom = fleet.totals.headroom(&free_after);
             (
                 misses_preference,
                 urgent.then_some(Reverse((free_after.cpu_milli, free_after.memory_bytes))),
                 protected,
                 depended_on,
+                measured.then(|| job.service_ms.get(&machine.id)),
                 Reverse(headroom),
                 mi,
             )
@@ -483,6 +491,16 @@ impl<'a> Pass<'a> {
         load.reserved = load.reserved.saturating_add(peak);
         load.held_attempts = load.held_attempts.saturating_add(1);
 
+        if load.physical.is_some() {
+            for (member, sibling) in self.fleet.machines.iter().zip(&mut self.loads) {
+                if member.host() == machine.host()
+                    && let Some(p) = &mut sibling.physical
+                {
+                    p.reserved = p.reserved.saturating_add(peak);
+                    p.attempts = p.attempts.saturating_add(1);
+                }
+            }
+        }
         if let Some(project) = self.projects.get_mut(&job.project) {
             project.reserved = project.reserved.saturating_add(peak);
             project.held_attempts = project.held_attempts.saturating_add(1);
@@ -527,10 +545,13 @@ impl<'a> Pass<'a> {
                     .capacity
                     .saturating_sub(&self.fleet.machines[mi].quarantined);
                 peak.fits_within(&reclaimable)
+                    && self.loads[mi].physical.as_ref().is_none_or(|p| {
+                        peak.fits_within(&p.capacity.saturating_sub(&p.quarantined))
+                    })
             })
             .min_by_key(|&mi| {
                 let load = &self.loads[mi];
-                let free = load.capacity.saturating_sub(&load.reserved);
+                let free = load.free();
                 (missing_fraction(peak, &free), load.held_attempts, mi)
             })
     }

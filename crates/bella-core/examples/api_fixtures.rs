@@ -740,6 +740,7 @@ fn session(label: &str, agent: &str, origin: &str) -> SessionInfo {
 
 fn job(key: &str, project: &Project, spec: JobSpec, phase: JobPhase, age_secs: u64) -> JobView {
     JobView {
+        failure_help: None,
         submission: None,
         id: JobId::derive(key.as_bytes()),
         project_id: project.id.clone(),

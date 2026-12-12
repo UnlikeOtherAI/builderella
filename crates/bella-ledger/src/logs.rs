@@ -357,12 +357,18 @@ fn index_rows(c: &Ctx<'_>, job: &JobId, step: Option<&str>, from: u64) -> Result
 }
 
 /// The cursor that leaves about `limit` bytes before the end of the log.
-fn tail_start(c: &Ctx<'_>, job: &JobId, step: Option<&str>, limit: u64) -> Result<Cursor> {
+fn tail_start(
+    c: &Ctx<'_>,
+    job: &JobId,
+    step: Option<&str>,
+    limit: u64,
+    attempt: Option<&str>,
+) -> Result<Cursor> {
     let mut stmt = c.conn.prepare_cached(
         "SELECT id, len FROM log_chunks
-         WHERE job_id = ?1 AND (?2 IS NULL OR step = ?2) ORDER BY id DESC",
+         WHERE job_id = ?1 AND (?2 IS NULL OR step = ?2) AND (?3 IS NULL OR attempt_id=?3) ORDER BY id DESC",
     )?;
-    let mut rows = stmt.query(params![job.as_str(), step])?;
+    let mut rows = stmt.query(params![job.as_str(), step, attempt])?;
     let mut start = Cursor::default();
     let mut total = 0u64;
     while let Some(row) = rows.next()? {
@@ -418,7 +424,7 @@ fn read(c: &Ctx<'_>, job: &JobId, query: &LogQuery) -> Result<LogPage> {
     let step = query.step.as_deref();
     let mut cursor = match (&query.cursor, query.tail) {
         (Some(text), _) => Cursor::parse(text)?,
-        (None, Some(true)) => tail_start(c, job, step, limit)?,
+        (None, Some(true)) => tail_start(c, job, step, limit, None)?,
         (None, _) => Cursor::default(),
     };
 
@@ -601,4 +607,64 @@ mod tests {
         assert!(Cursor::parse("nope").is_err());
         assert!(Cursor::parse("1.x").is_err());
     }
+}
+
+/// Inspect only the failed step on the canonical attempt. A diagnostic read
+/// error must never make the job itself unreadable.
+pub(crate) fn failure_help(
+    c: &Ctx<'_>,
+    job: &bella_core::api::JobView,
+) -> Option<bella_core::api::FailureHelp> {
+    use bella_core::job::{CommandSpec, Outcome};
+    let Outcome::Failed {
+        step: Some(step),
+        exit_code,
+    } = job.outcome.as_ref()?
+    else {
+        return None;
+    };
+    let attempt = job.current_attempt()?;
+    let cursor = tail_start(c, &job.id, Some(step), 8192, Some(attempt.id.as_str())).ok()?;
+    if cursor.chunk == 0 {
+        return None;
+    }
+    let page = read(
+        c,
+        &job.id,
+        &LogQuery {
+            step: Some(step.clone()),
+            cursor: Some(cursor.encode()),
+            limit_bytes: Some(8192),
+            tail: None,
+        },
+    )
+    .ok()?;
+    let mut system = String::new();
+    let mut child = String::new();
+    for line in page.entries {
+        match line.stream {
+            LogStream::System => system.push_str(&line.text),
+            LogStream::Stderr | LogStream::Stdout => child.push_str(&line.text),
+        }
+    }
+    let command = &job
+        .spec
+        .as_ref()?
+        .steps
+        .iter()
+        .find(|s| s.name == *step)?
+        .command;
+    let program = match command {
+        CommandSpec::Argv { argv } => argv.first().map(String::as_str),
+        _ => None,
+    };
+    let (kind, capability, message) =
+        crate::diagnosis::classify(program, *exit_code, &system, &child)?;
+    Some(bella_core::api::FailureHelp {
+        machine_id: attempt.machine_id.clone(),
+        machine: attempt.machine_name.clone(),
+        kind: kind.into(),
+        capability: capability.map(str::to_owned),
+        message,
+    })
 }

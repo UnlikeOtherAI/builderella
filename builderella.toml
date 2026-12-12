@@ -144,3 +144,17 @@ steps = [
   { name = "lint", needs = ["format"], run = ["cargo", "clippy", "--locked", "-j", "2", "-p", "bella-contain", "--all-targets", "--", "-D", "warnings"] },
   { name = "test", needs = ["lint"], run = ["cargo", "test", "--locked", "-j", "2", "-p", "bella-contain"] },
 ]
+
+[recipes.check-distribution]
+description = "Verify the full Rust workspace including distributed compilation and MCP"
+hosts = ["any"]
+requires = ["rust>=1.89", "cargo"]
+cpu = 4
+memory = "6GiB"
+disk = "16GiB"
+timeout = "60m"
+steps = [
+  { name = "tests", run = ["cargo", "test", "--locked", "-j", "4", "--workspace", "--no-fail-fast"] },
+  { name = "format", needs = ["tests"], run = ["cargo", "fmt", "--all", "--check"] },
+  { name = "lint", needs = ["format"], run = ["cargo", "clippy", "--locked", "-j", "4", "--workspace", "--all-targets", "--", "-D", "warnings"] },
+]

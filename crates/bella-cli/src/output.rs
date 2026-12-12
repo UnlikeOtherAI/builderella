@@ -166,6 +166,9 @@ pub fn job_detail(job: &JobView) -> String {
     }
     if let Some(outcome) = &job.outcome {
         lines.push(format!("outcome   {}", outcome_text(outcome)));
+        if let Some(help) = &job.failure_help {
+            lines.push(format!("help      {} — {}", help.machine, help.message));
+        }
     }
     lines.push(format!("cleanup   {}", wire_name(&job.cleanup)));
     if job.phase.is_terminal() {

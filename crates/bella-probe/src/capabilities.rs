@@ -92,6 +92,8 @@ const DETECTORS: &[Detector] = &[
     detect_tar,
     detect_rust,
     detect_cargo,
+    detect_sccache,
+    detect_nextest,
     detect_node,
     detect_npm,
     detect_pnpm,
@@ -413,6 +415,30 @@ fn sysroot_targets(sysroot: &Path) -> Vec<String> {
         .collect();
     targets.sort();
     targets
+}
+
+fn detect_sccache(context: &Context) -> Vec<Capability> {
+    tool(context, "sccache", &["sccache"], &["--version"], |o| {
+        parse::bare(o.stdout.trim().strip_prefix("sccache ")?)
+    })
+}
+
+fn detect_nextest(context: &Context) -> Vec<Capability> {
+    tool(
+        context,
+        "cargo-nextest",
+        &["cargo-nextest"],
+        &["--version"],
+        |o| {
+            parse::bare(
+                o.stdout
+                    .trim()
+                    .strip_prefix("cargo-nextest ")?
+                    .split_whitespace()
+                    .next()?,
+            )
+        },
+    )
 }
 
 fn detect_cargo(context: &Context) -> Vec<Capability> {

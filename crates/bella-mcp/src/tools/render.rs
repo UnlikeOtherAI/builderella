@@ -238,6 +238,14 @@ pub(crate) fn job_summary(job: &JobView, config: &Config) -> (Map<String, Value>
         fields.insert("dependency_warnings".into(), json!(warnings));
     }
     let mut notes: Vec<&str> = Vec::new();
+    if let Some(help) = &job.failure_help {
+        fields.insert("failure_help".into(), json!(help));
+        lines.push(format!(
+            "{} — {}",
+            name(&help.machine),
+            message(&help.message)
+        ));
+    }
     match &job.outcome {
         Some(result) => {
             let (object, phrase) = outcome(result);
@@ -347,6 +355,7 @@ pub(crate) fn job_summary_properties() -> Map<String, Value> {
         "attempts": {"type": "integer"},
         "dependency_warnings": {"type":"array","items":{"type":"string"}},
         "dependency_warnings_omitted": {"type":"integer"},
+        "failure_help":{"type":"object"},
         "outcome": {
             "type": "object",
             "description": "Present once the result is known.",

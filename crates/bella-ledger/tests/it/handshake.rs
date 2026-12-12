@@ -885,3 +885,44 @@ fn a_start_is_not_committed_for_a_machine_that_cannot_receive_it() {
     assert!(f.held(&machine).is_zero());
     assert_eq!(f.ledger.job(&job).unwrap().phase, JobPhase::Queued);
 }
+
+#[test]
+fn a02_host_and_guest_cannot_both_claim_the_last_capacity() {
+    let f = fixture();
+    let host = f.machine("host");
+    let guest = f.machine("guest");
+    f.ledger
+        .record_heartbeat(&heartbeat(&host, &boot(1), 1, 1))
+        .unwrap();
+    let mut p = f.ledger.machine_policy(&guest).unwrap();
+    p.physical_host = Some(host.clone());
+    f.ledger
+        .replace_machine_policy(&f.admin, &guest, &p)
+        .unwrap();
+    let mut reverse = f.ledger.machine_policy(&host).unwrap();
+    reverse.physical_host = Some(guest.clone());
+    assert!(
+        f.ledger
+            .replace_machine_policy(&f.admin, &host, &reverse)
+            .is_err()
+    );
+    let one = f.submit("app");
+    let two = f.submit("app");
+    let hold = f.try_offer(&one, &guest, &vector(6000, 8)).unwrap();
+    assert!(matches!(
+        f.try_offer(&two, &host, &vector(3000, 1)),
+        Err(LedgerError::Capacity { .. })
+    ));
+    p.physical_host = None;
+    assert!(
+        f.ledger
+            .replace_machine_policy(&f.admin, &guest, &p)
+            .is_err()
+    );
+    f.ledger.revoke_offer(&hold.attempt, "fixture").unwrap();
+    f.try_offer(&two, &host, &vector(3000, 1)).unwrap();
+    assert!(matches!(
+        f.try_offer(&one, &guest, &vector(6000, 8)),
+        Err(LedgerError::Capacity { .. })
+    ));
+}

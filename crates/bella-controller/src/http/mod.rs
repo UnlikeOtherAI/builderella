@@ -8,7 +8,7 @@ mod identity;
 mod jobs;
 mod objects;
 mod projects;
-mod snapshots;
+pub(crate) mod snapshots;
 
 use crate::auth::Reader;
 use crate::dashboard;
@@ -130,6 +130,7 @@ async fn version(_: Reader) -> Json<serde_json::Value> {
         "protocol_version": PROTOCOL_VERSION,
         "api_prefix": API_PREFIX,
         "component_builds_v1": true,
+        "distributed_builds_v1": true,
     }))
 }
 
@@ -177,6 +178,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/jobs/{id}", get(jobs::show))
         .route("/jobs/{id}/wait", get(jobs::wait))
         .route("/component-jobs", post(jobs::submit))
+        .route("/distributed-jobs", post(jobs::submit))
         .route("/jobs/{id}/cancel-session", post(jobs::cancel_session))
         .route("/jobs/{id}/cancel", post(jobs::cancel))
         .route("/jobs/{id}/logs", get(jobs::logs))

@@ -37,8 +37,8 @@ mod server;
 mod tools;
 
 pub use ops::{
-    BuildReceipt, BuildSelection, ComponentReceipt, ComponentSelection, FleetOps, PlanArgs,
-    SubmitArgs, SubmitOutcome,
+    BuildReceipt, BuildSelection, BuildTask, ComponentReceipt, ComponentSelection, FleetOps,
+    Import, PlanArgs, ShardRunner, SubmitArgs, SubmitOutcome, TaskPlan,
 };
 pub use rpc::SUPPORTED_PROTOCOL_VERSIONS;
 pub use server::{ServerOptions, serve};

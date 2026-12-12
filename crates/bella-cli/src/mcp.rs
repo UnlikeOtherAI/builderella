@@ -98,6 +98,14 @@ impl FleetOps for Fleet {
         })
     }
 
+    fn plan_build(
+        &self,
+        workspace: &Path,
+        build: bella_mcp::BuildSelection,
+    ) -> Result<Vec<bella_mcp::TaskPlan>, ApiError> {
+        work::plan_build(&self.client, workspace, &build).map_err(work::WorkError::into_api_error)
+    }
+
     fn submit_build(
         &self,
         workspace: &Path,
@@ -130,6 +138,15 @@ impl FleetOps for Fleet {
         guard: &bella_core::api::SessionCancellation,
     ) -> Result<JobView, ApiError> {
         work::require_component_support(&self.client).map_err(work::WorkError::into_api_error)?;
+        if guard.build_key.is_some()
+            && self.client.version().map_err(|e| e.into_api_error())?["distributed_builds_v1"]
+                != true
+        {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "upgrade the controller before detaching a subscription",
+            ));
+        }
         self.client
             .cancel_session_job(id, guard)
             .map_err(|e| e.into_api_error())

@@ -554,6 +554,7 @@ fn a11_session_replacement_checks_ownership_order_and_consumers() {
     let old = send(&r);
     let newer = send(&r);
     let mut guard = SessionCancellation {
+        build_key: None,
         session_id: session,
         replacement: Some(newer.clone()),
         confirmed_no_consumers: false,
@@ -611,6 +612,7 @@ fn a11_plain_cancel_after_reconnect_requires_authenticated_ownership() {
         .create_principal("other", Role::Developer, "other-hash")
         .unwrap();
     let guard = SessionCancellation {
+        build_key: None,
         session_id: bella_core::SessionId::generate(),
         replacement: None,
         confirmed_no_consumers: false,
@@ -642,6 +644,8 @@ fn a21_component_retry_keeps_the_original_job_and_its_owner_session() {
     let f = fixture();
     let mut request = f.request("site", spec());
     request.build = Some(BuildClaim {
+        imports: vec![],
+        share: false,
         key: "component-set-1".into(),
         digest: bella_core::Digest::of_bytes(b"source and selection"),
     });
@@ -681,4 +685,97 @@ fn changed_worker_inventory_requires_a_new_execution() {
     inventory.worker_version.push_str("-upgrade");
     f.ledger.update_inventory(&worker, &inventory).unwrap();
     assert_ne!(put(), first);
+}
+
+#[test]
+fn a11_shared_build_detaches_one_consumer_at_a_time() {
+    use bella_core::api::{BuildClaim, SessionCancellation, SubmissionKind};
+    let f = fixture();
+    let mut r = f.request("app", spec());
+    r.cache_context = Some("pinned".into());
+    let send = |key: &str| {
+        let mut req = r.clone();
+        req.build = Some(BuildClaim {
+            key: key.into(),
+            digest: Digest::of_bytes(key.as_bytes()),
+            imports: vec![],
+            share: true,
+        });
+        f.ledger.submit_job(&f.dev, Some(key), &req).unwrap()
+    };
+    let first = send("build-111");
+    let second = send("build-222");
+    assert_eq!(first.id, second.id);
+    assert_eq!(second.submission, Some(SubmissionKind::JoinedRunning));
+    assert_ne!(f.ledger.submit_job(&f.dev, None, &r).unwrap().id, first.id);
+    assert!(
+        f.ledger
+            .cancel_for_principal(&first.id, &f.dev, None)
+            .is_err()
+    );
+    let detach = |key: &str| {
+        f.ledger.cancel_for_principal(
+            &first.id,
+            &f.dev,
+            Some(&SessionCancellation {
+                build_key: Some(key.into()),
+                session_id: SessionId::generate(),
+                replacement: None,
+                confirmed_no_consumers: false,
+            }),
+        )
+    };
+    assert!(detach("build-333").is_err());
+    detach("build-111").unwrap();
+    detach("build-111").unwrap();
+    assert_eq!(f.ledger.job(&first.id).unwrap().phase, JobPhase::Queued);
+    detach("build-222").unwrap();
+    assert_eq!(
+        f.ledger.job(&first.id).unwrap().outcome,
+        Some(Outcome::Cancelled)
+    );
+}
+
+#[test]
+fn a21_inputs_gate_the_transaction_and_survive_a_client_disconnect() {
+    use bella_core::api::{ArtifactInput, BuildClaim};
+    let f = fixture();
+    let worker = f.machine("builder");
+    let source = f.submit("app");
+    let mut req = f.request("app", spec());
+    req.spec.source_lan_only = true;
+    req.build = Some(BuildClaim {
+        key: "agent-join".into(),
+        digest: Digest::of_bytes(b"task"),
+        share: false,
+        imports: vec![ArtifactInput {
+            job_id: source.clone(),
+            path: "one.o".into(),
+        }],
+    });
+    let other = f
+        .ledger
+        .create_principal("other-user", Role::Developer, "new-hash")
+        .unwrap();
+    assert!(f.ledger.submit_job(&other.id, None, &req).is_err());
+    let consumer = f.ledger.submit_job(&f.dev, Some("link"), &req).unwrap();
+    assert!(f.ledger.pending_inputs().unwrap().is_empty());
+    assert!(
+        f.try_offer(&consumer.id, &worker, &vector(1000, 1))
+            .is_err()
+    );
+    assert_eq!(f.ledger.queued_jobs(100).unwrap().len(), 1);
+    f.ledger.request_cancel(&source).unwrap();
+    let pending = f.ledger.pending_inputs().unwrap().pop().unwrap();
+    assert!(
+        f.ledger
+            .resolve_inputs(&pending, Ok(consumer.snapshot_id))
+            .is_err()
+    );
+    f.ledger
+        .resolve_inputs(&pending, Err("producer cancelled".into()))
+        .unwrap();
+    let job = f.ledger.job(&consumer.id).unwrap();
+    assert!(matches!(job.outcome, Some(Outcome::Rejected { .. })));
+    assert!(job.attempts.is_empty());
 }

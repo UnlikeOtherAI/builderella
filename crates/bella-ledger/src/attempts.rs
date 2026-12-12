@@ -832,6 +832,9 @@ impl Ledger {
                     ));
                 }
             }
+            if !old.is_settled() && crate::distribution::detach(c, job, guard)? {
+                return Ok(CancelOutcome::Detached);
+            }
             request_cancel(c,job)
         })
     }
