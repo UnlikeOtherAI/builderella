@@ -106,6 +106,11 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
         Command::Machine(command) => admin::machine(ctx, command),
         Command::Project(command) => admin::project(ctx, command),
         Command::Mcp(args) => mcp::run(ctx, args),
+        Command::SetupAgent {
+            agent,
+            dir,
+            dry_run,
+        } => mcp::setup(ctx, *agent, dir, *dry_run),
         Command::Version => admin::version(ctx),
     }
 }

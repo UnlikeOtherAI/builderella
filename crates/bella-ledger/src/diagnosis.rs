@@ -73,6 +73,17 @@ pub(crate) fn classify(
             ));
         }
     }
+    if child.lines().any(|line| {
+        (line.contains("fatal error:")
+            && (line.ends_with(": no such file or directory") || line.ends_with(" file not found")))
+            || line.contains("fatal error c1083: cannot open include file")
+            || line.contains("ld: cannot find -l")
+            || line.contains("ld: library not found for -l")
+            || line.contains("fatal error lnk1104: cannot open file")
+            || line.contains("was not found in the pkg-config search path")
+    }) {
+        return Some(("native_dependency",None,"Check the captured headers, generated files, target SDK, include and library paths. If a system development package is missing, install the matching version on this worker and declare its capability before retrying.".into()));
+    }
     if [
         "err_module_not_found",
         "cannot find module '",
@@ -135,6 +146,15 @@ mod tests {
                 .0,
             "dependency_access"
         );
+        let native = classify(
+            None,
+            Some(1),
+            "",
+            "main.c:1:10: fatal error: secret.h: No such file or directory",
+        )
+        .unwrap();
+        assert_eq!(native.0, "native_dependency");
+        assert!(!native.2.contains("secret.h"));
         assert!(classify(None, Some(2), "", "compiler: symbol not found").is_none());
         assert!(classify(None, Some(127), "", "sh: evilpnpm: not found").is_none());
     }

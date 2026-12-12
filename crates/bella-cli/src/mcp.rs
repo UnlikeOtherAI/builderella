@@ -246,3 +246,88 @@ pub fn run(ctx: &Ctx, args: &McpArgs) -> CliResult<Exit> {
     .map_err(|error| CliError::local(format!("reading standard input failed: {error}")))?;
     Ok(Exit::Success)
 }
+
+/// Keep registration with the host CLI. Neither the credential nor an
+/// environment dump belongs in a command line, client file or diagnostic.
+pub fn setup(ctx: &Ctx, agent: crate::cli::Agent, dir: &Path, dry_run: bool) -> CliResult<Exit> {
+    use crate::cli::Agent;
+    use std::process::Command;
+
+    let root = std::fs::canonicalize(dir)
+        .map_err(|e| CliError::local(format!("cannot open project directory: {e}")))?;
+    if !root.is_dir() || root.parent().is_none() {
+        return Err(CliError::local("choose a specific project directory"));
+    }
+    if ctx.credentials.is_some() && !dry_run {
+        return Err(CliError::local(
+            "agent setup uses the default Bella login. Configure custom credentials in the agent's own environment.",
+        ));
+    }
+    let exe = std::env::current_exe().map_err(|e| CliError::local(e.to_string()))?;
+    let text = |p: &Path| {
+        p.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| CliError::local("agent registration needs UTF-8 paths"))
+    };
+    let (program, mut args) = match agent {
+        Agent::Claude => (
+            "claude",
+            vec![
+                "mcp",
+                "add",
+                "--transport",
+                "stdio",
+                "--scope",
+                "local",
+                "bella",
+                "--",
+            ],
+        ),
+        Agent::Codex => ("codex", vec!["mcp", "add", "bella", "--"]),
+    };
+    let (exe, project) = (text(&exe)?, text(&root)?);
+    args.extend([exe.as_str(), "mcp", "--root", project.as_str()]);
+    if dry_run {
+        ctx.out
+            .print_json(&serde_json::json!({"program":program,"args":args,"directory":root}));
+        return Ok(Exit::Success);
+    }
+    ctx.blocking()?.whoami()?;
+    let invoke = |argv: &[&str]| {
+        Command::new(program)
+            .current_dir(&root)
+            .args(argv)
+            .output()
+            .map_err(|e| CliError::local(format!("cannot run {program}: {e}")))
+    };
+    // Codex 'add' can replace an existing registration. Check only the
+    // names and never include this response in the CLI's output.
+    if matches!(agent, Agent::Codex) {
+        let list = invoke(&["mcp", "list", "--json"])?;
+        let existing = serde_json::from_slice::<Vec<serde_json::Value>>(&list.stdout)
+            .ok()
+            .filter(|items| list.status.success() && items.iter().all(|v| v["name"].is_string()))
+            .ok_or_else(|| {
+                CliError::local("cannot check existing Codex servers. No settings changed.")
+            })?;
+        if existing.iter().any(|item| item["name"] == "bella") {
+            return Err(CliError::local(
+                "Codex already has a bella server. Review it with codex mcp get bella.",
+            ));
+        }
+    } else if invoke(&["mcp", "get", "bella"])?.status.success() {
+        return Err(CliError::local(
+            "Claude Code already has a bella server. Review it with claude mcp get bella.",
+        ));
+    }
+    if !invoke(&args)?.status.success() {
+        return Err(CliError::local(format!(
+            "{program} refused registration. Inspect existing servers or use --dry-run to review the arguments."
+        )));
+    }
+    ctx.out
+        .emit(&serde_json::json!({"agent":program,"root":root}), || {
+            format!("Registered bella with {program} for {}", root.display())
+        });
+    Ok(Exit::Success)
+}

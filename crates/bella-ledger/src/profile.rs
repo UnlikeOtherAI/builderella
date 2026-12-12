@@ -109,8 +109,7 @@ impl Ledger {
         spec: &JobSpec,
         origin: Platform,
     ) -> Result<Profile> {
-        self.read(|c|{
-            let samples=all_rows(c.conn,"WITH recent AS (
+        const RECENT: &str = "WITH recent AS (
                 SELECT id, generation, outcome, queued_at, spec, origin_platform, cleanup, cancel_requested
                 FROM jobs WHERE project_id=?1 AND recipe=?2 AND phase='finished'
                 ORDER BY finished_seq DESC LIMIT 128)
@@ -119,11 +118,29 @@ impl Ledger {
                 FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
                 JOIN machines m ON m.id=a.machine_id
                 WHERE j.spec=?3 AND j.origin_platform=?4 AND j.cleanup='released' AND j.cancel_requested=0
-                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL",
-                params![project.as_str(),spec.recipe,to_json(spec)?,to_json(&origin)?],
-                |r|Ok(Sample{worker:id(r,0)?,queue:uint(r,1)?,duration:uint(r,2)?,
-                    outcome:crate::db::from_json(&text(r,3)?)?,usage:opt_json(r,4)?,current_inventory:crate::db::flag(r,5)?}))?;
-            Ok(summarize(samples,spec.envelope.peak.memory_bytes))
+                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL";
+        self.read(|c| {
+            let samples = all_rows(
+                c.conn,
+                RECENT,
+                params![
+                    project.as_str(),
+                    spec.recipe,
+                    to_json(spec)?,
+                    to_json(&origin)?
+                ],
+                |r| {
+                    Ok(Sample {
+                        worker: id(r, 0)?,
+                        queue: uint(r, 1)?,
+                        duration: uint(r, 2)?,
+                        outcome: crate::db::from_json(&text(r, 3)?)?,
+                        usage: opt_json(r, 4)?,
+                        current_inventory: crate::db::flag(r, 5)?,
+                    })
+                },
+            )?;
+            Ok(summarize(samples, spec.envelope.peak.memory_bytes))
         })
     }
 }

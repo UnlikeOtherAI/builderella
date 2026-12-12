@@ -82,13 +82,19 @@ pub(crate) fn join(
     digest: &Digest,
     key: &str,
 ) -> Result<Option<JobId>> {
-    let candidate = opt_row(c.conn,"SELECT j.id FROM jobs j
+    const CANDIDATE: &str = "SELECT j.id FROM jobs j
           WHERE j.project_id=?1 AND j.principal_id=?2 AND j.result_cache_key=?3
             AND j.phase != 'finished' AND j.phase IN ('queued','offered','preparing','executing')
             AND j.cancel_requested=0 AND j.outcome IS NULL
             AND EXISTS(SELECT 1 FROM build_subscribers s WHERE s.job_id=j.id AND s.detached=0)
             AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.job_id=j.id AND a.held=1 AND a.uncertain=1)
-          ORDER BY j.seq LIMIT 1",params![project.as_str(),principal.as_str(),digest.as_str()],|row|id::<JobId,_>(row,0))?;
+          ORDER BY j.seq LIMIT 1";
+    let candidate = opt_row(
+        c.conn,
+        CANDIDATE,
+        params![project.as_str(), principal.as_str(), digest.as_str()],
+        |row| id::<JobId, _>(row, 0),
+    )?;
     if let Some(job) = &candidate {
         exec(
             c.conn,
@@ -178,18 +184,32 @@ pub struct PendingInputs {
 impl Ledger {
     /// Select work only once its inputs have settled, or immediately on a failed edge.
     pub fn pending_inputs(&self) -> Result<Vec<PendingInputs>> {
-        self.read(|c|{
-            let mut ready = all_rows(c.conn,"SELECT j.id,p.name,j.snapshot_id
-              FROM jobs j JOIN projects p ON p.id=j.project_id
-              WHERE j.phase='queued' AND j.id IN (
+        const READY: &str = "SELECT j.id,p.name,j.snapshot_id
+            FROM jobs j JOIN projects p ON p.id=j.project_id
+            WHERE j.phase='queued' AND j.id IN (
                 SELECT b.consumer FROM build_inputs b JOIN jobs parent ON parent.id=b.producer
                 WHERE b.resolved=0 GROUP BY b.consumer
-                HAVING min(parent.phase='finished')=1 OR max(parent.phase='finished' AND parent.outcome!=?1)=1
-              ) ORDER BY j.seq LIMIT 32",params![to_json(&Outcome::Succeeded)?],|r|Ok(PendingInputs{
-                job:id(r,0)?,project:text(r,1)?,base:crate::db::snapshot_id(r,2)?,imports:Vec::new()
-              }))?;
+                HAVING min(parent.phase='finished')=1
+                    OR max(parent.phase='finished' AND parent.outcome!=?1)=1
+            ) ORDER BY j.seq LIMIT 32";
+        const INPUTS: &str = "SELECT producer,path FROM build_inputs
+            WHERE consumer=?1 AND resolved=0 ORDER BY path";
+        self.read(|c| {
+            let mut ready = all_rows(c.conn, READY, params![to_json(&Outcome::Succeeded)?], |r| {
+                Ok(PendingInputs {
+                    job: id(r, 0)?,
+                    project: text(r, 1)?,
+                    base: crate::db::snapshot_id(r, 2)?,
+                    imports: Vec::new(),
+                })
+            })?;
             for item in &mut ready {
-                item.imports=all_rows(c.conn,"SELECT producer,path FROM build_inputs WHERE consumer=?1 AND resolved=0 ORDER BY path",params![item.job.as_str()],|r|Ok(ArtifactInput{ job_id:id(r,0)?,path:text(r,1)? }))?;
+                item.imports = all_rows(c.conn, INPUTS, params![item.job.as_str()], |r| {
+                    Ok(ArtifactInput {
+                        job_id: id(r, 0)?,
+                        path: text(r, 1)?,
+                    })
+                })?;
             }
             Ok(ready)
         })
@@ -202,23 +222,54 @@ impl Ledger {
         item: &PendingInputs,
         result: Result<SnapshotId, String>,
     ) -> Result<()> {
-        self.write(|c|{
-            let job=jobs::load_row(c,&item.job)?;
-            if job.phase!=JobPhase::Queued || job.snapshot_id!=item.base || !pending(c,&item.job)? {return Ok(());}
-            match result {
-                Err(detail)=>jobs::finish(c,&job,&Outcome::Rejected{detail},job.cleanup)?,
-                Ok(snapshot)=>{
-                    projects::snapshot(c,&snapshot)?;
-                    if count(c.conn,"SELECT count(*) FROM build_inputs b JOIN jobs p ON p.id=b.producer
-                          WHERE b.consumer=?1 AND (p.phase!='finished' OR p.outcome IS NOT ?2 OR p.cleanup!='released' OR p.cancel_requested=1)",
-                          params![item.job.as_str(),to_json(&Outcome::Succeeded)?])?!=0 {
-                        return Err(LedgerError::InvalidState("producer is not released successfully".into()));
-                    }
-                    exec(c.conn,"UPDATE jobs SET snapshot_id=?1,queue_reason=NULL WHERE id=?2",params![snapshot.digest().as_str(),item.job.as_str()])?;
-                    emit(c,EntityKind::Job,item.job.as_str(),Some(&item.job),"job.inputs_ready",json!({"source":item.base,"snapshot":snapshot,"inputs":item.imports}))?;
-                }
+        const UNRELEASED: &str =
+            "SELECT count(*) FROM build_inputs b JOIN jobs p ON p.id=b.producer
+            WHERE b.consumer=?1 AND (p.phase!='finished' OR p.outcome IS NOT ?2
+                OR p.cleanup!='released' OR p.cancel_requested=1)";
+        self.write(|c| {
+            let job = jobs::load_row(c, &item.job)?;
+            if job.phase != JobPhase::Queued
+                || job.snapshot_id != item.base
+                || !pending(c, &item.job)?
+            {
+                return Ok(());
             }
-            exec(c.conn,"UPDATE build_inputs SET resolved=1 WHERE consumer=?1",params![item.job.as_str()])?;
+            let snapshot = match result {
+                Ok(snapshot) => snapshot,
+                Err(detail) => {
+                    return jobs::finish(c, &job, &Outcome::Rejected { detail }, job.cleanup);
+                }
+            };
+            projects::snapshot(c, &snapshot)?;
+            let id = item.job.as_str();
+            if count(
+                c.conn,
+                UNRELEASED,
+                params![id, to_json(&Outcome::Succeeded)?],
+            )? != 0
+            {
+                return Err(LedgerError::InvalidState(
+                    "producer is not released successfully".into(),
+                ));
+            }
+            exec(
+                c.conn,
+                "UPDATE jobs SET snapshot_id=?1,queue_reason=NULL WHERE id=?2",
+                params![snapshot.digest().as_str(), id],
+            )?;
+            emit(
+                c,
+                EntityKind::Job,
+                id,
+                Some(&item.job),
+                "job.inputs_ready",
+                json!({"source":item.base,"snapshot":snapshot,"inputs":item.imports}),
+            )?;
+            exec(
+                c.conn,
+                "UPDATE build_inputs SET resolved=1 WHERE consumer=?1",
+                params![id],
+            )?;
             Ok(())
         })
     }

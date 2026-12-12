@@ -269,6 +269,21 @@ fn a21_compile_tasks_supply_only_released_artifacts_to_a_fresh_join() {
         {"name":"one","command":argv("cp one.txt one.o","copy one.txt one.o"),"inputs":["one.txt"],"artifacts":["one.o"],"cacheable":false,"memory":"64MiB"},
         {"name":"two","command":argv("cp two.txt two.o","copy two.txt two.o"),"inputs":["two.txt"],"artifacts":["two.o"],"cacheable":false,"memory":"64MiB"}
     ]});
+    for agent in ["codex", "claude"] {
+        let preview = fleet.bella_json(&[
+            "setup-agent",
+            agent,
+            "-C",
+            repo.to_str().unwrap(),
+            "--dry-run",
+        ]);
+        assert_eq!(preview["program"], agent);
+        assert_eq!(
+            preview["args"].as_array().unwrap().last().unwrap(),
+            &preview["directory"]
+        );
+        assert!(!preview.to_string().contains("credentials.json"));
+    }
     let plan = session.call("plan_build", build.clone());
     assert_eq!(plan["tasks"].as_array().unwrap().len(), 3);
     let receipt = session.call("submit_build", build.clone());

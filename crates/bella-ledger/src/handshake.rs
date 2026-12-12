@@ -95,6 +95,9 @@ fn check_physical_budget(
     let mut flags = host.worker_flags.iter().chain(&host.controller_flags);
     if !host.is_live()
         || !host.connected
+        || host
+            .last_seen_at
+            .is_none_or(|t| c.now.since(t) > bella_core::defaults::TELEMETRY_STALE_AFTER)
         || !host.admitting
         || host.reconciled_epoch != Some(c.epoch)
         || !host.policy.accept_builds

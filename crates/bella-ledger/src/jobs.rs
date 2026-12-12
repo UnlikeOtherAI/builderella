@@ -441,9 +441,10 @@ fn submit(
         }
     }
     let share = request.build.as_ref().filter(|b| b.share);
-    if share.is_some() && request.cache_context.is_none() {
+    if share.is_some() && (request.cache_context.is_none() || spec.retry_class != RetryClass::Pure)
+    {
         return Err(LedgerError::Invalid(
-            "sharing requires a pinned cache context".into(),
+            "sharing requires pure work and a pinned cache context".into(),
         ));
     }
     if request

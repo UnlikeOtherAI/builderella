@@ -335,6 +335,13 @@ pub(super) fn status(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
                 .as_ref()
                 .is_some_and(bella_core::job::Outcome::is_success);
         lines.push(format!("{} {} {}", name(&job.recipe), id, tag(&job.phase)));
+        if let Some(help) = &job.failure_help {
+            lines.push(format!(
+                "{} — {}",
+                name(&help.machine),
+                message(&help.message)
+            ));
+        }
         jobs.push(json!({"job_id":id,"task":name(&job.recipe),"phase":job.phase,"outcome":job.outcome,
             "machine":job.current_attempt().map(|a|name(&a.machine_name)),"cleanup":job.cleanup,"failure_help":job.failure_help,"snapshot_id":job.snapshot_id}));
     }
@@ -854,6 +861,7 @@ pub(super) fn cancel_input() -> Value {
 pub(super) fn cancel_output() -> Value {
     job_output_schema(
         json!({
+            "detached":{"type":"boolean","description":"This subscription ended while the shared execution continues."},
             "cancel_accepted": {
                 "type": "boolean",
                 "description": "The fleet accepted the request. It does not mean the job has stopped."
@@ -884,7 +892,9 @@ pub(super) fn cancel(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
     let job = call.fleet.cancel(&id, &guard)?;
     let (mut fields, mut lines) = job_summary(&job, call.config);
     fields.insert("cancel_accepted".into(), json!(true));
+    fields.insert("detached".into(), json!(false));
     if guard.build_key.is_some() && !job.cancel_requested && !job.is_settled() {
+        fields.insert("detached".into(), json!(true));
         lines.insert(
             1,
             "Subscription detached. Other consumers still need the job.".into(),

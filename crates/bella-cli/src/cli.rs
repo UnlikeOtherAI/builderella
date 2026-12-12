@@ -90,8 +90,24 @@ pub enum Command {
     Project(ProjectCmd),
     /// Serve the fleet to a coding agent over MCP on standard input and output.
     Mcp(McpArgs),
+    /// Register this CLI as a local stdio MCP server using the agent's own CLI.
+    SetupAgent {
+        #[arg(value_enum)]
+        agent: Agent,
+        #[arg(short = 'C', long, default_value = ".")]
+        dir: PathBuf,
+        /// Show the exact argument list without changing client settings.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Versions of this binary and of the controller.
     Version,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Agent {
+    Claude,
+    Codex,
 }
 
 // ------------------------------------------------------------- controller

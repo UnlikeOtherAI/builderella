@@ -161,7 +161,13 @@ fn resolve(
         (milli / 1000).max(1)
     );
     let mut requires = task.requires.clone();
-    if let Some(tool) = task.command.first().map(String::as_str) {
+    // A compiler wrapper still needs an installed compiler on the worker.
+    let tools = if task.command.first().is_some_and(|p| p == "sccache") {
+        2
+    } else {
+        1
+    };
+    for tool in task.command.iter().take(tools).map(String::as_str) {
         let capability = match tool {
             "rustc" => Some("rust"),
             "python3" => Some("python"),
@@ -302,9 +308,12 @@ pub(crate) fn units(
         {
             return Err(invalid("project differs from builderella.toml"));
         }
-        if unit.share && unit.context.is_none() {
+        if unit.share
+            && (unit.context.is_none()
+                || prepared.spec.retry_class != bella_core::job::RetryClass::Pure)
+        {
             return Err(invalid(
-                "sharing requires cacheable=true and a pinned context",
+                "sharing requires pure work, cacheable=true and a pinned context",
             ));
         }
         if unit.context.is_some()
@@ -348,6 +357,16 @@ mod tests {
         );
         let task:BuildTask=serde_json::from_value(json!({"name":"web","command":["pnpm","exec","playwright","test"],"runner":"playwright","shards":2,"cacheable":false})).unwrap();
         assert_eq!(expand(&[task]).unwrap()[0].command[4], "--shard=1/2");
+        let cached: BuildTask = serde_json::from_value(
+            json!({"name":"cached","command":["sccache","gcc","-c","main.c"],"cacheable":false}),
+        )
+        .unwrap();
+        let spec = resolve(&cached, None, &PolicyLimits::default())
+            .unwrap()
+            .spec;
+        for name in ["sccache", "gcc"] {
+            assert!(spec.compatibility.requires.iter().any(|r| r.name == name));
+        }
     }
     #[test]
     fn a21_validate_entire_graph_before_submitting() {

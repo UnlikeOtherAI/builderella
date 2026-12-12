@@ -564,51 +564,6 @@ impl Ledger {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base64_round_trips_known_vectors() {
-        assert_eq!(decode_base64("").unwrap(), b"");
-        assert_eq!(decode_base64("Zg==").unwrap(), b"f");
-        assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
-        assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
-        assert_eq!(decode_base64("Zm9vYg").unwrap(), b"foob");
-        assert_eq!(decode_base64("Zm9vYmFy").unwrap(), b"foobar");
-        assert_eq!(decode_base64("/+8=").unwrap(), [0xff, 0xef]);
-        assert_eq!(decode_base64("AAECAwQF").unwrap(), [0, 1, 2, 3, 4, 5]);
-    }
-
-    #[test]
-    fn base64_rejects_garbage() {
-        assert!(decode_base64("Zm9v!").is_none());
-        assert!(decode_base64("Z").is_none());
-        assert!(decode_base64("Zh==").is_none(), "non-zero padding bits");
-        assert!(decode_base64("Zm 9v").is_none());
-    }
-
-    #[test]
-    fn finds_unfinished_utf8_at_the_end() {
-        assert_eq!(incomplete_utf8_suffix(b"abc"), 0);
-        assert_eq!(incomplete_utf8_suffix("é".as_bytes()), 0);
-        assert_eq!(incomplete_utf8_suffix(&"é".as_bytes()[..1]), 1);
-        assert_eq!(incomplete_utf8_suffix(&"€".as_bytes()[..2]), 2);
-        assert_eq!(incomplete_utf8_suffix(&"😀".as_bytes()[..3]), 3);
-        assert_eq!(incomplete_utf8_suffix("😀".as_bytes()), 0);
-        assert_eq!(incomplete_utf8_suffix(&[0x80, 0x80, 0x80, 0x80]), 0);
-        assert_eq!(incomplete_utf8_suffix(b""), 0);
-    }
-
-    #[test]
-    fn cursors_round_trip() {
-        let cursor = Cursor { chunk: 42, skip: 7 };
-        assert_eq!(Cursor::parse(&cursor.encode()).unwrap(), cursor);
-        assert!(Cursor::parse("nope").is_err());
-        assert!(Cursor::parse("1.x").is_err());
-    }
-}
-
 /// Inspect only the failed step on the canonical attempt. A diagnostic read
 /// error must never make the job itself unreadable.
 pub(crate) fn failure_help(
@@ -667,4 +622,49 @@ pub(crate) fn failure_help(
         capability: capability.map(str::to_owned),
         message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trips_known_vectors() {
+        assert_eq!(decode_base64("").unwrap(), b"");
+        assert_eq!(decode_base64("Zg==").unwrap(), b"f");
+        assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
+        assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
+        assert_eq!(decode_base64("Zm9vYg").unwrap(), b"foob");
+        assert_eq!(decode_base64("Zm9vYmFy").unwrap(), b"foobar");
+        assert_eq!(decode_base64("/+8=").unwrap(), [0xff, 0xef]);
+        assert_eq!(decode_base64("AAECAwQF").unwrap(), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn base64_rejects_garbage() {
+        assert!(decode_base64("Zm9v!").is_none());
+        assert!(decode_base64("Z").is_none());
+        assert!(decode_base64("Zh==").is_none(), "non-zero padding bits");
+        assert!(decode_base64("Zm 9v").is_none());
+    }
+
+    #[test]
+    fn finds_unfinished_utf8_at_the_end() {
+        assert_eq!(incomplete_utf8_suffix(b"abc"), 0);
+        assert_eq!(incomplete_utf8_suffix("é".as_bytes()), 0);
+        assert_eq!(incomplete_utf8_suffix(&"é".as_bytes()[..1]), 1);
+        assert_eq!(incomplete_utf8_suffix(&"€".as_bytes()[..2]), 2);
+        assert_eq!(incomplete_utf8_suffix(&"😀".as_bytes()[..3]), 3);
+        assert_eq!(incomplete_utf8_suffix("😀".as_bytes()), 0);
+        assert_eq!(incomplete_utf8_suffix(&[0x80, 0x80, 0x80, 0x80]), 0);
+        assert_eq!(incomplete_utf8_suffix(b""), 0);
+    }
+
+    #[test]
+    fn cursors_round_trip() {
+        let cursor = Cursor { chunk: 42, skip: 7 };
+        assert_eq!(Cursor::parse(&cursor.encode()).unwrap(), cursor);
+        assert!(Cursor::parse("nope").is_err());
+        assert!(Cursor::parse("1.x").is_err());
+    }
 }
