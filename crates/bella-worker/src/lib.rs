@@ -172,6 +172,10 @@ pub struct Tuning {
     /// Log bytes that may be sent and not yet acknowledged, over all
     /// streams of a connection.
     pub max_unacked_log_bytes: u64,
+    /// How long unacknowledged log bytes or attempt events may sit in flight
+    /// on an open connection without acknowledgement progress before the
+    /// worker rewinds and resends them.
+    pub delivery_stall_timeout: Duration,
     /// Size at which a spool segment file is closed and a new one started.
     /// Acknowledged segments are deleted.
     pub spool_segment_bytes: u64,
@@ -209,6 +213,7 @@ impl Default for Tuning {
             poll_interval: Duration::from_millis(25),
             log_drain_grace: Duration::from_secs(2),
             max_unacked_log_bytes: 16 * defaults::LOG_CHUNK_BYTES as u64,
+            delivery_stall_timeout: Duration::from_secs(15),
             spool_segment_bytes: defaults::MIB,
             disk_check_interval: Duration::from_secs(5),
             quarantine_retry_interval: Duration::from_secs(10),

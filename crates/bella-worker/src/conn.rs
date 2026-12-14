@@ -144,7 +144,6 @@ async fn connection_loop(core: Arc<Core>, connector: Arc<dyn Connector>) {
         match connector.connect().await {
             Ok(connection) => {
                 let served = serve(&core, connection).await;
-                core.disconnected();
                 match served {
                     Ok(reason) => {
                         tracing::info!(%reason, "control connection ended");
@@ -174,15 +173,28 @@ async fn connection_loop(core: Arc<Core>, connector: Arc<dyn Connector>) {
 /// Serve one connection. `Ok` when it was established and later ended,
 /// `Err` when the handshake failed.
 async fn serve(core: &Arc<Core>, connection: Connection) -> Result<String, String> {
-    let Connection { tx, mut rx } = connection;
+    let Connection { tx, rx } = connection;
 
     // Subscribe before Hello so a refresh during the handshake is delivered.
     let inventory = core.inventory.subscribe();
     let greeter = core.clone();
-    let hello = blocking(move || greeter.hello())
+    let (generation, hello) = blocking(move || greeter.hello())
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("could not prepare the greeting: {error}"))?;
+    let outcome = serve_generation(core, generation, hello, tx, rx, inventory).await;
+    core.disconnected(generation);
+    outcome
+}
+
+async fn serve_generation(
+    core: &Arc<Core>,
+    generation: u64,
+    hello: WorkerMsg,
+    tx: mpsc::Sender<WorkerMsg>,
+    mut rx: mpsc::Receiver<ControllerMsg>,
+    inventory: tokio::sync::watch::Receiver<bella_core::machine::Inventory>,
+) -> Result<String, String> {
     tx.send(hello)
         .await
         .map_err(|_| "the connection closed before the greeting".to_string())?;
@@ -201,7 +213,13 @@ async fn serve(core: &Arc<Core>, connection: Connection) -> Result<String, Strin
         }) => {
             let greeted = core.clone();
             blocking(move || {
-                greeted.welcome(protocol_version, controller_epoch, &fleet_id, &policy)
+                greeted.welcome(
+                    generation,
+                    protocol_version,
+                    controller_epoch,
+                    &fleet_id,
+                    &policy,
+                )
             })
             .await
             .map_err(|error| error.to_string())??;
@@ -222,9 +240,9 @@ async fn serve(core: &Arc<Core>, connection: Connection) -> Result<String, Strin
 
     let (control_tx, control_rx) = mpsc::unbounded_channel::<WorkerMsg>();
     let ended = tokio::select! {
-        reason = read(core, &mut rx, &control_tx) => reason,
+        reason = read(core, generation, &mut rx, &control_tx) => reason,
         reason = heartbeats(core, heartbeat_interval, &control_tx, inventory) => reason,
-        reason = write(core, &tx, control_rx) => reason,
+        reason = write(core, generation, &tx, control_rx) => reason,
     };
     Ok(ended)
 }
@@ -232,12 +250,13 @@ async fn serve(core: &Arc<Core>, connection: Connection) -> Result<String, Strin
 /// Apply controller messages in the order they arrive.
 async fn read(
     core: &Arc<Core>,
+    generation: u64,
     rx: &mut mpsc::Receiver<ControllerMsg>,
     control: &mpsc::UnboundedSender<WorkerMsg>,
 ) -> String {
     while let Some(message) = rx.recv().await {
         let handler = core.clone();
-        let replies = match blocking(move || handler.on_message(message)).await {
+        let replies = match blocking(move || handler.on_message(generation, message)).await {
             Ok(Ok(replies)) => replies,
             Ok(Err(reason)) => return reason,
             Err(error) => return error.to_string(),
@@ -287,6 +306,7 @@ async fn heartbeats(
 /// journaled events, then log chunks within the unacknowledged window.
 async fn write(
     core: &Arc<Core>,
+    generation: u64,
     tx: &mpsc::Sender<WorkerMsg>,
     mut control: mpsc::UnboundedReceiver<WorkerMsg>,
 ) -> String {
@@ -298,7 +318,7 @@ async fn write(
             }
         }
         let collector = core.clone();
-        let batch = match blocking(move || collector.collect_outbound()).await {
+        let batch = match blocking(move || collector.collect_outbound(generation)).await {
             Ok(batch) => batch,
             Err(error) => return error.to_string(),
         };
