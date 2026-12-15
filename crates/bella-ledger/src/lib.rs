@@ -74,28 +74,83 @@ pub use error::LedgerError;
 pub use records::*;
 pub use rusqlite;
 
-use bella_core::ids::FleetId;
+use bella_core::ids::{FleetId, JobId, SnapshotId};
+use bella_core::job::JobSpec;
+use bella_core::snapshot::SnapshotMeta;
 use bella_core::{Clock, UnixMillis};
 use db::Ctx;
 use rusqlite::{Connection, TransactionBehavior};
+use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub type Result<T, E = LedgerError> = std::result::Result<T, E>;
 
+struct WriterState {
+    conn: Connection,
+    sync_full: bool,
+    last_data_version: Option<i64>,
+}
+
+struct ReaderPool {
+    idle: Mutex<VecDeque<Connection>>,
+    available: Condvar,
+}
+
+impl ReaderPool {
+    fn new(conns: Vec<Connection>) -> Self {
+        Self {
+            idle: Mutex::new(conns.into_iter().collect()),
+            available: Condvar::new(),
+        }
+    }
+
+    fn checkout(&self) -> (Connection, Duration) {
+        let asked = Instant::now();
+        let mut guard = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(conn) = guard.pop_front() {
+                return (conn, asked.elapsed());
+            }
+            guard = self
+                .available
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn checkin(&self, conn: Connection) {
+        let mut guard = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push_back(conn);
+        drop(guard);
+        self.available.notify_one();
+    }
+}
+
 /// The controller's durable state. See the crate documentation.
 pub struct Ledger {
     /// The one connection that writes.
-    conn: Mutex<Connection>,
-    /// Read-only connections. In WAL mode a reader sees the last committed
-    /// state and never waits for a writer, so queries do not queue behind
-    /// commits. Empty for an in-memory ledger, which reads on `conn`.
-    readers: Vec<Mutex<Connection>>,
-    next_reader: AtomicUsize,
+    writer: Mutex<WriterState>,
+    /// Pooled read-only connections. In WAL mode a reader sees the last
+    /// committed state and never waits for a writer, so queries do not queue
+    /// behind commits. `None` for an in-memory ledger, which reads on `writer`.
+    readers: Option<ReaderPool>,
+    /// Open append handles for attempt log files, avoiding open/stat/close on
+    /// every chunk.
+    log_files: Mutex<logs::LogFilePool>,
+    /// Incremented synchronously whenever any principal or machine credential
+    /// is revoked, retired, or renamed, so in-memory auth caches invalidate
+    /// before the next request.
+    auth_generation: AtomicU64,
+    /// Bounded cache of immutable job specs by job ID, avoiding repeated SQLite
+    /// blob reads and JSON deserialization during scheduling and `/explain`.
+    spec_cache: Mutex<HashMap<JobId, Arc<JobSpec>>>,
+    /// Bounded cache of immutable snapshot metadata by snapshot ID.
+    snapshot_meta_cache: Mutex<HashMap<SnapshotId, Arc<SnapshotMeta>>>,
     clock: Arc<dyn Clock>,
     epoch: u64,
     fleet_id: FleetId,
@@ -126,36 +181,57 @@ impl Ledger {
         let path = path.as_ref();
         let conn = Connection::open(path)?;
         let log_dir = path.parent().unwrap_or(Path::new("")).join("logs");
-        let mut ledger = Self::init(conn, clock, Some(log_dir))?;
+        let mut ledger = Self::init(conn, clock, Some(log_dir), true)?;
         // Opened after `init`, so they see the migrated schema.
-        ledger.readers = (0..READERS)
-            .map(|_| open_reader(path).map(Mutex::new))
-            .collect::<Result<_>>()?;
+        let readers = (0..READERS)
+            .map(|_| open_reader(path))
+            .collect::<Result<Vec<_>>>()?;
+        ledger.readers = Some(ReaderPool::new(readers));
         Ok(ledger)
     }
 
     /// A private in-memory database, for tests and tools. Log bytes are
     /// kept in the database.
     pub fn open_in_memory(clock: Arc<dyn Clock>) -> Result<Self> {
-        Self::init(Connection::open_in_memory()?, clock, None)
+        Self::init(Connection::open_in_memory()?, clock, None, false)
     }
 
-    fn init(mut conn: Connection, clock: Arc<dyn Clock>, log_dir: Option<PathBuf>) -> Result<Self> {
+    fn init(
+        mut conn: Connection,
+        clock: Arc<dyn Clock>,
+        log_dir: Option<PathBuf>,
+        file_backed: bool,
+    ) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(10))?;
         // The ledger uses more distinct statements than the default cache holds.
         conn.set_prepared_statement_cache_capacity(256);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "cache_size", -16384i64)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        if file_backed {
+            conn.pragma_update(None, "mmap_size", 134_217_728i64)?;
+        }
         let now = clock.now();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         schema::migrate(&tx, schema::LEDGER, schema::MIGRATIONS)?;
         let (epoch, fleet_id) = schema::begin_epoch(&tx, now)?;
         tx.commit()?;
+        let data_version: Option<i64> = conn
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .ok();
         Ok(Self {
-            conn: Mutex::new(conn),
-            readers: Vec::new(),
-            next_reader: AtomicUsize::new(0),
+            writer: Mutex::new(WriterState {
+                conn,
+                sync_full: true,
+                last_data_version: data_version,
+            }),
+            readers: None,
+            log_files: Mutex::new(logs::LogFilePool::default()),
+            auth_generation: AtomicU64::new(0),
+            spec_cache: Mutex::new(HashMap::new()),
+            snapshot_meta_cache: Mutex::new(HashMap::new()),
             clock,
             epoch,
             fleet_id,
@@ -171,6 +247,15 @@ impl Ledger {
 
     pub fn fleet_id(&self) -> &FleetId {
         &self.fleet_id
+    }
+
+    /// Monotonic counter bumped whenever any token/machine auth state changes.
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_auth_generation(&self) {
+        self.auth_generation.fetch_add(1, Ordering::Release);
     }
 
     /// The ledger clock's current time.
@@ -191,12 +276,7 @@ impl Ledger {
                 "`{component}` is not a valid component name"
             )));
         }
-        let mut conn = self.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        schema::ensure_owner(&tx, self.epoch)?;
-        let version = schema::migrate(&tx, component, migrations)?;
-        tx.commit()?;
-        Ok(version)
+        self.with_transaction(|tx| schema::migrate(tx, component, migrations))
     }
 
     /// Run `f` in one write transaction on the ledger's connection. The
@@ -213,55 +293,72 @@ impl Ledger {
     where
         E: From<LedgerError>,
     {
-        let mut conn = self.lock();
-        let tx = conn
+        let mut state = self.lock_writer();
+        Self::ensure_sync(&mut state, true).map_err(E::from)?;
+        let epoch = self.epoch;
+        let last_dv = state.last_data_version;
+        let tx = state
+            .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(LedgerError::from)?;
-        schema::ensure_owner(&tx, self.epoch)?;
+        let new_dv = Self::check_owner(&tx, epoch, last_dv).map_err(E::from)?;
         let out = f(&tx)?;
         tx.commit().map_err(LedgerError::from)?;
+        state.last_data_version = new_dv;
         Ok(out)
     }
 
+    fn ensure_sync(state: &mut WriterState, full: bool) -> Result<()> {
+        if state.sync_full != full {
+            state
+                .conn
+                .pragma_update(None, "synchronous", if full { "FULL" } else { "NORMAL" })?;
+            state.sync_full = full;
+        }
+        Ok(())
+    }
+
+    fn check_owner(conn: &Connection, epoch: u64, last_dv: Option<i64>) -> Result<Option<i64>> {
+        let dv: Option<i64> = conn
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .ok();
+        if dv.is_none() || dv != last_dv {
+            schema::ensure_owner(conn, epoch)?;
+        }
+        Ok(dv)
+    }
+
     #[track_caller]
-    fn lock(&self) -> Held<'_> {
+    fn lock_writer(&self) -> HeldWriter<'_> {
         let caller = Location::caller();
         let asked = Instant::now();
         // A panic while the lock was held dropped its transaction, which
         // rolled back, so the connection is consistent.
-        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        Held {
-            conn,
+        let state = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        HeldWriter {
+            state,
             caller,
             waited: asked.elapsed(),
             since: Instant::now(),
         }
     }
 
-    /// A read-only connection: a free one if there is one, otherwise the
-    /// next in turn. Without readers, the writing connection.
+    /// A read-only connection from the pool, or the writer for in-memory ledgers.
     #[track_caller]
-    fn reader(&self) -> Held<'_> {
-        if self.readers.is_empty() {
-            return self.lock();
-        }
+    fn reader(&self) -> HeldReader<'_> {
         let caller = Location::caller();
-        let asked = Instant::now();
-        let free = self
-            .readers
-            .iter()
-            .find_map(|reader| reader.try_lock().ok());
-        let conn = free.unwrap_or_else(|| {
-            let turn = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-            self.readers[turn]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        });
-        Held {
-            conn,
-            caller,
-            waited: asked.elapsed(),
-            since: Instant::now(),
+        match &self.readers {
+            Some(pool) => {
+                let (conn, waited) = pool.checkout();
+                HeldReader::Pooled {
+                    pool,
+                    conn: Some(conn),
+                    caller,
+                    waited,
+                    since: Instant::now(),
+                }
+            }
+            None => HeldReader::Writer(self.lock_writer()),
         }
     }
 
@@ -272,33 +369,14 @@ impl Ledger {
     /// commit makes it durable too.
     #[track_caller]
     pub(crate) fn write_relaxed<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
-        let mut conn = self.lock();
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let out = (|| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            schema::ensure_owner(&tx, self.epoch)?;
-            let ctx = Ctx {
-                conn: &tx,
-                now: self.clock.now(),
-                epoch: self.epoch,
-                fleet_id: &self.fleet_id,
-                log_dir: self.log_dir.as_deref(),
-            };
-            let out = f(&ctx)?;
-            tx.commit()?;
-            Ok(out)
-        })();
-        conn.pragma_update(None, "synchronous", "FULL")?;
-        out
-    }
-
-    /// Run a state transition in one immediate transaction, provided this
-    /// ledger still owns the database.
-    #[track_caller]
-    pub(crate) fn write<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
-        let mut conn = self.lock();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        schema::ensure_owner(&tx, self.epoch)?;
+        let mut state = self.lock_writer();
+        Self::ensure_sync(&mut state, false)?;
+        let epoch = self.epoch;
+        let last_dv = state.last_data_version;
+        let tx = state
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let new_dv = Self::check_owner(&tx, epoch, last_dv)?;
         let ctx = Ctx {
             conn: &tx,
             now: self.clock.now(),
@@ -308,10 +386,36 @@ impl Ledger {
         };
         let out = f(&ctx)?;
         tx.commit()?;
+        state.last_data_version = new_dv;
         Ok(out)
     }
 
-    /// Run queries against one consistent snapshot.
+    /// Run a state transition in one immediate transaction, provided this
+    /// ledger still owns the database.
+    #[track_caller]
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
+        let mut state = self.lock_writer();
+        Self::ensure_sync(&mut state, true)?;
+        let epoch = self.epoch;
+        let last_dv = state.last_data_version;
+        let tx = state
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let new_dv = Self::check_owner(&tx, epoch, last_dv)?;
+        let ctx = Ctx {
+            conn: &tx,
+            now: self.clock.now(),
+            epoch: self.epoch,
+            fleet_id: &self.fleet_id,
+            log_dir: self.log_dir.as_deref(),
+        };
+        let out = f(&ctx)?;
+        tx.commit()?;
+        state.last_data_version = new_dv;
+        Ok(out)
+    }
+
+    /// Run multi-statement queries against one consistent snapshot.
     #[track_caller]
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.reader();
@@ -325,10 +429,26 @@ impl Ledger {
         };
         f(&ctx)
     }
+
+    /// Run a single-statement read without the overhead of explicit
+    /// `BEGIN`/`ROLLBACK` statements (SQLite provides snapshot isolation
+    /// per statement automatically in WAL mode).
+    #[track_caller]
+    pub(crate) fn read_single<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
+        let conn = self.reader();
+        let ctx = Ctx {
+            conn: &conn,
+            now: self.clock.now(),
+            epoch: self.epoch,
+            fleet_id: &self.fleet_id,
+            log_dir: self.log_dir.as_deref(),
+        };
+        f(&ctx)
+    }
 }
 
 /// Read-only connections next to the writing one.
-const READERS: usize = 4;
+const READERS: usize = 8;
 
 /// Open a read-only connection to the ledger at `path`.
 fn open_reader(path: &Path) -> Result<Connection> {
@@ -337,6 +457,9 @@ fn open_reader(path: &Path) -> Result<Connection> {
     conn.set_prepared_statement_cache_capacity(256);
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "cache_size", -16384i64)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "mmap_size", 134_217_728i64)?;
     Ok(conn)
 }
 
@@ -344,29 +467,28 @@ fn open_reader(path: &Path) -> Result<Connection> {
 /// connection, so a call that holds it this long is logged with its caller.
 const SLOW_HOLD: Duration = Duration::from_millis(500);
 
-/// The locked connection. Dropping it logs a slow hold or a long wait.
-struct Held<'a> {
-    conn: MutexGuard<'a, Connection>,
+struct HeldWriter<'a> {
+    state: MutexGuard<'a, WriterState>,
     caller: &'static Location<'static>,
     waited: Duration,
     since: Instant,
 }
 
-impl Deref for Held<'_> {
-    type Target = Connection;
+impl Deref for HeldWriter<'_> {
+    type Target = WriterState;
 
-    fn deref(&self) -> &Connection {
-        &self.conn
+    fn deref(&self) -> &WriterState {
+        &self.state
     }
 }
 
-impl DerefMut for Held<'_> {
-    fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.conn
+impl DerefMut for HeldWriter<'_> {
+    fn deref_mut(&mut self) -> &mut WriterState {
+        &mut self.state
     }
 }
 
-impl Drop for Held<'_> {
+impl Drop for HeldWriter<'_> {
     fn drop(&mut self) {
         let held = self.since.elapsed();
         if held >= SLOW_HOLD || self.waited >= SLOW_HOLD {
@@ -376,6 +498,63 @@ impl Drop for Held<'_> {
                 waited_ms = self.waited.as_millis() as u64,
                 "a ledger call kept the database busy for a long time"
             );
+        }
+    }
+}
+
+enum HeldReader<'a> {
+    Pooled {
+        pool: &'a ReaderPool,
+        conn: Option<Connection>,
+        caller: &'static Location<'static>,
+        waited: Duration,
+        since: Instant,
+    },
+    Writer(HeldWriter<'a>),
+}
+
+impl Deref for HeldReader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            HeldReader::Pooled { conn, .. } => conn.as_ref().expect("reader connection present"),
+            HeldReader::Writer(w) => &w.state.conn,
+        }
+    }
+}
+
+impl DerefMut for HeldReader<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        match self {
+            HeldReader::Pooled { conn, .. } => conn.as_mut().expect("reader connection present"),
+            HeldReader::Writer(w) => &mut w.state.conn,
+        }
+    }
+}
+
+impl Drop for HeldReader<'_> {
+    fn drop(&mut self) {
+        if let HeldReader::Pooled {
+            pool,
+            conn,
+            caller,
+            waited,
+            since,
+        } = self
+        {
+            if let Some(c) = conn.take() {
+                pool.checkin(c);
+            }
+            let held = since.elapsed();
+            if held >= SLOW_HOLD || *waited >= SLOW_HOLD {
+                tracing::warn!(
+                    caller = %caller,
+                    held_ms = held.as_millis() as u64,
+                    waited_ms = waited.as_millis() as u64,
+                    "a ledger reader kept a connection busy for a long time"
+                );
+            }
         }
     }
 }

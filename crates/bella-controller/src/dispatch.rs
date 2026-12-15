@@ -91,9 +91,12 @@ async fn pass(
 ) -> Result<(), LedgerError> {
     crate::http::snapshots::advance_builds(app).await?;
     let shared = app.clone();
-    let (schedule, current_reports) = app
+    let state = app
         .db(move |ledger| {
             let mut state = fleet_state(&shared, ledger)?;
+            if state.queue.is_empty() {
+                return Ok(state);
+            }
             let mut profiles = HashMap::new();
             for job in &mut state.queue {
                 // Bound speculative reads. Lack of history cannot block dispatch.
@@ -115,26 +118,36 @@ async fn pass(
                         .clone();
                 }
             }
-            let current: HashMap<_, _> = state
-                .queue
-                .iter()
-                .filter(|j| !j.spec.compatibility.requires.is_empty())
-                .map(|j| {
-                    (
-                        j.id.clone(),
-                        bella_scheduler::dependency_warnings(&state, j),
-                    )
-                })
-                .collect();
-            Ok((bella_scheduler::schedule(&state), current))
+            Ok(state)
         })
         .await?;
+    if state.queue.is_empty() {
+        written.clear();
+        reports.clear();
+        return Ok(());
+    }
 
-    let updates: Vec<_> = current_reports
-        .iter()
-        .filter(|(id, warnings)| reports.get(*id) != Some(*warnings))
-        .map(|(id, warnings)| (id.clone(), warnings.clone()))
-        .collect();
+    // Run CPU scheduling outside the SQLite reader pool so DB readers stay free.
+    let (schedule, current_reports_bt) =
+        tokio::task::spawn_blocking(move || bella_scheduler::schedule_and_warnings(&state))
+            .await
+            .map_err(|join| {
+                LedgerError::Io(std::io::Error::other(format!(
+                    "scheduler pass did not finish: {join}"
+                )))
+            })?;
+
+    let mut updates = Vec::new();
+    for (id, warnings) in &current_reports_bt {
+        let changed = match reports.get(id) {
+            Some(prev) => prev != warnings,
+            // Avoid a spurious startup write for queued jobs whose warnings are empty.
+            None => !warnings.is_empty(),
+        };
+        if changed {
+            updates.push((id.clone(), warnings.clone()));
+        }
+    }
     if !updates.is_empty()
         && app
             .db(move |ledger| ledger.update_dependency_warnings(&updates))
@@ -142,7 +155,9 @@ async fn pass(
     {
         app.events.touch();
     }
-    *reports = current_reports;
+    reports.clear();
+    reports.extend(current_reports_bt);
+
     let changed: Vec<(JobId, QueueReason)> = schedule
         .reasons
         .iter()
@@ -150,10 +165,13 @@ async fn pass(
         .map(|(job, reason)| (job.clone(), reason.clone()))
         .collect();
     if !changed.is_empty() {
-        let reasons = changed.clone();
-        app.db(move |ledger| ledger.set_queue_reasons(&reasons))
+        let updated = app
+            .db(move |ledger| {
+                ledger.set_queue_reasons(&changed)?;
+                Ok(changed)
+            })
             .await?;
-        written.extend(changed);
+        written.extend(updated);
     }
     // A job that left the queue gets its reason written afresh if it returns.
     written.retain(|job, _| schedule.reasons.contains_key(job));

@@ -6,8 +6,7 @@
 use crate::error::{JournalError, Result};
 use bella_core::UnixMillis;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde::de::{DeserializeOwned, IntoDeserializer};
 
 /// A counter or offset for storage. Values past `i64::MAX` are refused
 /// rather than wrapped.
@@ -46,16 +45,26 @@ pub(crate) fn opt_from_json<T: DeserializeOwned>(
 
 /// The wire name of a unit enum variant, e.g. `start_authorized`.
 pub(crate) fn to_text<T: Serialize>(value: &T, what: &'static str) -> Result<String> {
-    match serde_json::to_value(value) {
-        Ok(Value::String(name)) => Ok(name),
-        Ok(other) => Err(JournalError::corrupt(what, format!("`{other}` is no name"))),
-        Err(error) => Err(JournalError::corrupt(what, error)),
+    let encoded =
+        serde_json::to_string(value).map_err(|error| JournalError::corrupt(what, error))?;
+    let bytes = encoded.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        // Unit enum variants are plain ASCII identifiers without escapes.
+        if !encoded[1..encoded.len() - 1].contains('\\') {
+            return Ok(encoded[1..encoded.len() - 1].to_owned());
+        }
+        return serde_json::from_str(&encoded).map_err(|error| JournalError::corrupt(what, error));
     }
+    Err(JournalError::corrupt(
+        what,
+        format!("`{encoded}` is no name"),
+    ))
 }
 
 pub(crate) fn from_text<T: DeserializeOwned>(text: &str, what: &'static str) -> Result<T> {
-    serde_json::from_value(Value::String(text.to_owned()))
-        .map_err(|error| JournalError::corrupt(what, error))
+    let de: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+        text.into_deserializer();
+    T::deserialize(de).map_err(|error| JournalError::corrupt(what, error))
 }
 
 #[cfg(test)]

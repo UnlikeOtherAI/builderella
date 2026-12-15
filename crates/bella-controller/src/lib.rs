@@ -291,9 +291,13 @@ async fn pump_events(app: App) {
             match app.db(move |ledger| ledger.events_after(after, 1000)).await {
                 Ok(events) if events.is_empty() => break,
                 Ok(events) => {
+                    let full_page = events.len() >= 1000;
                     for event in events {
                         position = event.seq;
                         app.events.publish(event);
+                    }
+                    if !full_page {
+                        break;
                     }
                 }
                 Err(error) => {

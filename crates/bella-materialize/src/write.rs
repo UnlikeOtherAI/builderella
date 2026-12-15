@@ -454,15 +454,15 @@ fn write_files(
     let work = || {
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
         loop {
-            let index = next.fetch_add(1, Ordering::SeqCst);
-            if index >= files.len() || index > first_failed.load(Ordering::SeqCst) {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= files.len() || index > first_failed.load(Ordering::Relaxed) {
                 break;
             }
-            let abandoned = || first_failed.load(Ordering::SeqCst) < index;
+            let abandoned = || first_failed.load(Ordering::Relaxed) < index;
             match write_file(store, dest, &files[index], &mut buffer, &abandoned) {
                 Ok(()) | Err(WriteFailure::Abandoned) => {}
                 Err(WriteFailure::Failed(error)) => {
-                    first_failed.fetch_min(index, Ordering::SeqCst);
+                    first_failed.fetch_min(index, Ordering::Relaxed);
                     failures
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -535,7 +535,8 @@ fn write_file(
     };
 
     let mut file = create_file(&path, planned.executable).map_err(io_error("create"))?;
-    let mut hasher = DigestWriter::new();
+    let store_verifies = store.verifies_on_open();
+    let mut hasher = (!store_verifies).then(DigestWriter::new);
     let mut written = 0u64;
     loop {
         if abandoned() {
@@ -566,7 +567,9 @@ fn write_file(
                 expected: planned.size,
             }));
         }
-        hasher.update(&buffer[..read]);
+        if let Some(h) = hasher.as_mut() {
+            h.update(&buffer[..read]);
+        }
         file.write_all(&buffer[..read]).map_err(io_error("write"))?;
         written += read as u64;
     }
@@ -578,9 +581,11 @@ fn write_file(
             actual: written,
         }));
     }
-    let (actual, _) = hasher.finish();
-    if actual != *planned.digest {
-        return Err(digest_mismatch());
+    if let Some(h) = hasher {
+        let (actual, _) = h.finish();
+        if actual != *planned.digest {
+            return Err(digest_mismatch());
+        }
     }
     finish_file(&file, planned.executable).map_err(io_error("set the mode of"))?;
     Ok(())

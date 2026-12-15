@@ -11,9 +11,11 @@ use bella_core::snapshot::{
 };
 use bella_core::store::{ObjectStore, StoreError};
 use bella_core::time::Clock;
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Reads of one file before giving up: the first and three retries.
 pub(crate) const READ_ATTEMPTS: u32 = 4;
@@ -183,27 +185,41 @@ fn capture_pass(
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        let mut reader = Reader {
-            root: &root.path,
-            shown_prefix: shown_prefix(root),
-            listing: &listing,
-            policy,
-            store,
-            tuning,
-            carried: &mut *carried,
-            total_bytes: &mut total_bytes,
-            dirs: DirCache::default(),
-            symlink_support: vec![None; listing.repos.len()],
-            warnings: Vec::new(),
-        };
-        let mut observed = Vec::with_capacity(listing.candidates.len());
-        let mut entries = Vec::with_capacity(listing.candidates.len());
-        for candidate in &listing.candidates {
-            let (entry, seen) = reader.capture(candidate)?;
-            entries.extend(entry);
-            observed.push(seen);
-        }
-        let warnings = reader.warnings;
+        let (observed, entries, warnings) =
+            if tuning.hooks.is_none() && listing.candidates.len() >= 32 {
+                capture_root_parallel(
+                    &root.path,
+                    &shown_prefix(root),
+                    &listing,
+                    policy,
+                    store,
+                    tuning,
+                    carried,
+                    &mut total_bytes,
+                )?
+            } else {
+                let mut reader = Reader {
+                    root: &root.path,
+                    shown_prefix: shown_prefix(root),
+                    listing: &listing,
+                    policy,
+                    store,
+                    tuning,
+                    carried: &mut *carried,
+                    total_bytes: &mut total_bytes,
+                    dirs: DirCache::default(),
+                    symlink_support: vec![None; listing.repos.len()],
+                    warnings: Vec::new(),
+                };
+                let mut observed = Vec::with_capacity(listing.candidates.len());
+                let mut entries = Vec::with_capacity(listing.candidates.len());
+                for candidate in &listing.candidates {
+                    let (entry, seen) = reader.capture(candidate)?;
+                    entries.extend(entry);
+                    observed.push(seen);
+                }
+                (observed, entries, reader.warnings)
+            };
         done.push(RootPass {
             listing,
             observed,
@@ -217,6 +233,356 @@ fn capture_pass(
         });
     }
     Ok(done)
+}
+
+type RootCapture = (Vec<Observed>, Vec<Entry>, Vec<String>);
+
+#[allow(clippy::too_many_arguments)]
+fn capture_root_parallel(
+    root: &Path,
+    shown_prefix: &str,
+    listing: &Listing,
+    policy: &CapturePolicy,
+    store: &dyn ObjectStore,
+    tuning: &Tuning<'_>,
+    carried: &mut Carried,
+    total_bytes: &mut u64,
+) -> Result<RootCapture, CaptureError> {
+    let n = listing.candidates.len();
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min((n / 16).max(1));
+
+    // Pre-resolve `core.symlinks` only for repos that actually have a symlink
+    // candidate in the index, avoiding shared mutable state across threads.
+    let mut symlink_support = vec![None; listing.repos.len()];
+    for candidate in &listing.candidates {
+        if candidate.index_mode == Some(git::MODE_SYMLINK)
+            && let Some(index) = candidate.repo
+            && symlink_support[index].is_none()
+        {
+            let known =
+                git::config_bool(&listing.repos[index].dir, "core.symlinks")? != Some(false);
+            symlink_support[index] = Some(known);
+        }
+    }
+
+    enum SlotOutcome {
+        Ok {
+            entry: Option<Entry>,
+            observed: Observed,
+            file_bytes: u64,
+            warning: Option<String>,
+        },
+        OverLimit {
+            file_bytes: u64,
+            shown: String,
+        },
+        Err(CaptureError),
+    }
+
+    let next = AtomicUsize::new(0);
+    let first_failed = AtomicUsize::new(usize::MAX);
+    let running_bytes = AtomicU64::new(*total_bytes);
+    const CHUNK: usize = 16;
+
+    let run_worker = || -> (Vec<(usize, SlotOutcome)>, Carried) {
+        let mut local_carried = Carried::default();
+        let mut dirs = DirCache::default();
+        let mut out = Vec::new();
+        loop {
+            let start = next.fetch_add(CHUNK, Ordering::Relaxed);
+            if start >= n || start > first_failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let end = (start + CHUNK).min(n);
+            for (idx, candidate) in listing.candidates[start..end].iter().enumerate() {
+                let idx = start + idx;
+                if idx > first_failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut single_bytes = 0u64;
+                let mut reader = Reader {
+                    root,
+                    shown_prefix: shown_prefix.to_string(),
+                    listing,
+                    policy,
+                    store,
+                    tuning,
+                    carried: &mut local_carried,
+                    total_bytes: &mut single_bytes,
+                    dirs: std::mem::take(&mut dirs),
+                    symlink_support: symlink_support.clone(),
+                    warnings: Vec::new(),
+                };
+                // Check total_bytes overflow conservatively using running_bytes
+                // before storing large objects when already over limit.
+                let outcome = capture_one_parallel(
+                    &mut reader,
+                    candidate,
+                    &running_bytes,
+                    policy.max_total_bytes,
+                );
+                dirs = reader.dirs;
+                match outcome {
+                    Ok(Some((entry, observed, file_bytes))) => {
+                        let warning = reader.warnings.into_iter().next();
+                        out.push((
+                            idx,
+                            SlotOutcome::Ok {
+                                entry,
+                                observed,
+                                file_bytes,
+                                warning,
+                            },
+                        ));
+                    }
+                    Ok(None) => {
+                        let shown = format!("{shown_prefix}{}", candidate.rel);
+                        out.push((
+                            idx,
+                            SlotOutcome::OverLimit {
+                                file_bytes: single_bytes,
+                                shown,
+                            },
+                        ));
+                    }
+                    Err(err) => {
+                        first_failed.fetch_min(idx, Ordering::Relaxed);
+                        out.push((idx, SlotOutcome::Err(err)));
+                        break;
+                    }
+                }
+            }
+        }
+        (out, local_carried)
+    };
+
+    let worker_results: Vec<(Vec<(usize, SlotOutcome)>, Carried)> = if workers <= 1 {
+        vec![run_worker()]
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 1..workers {
+                handles.push(scope.spawn(run_worker));
+            }
+            let mut all = Vec::with_capacity(workers);
+            all.push(run_worker());
+            for handle in handles {
+                if let Ok(res) = handle.join() {
+                    all.push(res);
+                }
+            }
+            all
+        })
+    };
+
+    let mut slots: Vec<Option<SlotOutcome>> = (0..n).map(|_| None).collect();
+    for (batch, local_carried) in worker_results {
+        carried.objects_stored += local_carried.objects_stored;
+        carried.bytes_stored += local_carried.bytes_stored;
+        carried.objects_reused += local_carried.objects_reused;
+        carried.read_retries += local_carried.read_retries;
+        for (idx, outcome) in batch {
+            slots[idx] = Some(outcome);
+        }
+    }
+
+    let mut observed = Vec::with_capacity(n);
+    let mut entries = Vec::with_capacity(n);
+    let mut warnings = Vec::new();
+    for (idx, slot) in slots.into_iter().enumerate() {
+        let Some(outcome) = slot else {
+            break;
+        };
+        match outcome {
+            SlotOutcome::Err(err) => return Err(err),
+            SlotOutcome::OverLimit { file_bytes, shown } => {
+                *total_bytes = total_bytes.saturating_add(file_bytes);
+                if *total_bytes > policy.max_total_bytes {
+                    return Err(CaptureError::TotalTooLarge {
+                        path: shown,
+                        limit: policy.max_total_bytes,
+                    });
+                }
+                // Running total was exceeded by later candidates, so an even
+                // later candidate is guaranteed to exceed `max_total_bytes`.
+                let _ = idx;
+            }
+            SlotOutcome::Ok {
+                entry,
+                observed: obs,
+                file_bytes,
+                warning,
+            } => {
+                if file_bytes > 0 {
+                    *total_bytes = total_bytes.saturating_add(file_bytes);
+                    if *total_bytes > policy.max_total_bytes {
+                        let shown = format!("{shown_prefix}{}", listing.candidates[idx].rel);
+                        return Err(CaptureError::TotalTooLarge {
+                            path: shown,
+                            limit: policy.max_total_bytes,
+                        });
+                    }
+                }
+                if let Some(entry) = entry {
+                    entries.push(entry);
+                }
+                observed.push(obs);
+                if let Some(w) = warning {
+                    warnings.push(w);
+                }
+            }
+        }
+    }
+    Ok((observed, entries, warnings))
+}
+
+fn capture_one_parallel(
+    reader: &mut Reader<'_>,
+    candidate: &Candidate,
+    running_bytes: &AtomicU64,
+    max_total_bytes: u64,
+) -> Result<Option<(Option<Entry>, Observed, u64)>, CaptureError> {
+    let shown = format!("{}{}", reader.shown_prefix, candidate.rel);
+    let io_error = |source| CaptureError::Io {
+        path: shown.clone(),
+        source,
+    };
+    for attempt in 1..=READ_ATTEMPTS {
+        let before = observe(reader.root, candidate, &mut reader.dirs).map_err(io_error)?;
+        let sig = match &before {
+            Observed::Missing | Observed::Dir => {
+                reader.refuse_path_behind_link(candidate)?;
+                return Ok(Some((None, before, 0)));
+            }
+            Observed::Other => {
+                reader.warnings.push(format!(
+                    "`{shown}` is not a regular file, directory or symlink and was not captured"
+                ));
+                return Ok(Some((None, before, 0)));
+            }
+            Observed::Symlink(target) => {
+                refuse_tracked_secret(candidate, &shown)?;
+                let target = target
+                    .to_str()
+                    .ok_or_else(|| CaptureError::Symlink {
+                        path: shown.clone(),
+                        target: target.to_string_lossy().into_owned(),
+                        reason: "target is not valid UTF-8".into(),
+                    })?
+                    .to_string();
+                #[cfg(windows)]
+                let target = target.replace('\\', "/");
+                let entry = symlink_entry(candidate, &shown, target)?;
+                return Ok(Some((Some(entry), before, 0)));
+            }
+            Observed::File(sig) => sig.clone(),
+        };
+        refuse_tracked_secret(candidate, &shown)?;
+        let limit = reader.policy.max_file_bytes;
+        let too_large = |size| CaptureError::FileTooLarge {
+            path: shown.clone(),
+            size,
+            limit,
+        };
+        if sig.len > limit {
+            return Err(too_large(sig.len));
+        }
+        let read = Spooled::read(&candidate.abs, limit, reader.tuning.spool_memory, || {});
+        let mut spooled = match read {
+            Ok(spooled) => Some(spooled),
+            Err(SpoolError::Vanished) => None,
+            Err(SpoolError::TooLarge(size)) => return Err(too_large(size)),
+            Err(SpoolError::Io(e)) => return Err(io_error(e)),
+        };
+        let after = observe(reader.root, candidate, &mut reader.dirs).map_err(io_error)?;
+        let stable = spooled
+            .as_ref()
+            .is_some_and(|spooled| after == before && spooled.len == sig.len);
+        let Some(spooled) = spooled.as_mut().filter(|_| stable) else {
+            tracing::debug!(path = %shown, attempt, "file changed while it was read");
+            if attempt < READ_ATTEMPTS {
+                reader.carried.read_retries += 1;
+            }
+            reader.dirs.clear();
+            continue;
+        };
+        // Check symlink placeholder and LFS before counting bytes.
+        let repo = candidate
+            .repo
+            .map(|index| (index, &reader.listing.repos[index]));
+        if candidate.index_mode == Some(git::MODE_SYMLINK)
+            && spooled.len <= SYMLINK_PLACEHOLDER_MAX_BYTES
+            && let Some((index, _)) = repo
+            && reader.symlink_support[index] == Some(false)
+        {
+            let bytes = spooled.bytes().map_err(io_error)?;
+            let target = String::from_utf8(bytes).map_err(|e| CaptureError::Symlink {
+                path: shown.clone(),
+                target: String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                reason: "target is not valid UTF-8".into(),
+            })?;
+            let entry = symlink_entry(candidate, &shown, target)?;
+            return Ok(Some((Some(entry), before, 0)));
+        }
+        if spooled.len <= git::LFS_POINTER_MAX_BYTES
+            && let Some((_, repo)) = repo
+            && git::is_lfs_pointer(&spooled.bytes().map_err(io_error)?)
+            && git::has_lfs_filter(&repo.dir, &candidate.rel[candidate.prefix_len..])?
+        {
+            return Err(CaptureError::LfsNotHydrated { path: shown });
+        }
+
+        let prev = running_bytes.fetch_add(spooled.len, Ordering::Relaxed);
+        if prev.saturating_add(spooled.len) > max_total_bytes {
+            *reader.total_bytes = spooled.len;
+            return Ok(None);
+        }
+
+        let store_error = |source| CaptureError::Store {
+            path: shown.clone(),
+            source,
+        };
+        if reader
+            .store
+            .contains(&spooled.digest)
+            .map_err(store_error)?
+        {
+            reader.carried.objects_reused += 1;
+        } else {
+            let expected = spooled.digest.clone();
+            let store = reader.store;
+            let (digest, len) = spooled
+                .with_reader(|r| store.put(r, Some(&expected)))
+                .map_err(io_error)?
+                .map_err(store_error)?;
+            if digest != expected || len != spooled.len {
+                return Err(store_error(StoreError::DigestMismatch {
+                    expected,
+                    actual: digest,
+                }));
+            }
+            reader.carried.objects_stored += 1;
+            reader.carried.bytes_stored += len;
+        }
+        let file_bytes = spooled.len;
+        let entry = Entry::File {
+            path: candidate.rel.clone(),
+            digest: spooled.digest.clone(),
+            size: file_bytes,
+            executable: sig
+                .executable()
+                .unwrap_or(candidate.index_mode == Some(git::MODE_EXECUTABLE)),
+        };
+        return Ok(Some((Some(entry), before, file_bytes)));
+    }
+    Err(CaptureError::FileChanged {
+        path: shown,
+        attempts: READ_ATTEMPTS,
+    })
 }
 
 /// A wildcard-free `include_ignored` entry is a required input: it must be
@@ -515,16 +881,86 @@ fn changed_since(
             let path = before.symmetric_difference(&after).next();
             return Ok(Some(path.map(|p| p.to_string()).unwrap_or_default()));
         }
+        let n = pass.listing.candidates.len();
+        if n >= 64 {
+            let workers = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .clamp(1, 16)
+                .min((n / 32).max(1));
+            if workers > 1 {
+                let next = AtomicUsize::new(0);
+                let first_hit = AtomicUsize::new(usize::MAX);
+                const CHUNK: usize = 32;
+                let check_worker = || -> Option<(usize, Result<String, CaptureError>)> {
+                    let mut dirs = DirCache::default();
+                    let mut best: Option<(usize, Result<String, CaptureError>)> = None;
+                    loop {
+                        let start = next.fetch_add(CHUNK, Ordering::Relaxed);
+                        if start >= n || start >= first_hit.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let end = (start + CHUNK).min(n);
+                        for idx in start..end {
+                            if idx >= first_hit.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let candidate = &pass.listing.candidates[idx];
+                            let captured = &pass.observed[idx];
+                            match observe(&root.path, candidate, &mut dirs) {
+                                Ok(current) if current == *captured => {}
+                                Ok(_) => {
+                                    first_hit.fetch_min(idx, Ordering::Relaxed);
+                                    best = Some((idx, Ok(format!("{prefix}{}", candidate.rel))));
+                                    break;
+                                }
+                                Err(source) => {
+                                    first_hit.fetch_min(idx, Ordering::Relaxed);
+                                    best = Some((
+                                        idx,
+                                        Err(CaptureError::Io {
+                                            path: format!("{prefix}{}", candidate.rel),
+                                            source,
+                                        }),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    best
+                };
+                let hits: Vec<_> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers - 1);
+                    for _ in 1..workers {
+                        handles.push(scope.spawn(check_worker));
+                    }
+                    let mut all = Vec::with_capacity(workers);
+                    if let Some(hit) = check_worker() {
+                        all.push(hit);
+                    }
+                    for handle in handles {
+                        if let Ok(Some(hit)) = handle.join() {
+                            all.push(hit);
+                        }
+                    }
+                    all
+                });
+                if let Some((_, earliest)) = hits.into_iter().min_by_key(|(idx, _)| *idx) {
+                    return Ok(Some(earliest?));
+                }
+                continue;
+            }
+        }
         let mut dirs = DirCache::default();
         for (candidate, captured) in pass.listing.candidates.iter().zip(&pass.observed) {
-            let shown = format!("{prefix}{}", candidate.rel);
             let current =
                 observe(&root.path, candidate, &mut dirs).map_err(|source| CaptureError::Io {
-                    path: shown.clone(),
+                    path: format!("{prefix}{}", candidate.rel),
                     source,
                 })?;
             if current != *captured {
-                return Ok(Some(shown));
+                return Ok(Some(format!("{prefix}{}", candidate.rel)));
             }
         }
     }
@@ -535,49 +971,86 @@ fn changed_since(
 /// reason it cannot exist on Windows, whether it needs a case-sensitive
 /// filesystem, and whether it has symlinks.
 pub(crate) fn tree_facts(manifest: &Manifest) -> (Option<String>, bool, bool) {
-    let mut windows_incompatible = None;
-    let mut has_symlinks = false;
-    // Every path and every directory above it: `Dir/a` and `dir/b` collide
-    // through their directories although the full paths differ.
-    let mut paths = BTreeSet::new();
-    let mut note = |path: &str, windows_incompatible: &mut Option<String>| {
+    fn note_borrowed<'a>(
+        paths: &mut HashSet<Cow<'a, str>>,
+        path: &'a str,
+        windows_incompatible: &mut Option<String>,
+    ) {
         if windows_incompatible.is_none() {
             *windows_incompatible =
                 windows_incompatibility(path).map(|reason| format!("`{path}`: {reason}"));
         }
-        for (end, _) in path.match_indices('/') {
-            paths.insert(path[..end].to_string());
-        }
-        paths.insert(path.to_string());
-    };
-    for root in &manifest.roots {
-        let base = if root.mount == "." {
-            String::new()
-        } else {
-            note(&root.mount, &mut windows_incompatible);
-            format!("{}/", root.mount)
-        };
-        for entry in &root.entries {
-            let path = format!("{base}{}", entry.path());
-            note(&path, &mut windows_incompatible);
-            if let Entry::Symlink { target, .. } = entry {
-                has_symlinks = true;
-                // `.` and `..` steer the target; only its names can be
-                // unrepresentable.
-                let names: Vec<&str> = target
-                    .split('/')
-                    .filter(|c| !matches!(*c, "" | "." | ".."))
-                    .collect();
-                if windows_incompatible.is_none()
-                    && let Some(reason) = windows_incompatibility(&names.join("/"))
-                {
-                    windows_incompatible =
-                        Some(format!("symlink `{path}` -> `{target}`: {reason}"));
+        if paths.insert(Cow::Borrowed(path)) {
+            let mut cur = path;
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if !paths.insert(Cow::Borrowed(parent)) {
+                    break;
                 }
+                cur = parent;
             }
         }
     }
-    let case_sensitive_only = !find_collisions(paths.iter().map(String::as_str)).is_empty();
+
+    let mut windows_incompatible = None;
+    let mut has_symlinks = false;
+    // Every path and every directory above it: `Dir/a` and `dir/b` collide
+    // through their directories although the full paths differ.
+    let est: usize = manifest.roots.iter().map(|r| r.entries.len()).sum();
+    let mut paths: HashSet<Cow<'_, str>> = HashSet::with_capacity(est + est / 4);
+    for root in &manifest.roots {
+        if root.mount == "." {
+            for entry in &root.entries {
+                let path = entry.path();
+                note_borrowed(&mut paths, path, &mut windows_incompatible);
+                if let Entry::Symlink { target, .. } = entry {
+                    has_symlinks = true;
+                    let names: Vec<&str> = target
+                        .split('/')
+                        .filter(|c| !matches!(*c, "" | "." | ".."))
+                        .collect();
+                    if windows_incompatible.is_none()
+                        && let Some(reason) = windows_incompatibility(&names.join("/"))
+                    {
+                        windows_incompatible =
+                            Some(format!("symlink `{path}` -> `{target}`: {reason}"));
+                    }
+                }
+            }
+        } else {
+            note_borrowed(&mut paths, &root.mount, &mut windows_incompatible);
+            let base = format!("{}/", root.mount);
+            for entry in &root.entries {
+                let path = format!("{base}{}", entry.path());
+                if windows_incompatible.is_none() {
+                    windows_incompatible =
+                        windows_incompatibility(&path).map(|reason| format!("`{path}`: {reason}"));
+                }
+                let mut cur: &str = &path;
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    if paths.contains(parent) {
+                        break;
+                    }
+                    paths.insert(Cow::Owned(parent.to_string()));
+                    cur = parent;
+                }
+                if let Entry::Symlink { target, .. } = entry {
+                    has_symlinks = true;
+                    let names: Vec<&str> = target
+                        .split('/')
+                        .filter(|c| !matches!(*c, "" | "." | ".."))
+                        .collect();
+                    if windows_incompatible.is_none()
+                        && let Some(reason) = windows_incompatibility(&names.join("/"))
+                    {
+                        windows_incompatible =
+                            Some(format!("symlink `{path}` -> `{target}`: {reason}"));
+                    }
+                }
+                paths.insert(Cow::Owned(path));
+            }
+        }
+    }
+    let case_sensitive_only = !find_collisions(paths.iter().map(Cow::as_ref)).is_empty();
     (windows_incompatible, case_sensitive_only, has_symlinks)
 }
 

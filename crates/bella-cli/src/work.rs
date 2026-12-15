@@ -19,7 +19,6 @@ use bella_core::job::{CommandSpec, JobSpec};
 use bella_core::platform::Platform;
 use bella_core::resources::ResourceVector;
 use bella_core::snapshot::Entry;
-use bella_core::store::ObjectStore;
 use bella_core::{ApiError, Digest, ErrorCode};
 use bella_recipe::{Issue, LoadError, Overrides, PolicyLimits, RecipeFile};
 use std::collections::BTreeSet;
@@ -386,6 +385,7 @@ pub fn submit(
             key: idempotency_key,
             session,
             source: full_snapshot,
+            already_uploaded: false,
         },
         &pinned.local,
         captured,
@@ -422,15 +422,94 @@ fn capture(prepared: &Prepared) -> Result<PinnedCapture, WorkError> {
     })
 }
 
+const UPLOAD_CONCURRENCY: usize = 16;
+
 fn scope(captured: &mut CaptureResult, inputs: &[String]) -> Result<(), WorkError> {
     if !inputs.is_empty() {
         crate::components::scope(&mut captured.manifest, inputs)?;
-        captured.snapshot_id = captured.manifest.id();
-        captured
-            .meta
-            .roots
-            .retain(|r| captured.manifest.roots.iter().any(|s| s.mount == r.mount));
-        let paths = captured
+        refresh_scoped_metadata(captured, inputs);
+    }
+    Ok(())
+}
+
+/// Build a scoped `CaptureResult` directly from `&CaptureResult` without
+/// cloning non-matching entries of the full repository manifest.
+fn scope_from_capture(
+    source: &CaptureResult,
+    inputs: &[String],
+) -> Result<CaptureResult, WorkError> {
+    if inputs.is_empty() {
+        return Ok(source.clone());
+    }
+    let manifest = crate::components::scope_from(&source.manifest, inputs)?;
+    let mut scoped = CaptureResult {
+        snapshot_id: manifest.id(),
+        manifest,
+        meta: source.meta.clone(),
+        stats: source.stats,
+        excluded_secrets: source.excluded_secrets.clone(),
+        warnings: source.warnings.clone(),
+    };
+    refresh_scoped_metadata(&mut scoped, inputs);
+    Ok(scoped)
+}
+
+fn refresh_scoped_metadata(captured: &mut CaptureResult, inputs: &[String]) {
+    captured.snapshot_id = captured.manifest.id();
+    captured
+        .meta
+        .roots
+        .retain(|r| captured.manifest.roots.iter().any(|s| s.mount == r.mount));
+    // A subset of a Windows-compatible, collision-free manifest is guaranteed
+    // to remain Windows-compatible and collision-free; only re-scan when the
+    // superset had a finding.
+    let recheck_windows = captured.meta.windows_incompatible.is_some();
+    let recheck_collisions = captured.meta.case_sensitive_only;
+    let mut windows_incompatible = None;
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut symlinks = 0u64;
+    let mut has_only_dot = true;
+    for root in &captured.manifest.roots {
+        if root.mount != "." {
+            has_only_dot = false;
+        }
+        for entry in &root.entries {
+            match entry {
+                Entry::File { size, .. } => {
+                    files += 1;
+                    bytes += *size;
+                }
+                Entry::Symlink { .. } => {
+                    symlinks += 1;
+                }
+                Entry::Dir { .. } => {}
+            }
+            if recheck_windows && windows_incompatible.is_none() {
+                if root.mount == "." {
+                    windows_incompatible =
+                        bella_core::snapshot::windows_incompatibility(entry.path());
+                } else {
+                    let full = format!("{}/{}", root.mount, entry.path());
+                    windows_incompatible = bella_core::snapshot::windows_incompatibility(&full);
+                }
+            }
+        }
+    }
+    captured.meta.windows_incompatible = windows_incompatible;
+    captured.meta.case_sensitive_only = if !recheck_collisions {
+        false
+    } else if has_only_dot {
+        !bella_core::snapshot::find_collisions(
+            captured
+                .manifest
+                .roots
+                .iter()
+                .flat_map(|r| r.entries.iter().map(Entry::path)),
+        )
+        .is_empty()
+    } else {
+        let paths: Vec<String> = captured
             .manifest
             .roots
             .iter()
@@ -443,29 +522,17 @@ fn scope(captured: &mut CaptureResult, inputs: &[String]) -> Result<(), WorkErro
                     }
                 })
             })
-            .collect::<Vec<_>>();
-        captured.meta.windows_incompatible = paths
-            .iter()
-            .find_map(|path| bella_core::snapshot::windows_incompatibility(path));
-        captured.meta.case_sensitive_only =
-            !bella_core::snapshot::find_collisions(paths.iter().map(String::as_str)).is_empty();
-        captured.stats.files = captured.manifest.file_count();
-        captured.stats.bytes = captured.manifest.total_bytes();
-        captured.excluded_secrets.retain(|path| {
-            inputs
-                .iter()
-                .any(|input| crate::components::includes(input, path))
-        });
-        captured.stats.symlinks = captured
-            .manifest
-            .roots
-            .iter()
-            .flat_map(|r| &r.entries)
-            .filter(|entry| matches!(entry, Entry::Symlink { .. }))
-            .count() as u64;
-        captured.meta.has_symlinks = captured.stats.symlinks > 0;
-    }
-    Ok(())
+            .collect();
+        !bella_core::snapshot::find_collisions(paths.iter().map(String::as_str)).is_empty()
+    };
+    captured.stats.files = files;
+    captured.stats.bytes = bytes;
+    captured.stats.symlinks = symlinks;
+    captured.meta.has_symlinks = symlinks > 0;
+    let matcher = crate::components::InputMatcher::new(inputs);
+    captured
+        .excluded_secrets
+        .retain(|path| matcher.matches(path));
 }
 
 struct Submission<'a> {
@@ -474,6 +541,25 @@ struct Submission<'a> {
     key: &'a str,
     session: Option<SessionInfo>,
     source: bella_core::SnapshotId,
+    /// When `true`, objects for this component were already uploaded in a
+    /// combined batch across the build selection.
+    already_uploaded: bool,
+}
+
+fn collect_digests(
+    manifest: &bella_core::snapshot::Manifest,
+    out: &mut Vec<Digest>,
+    seen: &mut BTreeSet<Digest>,
+) {
+    for root in &manifest.roots {
+        for entry in &root.entries {
+            if let Entry::File { digest, .. } = entry
+                && seen.insert(digest.clone())
+            {
+                out.push(digest.clone());
+            }
+        }
+    }
 }
 
 fn publish(
@@ -485,27 +571,25 @@ fn publish(
 ) -> Result<Submitted, WorkError> {
     let full_snapshot = submission.source;
     let origin = origin_platform()?;
-    let mut digests = Vec::new();
-    let mut seen = BTreeSet::new();
-    for root in &captured.manifest.roots {
-        for entry in &root.entries {
-            if let Entry::File { digest, .. } = entry
-                && seen.insert(digest.clone())
-            {
-                digests.push(digest.clone());
-            }
-        }
-    }
-    let remote = client.object_store();
-    let missing = remote.missing(&digests).map_err(store_error)?;
-    let mut uploaded_bytes = 0;
-    for digest in &missing {
-        uploaded_bytes += upload(local, &remote, digest)?;
-    }
+    let (uploaded_objects, uploaded_bytes) = if submission.already_uploaded {
+        (0, 0)
+    } else {
+        let mut digests = Vec::new();
+        let mut seen = BTreeSet::new();
+        collect_digests(&captured.manifest, &mut digests, &mut seen);
+        let remote = client.object_store();
+        let missing = remote.missing(&digests).map_err(store_error)?;
+        let bytes = remote
+            .put_compressed_batch(&missing, UPLOAD_CONCURRENCY, |digest| {
+                local.open_compressed(digest)
+            })
+            .map_err(store_error)?;
+        (missing.len() as u64, bytes)
+    };
     tracing::info!(
         files = captured.stats.files,
         bytes = captured.stats.bytes,
-        uploaded = missing.len(),
+        uploaded = uploaded_objects,
         uploaded_bytes,
         "snapshot captured and uploaded"
     );
@@ -529,7 +613,7 @@ fn publish(
     )?;
     let mut warnings = prepared.warnings;
     if !prepared.inputs.is_empty() {
-        warnings.push(format!("Component {} uses {} declared inputs ({} entries with file content); full source capture {}, component snapshot {}.", prepared.spec.recipe, prepared.inputs.len(), captured.manifest.file_count(), full_snapshot, captured.snapshot_id));
+        warnings.push(format!("Component {} uses {} declared inputs ({} entries with file content); full source capture {}, component snapshot {}.", prepared.spec.recipe, prepared.inputs.len(), captured.stats.files, full_snapshot, captured.snapshot_id));
     }
     if job.is_settled() {
         warnings.push(format!(
@@ -560,7 +644,7 @@ fn publish(
         job,
         snapshot,
         source_snapshot_id: full_snapshot,
-        uploaded_objects: missing.len() as u64,
+        uploaded_objects,
         uploaded_bytes,
         capture: captured,
         warnings,
@@ -696,23 +780,40 @@ pub fn submit_build(
     };
     let mut receipt = bella_mcp::BuildReceipt {
         source_snapshot_id: source.clone(),
-        components: Vec::new(),
+        components: Vec::with_capacity(jobs.len()),
         stopped_at: None,
         error: None,
     };
-    for unit in &jobs {
-        let prepared = &unit.prepared;
-        if !prepared.inputs.is_empty() {
-            crate::components::scope(&mut pinned.source.manifest.clone(), &prepared.inputs)?;
-        }
+    // Validate AND materialize each unit's scoped capture in ONE pass (no double clone/scope).
+    let mut scoped_jobs = Vec::with_capacity(jobs.len());
+    let mut all_digests = Vec::new();
+    let mut seen_digests = BTreeSet::new();
+    for unit in jobs {
+        let scoped = scope_from_capture(&pinned.source, &unit.prepared.inputs)?;
+        collect_digests(&scoped.manifest, &mut all_digests, &mut seen_digests);
+        scoped_jobs.push((unit, scoped));
     }
+    // Single combined missing check + single concurrent compressed upload across all units.
+    let remote = client.object_store();
+    let missing = remote.missing(&all_digests).map_err(store_error)?;
+    if !missing.is_empty() {
+        let _ = remote
+            .put_compressed_batch(&missing, UPLOAD_CONCURRENCY, |digest| {
+                pinned.local.open_compressed(digest)
+            })
+            .map_err(store_error)?;
+    }
+
     let mut published = std::collections::BTreeMap::new();
-    for crate::distribute::Unit {
-        prepared,
-        context,
-        share,
-        imports,
-    } in jobs
+    for (
+        crate::distribute::Unit {
+            prepared,
+            context,
+            share,
+            imports,
+        },
+        captured,
+    ) in scoped_jobs
     {
         let mut selected = claim.clone();
         selected.share = share;
@@ -733,14 +834,13 @@ pub fn submit_build(
                 format!("{}:{}:{recipe}", prepared.project, build.build_key).as_bytes()
             )
         );
-        let mut captured = pinned.source.clone();
-        scope(&mut captured, &prepared.inputs)?;
         let params = Submission {
             build: Some(selected),
             cache_context: context,
             key: &key,
             session: session.clone(),
             source: source.clone(),
+            already_uploaded: true,
         };
         match publish(client, prepared, params, &pinned.local, captured) {
             Ok(submitted) => {
@@ -761,16 +861,6 @@ pub fn submit_build(
         }
     }
     Ok(receipt)
-}
-
-fn upload(
-    local: &bella_store::FsStore,
-    remote: &dyn ObjectStore,
-    digest: &Digest,
-) -> Result<u64, WorkError> {
-    let mut reader = local.open(digest).map_err(store_error)?;
-    let (_, size) = remote.put(&mut reader, Some(digest)).map_err(store_error)?;
-    Ok(size)
 }
 
 fn store_error(error: bella_core::store::StoreError) -> WorkError {

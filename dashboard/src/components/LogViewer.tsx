@@ -4,7 +4,7 @@
 // Log text is untrusted. It is cleaned of terminal escapes and rendered as
 // text nodes only: no markup is interpreted, nothing is turned into a link.
 
-import { useCallback, useEffect, useReducer, useRef } from 'react';
+import { memo, useCallback, useEffect, useReducer, useRef } from 'react';
 import { api } from '../api/client';
 import type { LogPage } from '../api/schemas';
 import { sanitizeLogText } from '../lib/ansi';
@@ -98,7 +98,7 @@ export function logReducer(state: LogState, action: LogAction): LogState {
 
 const STREAM_LABEL: Record<string, string> = { stdout: 'out', stderr: 'err', system: 'worker' };
 
-export function LogViewer({
+export const LogViewer = memo(function LogViewer({
   jobId,
   steps,
   running,
@@ -118,24 +118,36 @@ export function LogViewer({
 }) {
   const [state, dispatch] = useReducer(logReducer, initialLogState);
   const generation = useRef(0);
+  const inFlight = useRef<AbortController | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const cursor = useRef<string | undefined>(undefined);
   cursor.current = state.cursor;
 
   const load = useCallback(
     async (mode: 'next' | 'tail') => {
+      inFlight.current?.abort();
+      const controller = new AbortController();
+      inFlight.current = controller;
       const mine = generation.current;
       dispatch({ type: 'loading' });
       try {
-        const page = await api.logs(jobId, {
-          step: step || undefined,
-          cursor: mode === 'next' ? cursor.current : undefined,
-          tail: mode === 'tail' ? true : undefined,
-          limit_bytes: PAGE_BYTES,
-        });
-        if (generation.current === mine) dispatch({ type: 'page', page, tail: mode === 'tail' });
+        const page = await api.logs(
+          jobId,
+          {
+            step: step || undefined,
+            cursor: mode === 'next' ? cursor.current : undefined,
+            tail: mode === 'tail' ? true : undefined,
+            limit_bytes: PAGE_BYTES,
+          },
+          controller.signal,
+        );
+        if (generation.current === mine && !controller.signal.aborted) {
+          dispatch({ type: 'page', page, tail: mode === 'tail' });
+        }
       } catch (error) {
-        if (generation.current === mine) dispatch({ type: 'error', error });
+        if (generation.current === mine && !controller.signal.aborted) {
+          dispatch({ type: 'error', error });
+        }
       }
     },
     [jobId, step],
@@ -147,6 +159,9 @@ export function LogViewer({
     cursor.current = undefined;
     dispatch({ type: 'reset' });
     void load('next');
+    return () => {
+      inFlight.current?.abort();
+    };
   }, [load]);
 
   // Following: keep asking for the next page until the log is complete.
@@ -245,4 +260,4 @@ export function LogViewer({
       </div>
     </div>
   );
-}
+});

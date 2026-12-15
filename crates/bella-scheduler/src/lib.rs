@@ -120,6 +120,7 @@ pub use model::{
 
 use bella_core::job::{MachineBlocker, QueueReason, QueueReasonCode};
 use bella_core::{JobId, MachineId};
+use std::collections::{BTreeMap, HashMap};
 
 /// Decide which queued jobs to offer to which machines.
 ///
@@ -138,15 +139,34 @@ pub fn schedule(state: &FleetState) -> Schedule {
     engine::schedule(state)
 }
 
+/// Run [`schedule`] and collect [`dependency_warnings`] for every queued job
+/// with capability requirements while building the fleet index only once.
+pub fn schedule_and_warnings(
+    state: &FleetState,
+) -> (Schedule, BTreeMap<JobId, Vec<MachineBlocker>>) {
+    engine::schedule_and_warnings(state)
+}
+
 /// Declared dependencies that prevent otherwise compatible workers from taking this job.
 pub fn dependency_warnings(state: &FleetState, job: &QueuedJob) -> Vec<MachineBlocker> {
     eligibility::Fleet::new(state).dependency_warnings(job)
+}
+
+/// Compute [`dependency_warnings`] for every queued job that declares
+/// capability requirements, sharing a single indexed fleet view.
+pub fn dependency_warnings_all(state: &FleetState) -> BTreeMap<JobId, Vec<MachineBlocker>> {
+    engine::dependency_warnings_all(state)
 }
 
 /// Where `job` stands in the order jobs are served: higher priority bands
 /// first (after aging), then by queue time. `None` when it is not queued.
 pub fn queue_position(state: &FleetState, job: &JobId) -> Option<u32> {
     engine::queue_position(state, job)
+}
+
+/// Queue positions for every queued job in `state`, computed in one pass.
+pub fn queue_positions(state: &FleetState) -> HashMap<JobId, u32> {
+    engine::queue_positions(state)
 }
 
 /// Why `job` is still queued, or `Schedulable` when the next [`schedule`]

@@ -303,11 +303,30 @@ pub(crate) fn tree_bytes(root: &Path) -> u64 {
             continue;
         };
         for entry in reader.flatten() {
-            let path = entry.path();
-            match kind_of(&path) {
-                Kind::File(size) => total = total.saturating_add(size),
-                Kind::Dir => pending.push(path),
-                Kind::Other => {}
+            #[cfg(windows)]
+            {
+                let path = entry.path();
+                match kind_of(&path) {
+                    Kind::File(size) => total = total.saturating_add(size),
+                    Kind::Dir => pending.push(path),
+                    Kind::Other => {}
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    pending.push(entry.path());
+                } else if ft.is_file()
+                    && let Ok(meta) = entry.metadata()
+                {
+                    total = total.saturating_add(meta.len());
+                }
             }
         }
     }

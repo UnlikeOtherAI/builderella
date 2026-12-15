@@ -189,12 +189,81 @@ impl JournalTx<'_> {
     ///
     /// Nothing here stops a process or frees a started attempt's
     /// resources; the worker does the stopping and reports the release.
+    /// Fast read-only pre-check for [`Self::expire`]: returns `true` when at
+    /// least one active attempt needs releasing or cancelling at `now`.
+    pub(crate) fn has_expirable(&self, now: UnixMillis) -> Result<bool> {
+        self.require_boot()?;
+        let mut stmt = self.db(self.conn.prepare_cached(
+            "SELECT state, expires_at, authority FROM attempts \
+                 WHERE state != 'released' ORDER BY rowid",
+        ))?;
+        let mut rows = self.db(stmt.query(params![]))?;
+        let now_db = time_to_db(now);
+        let mut limit: Option<Option<u64>> = None;
+        while let Some(row) = self.db(rows.next())? {
+            let state_str = self
+                .db(row.get_ref(0))?
+                .as_str()
+                .map_err(|e| JournalError::corrupt("attempt state", e))?;
+            let state: LocalAttemptState = from_text(state_str, "attempt state")?;
+            if state == LocalAttemptState::OfferHeld {
+                let expires_at: i64 = self.db(row.get(1))?;
+                if now_db >= expires_at {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if !runs_under_authority(state) {
+                continue;
+            }
+            let auth_ref = self.db(row.get_ref(2))?;
+            let Some(auth_str) = (match auth_ref {
+                rusqlite::types::ValueRef::Null => None,
+                rusqlite::types::ValueRef::Text(_) => Some(
+                    auth_ref
+                        .as_str()
+                        .map_err(|e| JournalError::corrupt("execution authority", e))?,
+                ),
+                _ => {
+                    return Err(JournalError::corrupt(
+                        "execution authority",
+                        "expected text",
+                    ));
+                }
+            }) else {
+                return Err(JournalError::corrupt(
+                    "attempt",
+                    "it was started without an authority",
+                ));
+            };
+            let authority: ExecutionAuthority =
+                crate::codec::from_json(auth_str, "execution authority")?;
+            // Fast path: if `now` is strictly before both `hard_deadline` and
+            // `valid_until`, the attempt cannot possibly be expired regardless
+            // of `max_disconnected_secs`, so skip loading `identity.policy`.
+            if now < authority.hard_deadline && now < authority.valid_until {
+                continue;
+            }
+            let cap = match limit {
+                Some(cap) => cap,
+                None => {
+                    let cap = self.max_disconnected_secs()?;
+                    limit = Some(cap);
+                    cap
+                }
+            };
+            if authority_expiry(&authority, cap, now).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn expire(&self, now: UnixMillis) -> Result<ExpireReport> {
         self.require_boot()?;
-        let limit = self.max_disconnected_secs()?;
         let rows = self.all(
             "SELECT attempt_id, generation, state, expires_at, authority FROM attempts \
-             ORDER BY rowid",
+             WHERE state != 'released' ORDER BY rowid",
             params![],
             |row| {
                 Ok(Governed {
@@ -206,6 +275,10 @@ impl JournalTx<'_> {
                 })
             },
         )?;
+        if rows.is_empty() {
+            return Ok(ExpireReport::default());
+        }
+        let mut limit: Option<Option<u64>> = None;
         let mut report = ExpireReport::default();
         for row in rows {
             let state: LocalAttemptState = from_text(&row.state, "attempt state")?;
@@ -232,7 +305,15 @@ impl JournalTx<'_> {
                     "it was started without an authority",
                 ));
             };
-            if let Some(reason) = authority_expiry(&authority, limit, now) {
+            let cap = match limit {
+                Some(cap) => cap,
+                None => {
+                    let cap = self.max_disconnected_secs()?;
+                    limit = Some(cap);
+                    cap
+                }
+            };
+            if let Some(reason) = authority_expiry(&authority, cap, now) {
                 let why = match reason {
                     ExpiryReason::HardDeadline => "the attempt's hard deadline passed",
                     ExpiryReason::AuthorityLapsed => {

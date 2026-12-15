@@ -279,7 +279,7 @@ fn fetch(
         if call.shutdown.load(Ordering::SeqCst) {
             return Err(Failure::Abandoned);
         }
-        let file = match call.fleet.fetch_artifact(id, &artifact.path, dest) {
+        let file = match call.fleet.fetch_artifact_view(id, artifact, dest) {
             Ok(file) => file,
             Err(error) => {
                 return Err(Failure::Api {

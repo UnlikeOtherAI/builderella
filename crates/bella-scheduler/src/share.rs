@@ -27,7 +27,7 @@ impl Totals {
     pub(crate) fn of(machines: &[&MachineState]) -> Self {
         let mut total = ResourceVector::ZERO;
         for machine in machines.iter().filter(|m| m.policy.physical_host.is_none()) {
-            total = total.saturating_add(&machine.managed_ceiling);
+            total.add_assign_saturating(&machine.managed_ceiling);
         }
         Self { total }
     }
@@ -45,19 +45,32 @@ impl Totals {
 
     /// How much of the fleet `free` still represents in its tightest
     /// dimension. Disk is skipped when the fleet's disk is unbounded.
+    #[allow(dead_code)]
     pub(crate) fn headroom(&self, free: &ResourceVector) -> u64 {
-        let mut dims = vec![
-            (free.cpu_milli, self.total.cpu_milli),
-            (free.memory_bytes, self.total.memory_bytes),
-        ];
-        if self.total.disk_bytes != u64::MAX {
-            dims.push((free.disk_bytes, self.total.disk_bytes));
+        self.headroom_scalars(free.cpu_milli, free.memory_bytes, free.disk_bytes)
+    }
+
+    /// Allocation-free headroom calculation directly from scalar free dimensions.
+    pub(crate) fn headroom_scalars(
+        &self,
+        cpu_milli: u64,
+        memory_bytes: u64,
+        disk_bytes: u64,
+    ) -> u64 {
+        let mut best: Option<u64> = None;
+        if self.total.cpu_milli > 0 {
+            let r = ratio(cpu_milli, self.total.cpu_milli);
+            best = Some(best.map_or(r, |b| b.min(r)));
         }
-        dims.into_iter()
-            .filter(|(_, total)| *total > 0)
-            .map(|(value, total)| ratio(value, total))
-            .min()
-            .unwrap_or(0)
+        if self.total.memory_bytes > 0 {
+            let r = ratio(memory_bytes, self.total.memory_bytes);
+            best = Some(best.map_or(r, |b| b.min(r)));
+        }
+        if self.total.disk_bytes != u64::MAX && self.total.disk_bytes > 0 {
+            let r = ratio(disk_bytes, self.total.disk_bytes);
+            best = Some(best.map_or(r, |b| b.min(r)));
+        }
+        best.unwrap_or(0)
     }
 }
 

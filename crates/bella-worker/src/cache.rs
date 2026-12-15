@@ -3,7 +3,7 @@
 use bella_core::AttemptId;
 use bella_core::ids::Digest;
 use bella_core::store::{ObjectStore, StoreError};
-use bella_store::{FsStore, GcReport, Verification};
+use bella_store::{FsStore, GcReport, StoreOptions, Verification};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
@@ -30,7 +30,13 @@ pub(crate) struct ObjectCache {
 impl ObjectCache {
     pub(crate) fn open(root: &Path, remote: Arc<dyn ObjectStore>) -> Result<Self, StoreError> {
         Ok(Self {
-            local: FsStore::open(root)?,
+            local: FsStore::open_with(
+                root,
+                StoreOptions {
+                    durable: false,
+                    ..StoreOptions::default()
+                },
+            )?,
             remote,
             pins: Mutex::new(BTreeMap::new()),
         })
@@ -153,6 +159,10 @@ impl ObjectStore for ObjectCache {
             Some(size) => Ok(Some(size)),
             None => self.remote.size(digest),
         }
+    }
+
+    fn verifies_on_open(&self) -> bool {
+        self.local.verifies_on_open()
     }
 }
 

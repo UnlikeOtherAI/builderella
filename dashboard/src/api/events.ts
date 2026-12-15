@@ -46,16 +46,28 @@ export function createSseParser(onMessage: (message: SseMessage) => void) {
 
   return {
     feed(chunk: string): void {
+      if (chunk.length === 0) return;
       buffer += chunk;
-      for (;;) {
-        const match = /\r\n|\n|\r/.exec(buffer);
-        if (!match) return;
+      const len = buffer.length;
+      let pos = 0;
+      while (pos < len) {
+        let nl = -1;
+        for (let i = pos; i < len; i += 1) {
+          const code = buffer.charCodeAt(i);
+          if (code === 10 || code === 13) {
+            nl = i;
+            break;
+          }
+        }
+        if (nl === -1) break;
+        const code = buffer.charCodeAt(nl);
         // A lone CR at the very end may be the first half of a CRLF.
-        if (match[0] === '\r' && match.index === buffer.length - 1) return;
-        const text = buffer.slice(0, match.index);
-        buffer = buffer.slice(match.index + match[0].length);
+        if (code === 13 && nl === len - 1) break;
+        const text = buffer.slice(pos, nl);
+        pos = code === 13 && nl + 1 < len && buffer.charCodeAt(nl + 1) === 10 ? nl + 2 : nl + 1;
         line(text);
       }
+      buffer = pos === len ? '' : pos > 0 ? buffer.slice(pos) : buffer;
     },
   };
 }

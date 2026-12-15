@@ -7,16 +7,23 @@ use crate::db::{
 };
 use crate::events::emit;
 use crate::identity::load_principal;
-use crate::{JobCounts, Ledger, LedgerError, QueuedJob, Result, phase, projects};
+use crate::{
+    JobCounts, Ledger, LedgerError, QueuedJob, QueuedJobSnapshot, Result, phase, projects,
+};
+use bella_core::UnixMillis;
 use bella_core::api::{
     AttemptView, EntityKind, JobView, ListJobsQuery, StepView, SubmissionKind, SubmitJobRequest,
 };
-use bella_core::ids::{Digest, JobId, PrincipalId, ProjectId, SnapshotId};
+use bella_core::ids::{Digest, JobId, PrincipalId, ProjectId, SessionId, SnapshotId};
 use bella_core::job::{
     CleanupState, JobPhase, JobSpec, Outcome, Priority, QueueReason, RetryClass,
 };
+use bella_core::platform::Platform;
+use bella_core::snapshot::SnapshotMeta;
 use rusqlite::{Row, params};
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The part of a job that transitions read.
 pub(crate) struct JobRow {
@@ -31,14 +38,13 @@ pub(crate) struct JobRow {
     pub generation: u32,
     pub retry_class: RetryClass,
     pub max_attempts: u32,
-    pub max_log_bytes: u64,
 }
 
 pub(crate) fn load_row(c: &Ctx<'_>, job: &JobId) -> Result<JobRow> {
     opt_row(
         c.conn,
         "SELECT id, project_id, snapshot_id, phase, outcome, cleanup, cancel_requested,
-                generation, retry_class, max_attempts, max_log_bytes
+                generation, retry_class, max_attempts
          FROM jobs WHERE id = ?1",
         params![job.as_str()],
         |row| {
@@ -53,7 +59,6 @@ pub(crate) fn load_row(c: &Ctx<'_>, job: &JobId) -> Result<JobRow> {
                 generation: uint32(row, "generation")?,
                 retry_class: enumeration(row, "retry_class")?,
                 max_attempts: uint32(row, "max_attempts")?,
-                max_log_bytes: uint(row, "max_log_bytes")?,
             })
         },
     )?
@@ -184,133 +189,209 @@ pub(crate) fn requeue(
 
 // -------------------------------------------------------------------- views
 
-const JOB_VIEW: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
+const JOB_VIEW_NO_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
      j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
-     j.environment_id, j.last_event, j.spec, j.dependency_warnings \
+     j.environment_id, j.last_event, j.dependency_warnings \
+     FROM jobs j JOIN projects p ON p.id = j.project_id";
+
+const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
+     j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
+     j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
+     j.environment_id, j.last_event, j.dependency_warnings, j.spec \
+     FROM jobs j JOIN projects p ON p.id = j.project_id";
+
+const JOB_VIEW_QUEUED: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
+     j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
+     j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
+     j.environment_id, j.last_event, j.dependency_warnings, j.queued_at \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
-    let phase: JobPhase = enumeration(row, "phase")?;
+    let phase: JobPhase = enumeration(row, 8)?;
     Ok(JobView {
         failure_help: None,
         submission: None,
-        id: id(row, "id")?,
-        project_id: id(row, "project_id")?,
-        project_name: text(row, "project_name")?,
-        principal_id: id(row, "principal_id")?,
-        session: opt_json(row, "session")?,
-        snapshot_id: snapshot_id(row, "snapshot_id")?,
-        recipe: text(row, "recipe")?,
-        priority: enumeration(row, "priority")?,
+        id: id(row, 0)?,
+        project_id: id(row, 1)?,
+        project_name: text(row, 2)?,
+        principal_id: id(row, 3)?,
+        session: opt_json(row, 4)?,
+        snapshot_id: snapshot_id(row, 5)?,
+        recipe: text(row, 6)?,
+        priority: enumeration(row, 7)?,
         phase,
-        outcome: opt_json(row, "outcome")?,
-        cleanup: enumeration(row, "cleanup")?,
-        cancel_requested: flag(row, "cancel_requested")?,
+        outcome: opt_json(row, 9)?,
+        cleanup: enumeration(row, 10)?,
+        cancel_requested: flag(row, 11)?,
         queue_reason: if phase == JobPhase::Queued {
-            opt_json(row, "queue_reason")?
+            opt_json(row, 12)?
         } else {
             None
         },
-        dependency_warnings: json(row, "dependency_warnings")?,
-        envelope: json(row, "envelope")?,
-        created_at: time(row, "created_at")?,
-        updated_at: time(row, "updated_at")?,
+        envelope: json(row, 13)?,
+        created_at: time(row, 14)?,
+        updated_at: time(row, 15)?,
         attempts: Vec::new(),
-        environment_id: opt_id(row, "environment_id")?,
-        last_event: uint(row, "last_event")?,
+        environment_id: opt_id(row, 16)?,
+        last_event: uint(row, 17)?,
+        dependency_warnings: json(row, 18)?,
         spec: if with_spec {
-            Some(json(row, "spec")?)
+            Some(json(row, 19)?)
         } else {
             None
         },
     })
 }
 
-fn steps(c: &Ctx<'_>, attempt: &str) -> Result<Vec<StepView>> {
-    all_rows(
-        c.conn,
-        "SELECT name, kind, state, exit_code, started_at, finished_at FROM attempt_steps
-         WHERE attempt_id = ?1 ORDER BY position",
-        params![attempt],
-        |row| {
-            Ok(StepView {
-                name: text(row, "name")?,
-                kind: enumeration(row, "kind")?,
-                state: enumeration(row, "state")?,
-                exit_code: row.get::<_, Option<i32>>("exit_code")?,
-                started_at: opt_time(row, "started_at")?,
-                finished_at: opt_time(row, "finished_at")?,
-            })
-        },
-    )
+fn placeholders(n: usize) -> String {
+    let mut s = String::with_capacity(n * 2);
+    for i in 0..n {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
 }
 
-fn attempt_views(c: &Ctx<'_>, job: &JobId) -> Result<Vec<AttemptView>> {
-    let mut views = all_rows(
-        c.conn,
-        "SELECT a.id, a.generation, a.machine_id, m.name AS machine_name, a.phase, a.outcome,
-                a.cleanup, a.uncertain, a.start_committed_at, a.reserved, a.usage, a.offered_at,
-                a.started_at, a.exited_at, a.released_at
-         FROM attempts a JOIN machines m ON m.id = a.machine_id
-         WHERE a.job_id = ?1 ORDER BY a.generation",
-        params![job.as_str()],
-        |row| {
-            Ok(AttemptView {
-                id: id(row, "id")?,
-                generation: uint32(row, "generation")?,
-                machine_id: id(row, "machine_id")?,
-                machine_name: text(row, "machine_name")?,
-                phase: enumeration(row, "phase")?,
-                outcome: opt_json(row, "outcome")?,
-                cleanup: enumeration(row, "cleanup")?,
-                uncertain: flag(row, "uncertain")?,
-                start_committed: opt_time(row, "start_committed_at")?.is_some(),
-                reserved: json(row, "reserved")?,
-                usage: opt_json(row, "usage")?,
-                offered_at: time(row, "offered_at")?,
-                started_at: opt_time(row, "started_at")?,
-                exited_at: opt_time(row, "exited_at")?,
-                released_at: opt_time(row, "released_at")?,
+/// Batch-load attempts, steps, and (if needed) quarantine reasons for a slice
+/// of `JobView`s in 2–3 queries instead of `O(jobs * attempts)` N+1 queries.
+pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Result<()> {
+    if views.is_empty() {
+        return Ok(());
+    }
+    const CHUNK: usize = 400;
+    let mut job_index: HashMap<JobId, usize> = HashMap::with_capacity(views.len());
+    for (idx, v) in views.iter().enumerate() {
+        job_index.insert(v.id.clone(), idx);
+    }
+
+    // Collect `(job_idx, AttemptView)` in generation order across all jobs.
+    let mut attempts_by_id: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut all_attempt_ids: Vec<String> = Vec::new();
+    let mut quarantined: Vec<(usize, usize)> = Vec::new();
+
+    let job_ids: Vec<String> = views.iter().map(|v| v.id.as_str().to_string()).collect();
+    for chunk in job_ids.chunks(CHUNK) {
+        let sql = format!(
+            "SELECT a.job_id, a.id, a.generation, a.machine_id, m.name, a.phase, a.outcome,
+                    a.cleanup, a.uncertain, a.start_committed_at, a.reserved, a.usage,
+                    a.offered_at, a.started_at, a.exited_at, a.released_at
+             FROM attempts a JOIN machines m ON m.id = a.machine_id
+             WHERE a.job_id IN ({})
+             ORDER BY a.job_id, a.generation",
+            placeholders(chunk.len())
+        );
+        let id_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        let mut stmt = c.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(id_refs))?;
+        while let Some(row) = rows.next()? {
+            let job_id: JobId = id(row, 0)?;
+            let Some(&j_idx) = job_index.get(&job_id) else {
+                continue;
+            };
+            let attempt_view = AttemptView {
+                id: id(row, 1)?,
+                generation: uint32(row, 2)?,
+                machine_id: id(row, 3)?,
+                machine_name: text(row, 4)?,
+                phase: enumeration(row, 5)?,
+                outcome: opt_json(row, 6)?,
+                cleanup: enumeration(row, 7)?,
+                uncertain: flag(row, 8)?,
+                start_committed: opt_time(row, 9)?.is_some(),
+                reserved: json(row, 10)?,
+                usage: opt_json(row, 11)?,
+                offered_at: time(row, 12)?,
+                started_at: opt_time(row, 13)?,
+                exited_at: opt_time(row, 14)?,
+                released_at: opt_time(row, 15)?,
                 quarantine_reason: None,
                 steps: Vec::new(),
-            })
-        },
-    )?;
-    for view in &mut views {
-        view.steps = steps(c, view.id.as_str())?;
-        if view.cleanup == CleanupState::Quarantined || view.phase == JobPhase::Quarantined {
-            view.quarantine_reason = quarantine_reason(c, job, view.id.as_str())?;
+            };
+            let is_q = attempt_view.cleanup == CleanupState::Quarantined
+                || attempt_view.phase == JobPhase::Quarantined;
+            let a_id_str = attempt_view.id.as_str().to_string();
+            let a_idx = views[j_idx].attempts.len();
+            views[j_idx].attempts.push(attempt_view);
+            attempts_by_id.insert(a_id_str.clone(), (j_idx, a_idx));
+            all_attempt_ids.push(a_id_str);
+            if is_q {
+                quarantined.push((j_idx, a_idx));
+            }
         }
     }
-    Ok(views)
+
+    for chunk in all_attempt_ids.chunks(CHUNK) {
+        let sql = format!(
+            "SELECT attempt_id, name, kind, state, exit_code, started_at, finished_at
+             FROM attempt_steps
+             WHERE attempt_id IN ({})
+             ORDER BY attempt_id, position",
+            placeholders(chunk.len())
+        );
+        let mut stmt = c.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().map(String::as_str)))?;
+        while let Some(row) = rows.next()? {
+            let aid = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|e| LedgerError::Corrupt(format!("expected text attempt_id: {e}")))?;
+            let Some(&(j_idx, a_idx)) = attempts_by_id.get(aid) else {
+                continue;
+            };
+            views[j_idx].attempts[a_idx].steps.push(StepView {
+                name: text(row, 1)?,
+                kind: enumeration(row, 2)?,
+                state: enumeration(row, 3)?,
+                exit_code: row.get::<_, Option<i32>>(4)?,
+                started_at: opt_time(row, 5)?,
+                finished_at: opt_time(row, 6)?,
+            });
+        }
+    }
+
+    for (j_idx, a_idx) in quarantined {
+        let job_id = views[j_idx].id.clone();
+        let attempt_str = views[j_idx].attempts[a_idx].id.as_str().to_string();
+        views[j_idx].attempts[a_idx].quarantine_reason =
+            quarantine_reason(c, &job_id, &attempt_str)?;
+    }
+
+    Ok(())
 }
 
 pub(crate) fn view(c: &Ctx<'_>, job: &JobId, with_spec: bool) -> Result<JobView> {
-    let mut view = opt_row(
-        c.conn,
-        &format!("{JOB_VIEW} WHERE j.id = ?1"),
-        params![job.as_str()],
-        |row| view_from(row, with_spec),
-    )?
+    let sql = if with_spec {
+        format!("{JOB_VIEW_WITH_SPEC} WHERE j.id = ?1")
+    } else {
+        format!("{JOB_VIEW_NO_SPEC} WHERE j.id = ?1")
+    };
+    let mut view = opt_row(c.conn, &sql, params![job.as_str()], |row| {
+        view_from(row, with_spec)
+    })?
     .ok_or_else(|| LedgerError::NotFound(format!("job {job}")))?;
-    view.attempts = attempt_views(c, job)?;
+    attach_attempts_batch(c, std::slice::from_mut(&mut view))?;
     Ok(view)
 }
 
-/// Views of the jobs selected by a `WHERE ... ORDER BY ... LIMIT` tail.
-pub(crate) fn views_where(
-    c: &Ctx<'_>,
-    tail: &str,
-    params: impl rusqlite::Params,
-) -> Result<Vec<JobView>> {
-    let mut views = all_rows(c.conn, &format!("{JOB_VIEW} {tail}"), params, |row| {
-        view_from(row, false)
-    })?;
-    for view in &mut views {
-        view.attempts = attempt_views(c, &view.id)?;
+/// Queued jobs in submission order with their `queued_at` timestamp, batch-loaded.
+pub(crate) fn queued_views(c: &Ctx<'_>) -> Result<Vec<(bella_core::UnixMillis, JobView)>> {
+    let rows = all_rows(
+        c.conn,
+        &format!("{JOB_VIEW_QUEUED} WHERE j.phase = 'queued' ORDER BY j.seq"),
+        params![],
+        |row| Ok((time(row, 19)?, view_from(row, false)?)),
+    )?;
+    let mut queued_at = Vec::with_capacity(rows.len());
+    let mut views = Vec::with_capacity(rows.len());
+    for (at, v) in rows {
+        queued_at.push(at);
+        views.push(v);
     }
-    Ok(views)
+    attach_attempts_batch(c, &mut views)?;
+    Ok(queued_at.into_iter().zip(views).collect())
 }
 
 fn bind_request_key(
@@ -491,6 +572,7 @@ fn submit(
                                     AND m.retired_at IS NULL)
                         AND NOT EXISTS (SELECT 1 FROM jobs later WHERE later.project_id=j.project_id
                             AND later.principal_id=j.principal_id AND later.snapshot_id=j.snapshot_id
+                            AND later.recipe=j.recipe
                             AND later.spec=j.spec AND later.origin_platform=j.origin_platform
                             AND later.phase='finished' AND later.finished_seq>j.finished_seq
                             AND later.outcome!=?4)
@@ -561,7 +643,7 @@ fn submit(
         ],
     )?;
     bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
-    emit(
+    let last_event = emit(
         c,
         EntityKind::Job,
         job.as_str(),
@@ -577,8 +659,33 @@ fn submit(
     )?;
     if let Some(build) = &request.build {
         crate::distribution::attach(c, &job, build)?;
+        return receipt(&job, SubmissionKind::Created);
     }
-    receipt(&job, SubmissionKind::Created)
+    Ok(JobView {
+        submission: Some(SubmissionKind::Created),
+        id: job,
+        project_id: project.id,
+        project_name: project.name,
+        principal_id: principal.clone(),
+        session: request.session.clone(),
+        snapshot_id: request.snapshot_id.clone(),
+        recipe: spec.recipe.clone(),
+        priority: spec.priority,
+        phase: JobPhase::Queued,
+        outcome: None,
+        failure_help: None,
+        cleanup: CleanupState::NotStarted,
+        cancel_requested: false,
+        queue_reason: None,
+        dependency_warnings: warnings.to_vec(),
+        envelope: spec.envelope.clone(),
+        created_at: c.now,
+        updated_at: c.now,
+        attempts: Vec::new(),
+        environment_id: None,
+        last_event,
+        spec: None,
+    })
 }
 
 fn queued_from(row: &Row<'_>) -> Result<QueuedJob> {
@@ -600,6 +707,190 @@ fn queued_from(row: &Row<'_>) -> Result<QueuedJob> {
         started_attempts: uint32(row, "started_attempts")?,
         last_machine: opt_id(row, "last_machine")?,
     })
+}
+
+/// Load queued jobs for the scheduler using `spec_cache` and `meta_cache` to
+/// skip reading and JSON-deserializing immutable `spec` / `meta` blobs for
+/// jobs and snapshots already seen.
+pub(crate) fn queued_snapshots_in_tx(
+    c: &Ctx<'_>,
+    limit: u32,
+    spec_cache: &std::sync::Mutex<HashMap<JobId, Arc<JobSpec>>>,
+    meta_cache: &std::sync::Mutex<HashMap<SnapshotId, Arc<SnapshotMeta>>>,
+) -> Result<Vec<QueuedJobSnapshot>> {
+    struct Header {
+        job_id: JobId,
+        project_id: ProjectId,
+        session_id: Option<SessionId>,
+        snapshot_id: SnapshotId,
+        origin_platform: Platform,
+        queued_at: UnixMillis,
+        started_attempts: u32,
+    }
+
+    let headers = all_rows(
+        c.conn,
+        "SELECT j.id, j.project_id, j.session_id, j.snapshot_id,
+                j.origin_platform, j.queued_at,
+                CASE WHEN j.generation = 0 THEN 0
+                     ELSE (SELECT COUNT(*) FROM attempts a
+                            WHERE a.job_id = j.id AND a.start_committed_at IS NOT NULL)
+                END AS started_attempts
+         FROM jobs j
+         WHERE j.phase = 'queued'
+         ORDER BY j.seq LIMIT ?1",
+        params![i64::from(limit.max(1))],
+        |row| {
+            Ok(Header {
+                job_id: id(row, 0)?,
+                project_id: id(row, 1)?,
+                session_id: opt_id(row, 2)?,
+                snapshot_id: snapshot_id(row, 3)?,
+                origin_platform: json(row, 4)?,
+                queued_at: time(row, 5)?,
+                started_attempts: uint32(row, 6)?,
+            })
+        },
+    )?;
+
+    if headers.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    const MAX_CACHE: usize = 8192;
+    const CHUNK: usize = 500;
+
+    // Resolve specs from cache; batch-load only misses.
+    let mut resolved_specs: Vec<Option<Arc<JobSpec>>> = Vec::with_capacity(headers.len());
+    let mut missing_spec_indices: Vec<usize> = Vec::new();
+    {
+        let cache = spec_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (i, h) in headers.iter().enumerate() {
+            if let Some(s) = cache.get(&h.job_id) {
+                resolved_specs.push(Some(Arc::clone(s)));
+            } else {
+                resolved_specs.push(None);
+                missing_spec_indices.push(i);
+            }
+        }
+    }
+    if !missing_spec_indices.is_empty() {
+        let mut loaded: HashMap<JobId, Arc<JobSpec>> =
+            HashMap::with_capacity(missing_spec_indices.len());
+        for chunk in missing_spec_indices.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT id, spec FROM jobs WHERE id IN ({})",
+                placeholders(chunk.len())
+            );
+            let id_refs: Vec<&str> = chunk.iter().map(|&i| headers[i].job_id.as_str()).collect();
+            let mut stmt = c.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(id_refs))?;
+            while let Some(row) = rows.next()? {
+                let jid: JobId = id(row, 0)?;
+                let spec: JobSpec = json(row, 1)?;
+                loaded.insert(jid, Arc::new(spec));
+            }
+        }
+        let mut cache = spec_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() + loaded.len() > MAX_CACHE {
+            cache.clear();
+        }
+        for &i in &missing_spec_indices {
+            if let Some(spec) = loaded.get(&headers[i].job_id) {
+                resolved_specs[i] = Some(Arc::clone(spec));
+                cache.insert(headers[i].job_id.clone(), Arc::clone(spec));
+            }
+        }
+    }
+
+    // Resolve snapshot metadata from cache; batch-load only unique misses.
+    let mut resolved_metas: Vec<Option<Arc<SnapshotMeta>>> = Vec::with_capacity(headers.len());
+    let mut missing_meta_ids: Vec<SnapshotId> = Vec::new();
+    let mut missing_meta_seen: std::collections::HashSet<SnapshotId> =
+        std::collections::HashSet::new();
+    {
+        let cache = meta_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for h in &headers {
+            if let Some(m) = cache.get(&h.snapshot_id) {
+                resolved_metas.push(Some(Arc::clone(m)));
+            } else {
+                resolved_metas.push(None);
+                if missing_meta_seen.insert(h.snapshot_id.clone()) {
+                    missing_meta_ids.push(h.snapshot_id.clone());
+                }
+            }
+        }
+    }
+    if !missing_meta_ids.is_empty() {
+        let mut loaded: HashMap<SnapshotId, Arc<SnapshotMeta>> =
+            HashMap::with_capacity(missing_meta_ids.len());
+        for chunk in missing_meta_ids.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT id, meta FROM snapshots WHERE id IN ({})",
+                placeholders(chunk.len())
+            );
+            let id_refs: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+            let mut stmt = c.conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(
+                id_refs.iter().map(String::as_str),
+            ))?;
+            while let Some(row) = rows.next()? {
+                let sid: SnapshotId = snapshot_id(row, 0)?;
+                let meta: SnapshotMeta = json(row, 1)?;
+                loaded.insert(sid, Arc::new(meta));
+            }
+        }
+        let mut cache = meta_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() + loaded.len() > MAX_CACHE {
+            cache.clear();
+        }
+        for (sid, meta) in &loaded {
+            cache.insert(sid.clone(), Arc::clone(meta));
+        }
+        for (i, slot) in resolved_metas.iter_mut().enumerate() {
+            if slot.is_none()
+                && let Some(meta) = loaded.get(&headers[i].snapshot_id)
+            {
+                *slot = Some(Arc::clone(meta));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(headers.len());
+    for ((h, spec), meta) in headers.into_iter().zip(resolved_specs).zip(resolved_metas) {
+        let Some(spec) = spec else {
+            return Err(LedgerError::Corrupt(format!(
+                "missing spec for queued job {}",
+                h.job_id
+            )));
+        };
+        let Some(snapshot_meta) = meta else {
+            return Err(LedgerError::Corrupt(format!(
+                "missing snapshot metadata for {}",
+                h.snapshot_id
+            )));
+        };
+        out.push(QueuedJobSnapshot {
+            job_id: h.job_id,
+            project_id: h.project_id,
+            session_id: h.session_id,
+            snapshot_id: h.snapshot_id,
+            snapshot_meta,
+            origin_platform: h.origin_platform,
+            spec,
+            queued_at: h.queued_at,
+            started_attempts: h.started_attempts,
+        });
+    }
+    Ok(out)
 }
 
 impl Ledger {
@@ -687,21 +978,46 @@ impl Ledger {
                 None => None,
             };
             let limit = i64::from(query.limit.unwrap_or(100).clamp(1, 1000));
-            views_where(
-                c,
-                "WHERE (?1 IS NULL OR j.project_id = ?1)
-                   AND (?2 IS NULL OR j.session_id = ?2)
-                   AND (?3 IS NULL OR (j.phase != 'finished') = ?3)
-                 AND (?5 IS NULL OR j.recipe = ?5)
-                 ORDER BY j.seq DESC LIMIT ?4",
-                params![
-                    project.as_ref().map(ProjectId::as_str),
-                    query.session.as_ref().map(|s| s.as_str()),
-                    query.active,
-                    limit,
-                    query.recipe.as_deref()
-                ],
-            )
+            let mut clauses: Vec<&'static str> = Vec::with_capacity(4);
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(5);
+            if let Some(proj) = &project {
+                clauses.push("j.project_id = ?");
+                values.push(rusqlite::types::Value::Text(proj.as_str().to_string()));
+            }
+            if let Some(session) = &query.session {
+                clauses.push("j.session_id = ?");
+                values.push(rusqlite::types::Value::Text(session.as_str().to_string()));
+            }
+            if let Some(active) = query.active {
+                if active {
+                    clauses.push("j.phase != 'finished'");
+                } else {
+                    clauses.push("j.phase = 'finished'");
+                }
+            }
+            if let Some(recipe) = &query.recipe {
+                clauses.push("j.recipe = ?");
+                values.push(rusqlite::types::Value::Text(recipe.clone()));
+            }
+            values.push(rusqlite::types::Value::Integer(limit));
+
+            let mut sql = String::from(JOB_VIEW_NO_SPEC);
+            if !clauses.is_empty() {
+                sql.push_str(" WHERE ");
+                sql.push_str(&clauses.join(" AND "));
+            }
+            sql.push_str(" ORDER BY j.seq DESC LIMIT ?");
+
+            let mut stmt = c.conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+            let mut views = Vec::new();
+            while let Some(row) = rows.next()? {
+                views.push(view_from(row, false)?);
+            }
+            drop(rows);
+            drop(stmt);
+            attach_attempts_batch(c, &mut views)?;
+            Ok(views)
         })
     }
 

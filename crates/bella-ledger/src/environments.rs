@@ -3,7 +3,7 @@
 
 use crate::db::{
     Ctx, all_rows, enum_text, enumeration, exec, flag, id, json, ms, opt_row, opt_text,
-    snapshot_id, text, time, to_json,
+    snapshot_id, text, time, to_json, uint32,
 };
 use crate::events::emit;
 use crate::jobs::{self, JobRow};
@@ -13,7 +13,7 @@ use crate::{
 };
 use bella_core::UnixMillis;
 use bella_core::api::{EntityKind, EnvironmentState, EnvironmentView};
-use bella_core::ids::{AttemptId, EnvironmentId, JobId};
+use bella_core::ids::{AttemptId, EnvironmentId, JobId, ProjectId};
 use bella_core::lease::Lease;
 use bella_core::protocol::Endpoint;
 use bella_core::resources::ResourceVector;
@@ -247,6 +247,18 @@ pub(crate) fn quarantine_for_attempt(c: &Ctx<'_>, attempt: &AttemptId, reason: &
     Ok(())
 }
 
+pub(crate) fn live_counts_by_project(
+    c: &Ctx<'_>,
+) -> Result<std::collections::HashMap<ProjectId, u32>> {
+    let rows = all_rows(
+        c.conn,
+        "SELECT project_id, COUNT(*) FROM environments WHERE ended_at IS NULL GROUP BY project_id",
+        params![],
+        |row| Ok((id::<ProjectId, _>(row, 0)?, uint32(row, 1)?)),
+    )?;
+    Ok(rows.into_iter().collect())
+}
+
 fn require_live(environment: &EnvironmentView) -> Result<()> {
     if is_live(environment.state) {
         Ok(())
@@ -283,17 +295,31 @@ impl Ledger {
     /// Environments, oldest first. `include_ended = false` leaves out the
     /// ones that have ended.
     pub fn environments(&self, include_ended: bool) -> Result<Vec<EnvironmentView>> {
-        self.read(|c| {
-            all_rows(
-                c.conn,
-                &format!(
-                    "{ENVIRONMENT_VIEW} WHERE (?1 OR e.ended_at IS NULL)
-                     ORDER BY e.created_at, e.id"
-                ),
-                params![include_ended],
-                view_from,
-            )
+        self.read_single(|c| {
+            if include_ended {
+                all_rows(
+                    c.conn,
+                    &format!("{ENVIRONMENT_VIEW} ORDER BY e.created_at, e.id"),
+                    params![],
+                    view_from,
+                )
+            } else {
+                all_rows(
+                    c.conn,
+                    &format!(
+                        "{ENVIRONMENT_VIEW} WHERE e.ended_at IS NULL ORDER BY e.created_at, e.id"
+                    ),
+                    params![],
+                    view_from,
+                )
+            }
         })
+    }
+
+    /// Count of live environments per project, without loading or parsing
+    /// endpoint/lease JSON.
+    pub fn live_environment_counts(&self) -> Result<std::collections::HashMap<ProjectId, u32>> {
+        self.read_single(live_counts_by_project)
     }
 
     /// Renew an environment's lease from now. Fails with `InvalidState`

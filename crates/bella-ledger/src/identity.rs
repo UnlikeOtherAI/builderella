@@ -184,7 +184,7 @@ impl Ledger {
     /// principals and retired or revoked machines are
     /// [`LedgerError::Unauthorized`].
     pub fn authenticate(&self, token_hash: &str) -> Result<Authenticated> {
-        self.read(|c| {
+        self.read_single(|c| {
             let principal = opt_row(
                 c.conn,
                 &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE token_hash = ?1"),
@@ -211,10 +211,46 @@ impl Ledger {
         })
     }
 
+    /// Resolve a principal token hash directly without checking `machines`.
+    pub fn authenticate_principal(&self, token_hash: &str) -> Result<Authenticated> {
+        self.read_single(|c| {
+            let principal = opt_row(
+                c.conn,
+                &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE token_hash = ?1"),
+                params![token_hash],
+                principal_from,
+            )?;
+            match principal {
+                Some(principal) if principal.revoked_at.is_some() => {
+                    Err(LedgerError::Unauthorized("token is revoked".into()))
+                }
+                Some(principal) => Ok(Authenticated::Principal(principal)),
+                None => Err(LedgerError::Unauthorized("unknown token".into())),
+            }
+        })
+    }
+
+    /// Resolve a machine token hash directly without checking `principals`.
+    pub fn authenticate_machine(&self, token_hash: &str) -> Result<Authenticated> {
+        self.read_single(|c| {
+            let machine = opt_row(
+                c.conn,
+                "SELECT id, name FROM machines
+                 WHERE token_hash = ?1 AND lifecycle NOT IN ('retired', 'revoked')",
+                params![token_hash],
+                |row| Ok((id::<MachineId, _>(row, "id")?, text(row, "name")?)),
+            )?;
+            match machine {
+                Some((id, name)) => Ok(Authenticated::Machine { id, name }),
+                None => Err(LedgerError::Unauthorized("unknown token".into())),
+            }
+        })
+    }
+
     /// Revoke a principal's token. Returns `false` when it was already
     /// revoked. Its jobs are not affected.
     pub fn revoke_principal(&self, principal: &PrincipalId) -> Result<bool> {
-        self.write(|c| {
+        let changed = self.write(|c| {
             load_principal(c, principal)?;
             let changed = exec(
                 c.conn,
@@ -232,7 +268,11 @@ impl Ledger {
                 )?;
             }
             Ok(changed == 1)
-        })
+        })?;
+        if changed {
+            self.bump_auth_generation();
+        }
+        Ok(changed)
     }
 
     /// The authorisation check the API layer calls before a privileged

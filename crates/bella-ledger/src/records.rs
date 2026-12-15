@@ -78,6 +78,8 @@ pub struct HeartbeatOutcome {
     pub policy_stale: bool,
     /// The stored policy revision.
     pub policy_revision: u64,
+    /// Whether this heartbeat wrote any event rows (`machine.flags_changed` / `machine.local_control_changed`).
+    pub events_emitted: bool,
 }
 
 /// Input of [`crate::Ledger::register_snapshot`].
@@ -380,4 +382,55 @@ pub struct EnvironmentFinish {
 pub struct AuthorityDue {
     pub target: AttemptTarget,
     pub authority: ExecutionAuthority,
+}
+
+/// Lightweight per-machine projection for liveness sweeps (no inventory/telemetry JSON).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineLiveness {
+    pub id: MachineId,
+    pub lifecycle: bella_core::machine::MachineLifecycle,
+    pub connected: bool,
+    pub last_seen_at: Option<UnixMillis>,
+    pub has_stale_flag: bool,
+    pub has_unreachable_flag: bool,
+    pub has_held_attempts: bool,
+}
+
+/// Lightweight per-held-attempt projection for the scheduler (no `ledger.job` N+1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldAttemptSummary {
+    pub machine_id: MachineId,
+    pub job_id: JobId,
+    pub project_id: ProjectId,
+    pub session_id: Option<SessionId>,
+    pub priority: Priority,
+    pub phase: JobPhase,
+    pub reserved: ResourceVector,
+}
+
+/// Lightweight queued-job snapshot for the scheduler, with cached immutable
+/// `JobSpec` and `SnapshotMeta` handles so repeated ticks and `/explain` calls
+/// skip re-reading and re-parsing JSON blobs from SQLite.
+#[derive(Clone, Debug)]
+pub struct QueuedJobSnapshot {
+    pub job_id: JobId,
+    pub project_id: ProjectId,
+    pub session_id: Option<SessionId>,
+    pub snapshot_id: SnapshotId,
+    pub snapshot_meta: std::sync::Arc<SnapshotMeta>,
+    pub origin_platform: Platform,
+    pub spec: std::sync::Arc<JobSpec>,
+    pub queued_at: UnixMillis,
+    pub started_attempts: u32,
+}
+
+/// Everything the controller needs to assemble `FleetState`, loaded in one
+/// consistent read transaction.
+#[derive(Clone, Debug)]
+pub struct SchedulerSnapshot {
+    pub machines: Vec<MachineStatus>,
+    pub held_attempts: Vec<HeldAttemptSummary>,
+    pub projects: Vec<bella_core::api::ProjectView>,
+    pub live_environments: std::collections::HashMap<ProjectId, u32>,
+    pub queued: Vec<QueuedJobSnapshot>,
 }

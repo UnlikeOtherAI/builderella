@@ -4,13 +4,92 @@ use crate::work::WorkError;
 use bella_client::BlockingClient;
 use bella_core::api::{JobView, ListJobsQuery};
 use bella_core::job::{JobPhase, JobSpec};
-use bella_core::snapshot::Manifest;
+use bella_core::snapshot::{Manifest, RootManifest};
+use std::borrow::Cow;
 
 pub(super) fn includes(root: &str, path: &str) -> bool {
     path == root
         || path
             .strip_prefix(root)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Fast prefix index over declared component input paths.
+///
+/// Sorts inputs once so membership tests run in `O(log I)` via binary search
+/// instead of scanning every input linearly, and records which inputs matched
+/// at least one entry.
+pub struct InputMatcher<'a> {
+    /// `(input_str, original_index)` sorted lexicographically.
+    sorted: Vec<(&'a str, usize)>,
+}
+
+impl<'a> InputMatcher<'a> {
+    pub fn new(inputs: &'a [String]) -> Self {
+        let mut sorted: Vec<(&'a str, usize)> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), i))
+            .collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        Self { sorted }
+    }
+
+    /// Returns whether `path` is covered by at least one input, marking every
+    /// matching input in `matched`.
+    #[inline]
+    pub fn check(&self, path: &str, matched: &mut [bool]) -> bool {
+        // Binary search for the first input strictly greater than `path`.
+        // Any prefix of `path` must appear before `pos` in lexicographic order.
+        let pos = self.sorted.partition_point(|(inp, _)| *inp <= path);
+        let mut keep = false;
+        // Walk backwards only while the input could still be a prefix of `path`.
+        // Because inputs can nest (e.g. `a` and `a/b`), keep checking matching
+        // ancestors, stopping as soon as the first path segment differs.
+        let mut i = pos;
+        while i > 0 {
+            i -= 1;
+            let (inp, orig_idx) = self.sorted[i];
+            if includes(inp, path) {
+                matched[orig_idx] = true;
+                keep = true;
+            } else {
+                // If `inp` shares no common prefix with `path` at the first byte
+                // where they differ, an earlier lexicographic string can only be
+                // a prefix of `path` if `inp` itself started with a shorter prefix
+                // of `path` (e.g., `a/b/c` vs `a/b-other` when `a` is earlier).
+                // Stop once `inp` does not start with the first byte of `path`.
+                let first_diff = inp
+                    .as_bytes()
+                    .iter()
+                    .zip(path.as_bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if first_diff == 0 {
+                    break;
+                }
+            }
+        }
+        keep
+    }
+
+    /// Returns whether `path` is covered by any input (without tracking coverage).
+    #[inline]
+    pub fn matches(&self, path: &str) -> bool {
+        let pos = self.sorted.partition_point(|(inp, _)| *inp <= path);
+        let mut i = pos;
+        while i > 0 {
+            i -= 1;
+            let (inp, _) = self.sorted[i];
+            if includes(inp, path) {
+                return true;
+            }
+            if inp.as_bytes().first() != path.as_bytes().first() {
+                break;
+            }
+        }
+        false
+    }
 }
 
 pub fn shared_inputs(
@@ -37,22 +116,17 @@ pub fn shared_inputs(
 }
 
 pub fn scope(manifest: &mut Manifest, inputs: &[String]) -> Result<(), WorkError> {
+    let matcher = InputMatcher::new(inputs);
     let mut matched = vec![false; inputs.len()];
     for root in &mut manifest.roots {
+        let is_dot = root.mount == ".";
         root.entries.retain(|entry| {
-            let path = if root.mount == "." {
-                entry.path().to_owned()
+            let path: Cow<'_, str> = if is_dot {
+                Cow::Borrowed(entry.path())
             } else {
-                format!("{}/{}", root.mount, entry.path())
+                Cow::Owned(format!("{}/{}", root.mount, entry.path()))
             };
-            let mut keep = false;
-            for (input, seen) in inputs.iter().zip(&mut matched) {
-                if includes(input, &path) {
-                    *seen = true;
-                    keep = true;
-                }
-            }
-            keep
+            matcher.check(&path, &mut matched)
         });
     }
     if let Some(index) = matched.iter().position(|seen| !seen) {
@@ -67,6 +141,87 @@ pub fn scope(manifest: &mut Manifest, inputs: &[String]) -> Result<(), WorkError
     manifest
         .validate()
         .map_err(|e| WorkError::Local(format!("invalid component snapshot: {e}")))
+}
+
+/// Build a scoped manifest directly from `&Manifest` without scanning or
+/// cloning non-matching entries.
+pub fn scope_from(source: &Manifest, inputs: &[String]) -> Result<Manifest, WorkError> {
+    let mut matched = vec![false; inputs.len()];
+    let mut roots = Vec::with_capacity(source.roots.len());
+    let mut non_dot_matcher: Option<InputMatcher<'_>> = None;
+
+    for root in &source.roots {
+        let is_dot = root.mount == ".";
+        let mut entries = Vec::new();
+        if is_dot {
+            // `root.entries` is sorted lexicographically by `entry.path()`, so
+            // for each input `p` both exact match `p` and descendants `p/...`
+            // form contiguous slices found via O(log N) binary search.
+            let mut indices: Vec<usize> = Vec::new();
+            let mut sorted = true;
+            let mut last = 0usize;
+            for (orig_idx, prefix) in inputs.iter().enumerate() {
+                if let Ok(idx) = root.entries.binary_search_by(|e| e.path().cmp(prefix)) {
+                    matched[orig_idx] = true;
+                    if !indices.is_empty() && idx <= last {
+                        sorted = false;
+                    }
+                    last = idx;
+                    indices.push(idx);
+                }
+                let mut slash = String::with_capacity(prefix.len() + 1);
+                slash.push_str(prefix);
+                slash.push('/');
+                let start = root.entries.partition_point(|e| e.path() < slash.as_str());
+                let mut i = start;
+                while i < root.entries.len() && root.entries[i].path().starts_with(slash.as_str()) {
+                    matched[orig_idx] = true;
+                    if !indices.is_empty() && i <= last {
+                        sorted = false;
+                    }
+                    last = i;
+                    indices.push(i);
+                    i += 1;
+                }
+            }
+            if !sorted {
+                indices.sort_unstable();
+                indices.dedup();
+            }
+            entries.reserve(indices.len());
+            for idx in indices {
+                entries.push(root.entries[idx].clone());
+            }
+        } else {
+            let matcher = non_dot_matcher.get_or_insert_with(|| InputMatcher::new(inputs));
+            for entry in &root.entries {
+                let path = format!("{}/{}", root.mount, entry.path());
+                if matcher.check(&path, &mut matched) {
+                    entries.push(entry.clone());
+                }
+            }
+        }
+        if is_dot || !entries.is_empty() {
+            roots.push(RootManifest {
+                mount: root.mount.clone(),
+                entries,
+            });
+        }
+    }
+    if let Some(index) = matched.iter().position(|seen| !seen) {
+        return Err(WorkError::Local(format!(
+            "component input {} matched no captured entry",
+            inputs[index]
+        )));
+    }
+    let manifest = Manifest {
+        version: source.version,
+        roots,
+    };
+    manifest
+        .validate()
+        .map_err(|e| WorkError::Local(format!("invalid component snapshot: {e}")))?;
+    Ok(manifest)
 }
 
 pub fn cache_context(cacheable: bool, context: Option<&str>) -> Result<Option<String>, String> {

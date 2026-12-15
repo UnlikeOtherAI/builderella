@@ -130,6 +130,19 @@ pub trait FleetOps: Send + Sync {
     /// artifact is the one to fetch.
     fn fetch_artifact(&self, id: &JobId, path: &str, dest: &Path) -> Result<PathBuf, ApiError>;
 
+    /// Download a previously listed artifact without re-fetching job and
+    /// artifact metadata for every file. Implementations that have direct
+    /// object download access can override this; the default delegates to
+    /// [`Self::fetch_artifact`].
+    fn fetch_artifact_view(
+        &self,
+        id: &JobId,
+        artifact: &ArtifactView,
+        dest: &Path,
+    ) -> Result<PathBuf, ApiError> {
+        self.fetch_artifact(id, &artifact.path, dest)
+    }
+
     fn environment(&self, id: &EnvironmentId) -> Result<EnvironmentView, ApiError>;
 
     /// Renew the lease. The returned view carries the deadline that now

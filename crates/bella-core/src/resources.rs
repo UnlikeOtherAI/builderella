@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 /// `tokens` are named countable resources: `gpu`, `ios-simulator`,
 /// `gui-session`, a service-pool quota such as `pg-connections`, or an
 /// exclusive device such as `device:pixel-8`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ResourceVector {
     /// CPU budget in thousandths of one logical CPU.
     #[serde(default)]
@@ -141,8 +141,148 @@ impl ResourceVector {
         }
     }
 
+    /// Component-wise sum in place that saturates instead of overflowing.
+    pub fn add_assign_saturating(&mut self, other: &Self) {
+        self.cpu_milli = self.cpu_milli.saturating_add(other.cpu_milli);
+        self.memory_bytes = self.memory_bytes.saturating_add(other.memory_bytes);
+        self.disk_bytes = self.disk_bytes.saturating_add(other.disk_bytes);
+        for (name, count) in &other.tokens {
+            if let Some(slot) = self.tokens.get_mut(name) {
+                *slot = slot.saturating_add(*count);
+            } else {
+                self.tokens.insert(name.clone(), *count);
+            }
+        }
+    }
+
     pub fn fits_within(&self, capacity: &Self) -> bool {
-        self.first_shortfall(capacity).is_none()
+        if self.cpu_milli > capacity.cpu_milli
+            || self.memory_bytes > capacity.memory_bytes
+            || self.disk_bytes > capacity.disk_bytes
+        {
+            return false;
+        }
+        for (name, &requested) in &self.tokens {
+            if requested > capacity.token(name) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `self.saturating_add(add)` fits within `capacity`, without allocating.
+    pub fn sum_fits_within(&self, add: &Self, capacity: &Self) -> bool {
+        if self.cpu_milli.saturating_add(add.cpu_milli) > capacity.cpu_milli
+            || self.memory_bytes.saturating_add(add.memory_bytes) > capacity.memory_bytes
+            || self.disk_bytes.saturating_add(add.disk_bytes) > capacity.disk_bytes
+        {
+            return false;
+        }
+        if self.tokens.is_empty() && add.tokens.is_empty() {
+            return true;
+        }
+        for (name, &a) in &self.tokens {
+            let total = a.saturating_add(add.token(name));
+            if total > capacity.token(name) {
+                return false;
+            }
+        }
+        for (name, &b) in &add.tokens {
+            if !self.tokens.contains_key(name) && b > capacity.token(name) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `self` fits within `capacity.saturating_sub(sub)`, without allocating.
+    pub fn fits_within_sub(&self, capacity: &Self, sub: &Self) -> bool {
+        if self.cpu_milli > capacity.cpu_milli.saturating_sub(sub.cpu_milli)
+            || self.memory_bytes > capacity.memory_bytes.saturating_sub(sub.memory_bytes)
+            || self.disk_bytes > capacity.disk_bytes.saturating_sub(sub.disk_bytes)
+        {
+            return false;
+        }
+        for (name, &requested) in &self.tokens {
+            let avail = capacity.token(name).saturating_sub(sub.token(name));
+            if requested > avail {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Equivalent to `self.saturating_add(add).first_shortfall(capacity)`,
+    /// without cloning `tokens`. Preserves exact BTreeMap key iteration order.
+    pub fn sum_first_shortfall(&self, add: &Self, capacity: &Self) -> Option<Shortfall> {
+        let dims = [
+            (
+                "cpu",
+                self.cpu_milli.saturating_add(add.cpu_milli),
+                capacity.cpu_milli,
+            ),
+            (
+                "memory",
+                self.memory_bytes.saturating_add(add.memory_bytes),
+                capacity.memory_bytes,
+            ),
+            (
+                "disk",
+                self.disk_bytes.saturating_add(add.disk_bytes),
+                capacity.disk_bytes,
+            ),
+        ];
+        for (dimension, requested, available) in dims {
+            if requested > available {
+                return Some(Shortfall {
+                    dimension: dimension.to_string(),
+                    requested,
+                    available,
+                });
+            }
+        }
+        if self.tokens.is_empty() && add.tokens.is_empty() {
+            return None;
+        }
+        // Merge-walk both BTreeMaps in sorted key order to preserve exact `first_shortfall` order.
+        let mut it_a = self.tokens.iter().peekable();
+        let mut it_b = add.tokens.iter().peekable();
+        loop {
+            let (name, requested) = match (it_a.peek(), it_b.peek()) {
+                (Some(&(ka, &va)), Some(&(kb, &vb))) => match ka.cmp(kb) {
+                    std::cmp::Ordering::Less => {
+                        it_a.next();
+                        (ka, va)
+                    }
+                    std::cmp::Ordering::Greater => {
+                        it_b.next();
+                        (kb, vb)
+                    }
+                    std::cmp::Ordering::Equal => {
+                        it_a.next();
+                        it_b.next();
+                        (ka, va.saturating_add(vb))
+                    }
+                },
+                (Some(&(ka, &va)), None) => {
+                    it_a.next();
+                    (ka, va)
+                }
+                (None, Some(&(kb, &vb))) => {
+                    it_b.next();
+                    (kb, vb)
+                }
+                (None, None) => return None,
+            };
+            let available = capacity.token(name);
+            if requested > available {
+                return Some(Shortfall {
+                    dimension: format!("token:{name}"),
+                    requested,
+                    available,
+                });
+            }
+        }
     }
 
     pub fn first_shortfall(&self, capacity: &Self) -> Option<Shortfall> {

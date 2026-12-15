@@ -29,8 +29,45 @@
 use bella_core::Digest;
 use bella_core::ids::DigestWriter;
 use bella_core::store::{StoreError, VerifyingReader};
+use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
+
+thread_local! {
+    /// Reusable 64 KiB scratch buffer for `encode`.
+    static ENCODE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// Reusable zstd bulk compressor + output buffer for single-shot encoding of
+    /// small objects (`< 64 KiB`), avoiding per-file `ZSTD_createCCtx` allocations.
+    static BULK_ENCODER: RefCell<Option<(zstd::bulk::Compressor<'static>, Vec<u8>)>> =
+        const { RefCell::new(None) };
+    /// Pool of reusable zstd decoders + 16 KiB input buffers for `BodyReader`.
+    static DECODER_POOL: RefCell<Vec<(Decoder<'static>, Box<[u8]>)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn checkout_decoder() -> io::Result<(Decoder<'static>, Box<[u8]>)> {
+    let cached = DECODER_POOL.with(|pool| pool.borrow_mut().pop());
+    match cached {
+        Some((mut decoder, input)) => {
+            decoder.reinit()?;
+            decoder.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))?;
+            Ok((decoder, input))
+        }
+        None => {
+            let mut decoder = Decoder::new()?;
+            decoder.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))?;
+            Ok((decoder, vec![0u8; DECODE_INPUT].into_boxed_slice()))
+        }
+    }
+}
+
+fn checkin_decoder(decoder: Decoder<'static>, input: Box<[u8]>) {
+    let _ = DECODER_POOL.try_with(|pool| {
+        let mut guard = pool.borrow_mut();
+        if guard.len() < 4 {
+            guard.push((decoder, input));
+        }
+    });
+}
 
 /// First four bytes of every stored object.
 pub const MAGIC: [u8; 4] = *b"BOBJ";
@@ -154,30 +191,81 @@ pub fn encode<W: Write + Seek>(
     out: &mut W,
     max_len: u64,
 ) -> Result<Encoded, StoreError> {
-    let start = out.stream_position()?;
-    // The length is not known yet; the header is rewritten once it is.
-    out.write_all(&Header { len: 0 }.encode())?;
+    let mut buf = ENCODE_BUF.with(|cell| {
+        let mut b = cell.borrow_mut();
+        if b.len() < CHUNK {
+            b.resize(CHUNK, 0);
+        }
+        std::mem::take(&mut *b)
+    });
+    let result = encode_with_buf(reader, out, max_len, &mut buf);
+    let _ = ENCODE_BUF.try_with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_empty() {
+            *slot = buf;
+        }
+    });
+    result
+}
 
-    let mut buf = vec![0u8; CHUNK];
-    let mut hasher = DigestWriter::new();
-    let mut filled = read_full(reader, &mut buf)?;
+fn encode_with_buf<W: Write + Seek>(
+    reader: &mut dyn Read,
+    out: &mut W,
+    max_len: u64,
+    buf: &mut [u8],
+) -> Result<Encoded, StoreError> {
+    let mut filled = read_full(reader, buf)?;
     if filled as u64 > max_len {
         return Err(StoreError::TooLarge { limit: max_len });
     }
 
-    let mut encoder = zstd::stream::write::Encoder::new(&mut *out, COMPRESSION_LEVEL)?;
+    // Fast path for files under 64 KiB (the vast majority of source files):
+    // reuse a thread-local zstd bulk compressor, write header + frame in a
+    // single `write_all` call with zero seeks and zero `ZSTD_createCCtx` allocs.
     if filled < CHUNK {
-        // The whole content is in hand, so zstd can size the frame to it and
-        // a reader allocates no more than the content needs.
-        encoder.set_pledged_src_size(Some(filled as u64))?;
+        let plain = &buf[..filled];
+        let digest = Digest::of_bytes(plain);
+        let len = filled as u64;
+        let bound = max_stored_len(len) as usize;
+        let stored_len = BULK_ENCODER.with(|cell| -> Result<u64, StoreError> {
+            let mut slot = cell.borrow_mut();
+            let (compressor, out_buf) = match slot.as_mut() {
+                Some(pair) => pair,
+                None => {
+                    let comp = zstd::bulk::Compressor::new(COMPRESSION_LEVEL)?;
+                    *slot = Some((comp, Vec::with_capacity(CHUNK + 4096)));
+                    slot.as_mut().expect("bulk encoder initialized")
+                }
+            };
+            if out_buf.len() < bound {
+                out_buf.resize(bound, 0);
+            }
+            out_buf[..HEADER_LEN].copy_from_slice(&Header { len }.encode());
+            let compressed = compressor.compress_to_buffer(plain, &mut out_buf[HEADER_LEN..])?;
+            let total = HEADER_LEN + compressed;
+            out.write_all(&out_buf[..total])?;
+            Ok(total as u64)
+        })?;
+        return Ok(Encoded {
+            digest,
+            len,
+            stored_len,
+        });
     }
+
+    let start = out.stream_position()?;
+    // The length is not known yet; the header is rewritten once it is.
+    out.write_all(&Header { len: 0 }.encode())?;
+
+    let mut hasher = DigestWriter::new();
+    let mut encoder = zstd::stream::write::Encoder::new(&mut *out, COMPRESSION_LEVEL)?;
     loop {
         hasher.update(&buf[..filled]);
         encoder.write_all(&buf[..filled])?;
         if filled < CHUNK {
             break;
         }
-        filled = read_full(reader, &mut buf)?;
+        filled = read_full(reader, buf)?;
         if hasher.len().saturating_add(filled as u64) > max_len {
             return Err(StoreError::TooLarge { limit: max_len });
         }
@@ -209,8 +297,43 @@ pub fn decode<R: Read>(
     mut reader: R,
     digest: &Digest,
 ) -> io::Result<(VerifyingReader<BodyReader<R>>, u64)> {
-    let header = Header::read_from(&mut reader)?;
-    let body = BodyReader::new(reader, header.len)?;
+    // Read header + up to 16 KiB of body in one syscall into the pooled buffer.
+    // For small objects (< 16 KiB compressed) this reads the entire object and
+    // confirms EOF in a single read, letting us drop the underlying file handle
+    // immediately without extra `read` syscalls.
+    let (decoder, mut input) = checkout_decoder()?;
+    let n = match read_full(&mut reader, &mut input) {
+        Ok(n) => n,
+        Err(e) => {
+            checkin_decoder(decoder, input);
+            return Err(e);
+        }
+    };
+    if n < HEADER_LEN {
+        checkin_decoder(decoder, input);
+        return Err(invalid("stored object is shorter than its header"));
+    }
+    let mut header_bytes = [0u8; HEADER_LEN];
+    header_bytes.copy_from_slice(&input[..HEADER_LEN]);
+    let header = match Header::parse(&header_bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            checkin_decoder(decoder, input);
+            return Err(e);
+        }
+    };
+    let eof = n < input.len();
+    let body = BodyReader {
+        src: (!eof).then_some(reader),
+        decoder: Some(decoder),
+        input: Some(input),
+        pos: HEADER_LEN,
+        filled: n,
+        remaining: header.len,
+        frame_done: false,
+        finished: false,
+        failed: false,
+    };
     Ok((VerifyingReader::new(body, digest.clone()), header.len))
 }
 
@@ -220,9 +343,9 @@ pub fn decode<R: Read>(
 /// underlying stream both end there. Every violation is `InvalidData`, and
 /// once an error has been returned every later read fails too.
 pub struct BodyReader<R> {
-    src: R,
-    decoder: Decoder<'static>,
-    input: Box<[u8]>,
+    src: Option<R>,
+    decoder: Option<Decoder<'static>>,
+    input: Option<Box<[u8]>>,
     pos: usize,
     filled: usize,
     remaining: u64,
@@ -231,16 +354,23 @@ pub struct BodyReader<R> {
     failed: bool,
 }
 
+impl<R> Drop for BodyReader<R> {
+    fn drop(&mut self) {
+        if let (Some(decoder), Some(input)) = (self.decoder.take(), self.input.take()) {
+            checkin_decoder(decoder, input);
+        }
+    }
+}
+
 impl<R: Read> BodyReader<R> {
     /// `src` must be positioned at the first byte after the header, and
     /// `len` is the length that header recorded.
     pub fn new(src: R, len: u64) -> io::Result<Self> {
-        let mut decoder = Decoder::new()?;
-        decoder.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))?;
+        let (decoder, input) = checkout_decoder()?;
         Ok(Self {
-            src,
-            decoder,
-            input: vec![0u8; DECODE_INPUT].into_boxed_slice(),
+            src: Some(src),
+            decoder: Some(decoder),
+            input: Some(input),
             pos: 0,
             filled: 0,
             remaining: len,
@@ -251,8 +381,20 @@ impl<R: Read> BodyReader<R> {
     }
 
     fn fill(&mut self) -> io::Result<usize> {
+        let Some(src) = self.src.as_mut() else {
+            self.pos = 0;
+            self.filled = 0;
+            return Ok(0);
+        };
+        let input = self.input.as_mut().expect("decoder input buffer present");
         loop {
-            match self.src.read(&mut self.input) {
+            match src.read(input) {
+                Ok(0) => {
+                    self.src = None;
+                    self.pos = 0;
+                    self.filled = 0;
+                    return Ok(0);
+                }
                 Ok(n) => {
                     self.pos = 0;
                     self.filled = n;
@@ -293,10 +435,11 @@ impl<R: Read> BodyReader<R> {
             } else {
                 &mut probe
             };
-            let mut input = InBuffer::around(&self.input[self.pos..self.filled]);
+            let input_buf = self.input.as_ref().expect("decoder input buffer present");
+            let decoder = self.decoder.as_mut().expect("decoder present");
+            let mut input = InBuffer::around(&input_buf[self.pos..self.filled]);
             let mut output = OutBuffer::around(target);
-            let hint = self
-                .decoder
+            let hint = decoder
                 .run(&mut input, &mut output)
                 .map_err(|e| invalid(format!("object is damaged: {e}")))?;
             let consumed = input.pos();

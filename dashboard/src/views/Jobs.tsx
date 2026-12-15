@@ -1,8 +1,8 @@
 // Every job in one table: filter by what it is doing, search by job, recipe,
 // project or machine.
 
-import { useSearchParams } from 'react-router';
-import { Link } from 'react-router';
+import { memo, useMemo } from 'react';
+import { Link, useSearchParams } from 'react-router';
 import { useJobs, useNow } from '../api/hooks';
 import type { JobView } from '../api/schemas';
 import { JobLink, JobStatus } from '../components/bits';
@@ -78,9 +78,18 @@ export function JobsView() {
   };
 
   const loaded = active.data !== undefined || recent.data !== undefined;
-  const all = mergeJobs(active.data, recent.data);
-  const searched = all.filter((job) => matchesSearch(job, search));
-  const rows = searched.filter((job) => matchesFilter(job, filter));
+  const all = useMemo(() => mergeJobs(active.data, recent.data), [active.data, recent.data]);
+  const searched = useMemo(() => all.filter((job) => matchesSearch(job, search)), [all, search]);
+  const counts = useMemo(() => {
+    const out: Record<JobFilter, number> = { all: searched.length, running: 0, queued: 0, finished: 0, failed: 0 };
+    for (const job of searched) {
+      const group = jobGroup(job);
+      if (group === 'running' || group === 'queued' || group === 'finished') out[group] += 1;
+      if (isFailure(job)) out.failed += 1;
+    }
+    return out;
+  }, [searched]);
+  const rows = useMemo(() => searched.filter((job) => matchesFilter(job, filter)), [searched, filter]);
   const typedId = search.trim();
 
   return (
@@ -96,7 +105,7 @@ export function JobsView() {
             tabs={JOB_FILTERS.map((id) => ({
               id,
               label: FILTER_LABEL[id],
-              count: loaded ? searched.filter((job) => matchesFilter(job, id)).length : undefined,
+              count: loaded ? counts[id] : undefined,
             }))}
           />
           <label className="search">
@@ -184,33 +193,43 @@ function JobsEmpty({ filter, search, total }: { filter: JobFilter; search: strin
   return <Empty title={text[filter]} icon="jobs" />;
 }
 
-function startedText(job: JobView, now: number) {
-  const attempt = currentAttempt(job);
-  if (jobGroup(job) === 'queued') {
-    return <span>waiting {formatDuration(Math.max(now - job.created_at, 0))}</span>;
-  }
-  const at = attempt?.started_at ?? attempt?.offered_at;
-  if (at === null || at === undefined) return <span className="muted">never started</span>;
+function LiveWaiting({ since }: { since: number }) {
+  const now = useNow(1000);
+  return <span>waiting {formatDuration(Math.max(now - since, 0))}</span>;
+}
+
+function LiveAgo({ at }: { at: number }) {
+  const now = useNow(1000);
   return <Ago at={at} now={now} />;
 }
 
-function durationText(job: JobView, now: number) {
+function LiveDuration({ started }: { started: number }) {
+  const now = useNow(1000);
+  return <span>{formatDuration(Math.max(now - started, 0))} so far</span>;
+}
+
+function startedCell(job: JobView) {
+  const attempt = currentAttempt(job);
+  if (jobGroup(job) === 'queued') {
+    return <LiveWaiting since={job.created_at} />;
+  }
+  const at = attempt?.started_at ?? attempt?.offered_at;
+  if (at === null || at === undefined) return <span className="muted">never started</span>;
+  return <LiveAgo at={at} />;
+}
+
+function durationCell(job: JobView) {
   const attempt = currentAttempt(job);
   const started = attempt?.started_at;
   if (started === null || started === undefined) return <span className="muted">—</span>;
   const end = attempt?.exited_at;
   if (end === null || end === undefined) {
-    return job.phase === 'finished' ? (
-      <span className="muted">—</span>
-    ) : (
-      <span>{formatDuration(Math.max(now - started, 0))} so far</span>
-    );
+    return job.phase === 'finished' ? <span className="muted">—</span> : <LiveDuration started={started} />;
   }
   return <span>{formatDuration(Math.max(end - started, 0))}</span>;
 }
 
-function JobTable({ jobs }: { jobs: JobView[] }) {
-  const now = useNow(1000);
+const JobTable = memo(function JobTable({ jobs }: { jobs: JobView[] }) {
   return (
     <div className="table-wrap">
       <table className="table table-stack jobs-table">
@@ -244,10 +263,10 @@ function JobTable({ jobs }: { jobs: JobView[] }) {
                   )}
                 </td>
                 <td data-label="Started" className="nowrap">
-                  {startedText(job, now)}
+                  {startedCell(job)}
                 </td>
                 <td data-label="Duration" className="nowrap">
-                  {durationText(job, now)}
+                  {durationCell(job)}
                 </td>
               </tr>
             );
@@ -256,4 +275,4 @@ function JobTable({ jobs }: { jobs: JobView[] }) {
       </table>
     </div>
   );
-}
+});

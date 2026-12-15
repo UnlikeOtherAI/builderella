@@ -16,7 +16,7 @@
 use super::ApiQuery;
 use crate::auth::Viewer;
 use crate::error::{ApiResult, Failure};
-use crate::state::App;
+use crate::state::{App, PublishedEvent, format_sse_frame};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -43,12 +43,7 @@ pub(crate) struct EventsQuery {
 /// One event in the wire format. The JSON has no raw line breaks and event
 /// kinds are fixed dotted names, so every field fits on its line.
 fn frame(event: &EventRecord) -> Option<Bytes> {
-    let data = serde_json::to_string(event).ok()?;
-    let kind: String = event.kind.chars().filter(|c| !c.is_control()).collect();
-    Some(Bytes::from(format!(
-        "id: {}\nevent: {kind}\ndata: {data}\n\n",
-        event.seq
-    )))
+    format_sse_frame(event)
 }
 
 type Out = mpsc::Sender<Result<Bytes, Infallible>>;
@@ -78,7 +73,7 @@ async fn replay(app: &App, out: &Out, last: &mut u64) -> Result<bool, LedgerErro
 async fn pump(
     app: App,
     out: Out,
-    mut live: broadcast::Receiver<Arc<EventRecord>>,
+    mut live: broadcast::Receiver<Arc<PublishedEvent>>,
     mut last: u64,
     replay_first: bool,
 ) {
@@ -101,10 +96,10 @@ async fn pump(
                 }
             }
             received = live.recv() => match received {
-                Ok(event) => {
-                    if event.seq > last {
-                        last = event.seq;
-                        if let Some(bytes) = frame(&event)
+                Ok(published) => {
+                    if published.record.seq > last {
+                        last = published.record.seq;
+                        if let Some(bytes) = published.sse_frame.clone()
                             && out.send(Ok(bytes)).await.is_err()
                         {
                             return;

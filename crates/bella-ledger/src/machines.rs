@@ -9,7 +9,8 @@ use crate::db::{
 use crate::events::emit;
 use crate::identity::{consume_pairing_code, ensure_hash_unused, require_role};
 use crate::{
-    EnrolledMachine, HeartbeatOutcome, Ledger, LedgerError, MachineStatus, NewMachine, Result,
+    EnrolledMachine, HeartbeatOutcome, HeldAttemptSummary, Ledger, LedgerError, MachineLiveness,
+    MachineStatus, NewMachine, Result, SchedulerSnapshot, environments, jobs, projects,
 };
 use bella_core::UnixMillis;
 use bella_core::api::{ActiveAttemptView, EntityKind, MachineView, Role};
@@ -22,6 +23,7 @@ use bella_core::protocol::Heartbeat;
 use bella_core::resources::ResourceVector;
 use rusqlite::{Row, params};
 use serde_json::json;
+use std::collections::HashMap;
 
 pub(crate) struct MachineRow {
     pub id: MachineId,
@@ -33,7 +35,6 @@ pub(crate) struct MachineRow {
     pub connected: bool,
     pub connection_generation: u64,
     pub reconciled_epoch: Option<u64>,
-    pub heartbeat_seq: u64,
     pub last_seen_at: Option<UnixMillis>,
     pub telemetry: Option<Telemetry>,
     pub effective_budget: Option<ResourceVector>,
@@ -44,28 +45,27 @@ pub(crate) struct MachineRow {
 }
 
 const MACHINE_COLUMNS: &str = "id, name, lifecycle, inventory, policy, boot_id, connected, \
-     connection_generation, reconciled_epoch, heartbeat_seq, last_seen_at, telemetry, \
+     connection_generation, reconciled_epoch, last_seen_at, telemetry, \
      effective_budget, admitting, worker_flags, controller_flags, local_control";
 
 fn machine_from(row: &Row<'_>) -> Result<MachineRow> {
     Ok(MachineRow {
-        id: id(row, "id")?,
-        name: text(row, "name")?,
-        lifecycle: enumeration(row, "lifecycle")?,
-        inventory: json(row, "inventory")?,
-        policy: json(row, "policy")?,
-        boot_id: opt_id(row, "boot_id")?,
-        connected: flag(row, "connected")?,
-        connection_generation: uint(row, "connection_generation")?,
-        reconciled_epoch: opt_uint(row, "reconciled_epoch")?,
-        heartbeat_seq: uint(row, "heartbeat_seq")?,
-        last_seen_at: opt_time(row, "last_seen_at")?,
-        telemetry: opt_json(row, "telemetry")?,
-        effective_budget: opt_json(row, "effective_budget")?,
-        admitting: flag(row, "admitting")?,
-        worker_flags: json(row, "worker_flags")?,
-        controller_flags: json(row, "controller_flags")?,
-        local_control: json(row, "local_control")?,
+        id: id(row, 0)?,
+        name: text(row, 1)?,
+        lifecycle: enumeration(row, 2)?,
+        inventory: json(row, 3)?,
+        policy: json(row, 4)?,
+        boot_id: opt_id(row, 5)?,
+        connected: flag(row, 6)?,
+        connection_generation: uint(row, 7)?,
+        reconciled_epoch: opt_uint(row, 8)?,
+        last_seen_at: opt_time(row, 9)?,
+        telemetry: opt_json(row, 10)?,
+        effective_budget: opt_json(row, 11)?,
+        admitting: flag(row, 12)?,
+        worker_flags: json(row, 13)?,
+        controller_flags: json(row, 14)?,
+        local_control: json(row, 15)?,
     })
 }
 
@@ -104,40 +104,34 @@ pub(crate) fn reserved(held: &[crate::AttemptRecord]) -> ResourceVector {
     })
 }
 
-fn status(c: &Ctx<'_>, row: MachineRow) -> Result<MachineStatus> {
-    let held = attempts::held_on_machine(c, &row.id)?;
+struct MachineHeld {
+    active: Vec<ActiveAttemptView>,
+    reserved: ResourceVector,
+    has_quarantined: bool,
+}
+
+impl Default for MachineHeld {
+    fn default() -> Self {
+        Self {
+            active: Vec::new(),
+            reserved: ResourceVector::ZERO,
+            has_quarantined: false,
+        }
+    }
+}
+
+fn assemble_status(c: &Ctx<'_>, row: MachineRow, held: MachineHeld) -> MachineStatus {
     let mut flags: Vec<AvailabilityFlag> = row
         .worker_flags
         .iter()
         .chain(&row.controller_flags)
         .copied()
         .collect();
-    if held.iter().any(|a| a.cleanup == CleanupState::Quarantined) {
+    if held.has_quarantined {
         flags.push(AvailabilityFlag::Quarantined);
     }
     flags.sort();
     flags.dedup();
-
-    let mut active = Vec::with_capacity(held.len());
-    for attempt in &held {
-        let (project_name, recipe) = opt_row(
-            c.conn,
-            "SELECT p.name, j.recipe FROM jobs j JOIN projects p ON p.id = j.project_id
-             WHERE j.id = ?1",
-            params![attempt.job_id.as_str()],
-            |r| Ok((text(r, 0)?, text(r, 1)?)),
-        )?
-        .ok_or_else(|| LedgerError::Corrupt(format!("attempt {} has no job", attempt.id)))?;
-        active.push(ActiveAttemptView {
-            attempt_id: attempt.id.clone(),
-            job_id: attempt.job_id.clone(),
-            project_name,
-            recipe,
-            phase: attempt.phase,
-            reserved: attempt.reserved.clone(),
-            uncertain: attempt.uncertain,
-        });
-    }
 
     let view = MachineView {
         id: row.id,
@@ -153,26 +147,119 @@ fn status(c: &Ctx<'_>, row: MachineRow) -> Result<MachineStatus> {
         last_seen_at: row.last_seen_at,
         local_control: row.local_control,
         effective_budget: row.effective_budget,
-        reserved: reserved(&held),
-        attempts: active,
+        reserved: held.reserved,
+        attempts: held.active,
     };
-    Ok(MachineStatus {
+    MachineStatus {
         view,
         admitting: row.admitting,
         reconciled: row.reconciled_epoch == Some(c.epoch),
         boot_id: row.boot_id,
         connection_generation: row.connection_generation,
-    })
+    }
+}
+
+fn status(c: &Ctx<'_>, row: MachineRow) -> Result<MachineStatus> {
+    let mut held = MachineHeld::default();
+    let rows = all_rows(
+        c.conn,
+        "SELECT a.id, a.job_id, p.name, j.recipe, a.phase, a.cleanup, a.reserved, a.uncertain
+         FROM attempts a
+         CROSS JOIN jobs j ON j.id = a.job_id
+         JOIN projects p ON p.id = j.project_id
+         WHERE a.machine_id = ?1 AND a.held = 1
+         ORDER BY a.offered_at, a.id",
+        params![row.id.as_str()],
+        |r| {
+            let reserved: ResourceVector = json(r, 6)?;
+            let cleanup: CleanupState = enumeration(r, 5)?;
+            Ok((
+                ActiveAttemptView {
+                    attempt_id: id(r, 0)?,
+                    job_id: id(r, 1)?,
+                    project_name: text(r, 2)?,
+                    recipe: text(r, 3)?,
+                    phase: enumeration(r, 4)?,
+                    reserved,
+                    uncertain: flag(r, 7)?,
+                },
+                cleanup == CleanupState::Quarantined,
+            ))
+        },
+    )?;
+    for (view, is_quarantined) in rows {
+        if is_quarantined {
+            held.has_quarantined = true;
+        }
+        held.reserved.add_assign_saturating(&view.reserved);
+        held.active.push(view);
+    }
+    Ok(assemble_status(c, row, held))
+}
+
+fn statuses_filtered(c: &Ctx<'_>, ready_only: bool) -> Result<Vec<MachineStatus>> {
+    let sql = if ready_only {
+        format!(
+            "SELECT {MACHINE_COLUMNS} FROM machines WHERE lifecycle = 'ready' ORDER BY enrolled_at, id"
+        )
+    } else {
+        format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY enrolled_at, id")
+    };
+    let rows = all_rows(c.conn, &sql, params![], machine_from)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Load all held attempts across the fleet in one joined query (no M+A N+1).
+    let mut by_machine: HashMap<MachineId, MachineHeld> = HashMap::new();
+    let attempt_rows = all_rows(
+        c.conn,
+        "SELECT a.machine_id, a.id, a.job_id, p.name, j.recipe, a.phase, a.cleanup, a.reserved, a.uncertain
+         FROM attempts a
+         CROSS JOIN jobs j ON j.id = a.job_id
+         JOIN projects p ON p.id = j.project_id
+         WHERE a.held = 1
+         ORDER BY a.offered_at, a.id",
+        params![],
+        |r| {
+            let machine_id: MachineId = id(r, 0)?;
+            let reserved: ResourceVector = json(r, 7)?;
+            let cleanup: CleanupState = enumeration(r, 6)?;
+            Ok((
+                machine_id,
+                ActiveAttemptView {
+                    attempt_id: id(r, 1)?,
+                    job_id: id(r, 2)?,
+                    project_name: text(r, 3)?,
+                    recipe: text(r, 4)?,
+                    phase: enumeration(r, 5)?,
+                    reserved,
+                    uncertain: flag(r, 8)?,
+                },
+                cleanup == CleanupState::Quarantined,
+            ))
+        },
+    )?;
+    for (machine_id, view, is_quarantined) in attempt_rows {
+        let entry = by_machine.entry(machine_id).or_default();
+        if is_quarantined {
+            entry.has_quarantined = true;
+        }
+        entry.reserved.add_assign_saturating(&view.reserved);
+        entry.active.push(view);
+    }
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let held = by_machine.remove(&row.id).unwrap_or_default();
+            assemble_status(c, row, held)
+        })
+        .collect())
 }
 
 fn statuses(c: &Ctx<'_>) -> Result<Vec<MachineStatus>> {
-    let rows = all_rows(
-        c.conn,
-        &format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY enrolled_at, id"),
-        params![],
-        machine_from,
-    )?;
-    rows.into_iter().map(|row| status(c, row)).collect()
+    statuses_filtered(c, false)
 }
 
 /// A display name no other live machine uses, derived from `wanted`.
@@ -488,7 +575,9 @@ impl Ledger {
                 json!({ "from": row.name, "to": name }),
             )?;
             Ok(())
-        })
+        })?;
+        self.bump_auth_generation();
+        Ok(())
     }
 
     /// Record that the machine opened control connection
@@ -578,22 +667,53 @@ impl Ledger {
         // power cut costs nothing, so its commit does not wait for the disk.
         self.write_relaxed(|c| {
             let machine = &heartbeat.machine_id;
-            let row = load(c, machine)?;
-            if !row.is_live() {
+            // Read only the columns heartbeat processing inspects (skips inventory/telemetry/budget/policy JSON).
+            let hb_row = opt_row(
+                c.conn,
+                "SELECT lifecycle, connection_generation, boot_id, heartbeat_seq,
+                        reconciled_epoch, json_extract(policy, '$.revision'),
+                        worker_flags, local_control
+                 FROM machines WHERE id = ?1",
+                params![machine.as_str()],
+                |r| {
+                    Ok((
+                        enumeration::<MachineLifecycle, _>(r, 0)?,
+                        uint(r, 1)?,
+                        opt_id::<BootId, _>(r, 2)?,
+                        uint(r, 3)?,
+                        opt_uint(r, 4)?,
+                        opt_uint(r, 5)?.unwrap_or(0),
+                        json::<Vec<AvailabilityFlag>, _>(r, 6)?,
+                        json::<LocalControl, _>(r, 7)?,
+                    ))
+                },
+            )?
+            .ok_or_else(|| LedgerError::NotFound(format!("machine {machine}")))?;
+            let (
+                lifecycle,
+                connection_generation,
+                boot_id,
+                heartbeat_seq,
+                reconciled_epoch,
+                policy_revision,
+                worker_flags,
+                local_control,
+            ) = hb_row;
+            if matches!(lifecycle, MachineLifecycle::Retired | MachineLifecycle::Revoked) {
                 return Err(LedgerError::Unauthorized(format!(
                     "machine {machine} is no longer enrolled"
                 )));
             }
-            if heartbeat.connection_generation < row.connection_generation {
+            if heartbeat.connection_generation < connection_generation {
                 return Err(LedgerError::StaleConnection {
                     machine: machine.clone(),
                     got: heartbeat.connection_generation,
-                    current: row.connection_generation,
+                    current: connection_generation,
                 });
             }
-            let new_connection = heartbeat.connection_generation > row.connection_generation;
-            let boot_changed = row.boot_id.as_ref() != Some(&heartbeat.boot_id);
-            let regressed = !new_connection && heartbeat.seq <= row.heartbeat_seq;
+            let new_connection = heartbeat.connection_generation > connection_generation;
+            let boot_changed = boot_id.as_ref() != Some(&heartbeat.boot_id);
+            let regressed = !new_connection && heartbeat.seq <= heartbeat_seq;
             let mut flags = heartbeat.flags.clone();
             flags.sort();
             flags.dedup();
@@ -616,38 +736,69 @@ impl Ledger {
                     machine.as_str()
                 ],
             )?;
-            let valid_sample = !boot_changed && !regressed && !new_connection && row.reconciled_epoch == Some(c.epoch);
+            let valid_sample =
+                !boot_changed && !regressed && !new_connection && reconciled_epoch == Some(c.epoch);
             for report in &heartbeat.attempts {
-                exec(c.conn,
-                    "UPDATE attempts SET observation_resumed_at=CASE WHEN NOT ?5 OR
-                       (?4 - COALESCE(attempt_contact_at, observation_started_at, ?4)) NOT BETWEEN 0 AND 30000
-                       THEN ?4 ELSE observation_resumed_at END,
-                       attempt_contact_at=CASE WHEN ?5 THEN ?4 END
-                     WHERE id=?1 AND machine_id=?2 AND generation=?3 AND held=1",
-                    params![report.attempt.attempt_id.as_str(), machine.as_str(), report.attempt.generation, ms(c.now), valid_sample],
-                )?;
                 if let Some(usage) = &report.usage {
-                    let sampled = report.usage_sampled_at.filter(|t| valid_sample &&
-                        t.0 <= heartbeat.sent_at.0 && heartbeat.sent_at.0 - t.0 <= 30_000);
-                    let observed = sampled.map(|t| crate::db::clamp_int(c.now.0.saturating_sub(heartbeat.sent_at.0 - t.0)));
-                    exec(c.conn,
-                        "UPDATE attempts SET measured_cpu_milli = CASE
-                           WHEN ?7 IS NULL THEN NULL
-                           WHEN ?7=usage_sent_at THEN measured_cpu_milli
-                           WHEN (?7 - usage_sent_at) BETWEEN 1000 AND 30000
-                             AND (?5 - usage_sample_at) BETWEEN 0 AND 30000
-                             AND ?6 >= json_extract(usage,'$.cpu_time_ms')
-                           THEN CAST((?6 - json_extract(usage,'$.cpu_time_ms')) * 1000.0
-                                 / (?7 - usage_sent_at) AS INTEGER) END,
-                         usage_sample_at=CASE WHEN ?7=usage_sent_at THEN usage_sample_at ELSE ?5 END,
-                         usage_sent_at=?7, usage=?1
-                         WHERE id=?2 AND machine_id=?3 AND generation=?4 AND held=1",
-                        params![to_json(usage)?, report.attempt.attempt_id.as_str(), machine.as_str(),
-                                report.attempt.generation, observed, crate::db::clamp_int(usage.cpu_time_ms), sampled.map(ms)],
+                    let sampled = report.usage_sampled_at.filter(|t| {
+                        valid_sample
+                            && t.0 <= heartbeat.sent_at.0
+                            && heartbeat.sent_at.0 - t.0 <= 30_000
+                    });
+                    let observed = sampled.map(|t| {
+                        crate::db::clamp_int(c.now.0.saturating_sub(heartbeat.sent_at.0 - t.0))
+                    });
+                    exec(
+                        c.conn,
+                        "UPDATE attempts SET
+                           observation_resumed_at = CASE WHEN NOT ?5 OR
+                             (?4 - COALESCE(attempt_contact_at, observation_started_at, ?4)) NOT BETWEEN 0 AND 30000
+                             THEN ?4 ELSE observation_resumed_at END,
+                           attempt_contact_at = CASE WHEN ?5 THEN ?4 END,
+                           measured_cpu_milli = CASE
+                             WHEN ?9 IS NULL THEN NULL
+                             WHEN ?9 = usage_sent_at THEN measured_cpu_milli
+                             WHEN (?9 - usage_sent_at) BETWEEN 1000 AND 30000
+                               AND (?7 - usage_sample_at) BETWEEN 0 AND 30000
+                               AND ?8 >= json_extract(usage, '$.cpu_time_ms')
+                             THEN CAST((?8 - json_extract(usage, '$.cpu_time_ms')) * 1000.0
+                                   / (?9 - usage_sent_at) AS INTEGER) END,
+                           usage_sample_at = CASE WHEN ?9 = usage_sent_at THEN usage_sample_at ELSE ?7 END,
+                           usage_sent_at = ?9,
+                           usage = ?6
+                         WHERE id = ?1 AND machine_id = ?2 AND generation = ?3 AND held = 1",
+                        params![
+                            report.attempt.attempt_id.as_str(),
+                            machine.as_str(),
+                            report.attempt.generation,
+                            ms(c.now),
+                            valid_sample,
+                            to_json(usage)?,
+                            observed,
+                            crate::db::clamp_int(usage.cpu_time_ms),
+                            sampled.map(ms),
+                        ],
+                    )?;
+                } else {
+                    exec(
+                        c.conn,
+                        "UPDATE attempts SET observation_resumed_at=CASE WHEN NOT ?5 OR
+                           (?4 - COALESCE(attempt_contact_at, observation_started_at, ?4)) NOT BETWEEN 0 AND 30000
+                           THEN ?4 ELSE observation_resumed_at END,
+                           attempt_contact_at=CASE WHEN ?5 THEN ?4 END
+                         WHERE id=?1 AND machine_id=?2 AND generation=?3 AND held=1",
+                        params![
+                            report.attempt.attempt_id.as_str(),
+                            machine.as_str(),
+                            report.attempt.generation,
+                            ms(c.now),
+                            valid_sample
+                        ],
                     )?;
                 }
             }
-            if flags != row.worker_flags {
+            let mut events_emitted = false;
+            if flags != worker_flags {
                 emit(
                     c,
                     EntityKind::Machine,
@@ -656,8 +807,9 @@ impl Ledger {
                     "machine.flags_changed",
                     json!({ "flags": flags }),
                 )?;
+                events_emitted = true;
             }
-            if heartbeat.local_control != row.local_control {
+            if heartbeat.local_control != local_control {
                 emit(
                     c,
                     EntityKind::Machine,
@@ -666,14 +818,16 @@ impl Ledger {
                     "machine.local_control_changed",
                     json!({ "local_control": heartbeat.local_control }),
                 )?;
+                events_emitted = true;
             }
             Ok(HeartbeatOutcome {
                 needs_reconcile: boot_changed
                     || regressed
                     || new_connection
-                    || row.reconciled_epoch != Some(c.epoch),
-                policy_stale: heartbeat.policy_revision != row.policy.revision,
-                policy_revision: row.policy.revision,
+                    || reconciled_epoch != Some(c.epoch),
+                policy_stale: heartbeat.policy_revision != policy_revision,
+                policy_revision,
+                events_emitted,
             })
         })
     }
@@ -696,13 +850,23 @@ impl Ledger {
     /// Reservations it holds stay held until they are released by proof,
     /// reconciliation or an operator. Returns `false` if already retired.
     pub fn retire_machine(&self, machine: &MachineId) -> Result<bool> {
-        self.write(|c| end_lifecycle(c, machine, MachineLifecycle::Retired, "machine.retired"))
+        let changed = self
+            .write(|c| end_lifecycle(c, machine, MachineLifecycle::Retired, "machine.retired"))?;
+        if changed {
+            self.bump_auth_generation();
+        }
+        Ok(changed)
     }
 
     /// Revoke a machine's credentials because they may be compromised.
     /// Like [`Ledger::retire_machine`], with lifecycle `Revoked`.
     pub fn revoke_machine(&self, machine: &MachineId) -> Result<bool> {
-        self.write(|c| end_lifecycle(c, machine, MachineLifecycle::Revoked, "machine.revoked"))
+        let changed = self
+            .write(|c| end_lifecycle(c, machine, MachineLifecycle::Revoked, "machine.revoked"))?;
+        if changed {
+            self.bump_auth_generation();
+        }
+        Ok(changed)
     }
 
     /// One machine as the API shows it. `reserved` is the sum of its held
@@ -728,6 +892,86 @@ impl Ledger {
     /// Every machine's status, in enrollment order.
     pub fn machine_statuses(&self) -> Result<Vec<MachineStatus>> {
         self.read(statuses)
+    }
+
+    /// Lightweight projection of all live machines for periodic liveness sweeps,
+    /// avoiding inventory/policy/telemetry JSON deserialization and N+1 attempt queries.
+    pub fn machine_liveness(&self) -> Result<Vec<MachineLiveness>> {
+        self.read_single(|c| {
+            all_rows(
+                c.conn,
+                "SELECT m.id, m.lifecycle, m.connected, m.last_seen_at,
+                        m.worker_flags, m.controller_flags,
+                        EXISTS(SELECT 1 FROM attempts a WHERE a.machine_id = m.id AND a.held = 1)
+                 FROM machines m
+                 WHERE m.lifecycle NOT IN ('retired', 'revoked')
+                 ORDER BY m.enrolled_at, m.id",
+                params![],
+                |r| {
+                    let wf: Vec<AvailabilityFlag> = json(r, 4)?;
+                    let cf: Vec<AvailabilityFlag> = json(r, 5)?;
+                    let has_stale_flag = wf.contains(&AvailabilityFlag::Stale)
+                        || cf.contains(&AvailabilityFlag::Stale);
+                    let has_unreachable_flag = wf.contains(&AvailabilityFlag::Unreachable)
+                        || cf.contains(&AvailabilityFlag::Unreachable);
+                    Ok(MachineLiveness {
+                        id: id(r, 0)?,
+                        lifecycle: enumeration(r, 1)?,
+                        connected: flag(r, 2)?,
+                        last_seen_at: opt_time(r, 3)?,
+                        has_stale_flag,
+                        has_unreachable_flag,
+                        has_held_attempts: flag(r, 6)?,
+                    })
+                },
+            )
+        })
+    }
+
+    /// Everything the scheduler needs, read in one consistent snapshot.
+    /// Pass `queue_limit = None` for planning or warning checks that do not
+    /// inspect queued jobs.
+    pub fn scheduler_snapshot(&self, queue_limit: Option<u32>) -> Result<SchedulerSnapshot> {
+        self.read(|c| {
+            let machines = statuses_filtered(c, true)?;
+            let held_attempts = all_rows(
+                c.conn,
+                "SELECT a.machine_id, a.job_id, j.project_id, j.session_id, j.priority, a.phase, a.reserved
+                 FROM attempts a
+                 CROSS JOIN jobs j ON j.id = a.job_id
+                 WHERE a.held = 1",
+                params![],
+                |r| {
+                    Ok(HeldAttemptSummary {
+                        machine_id: id(r, 0)?,
+                        job_id: id(r, 1)?,
+                        project_id: id(r, 2)?,
+                        session_id: opt_id(r, 3)?,
+                        priority: enumeration(r, 4)?,
+                        phase: enumeration(r, 5)?,
+                        reserved: json(r, 6)?,
+                    })
+                },
+            )?;
+            let projects = projects::list(c)?;
+            let live_environments = environments::live_counts_by_project(c)?;
+            let queued = match queue_limit {
+                Some(limit) => jobs::queued_snapshots_in_tx(
+                    c,
+                    limit,
+                    &self.spec_cache,
+                    &self.snapshot_meta_cache,
+                )?,
+                None => Vec::new(),
+            };
+            Ok(SchedulerSnapshot {
+                machines,
+                held_attempts,
+                projects,
+                live_environments,
+                queued,
+            })
+        })
     }
 }
 

@@ -309,6 +309,7 @@ impl Pattern {
 pub(crate) struct PatternSet {
     patterns: Vec<Pattern>,
     fold_case: bool,
+    all_unanchored: bool,
 }
 
 impl PatternSet {
@@ -317,7 +318,7 @@ impl PatternSet {
         raw: &[String],
         fold_case: bool,
     ) -> Result<Self, CaptureError> {
-        let patterns = raw
+        let patterns: Vec<Pattern> = raw
             .iter()
             .map(|pattern| {
                 Pattern::parse(pattern, fold_case).map_err(|reason| CaptureError::InvalidPattern {
@@ -327,9 +328,11 @@ impl PatternSet {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let all_unanchored = patterns.iter().all(|p| !p.anchored);
         Ok(Self {
             patterns,
             fold_case,
+            all_unanchored,
         })
     }
 
@@ -352,12 +355,47 @@ impl PatternSet {
         } else {
             rel
         };
-        let components: Vec<&str> = rel.split('/').collect();
-        self.patterns.iter().find(|p| test(p, &components))
+        let mut stack: [&str; 16] = [""; 16];
+        let mut count = 0usize;
+        let mut overflow: Option<Vec<&str>> = None;
+        for part in rel.split('/') {
+            if let Some(vec) = &mut overflow {
+                vec.push(part);
+            } else if count < stack.len() {
+                stack[count] = part;
+                count += 1;
+            } else {
+                let mut vec = Vec::with_capacity(32);
+                vec.extend_from_slice(&stack);
+                vec.push(part);
+                overflow = Some(vec);
+            }
+        }
+        let components: &[&str] = match &overflow {
+            Some(vec) => vec.as_slice(),
+            None => &stack[..count],
+        };
+        self.patterns.iter().find(|p| test(p, components))
     }
 
     /// First pattern that matches the file by name or by full relative path.
     pub(crate) fn file_match(&self, rel: &str) -> Option<&Pattern> {
+        if self.patterns.is_empty() {
+            return None;
+        }
+        if self.all_unanchored {
+            // Fast path for unanchored sets (such as default secret patterns):
+            // inspect only the basename and fold only the basename when case-folding.
+            let base = rel.rsplit('/').next().unwrap_or(rel);
+            let folded;
+            let name = if self.fold_case {
+                folded = fold(base);
+                folded.as_str()
+            } else {
+                base
+            };
+            return self.patterns.iter().find(|p| p.segs[0].matches(name));
+        }
         self.find(rel, Pattern::matches_file)
     }
 

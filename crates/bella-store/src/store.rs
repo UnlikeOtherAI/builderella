@@ -11,7 +11,7 @@ use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const OBJECTS_DIR: &str = "objects";
@@ -135,6 +135,9 @@ pub struct FsStore {
     nonce: u64,
     temp_seq: AtomicU64,
     temp_collisions: AtomicU64,
+    /// Tracks which of the 256 hex shard directories have been created so
+    /// first-time puts avoid failing `rename` with `ENOENT` and retrying.
+    shards_ready: [AtomicBool; 256],
 }
 
 impl fmt::Debug for FsStore {
@@ -182,11 +185,14 @@ impl FsStore {
         fs::create_dir_all(&tmp)?;
         // Creating the fan-out directories up front means publishing an
         // object only ever adds one entry to one existing directory.
-        for shard in 0..=u8::MAX {
-            match fs::create_dir(objects.join(format!("{shard:02x}"))) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
+        // Non-durable ephemeral/cache stores create shards lazily on demand.
+        if options.durable {
+            for shard in 0..=u8::MAX {
+                match fs::create_dir(objects.join(format!("{shard:02x}"))) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         let lock_path = root.join(LOCK_FILE);
@@ -207,12 +213,13 @@ impl FsStore {
             durable: options.durable,
             temp_seq: AtomicU64::new(0),
             temp_collisions: AtomicU64::new(0),
+            shards_ready: std::array::from_fn(|_| AtomicBool::new(false)),
         };
         // Fails here, not on the first put, if the filesystem has no locks.
         drop(store.lock_shared()?);
         store.check_layout()?;
-        sync_dir(&store.objects)?;
-        sync_dir(&store.root)?;
+        store.flush_dir(&store.objects)?;
+        store.flush_dir(&store.root)?;
         Ok(store)
     }
 
@@ -686,10 +693,34 @@ impl FsStore {
         self.temp_collisions.load(Ordering::Relaxed)
     }
 
+    fn ensure_shard(&self, digest: &Digest, dst: &Path) -> io::Result<()> {
+        let b = digest.shard().as_bytes();
+        let hex = |c: u8| match c {
+            b'0'..=b'9' => (c - b'0') as usize,
+            b'a'..=b'f' => (c - b'a' + 10) as usize,
+            b'A'..=b'F' => (c - b'A' + 10) as usize,
+            _ => 0,
+        };
+        let idx = if b.len() == 2 {
+            (hex(b[0]) << 4) | hex(b[1])
+        } else {
+            0
+        };
+        if !self.shards_ready[idx].load(Ordering::Acquire) {
+            if let Some(shard) = dst.parent() {
+                fs::create_dir_all(shard)?;
+                self.flush_dir(&self.objects)?;
+            }
+            self.shards_ready[idx].store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Makes a complete temporary file the object `digest`, or discards it
     /// if that object is already published.
     fn publish(&self, mut temp: TempFile, digest: &Digest, len: u64) -> Result<(), StoreError> {
         let dst = self.object_path(digest);
+        self.ensure_shard(digest, &dst)?;
         self.flush(temp.file_mut()?)?;
 
         let renamed = {
@@ -805,7 +836,7 @@ impl FsStore {
                 && !recreated_shard
             {
                 fs::create_dir_all(shard)?;
-                sync_dir(&self.objects)?;
+                self.flush_dir(&self.objects)?;
                 recreated_shard = true;
                 continue;
             }
@@ -866,6 +897,10 @@ impl ObjectStore for FsStore {
             Err(e) => return Err(e),
         };
         Ok(Some(Header::read_from(&mut file)?.len))
+    }
+
+    fn verifies_on_open(&self) -> bool {
+        true
     }
 }
 

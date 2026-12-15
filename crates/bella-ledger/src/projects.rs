@@ -31,6 +31,15 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn list(c: &Ctx<'_>) -> Result<Vec<ProjectView>> {
+    all_rows(
+        c.conn,
+        &format!("SELECT {PROJECT_COLUMNS} FROM projects ORDER BY name"),
+        params![],
+        project_from,
+    )
+}
+
 pub(crate) fn by_name(c: &Ctx<'_>, name: &str) -> Result<Option<ProjectView>> {
     opt_row(
         c.conn,

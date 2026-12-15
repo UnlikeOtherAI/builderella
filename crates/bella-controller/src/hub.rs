@@ -20,7 +20,7 @@ use bella_core::protocol::{AttemptRef, CommandEnvelope, ControllerCommand, Contr
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -100,6 +100,8 @@ pub(crate) struct Conn {
     close_reason: Mutex<Option<String>>,
     /// `Welcome` and `Reconcile` are queued; commands may follow.
     ready: AtomicBool,
+    /// Last protocol frame timestamp (`UnixMillis`), updated lock-free on arrival.
+    last_frame_ms: AtomicU64,
     remembered: Mutex<Remembered>,
     /// Cancelled once the connection is torn down and recorded as closed.
     finished: CancellationToken,
@@ -125,6 +127,7 @@ impl Conn {
             closing: CancellationToken::new(),
             close_reason: Mutex::new(None),
             ready: AtomicBool::new(false),
+            last_frame_ms: AtomicU64::new(0),
             remembered: Mutex::new(Remembered::default()),
             finished: CancellationToken::new(),
         });
@@ -238,6 +241,17 @@ impl Conn {
         }
     }
 
+    /// Record arrival of a protocol frame without taking any lock.
+    pub(crate) fn touch_frame(&self, at: UnixMillis) {
+        self.last_frame_ms.store(at.0, Ordering::Relaxed);
+    }
+
+    /// Last frame timestamp recorded on this connection, if any.
+    pub(crate) fn last_frame(&self) -> Option<UnixMillis> {
+        let v = self.last_frame_ms.load(Ordering::Relaxed);
+        (v > 0).then_some(UnixMillis(v))
+    }
+
     /// The peer is on a private, link-local or loopback network.
     pub(crate) fn peer_is_local(&self) -> bool {
         is_local_address(self.peer.ip())
@@ -258,14 +272,14 @@ pub(crate) fn is_local_address(addr: IpAddr) -> bool {
 
 /// Registry of live worker connections, at most one per machine.
 pub(crate) struct Hub {
-    conns: Mutex<HashMap<MachineId, Arc<Conn>>>,
+    conns: RwLock<HashMap<MachineId, Arc<Conn>>>,
     next_id: AtomicU64,
 }
 
 impl Hub {
     pub(crate) fn new() -> Self {
         Self {
-            conns: Mutex::new(HashMap::new()),
+            conns: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
     }
@@ -276,13 +290,19 @@ impl Hub {
 
     /// Make `conn` the machine's connection and return the one it replaces.
     pub(crate) fn register(&self, conn: Arc<Conn>) -> Option<Arc<Conn>> {
-        lock(&self.conns).insert(conn.machine.clone(), conn)
+        self.conns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(conn.machine.clone(), conn)
     }
 
     /// Remove `conn` if it is still the machine's connection. Returns
     /// `false` when a newer connection has taken its place.
     pub(crate) fn remove(&self, conn: &Conn) -> bool {
-        let mut conns = lock(&self.conns);
+        let mut conns = self
+            .conns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if conns
             .get(&conn.machine)
             .is_some_and(|current| current.id == conn.id)
@@ -295,7 +315,26 @@ impl Hub {
     }
 
     pub(crate) fn get(&self, machine: &MachineId) -> Option<Arc<Conn>> {
-        lock(&self.conns).get(machine).cloned()
+        self.conns
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(machine)
+            .cloned()
+    }
+
+    /// Snapshot of every live connection's last protocol frame timestamp.
+    pub(crate) fn last_frames(&self) -> HashMap<MachineId, UnixMillis> {
+        let conns = self
+            .conns
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = HashMap::with_capacity(conns.len());
+        for (id, conn) in conns.iter() {
+            if let Some(at) = conn.last_frame() {
+                out.insert(id.clone(), at);
+            }
+        }
+        out
     }
 
     /// The machine's connection, once it is past `Welcome` and `Reconcile`.
@@ -324,7 +363,13 @@ impl Hub {
 
     /// Ask every connection to close and return them.
     pub(crate) fn close_all(&self, reason: &str) -> Vec<Arc<Conn>> {
-        let conns: Vec<Arc<Conn>> = lock(&self.conns).values().cloned().collect();
+        let conns: Vec<Arc<Conn>> = self
+            .conns
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
         for conn in &conns {
             conn.close(reason);
         }
