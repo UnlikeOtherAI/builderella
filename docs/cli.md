@@ -255,6 +255,7 @@ where it stopped when the same command is run again.
 | `--machine <id or name>` | Run only on this machine. Leave it out unless the build needs that exact machine; a pinned job waits for it while other machines sit idle. |
 | `--env KEY=VALUE` | Extra environment variable for the steps; repeatable. Stored with the job, so no secrets. |
 | `--timeout <duration>` | Job timeout, within policy. |
+| `--no-output-timeout <duration>` | Idle silence timeout for `task` and `test` steps (default `10m`; `0s`/`none`/`off` disables). Only triggers when the step produces neither output nor active CPU. |
 | `--lan-only` | Keep the source on the local network. |
 | `--cpu <cpus>`, `--memory <size>` | With a command: the reservation (default 1 CPU and 1GiB). A recipe's reservation cannot be overridden. |
 

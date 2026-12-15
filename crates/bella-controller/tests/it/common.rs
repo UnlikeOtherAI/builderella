@@ -395,6 +395,7 @@ pub fn step(name: &str) -> StepSpec {
         depends_on: Vec::new(),
         readiness: None,
         timeout_secs: None,
+        no_output_timeout_secs: None,
         resources: None,
         ports: Vec::new(),
     }
@@ -414,6 +415,7 @@ pub fn spec_with_memory(memory_gib: u64) -> JobSpec {
         max_attempts: 2,
         timeout_secs: 600,
         cleanup_timeout_secs: 60,
+        no_output_timeout_secs: None,
         cloud: Default::default(),
         source_lan_only: false,
         outputs: Default::default(),

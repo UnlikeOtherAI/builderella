@@ -94,6 +94,7 @@ pub fn spec(cpus: u64, memory_gib: u64) -> JobSpec {
         max_attempts: 1,
         timeout_secs: 3600,
         cleanup_timeout_secs: 120,
+        no_output_timeout_secs: None,
         cloud: Default::default(),
         source_lan_only: false,
         outputs: Default::default(),

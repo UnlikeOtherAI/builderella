@@ -143,6 +143,16 @@ pub fn parse_duration_secs(text: &str) -> Result<u64, String> {
     Ok(ms / 1000)
 }
 
+/// Parse a `no_output_timeout` duration in whole seconds. `"none"`, `"off"`,
+/// and `"0s"` all return `0`, which disables the silence timeout.
+pub fn parse_no_output_timeout_secs(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+        return Ok(0);
+    }
+    parse_duration_secs(trimmed)
+}
+
 /// Parse a CPU count such as `4` or `0.5` into thousandths of one logical
 /// CPU.
 pub fn parse_cpu(text: &str) -> Result<u64, String> {

@@ -30,6 +30,8 @@ pub const TERMINATE_GRACE: Duration = Duration::from_secs(10);
 pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default wall-clock limit for a job that declares none.
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// Default silence limit for a task step that produces no output while CPU-idle.
+pub const NO_OUTPUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Interactive environment lease defaults.
 pub const ENV_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);

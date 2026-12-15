@@ -18,7 +18,9 @@ use bella_core::platform::PlacementChoice;
 use bella_core::resources::ResourceVector;
 use bella_core::{AttemptId, EnvironmentId, JobId};
 use bella_recipe::Overrides;
-use bella_recipe::units::{format_cpus, parse_bytes, parse_cpu, parse_duration_secs};
+use bella_recipe::units::{
+    format_cpus, parse_bytes, parse_cpu, parse_duration_secs, parse_no_output_timeout_secs,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -101,6 +103,14 @@ pub fn work_request(args: &WorkArgs) -> CliResult<WorkRequest> {
         .as_deref()
         .map(|text| parse_duration("timeout", text).map(|d| d.as_secs()))
         .transpose()?;
+    let no_output_timeout_secs = args
+        .no_output_timeout
+        .as_deref()
+        .map(|text| {
+            parse_no_output_timeout_secs(text)
+                .map_err(|error| CliError::local(format!("--no-output-timeout: {error}")))
+        })
+        .transpose()?;
     let resources = if args.cpu.is_some() || args.memory.is_some() {
         let mut vector = ResourceVector::default();
         if let Some(cpu) = &args.cpu {
@@ -126,6 +136,7 @@ pub fn work_request(args: &WorkArgs) -> CliResult<WorkRequest> {
             placement,
             env,
             timeout_secs,
+            no_output_timeout_secs,
             lan_only: args.lan_only,
             ..Overrides::default()
         },

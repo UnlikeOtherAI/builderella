@@ -60,6 +60,9 @@ struct Stream {
     writer: Option<File>,
     /// End of the stream: bytes written to the spool so far.
     produced: u64,
+    /// Total bytes received from the step pipe, including bytes discarded after
+    /// log truncation (used for per-step silence detection).
+    received: u64,
     /// Bytes the controller confirmed.
     acked: u64,
     /// Bytes handed to the current connection.
@@ -280,6 +283,9 @@ impl AttemptLogs {
             .len()
             .min(usize::try_from(inner.remaining).unwrap_or(usize::MAX));
         let mut entry = inner.streams.remove(&key).unwrap_or_default();
+        if stream != LogStream::System {
+            entry.received = entry.received.saturating_add(data.len() as u64);
+        }
         let mut failed = false;
         if take > 0 && !entry.truncated {
             failed = !self.write(&key, &mut entry, &data[..take]);
@@ -332,6 +338,21 @@ impl AttemptLogs {
     /// Was captured output discarded because the allowance was reached?
     pub(crate) fn truncated(&self) -> bool {
         self.lock().streams.values().any(|stream| stream.truncated)
+    }
+
+    /// Total stdout and stderr bytes received from `step` so far (including any
+    /// bytes discarded after log truncation, and excluding `[builderella]` system notes).
+    pub(crate) fn step_output_bytes(&self, step: &str) -> u64 {
+        let inner = self.lock();
+        let stdout = inner
+            .streams
+            .get(&(step.to_string(), LogStream::Stdout))
+            .map_or(0, |stream| stream.received);
+        let stderr = inner
+            .streams
+            .get(&(step.to_string(), LogStream::Stderr))
+            .map_or(0, |stream| stream.received);
+        stdout.saturating_add(stderr)
     }
 
     /// Stop accepting output and close the segment files.

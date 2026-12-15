@@ -652,6 +652,7 @@ mod tests {
             depends_on: depends_on.iter().map(|s| (*s).to_string()).collect(),
             readiness: None,
             timeout_secs: None,
+            no_output_timeout_secs: None,
             resources: None,
             ports: Vec::new(),
         }
@@ -670,6 +671,7 @@ mod tests {
             max_attempts: 1,
             timeout_secs: 60,
             cleanup_timeout_secs: 60,
+            no_output_timeout_secs: None,
             cloud: Default::default(),
             source_lan_only: false,
             outputs: Default::default(),

@@ -67,6 +67,7 @@ fn spec(reservation: &ResourceVector) -> JobSpec {
         depends_on: Vec::new(),
         readiness: None,
         timeout_secs: None,
+        no_output_timeout_secs: None,
         resources: None,
         ports: Vec::new(),
     };
@@ -86,6 +87,7 @@ fn spec(reservation: &ResourceVector) -> JobSpec {
         max_attempts: 3,
         timeout_secs: 3600,
         cleanup_timeout_secs: 120,
+        no_output_timeout_secs: None,
         cloud: Default::default(),
         source_lan_only: false,
         outputs: Default::default(),

@@ -51,6 +51,8 @@ pub struct Overrides {
     pub cloud: Option<CloudMode>,
     /// Replaces the recipe's timeout, still below the policy limit.
     pub timeout_secs: Option<u64>,
+    /// Replaces the recipe's idle silence timeout (`Some(0)` disables it).
+    pub no_output_timeout_secs: Option<u64>,
     /// Keep the source on the LAN for this job. Can only tighten: `false`
     /// leaves the recipe's own setting in force.
     pub lan_only: bool,
@@ -187,6 +189,7 @@ pub fn resolve(
         max_attempts: found.max_attempts,
         timeout_secs: found.timeout_secs,
         cleanup_timeout_secs: found.cleanup_timeout_secs,
+        no_output_timeout_secs: found.no_output_timeout_secs,
         cloud: found.cloud,
         lan_only: found.lan_only,
         disconnected_secs: found.disconnected_secs,
@@ -251,6 +254,7 @@ pub fn ad_hoc(
             depends_on: Vec::new(),
             readiness: None,
             timeout_secs: None,
+            no_output_timeout_secs: None,
             resources: None,
             ports: Vec::new(),
         }],
@@ -261,6 +265,7 @@ pub fn ad_hoc(
         max_attempts: None,
         timeout_secs: None,
         cleanup_timeout_secs: None,
+        no_output_timeout_secs: None,
         cloud: CloudMode::default(),
         lan_only: false,
         disconnected_secs: None,
@@ -285,6 +290,7 @@ struct Draft {
     max_attempts: Option<u32>,
     timeout_secs: Option<u64>,
     cleanup_timeout_secs: Option<u64>,
+    no_output_timeout_secs: Option<u64>,
     cloud: CloudMode,
     lan_only: bool,
     disconnected_secs: Option<u64>,
@@ -506,6 +512,9 @@ fn finalize(
         return Err(issues);
     }
 
+    let no_output_timeout_secs = overrides
+        .no_output_timeout_secs
+        .or(draft.no_output_timeout_secs);
     let parallelism = overrides.parallelism.or(draft.parallelism);
     let recipe_digest = digest(&DigestInput {
         format: DIGEST_FORMAT,
@@ -516,6 +525,7 @@ fn finalize(
         outputs: &draft.outputs,
         timeout_secs,
         cleanup_timeout_secs,
+        no_output_timeout_secs,
         environment: environment.as_ref(),
         parallelism,
     });
@@ -538,6 +548,7 @@ fn finalize(
             max_attempts,
             timeout_secs,
             cleanup_timeout_secs,
+            no_output_timeout_secs,
             cloud,
             source_lan_only,
             outputs: draft.outputs,
@@ -570,6 +581,8 @@ struct DigestInput<'a> {
     outputs: &'a OutputSpec,
     timeout_secs: u64,
     cleanup_timeout_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_output_timeout_secs: Option<u64>,
     environment: Option<&'a LeaseSpec>,
     parallelism: Option<u32>,
 }

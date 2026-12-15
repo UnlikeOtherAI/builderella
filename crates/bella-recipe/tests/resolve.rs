@@ -184,6 +184,7 @@ fn overrides_replace_what_a_job_may_change() {
         parallelism: Some(2),
         cloud: Some(CloudMode::Manual),
         timeout_secs: Some(90),
+        no_output_timeout_secs: None,
         lan_only: true,
     };
     let Resolved { spec, warnings } = resolved(APP, "test", &overrides, &free());
@@ -1441,6 +1442,7 @@ fn an_ad_hoc_command_obeys_overrides_and_limits() {
         priority: Some(Priority::Interactive),
         env: env(&[("CI", "1")]),
         timeout_secs: Some(7200),
+        no_output_timeout_secs: None,
         cloud: Some(CloudMode::Hybrid),
         placement: Some(PlacementChoice::Pool {
             pool: "mac".to_string(),
@@ -1504,4 +1506,77 @@ fn an_ad_hoc_command_obeys_overrides_and_limits() {
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].path, "command");
     }
+}
+
+#[test]
+fn no_output_timeout_inherits_overrides_and_rejects_services() {
+    let text = r#"
+[project]
+name = "demo"
+
+[defaults]
+no_output_timeout = "15m"
+
+[recipes.inherited]
+run = "make"
+
+[recipes.disabled]
+no_output_timeout = "none"
+run = "make"
+
+[recipes.stepped]
+[[recipes.stepped.steps]]
+name = "build"
+run = "make"
+no_output_timeout = "5m"
+
+[[recipes.stepped.steps]]
+name = "test"
+kind = "test"
+run = "make test"
+no_output_timeout = "0s"
+"#;
+    let file = bella_recipe::parse(text).unwrap();
+    let inherited = resolve(&file, "inherited", &none(), &free()).unwrap().spec;
+    assert_eq!(inherited.no_output_timeout_secs, Some(15 * 60));
+
+    let disabled = resolve(&file, "disabled", &none(), &free()).unwrap().spec;
+    assert_eq!(disabled.no_output_timeout_secs, Some(0));
+
+    let stepped = resolve(&file, "stepped", &none(), &free()).unwrap().spec;
+    assert_eq!(stepped.no_output_timeout_secs, Some(15 * 60));
+    assert_eq!(stepped.steps[0].no_output_timeout_secs, Some(5 * 60));
+    assert_eq!(stepped.steps[1].no_output_timeout_secs, Some(0));
+
+    // CLI / MCP override takes precedence over `[defaults]` and recipe value.
+    let ask = Overrides {
+        no_output_timeout_secs: Some(120),
+        ..none()
+    };
+    let overridden = resolve(&file, "disabled", &ask, &free()).unwrap().spec;
+    assert_eq!(overridden.no_output_timeout_secs, Some(120));
+
+    // Service and cleanup steps reject per-step `no_output_timeout`.
+    let bad = r#"
+[project]
+name = "demo"
+
+[recipes.bad]
+[[recipes.bad.steps]]
+name = "db"
+kind = "service"
+run = "postgres"
+no_output_timeout = "5m"
+
+[[recipes.bad.steps]]
+name = "tidy"
+kind = "cleanup"
+run = "rm -rf tmp"
+no_output_timeout = "1m"
+"#;
+    let issues = bella_recipe::parse(bad).unwrap_err();
+    let errs = errors(&issues);
+    assert_eq!(errs.len(), 2, "{}", render(&issues));
+    assert!(errs[0].message.contains("service"), "{}", errs[0]);
+    assert!(errs[1].message.contains("cleanup"), "{}", errs[1]);
 }
