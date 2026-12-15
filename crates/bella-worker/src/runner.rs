@@ -40,6 +40,12 @@ const PREFETCH_THREADS: usize = 16;
 const REAP_LIMIT: Duration = Duration::from_secs(2);
 /// Longest a single readiness command may run.
 const PROBE_COMMAND_LIMIT: Duration = Duration::from_secs(30);
+/// Minimum average CPU rate (in milli-CPUs; 20 = 2% of one core) over a sample
+/// window that counts as active work and resets `no_output_timeout`.
+const NO_OUTPUT_ACTIVE_CPU_MILLI: u64 = 20;
+/// Bounds for how often `no_output_timeout` samples containment CPU usage.
+const NO_OUTPUT_CPU_SAMPLE_MIN: Duration = Duration::from_millis(250);
+const NO_OUTPUT_CPU_SAMPLE_MAX: Duration = Duration::from_secs(2);
 
 /// Start the runner thread of an attempt whose start permit is fresh.
 pub(crate) fn launch(core: &Arc<Core>, handle: Arc<AttemptHandle>) {
@@ -414,6 +420,10 @@ enum End {
     Exit(ExitInfo),
     Stop,
     StepTimeout(u64),
+    NoOutputTimeout {
+        limit_secs: u64,
+        recent_cpu_milli: u64,
+    },
     JobTimeout,
     WaitFailed(String),
 }
@@ -1022,11 +1032,53 @@ impl<'a> Run<'a> {
         self.stop_scope(self.grace());
     }
 
+    fn step_output_bytes(&self, step: &str) -> u64 {
+        self.logs
+            .as_ref()
+            .map_or(0, |logs| logs.step_output_bytes(step))
+    }
+
+    fn sample_scope_cpu_ms(&self, blocking: bool) -> Option<u64> {
+        let guard = if blocking {
+            self.handle
+                .scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        } else {
+            self.handle.scope.try_lock().ok()?
+        };
+        let scope = guard.as_ref()?;
+        scope.usage().ok().map(|usage| usage.cpu_time_ms)
+    }
+
     /// Wait for a foreground process. `budget` is the end of the cleanup
     /// phase when this is a cleanup step, which ignores stop requests.
     fn wait(&mut self, child: &mut dyn Child, step: &StepSpec, budget: Option<Instant>) -> End {
         let started = Instant::now();
         let poll = self.core.tuning.poll_interval;
+        let no_output_limit = if budget.is_none() {
+            let secs = step
+                .no_output_timeout_secs
+                .or(self.offer.spec.no_output_timeout_secs)
+                .unwrap_or(bella_core::defaults::NO_OUTPUT_TIMEOUT.as_secs());
+            (secs > 0).then_some(secs)
+        } else {
+            None
+        };
+        let mut last_activity = started;
+        let mut last_output_bytes = self.step_output_bytes(&step.name);
+        let mut last_cpu_sample = no_output_limit.and_then(|_| {
+            self.sample_scope_cpu_ms(false)
+                .map(|cpu_ms| (started, cpu_ms))
+        });
+        let mut recent_cpu_milli: u64 = 0;
+        let cpu_sample_interval = no_output_limit
+            .map(|secs| {
+                (Duration::from_secs(secs) / 4)
+                    .clamp(NO_OUTPUT_CPU_SAMPLE_MIN, NO_OUTPUT_CPU_SAMPLE_MAX)
+            })
+            .unwrap_or(NO_OUTPUT_CPU_SAMPLE_MAX);
+        let mut next_cpu_sample = started + cpu_sample_interval;
         loop {
             match child.try_wait() {
                 Ok(Some(exit)) => return End::Exit(exit),
@@ -1052,6 +1104,40 @@ impl<'a> Run<'a> {
                     }
                     if now >= self.job_deadline {
                         return End::JobTimeout;
+                    }
+                    if let Some(limit_secs) = no_output_limit {
+                        let cur_output_bytes = self.step_output_bytes(&step.name);
+                        if cur_output_bytes > last_output_bytes {
+                            last_output_bytes = cur_output_bytes;
+                            last_activity = now;
+                        }
+                        let limit = Duration::from_secs(limit_secs);
+                        let due_for_timeout = now >= last_activity + limit;
+                        if now >= next_cpu_sample || due_for_timeout {
+                            next_cpu_sample = now + cpu_sample_interval;
+                            if let Some(cur_cpu_ms) = self.sample_scope_cpu_ms(due_for_timeout) {
+                                if let Some((prev_at, prev_cpu_ms)) = last_cpu_sample {
+                                    let elapsed_ms =
+                                        now.saturating_duration_since(prev_at).as_millis() as u64;
+                                    let delta_cpu_ms = cur_cpu_ms.saturating_sub(prev_cpu_ms);
+                                    if let Some(cpu_milli) =
+                                        delta_cpu_ms.saturating_mul(1000).checked_div(elapsed_ms)
+                                    {
+                                        recent_cpu_milli = cpu_milli;
+                                        if cpu_milli >= NO_OUTPUT_ACTIVE_CPU_MILLI {
+                                            last_activity = now;
+                                        }
+                                    }
+                                }
+                                last_cpu_sample = Some((now, cur_cpu_ms));
+                            }
+                        }
+                        if now >= last_activity + limit {
+                            return End::NoOutputTimeout {
+                                limit_secs,
+                                recent_cpu_milli,
+                            };
+                        }
                     }
                     self.handle.sleep(poll);
                 }
@@ -1099,6 +1185,33 @@ impl<'a> Run<'a> {
                 self.note(
                     name,
                     &format!("the step exceeded its timeout of {limit} s; stopping every process of the attempt"),
+                );
+                self.stop_scope(self.grace());
+                reap(child.as_mut());
+                self.drain_last_pumps();
+                let _ = self.set_step(name, StepState::TimedOut, None);
+                if budget.is_none() {
+                    self.fail(Outcome::TimedOut {
+                        step: Some(name.to_string()),
+                    });
+                }
+            }
+            End::NoOutputTimeout {
+                limit_secs,
+                recent_cpu_milli,
+            } => {
+                let recent_cpu_pct = recent_cpu_milli as f64 / 10.0;
+                self.note(
+                    name,
+                    &format!(
+                        "step `{name}` produced no output and was idle (recent CPU \
+                         {recent_cpu_pct:.1}%) for {limit_secs} s (no_output_timeout); stopping \
+                         every process of the attempt. If this step legitimately waits silently \
+                         without using CPU, raise or disable the limit with \
+                         `no_output_timeout = \"30m\"` (or `\"none\"`) in builderella.toml, \
+                         `--no-output-timeout <duration>` on the CLI, or \
+                         `no_output_timeout_secs` in MCP."
+                    ),
                 );
                 self.stop_scope(self.grace());
                 reap(child.as_mut());

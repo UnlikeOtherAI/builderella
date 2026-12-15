@@ -121,6 +121,21 @@ fn plan_and_submit_keep_the_explicit_any_platform_requirement() {
 }
 
 #[test]
+fn plan_and_submit_forward_no_output_timeout_secs() {
+    let mut f = fixture();
+    f.client.call_ok(
+        "plan_job",
+        json!({"recipe": "test", "no_output_timeout_secs": 1800}),
+    );
+    f.client.call_ok(
+        "submit_job",
+        json!({"recipe": "test", "cacheable": false, "no_output_timeout_secs": 0}),
+    );
+    assert_eq!(f.fleet.plans()[0].no_output_timeout_secs, Some(1800));
+    assert_eq!(f.fleet.submits()[0].no_output_timeout_secs, Some(0));
+}
+
+#[test]
 fn plan_and_submit_reject_contradictory_arguments() {
     let mut f = fixture();
     let cases = [

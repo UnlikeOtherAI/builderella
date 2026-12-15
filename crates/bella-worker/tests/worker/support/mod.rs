@@ -123,6 +123,18 @@ fn helper_main(mode: &str) -> i32 {
             std::thread::sleep(Duration::from_secs(number(1)));
             0
         }
+        // Burn CPU silently for `ms` milliseconds and exit 0.
+        "spin" => {
+            let until = Instant::now() + Duration::from_millis(number(1));
+            let mut acc: u64 = 1;
+            while Instant::now() < until {
+                for _ in 0..10_000 {
+                    acc = acc.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                }
+                std::hint::black_box(acc);
+            }
+            0
+        }
         "append" => {
             append(parts[1], &format!("{}\n", parts.get(2).unwrap_or(&"x")));
             println!("appended");
@@ -330,6 +342,7 @@ pub fn step(name: &str, command: CommandSpec) -> StepSpec {
         depends_on: Vec::new(),
         readiness: None,
         timeout_secs: None,
+        no_output_timeout_secs: None,
         resources: None,
         ports: Vec::new(),
     }
@@ -359,6 +372,7 @@ pub trait StepExt {
     fn kind(self, kind: StepKind) -> Self;
     fn needs(self, names: &[&str]) -> Self;
     fn timeout(self, secs: u64) -> Self;
+    fn no_output_timeout(self, secs: u64) -> Self;
     fn ready(self, probe: ReadinessProbe, timeout_secs: u64) -> Self;
     fn port(self, port: u16) -> Self;
     fn var(self, name: &str, value: &str) -> Self;
@@ -375,6 +389,10 @@ impl StepExt for StepSpec {
     }
     fn timeout(mut self, secs: u64) -> Self {
         self.timeout_secs = Some(secs);
+        self
+    }
+    fn no_output_timeout(mut self, secs: u64) -> Self {
+        self.no_output_timeout_secs = Some(secs);
         self
     }
     fn ready(mut self, probe: ReadinessProbe, timeout_secs: u64) -> Self {
@@ -409,6 +427,7 @@ pub fn spec(steps: Vec<StepSpec>) -> JobSpec {
         max_attempts: 1,
         timeout_secs: 120,
         cleanup_timeout_secs: 30,
+        no_output_timeout_secs: None,
         cloud: Default::default(),
         source_lan_only: false,
         outputs: OutputSpec::default(),

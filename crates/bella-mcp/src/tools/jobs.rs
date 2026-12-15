@@ -110,6 +110,7 @@ pub(super) fn plan(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
         placement,
         env,
         resources,
+        no_output_timeout_secs,
     } = work::parse(call, arguments)?;
     let response = call.fleet.plan(PlanArgs {
         workspace,
@@ -119,6 +120,7 @@ pub(super) fn plan(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
         placement,
         env,
         resources,
+        no_output_timeout_secs,
     })?;
 
     let considered = response.placements.len();
@@ -486,6 +488,7 @@ pub(super) fn submit(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
         placement,
         env,
         resources,
+        no_output_timeout_secs,
     } = work::parse(call, arguments)?;
     let cache_context = match (
         flag_arg(arguments, "cacheable"),
@@ -515,6 +518,7 @@ pub(super) fn submit(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
         placement,
         env,
         resources,
+        no_output_timeout_secs,
         idempotency_key: idempotency_key.clone(),
         session: call.config.session.clone(),
     })?;

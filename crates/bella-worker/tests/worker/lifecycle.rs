@@ -775,3 +775,96 @@ fn artifacts_beyond_the_allowance_are_not_collected() {
     let system = h.ctl.log(&id, bella_worker::SYSTEM_STEP, LogStream::System);
     assert!(system.contains("allowance of 500 bytes"), "{system}");
 }
+
+#[test]
+fn silent_idle_step_times_out_after_no_output_timeout() {
+    let mut h = Harness::new();
+    h.start_connected();
+    let offer = h.launch(spec(vec![
+        helper("hung", "sleep|30").no_output_timeout(1),
+        helper("after", "lines|1|0").needs(&["hung"]),
+    ]));
+    let id = offer.attempt.attempt_id.clone();
+    let proof = h.ctl.wait_released(&id);
+    assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
+    assert_eq!(
+        h.ctl.outcome(&id),
+        Some(Outcome::TimedOut {
+            step: Some("hung".to_string())
+        })
+    );
+    assert_eq!(
+        h.ctl.step_states(&id, "hung"),
+        [StepState::Running, StepState::TimedOut]
+    );
+    assert_eq!(h.ctl.step_states(&id, "after"), [StepState::Skipped]);
+    let system = h.ctl.log(&id, "hung", LogStream::System);
+    assert!(system.contains("no_output_timeout"), "{system}");
+    assert!(system.contains("--no-output-timeout"), "{system}");
+    assert!(system.contains("no_output_timeout_secs"), "{system}");
+    h.assert_no_workspaces();
+}
+
+#[test]
+fn silent_cpu_busy_step_is_not_killed_by_no_output_timeout() {
+    let mut h = Harness::new();
+    h.start_connected();
+    // Spins CPU silently for 2.5 s with a 1 s no-output timeout: active CPU
+    // resets the silence timer so the step runs to completion.
+    let offer = h.launch(spec(vec![
+        helper("compile", "spin|2500").no_output_timeout(1),
+    ]));
+    let id = offer.attempt.attempt_id.clone();
+    let proof = h.ctl.wait_released(&id);
+    assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
+    assert_eq!(
+        h.ctl.outcome(&id),
+        Some(Outcome::Succeeded),
+        "{}",
+        h.ctl.dump()
+    );
+    assert_eq!(
+        h.ctl.step_states(&id, "compile"),
+        [StepState::Running, StepState::Succeeded]
+    );
+    h.assert_no_workspaces();
+}
+
+#[test]
+fn no_output_timeout_zero_disables_silence_timeout() {
+    let mut h = Harness::new();
+    h.start_connected();
+    let mut job = spec(vec![helper("quiet", "sleep|2")]);
+    job.no_output_timeout_secs = Some(0);
+    let offer = h.launch(job);
+    let id = offer.attempt.attempt_id.clone();
+    let proof = h.ctl.wait_released(&id);
+    assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
+    assert_eq!(
+        h.ctl.outcome(&id),
+        Some(Outcome::Succeeded),
+        "{}",
+        h.ctl.dump()
+    );
+    h.assert_no_workspaces();
+}
+
+#[test]
+fn output_resets_no_output_timeout() {
+    let mut h = Harness::new();
+    h.start_connected();
+    // Prints 6 lines spaced 400 ms apart (~2.4 s total) under a 1 s silence timeout.
+    let offer = h.launch(spec(vec![
+        helper("chatty", "tick|6|400").no_output_timeout(1),
+    ]));
+    let id = offer.attempt.attempt_id.clone();
+    let proof = h.ctl.wait_released(&id);
+    assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
+    assert_eq!(
+        h.ctl.outcome(&id),
+        Some(Outcome::Succeeded),
+        "{}",
+        h.ctl.dump()
+    );
+    h.assert_no_workspaces();
+}

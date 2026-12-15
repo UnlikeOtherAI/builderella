@@ -80,6 +80,8 @@ pub struct Recipe {
     /// Wall-clock limit for the whole job.
     pub timeout_secs: Option<u64>,
     pub cleanup_timeout_secs: Option<u64>,
+    /// Idle silence timeout for task/test steps (`Some(0)` disables it, `None` uses the default).
+    pub no_output_timeout_secs: Option<u64>,
     pub cloud: CloudMode,
     /// The source may not leave the LAN.
     pub lan_only: bool,

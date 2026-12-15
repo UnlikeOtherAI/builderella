@@ -434,6 +434,18 @@ fn as_duration_secs(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<u64> {
     Some(secs)
 }
 
+fn as_no_output_timeout_secs(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<u64> {
+    let DeValue::String(s) = f.value.get_ref() else {
+        type_error(
+            ctx,
+            f,
+            "a duration in quotes such as \"10m\", or \"none\" to disable",
+        );
+        return None;
+    };
+    checked(ctx, f, units::parse_no_output_timeout_secs(s))
+}
+
 fn as_bytes(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<u64> {
     let DeValue::String(s) = f.value.get_ref() else {
         type_error(ctx, f, "a size in quotes, such as \"8GiB\"");
@@ -580,6 +592,7 @@ struct Settings {
     max_attempts: Option<u32>,
     timeout: Option<u64>,
     cleanup_timeout: Option<u64>,
+    no_output_timeout: Option<u64>,
     disconnected: Option<u64>,
     cloud: Option<CloudMode>,
     lan_only: Option<bool>,
@@ -620,6 +633,7 @@ impl Settings {
             max_attempts,
             timeout,
             cleanup_timeout,
+            no_output_timeout,
             disconnected,
             cloud,
             lan_only,
@@ -706,6 +720,7 @@ fn settings(ctx: &mut Ctx<'_>, table: &mut Table<'_, '_>) -> Settings {
         )),
         timeout: key!("timeout", as_duration_secs),
         cleanup_timeout: key!("cleanup_timeout", as_duration_secs),
+        no_output_timeout: key!("no_output_timeout", as_no_output_timeout_secs),
         disconnected: key!("disconnected", disconnected),
         cloud: key!("cloud", |ctx, f| as_choice(ctx, f, &CLOUD_MODES)),
         lan_only: key!("lan_only", as_bool),
@@ -935,6 +950,7 @@ struct RawStep {
     /// Path of the `ready` key, when present, and the probe if it was valid.
     ready: Option<(String, Option<Readiness>)>,
     timeout: Option<u64>,
+    no_output_timeout: Option<(String, Option<u64>)>,
     resources: Option<ResourceVector>,
     /// Each port with the path it was written at.
     ports: Vec<(u16, String)>,
@@ -999,6 +1015,7 @@ fn recipe(ctx: &mut Ctx<'_>, name: &str, f: &Field<'_, '_>, defaults: &Settings)
                 needs: Vec::new(),
                 ready: None,
                 timeout: None,
+                no_output_timeout: None,
                 resources: None,
                 ports: Vec::new(),
             }]
@@ -1082,6 +1099,7 @@ fn recipe(ctx: &mut Ctx<'_>, name: &str, f: &Field<'_, '_>, defaults: &Settings)
             depends_on: raw.needs.into_iter().map(|(name, _)| name).collect(),
             readiness: raw.ready.and_then(|(_, readiness)| readiness),
             timeout_secs: raw.timeout,
+            no_output_timeout_secs: raw.no_output_timeout.and_then(|(_, secs)| secs),
             resources: raw.resources,
             ports: raw.ports.into_iter().map(|(port, _)| port).collect(),
         });
@@ -1112,6 +1130,7 @@ fn recipe(ctx: &mut Ctx<'_>, name: &str, f: &Field<'_, '_>, defaults: &Settings)
         max_attempts: merged.max_attempts,
         timeout_secs: merged.timeout,
         cleanup_timeout_secs: merged.cleanup_timeout,
+        no_output_timeout_secs: merged.no_output_timeout,
         cloud: merged.cloud.unwrap_or_default(),
         lan_only: merged.lan_only.unwrap_or(false),
         disconnected_secs: merged.disconnected,
@@ -1217,6 +1236,9 @@ fn step(ctx: &mut Ctx<'_>, f: &Field<'_, '_>, recipe: &Settings) -> Option<RawSt
     let timeout = table
         .take(ctx, "timeout")
         .and_then(|f| as_duration_secs(ctx, &f));
+    let no_output_timeout = table
+        .take(ctx, "no_output_timeout")
+        .map(|f| (f.path.clone(), as_no_output_timeout_secs(ctx, &f)));
 
     let cpu = table.take(ctx, "cpu").and_then(|f| as_cpu(ctx, &f));
     let memory = table.take(ctx, "memory").and_then(|f| as_bytes(ctx, &f));
@@ -1253,6 +1275,7 @@ fn step(ctx: &mut Ctx<'_>, f: &Field<'_, '_>, recipe: &Settings) -> Option<RawSt
         needs,
         ready,
         timeout,
+        no_output_timeout,
         resources,
         ports,
     })
@@ -1414,6 +1437,18 @@ fn step_rules(ctx: &mut Ctx<'_>, steps: &[RawStep]) {
                 ),
             ),
             _ => {}
+        }
+        if let Some((path, _)) = &step.no_output_timeout
+            && matches!(step.kind, StepKind::Service | StepKind::Cleanup)
+        {
+            ctx.error(
+                path,
+                format!(
+                    "`no_output_timeout` only applies to `task` and `test` steps; `{label}` is \
+                     a {} step",
+                    if is_service { "service" } else { "cleanup" }
+                ),
+            );
         }
         for (port, path) in &step.ports {
             if !is_service {

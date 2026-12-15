@@ -33,6 +33,8 @@ pub struct PlanArgs {
     pub env: BTreeMap<String, String>,
     /// Requested overrides. A dimension left at zero is not overridden.
     pub resources: Option<ResourceVector>,
+    /// Override idle silence timeout in seconds (`Some(0)` disables it).
+    pub no_output_timeout_secs: Option<u64>,
 }
 
 /// One submission. Exactly one of `recipe` and `command` is set.
@@ -49,6 +51,8 @@ pub struct SubmitArgs {
     pub env: BTreeMap<String, String>,
     /// Requested overrides. A dimension left at zero is not overridden.
     pub resources: Option<ResourceVector>,
+    /// Override idle silence timeout in seconds (`Some(0)` disables it).
+    pub no_output_timeout_secs: Option<u64>,
     /// Supplied by the caller or generated once per tool call. The same key
     /// with the same request returns the same job.
     pub idempotency_key: String,

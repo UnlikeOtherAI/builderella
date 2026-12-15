@@ -49,11 +49,13 @@ fn overrides(
     priority: Option<bella_core::job::Priority>,
     placement: Option<bella_core::platform::PlacementChoice>,
     env: std::collections::BTreeMap<String, String>,
+    no_output_timeout_secs: Option<u64>,
 ) -> Overrides {
     Overrides {
         priority,
         placement,
         env,
+        no_output_timeout_secs,
         ..Overrides::default()
     }
 }
@@ -64,7 +66,12 @@ impl FleetOps for Fleet {
             req.workspace,
             req.recipe,
             req.command,
-            overrides(req.priority, req.placement, req.env),
+            overrides(
+                req.priority,
+                req.placement,
+                req.env,
+                req.no_output_timeout_secs,
+            ),
             req.resources,
         );
         work::plan(&self.client, &request)
@@ -77,7 +84,12 @@ impl FleetOps for Fleet {
             req.workspace,
             req.recipe,
             req.command,
-            overrides(req.priority, req.placement, req.env),
+            overrides(
+                req.priority,
+                req.placement,
+                req.env,
+                req.no_output_timeout_secs,
+            ),
             req.resources,
         );
         request.cache_context = req.cache_context;

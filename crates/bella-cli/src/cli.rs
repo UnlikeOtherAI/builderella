@@ -402,6 +402,10 @@ pub struct WorkArgs {
     /// Job timeout, such as `20m`.
     #[arg(long, value_name = "DURATION")]
     pub timeout: Option<String>,
+    /// Idle silence timeout for task/test steps, such as `10m`, or `0s`/`none` to disable.
+    /// Only triggers when a step produces neither output nor active CPU.
+    #[arg(long, value_name = "DURATION")]
+    pub no_output_timeout: Option<String>,
     /// Keep the source on the local network.
     #[arg(long)]
     pub lan_only: bool,

@@ -1,7 +1,7 @@
 //! The arguments that describe what to run, shared by `plan_job` and
 //! `submit_job`.
 
-use super::{Call, Failure, flag_arg, text_arg};
+use super::{Call, Failure, count_arg, flag_arg, text_arg};
 use crate::sanitize::inline;
 use bella_core::job::{CommandSpec, Priority};
 use bella_core::platform::{PlacementChoice, PlatformSelector};
@@ -23,6 +23,7 @@ pub(crate) struct Work {
     pub placement: Option<PlacementChoice>,
     pub env: BTreeMap<String, String>,
     pub resources: Option<ResourceVector>,
+    pub no_output_timeout_secs: Option<u64>,
 }
 
 /// Schema properties for [`parse`].
@@ -86,6 +87,12 @@ pub(crate) fn properties() -> Map<String, Value> {
             "minLength": 1,
             "maxLength": 32,
             "description": "Memory to reserve for a `command`, with a unit: `512MiB`, `8GiB`. Refused with a `recipe`, whose reservation comes from the recipe file. Fleet policy may clamp or refuse it."
+        },
+        "no_output_timeout_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400,
+            "description": "Override the idle silence timeout for task/test steps in seconds (default 600). Only fires when a step produces no output AND uses no active CPU; 0 disables it."
         }
     });
     match properties {
@@ -124,6 +131,7 @@ pub(crate) fn parse(call: &Call<'_>, arguments: &Map<String, Value>) -> Result<W
     };
     let env = environment(arguments)?;
     let resources = resources(arguments)?;
+    let no_output_timeout_secs = count_arg(arguments, "no_output_timeout_secs");
 
     // Last, so that a call with bad arguments never touches the filesystem.
     let workspace = workspace(call, arguments)?;
@@ -136,6 +144,7 @@ pub(crate) fn parse(call: &Call<'_>, arguments: &Map<String, Value>) -> Result<W
         placement,
         env,
         resources,
+        no_output_timeout_secs,
     })
 }
 

@@ -136,6 +136,11 @@ pub struct StepSpec {
     pub readiness: Option<Readiness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// Maximum seconds a task step may run with no stdout/stderr output while
+    /// CPU-idle before the worker stops it. `Some(0)` disables the check;
+    /// `None` inherits `JobSpec::no_output_timeout_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_output_timeout_secs: Option<u64>,
     /// This step's own demand, used to compute the job's peak envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceVector>,
@@ -206,6 +211,11 @@ pub struct JobSpec {
     /// Total attempts allowed, including the first.
     pub max_attempts: u32,
     pub timeout_secs: u64,
+    /// Default silence limit (in seconds) for task steps with no stdout/stderr
+    /// output while CPU-idle. `Some(0)` disables the check; `None` uses the
+    /// worker's default (`defaults::NO_OUTPUT_TIMEOUT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_output_timeout_secs: Option<u64>,
     pub cleanup_timeout_secs: u64,
     #[serde(default)]
     pub cloud: CloudMode,
