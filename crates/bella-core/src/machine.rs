@@ -30,6 +30,9 @@ pub enum MachineProfile {
 /// Machine-owner policy. A project recipe can never lower these floors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinePolicy {
+    /// A guest shares this enrolled host's physical budget. Never inferred from names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_host: Option<crate::MachineId>,
     /// Bumped on every change; workers and offers carry it.
     pub revision: u64,
     pub profile: MachineProfile,
@@ -81,6 +84,7 @@ impl MachinePolicy {
     /// actual machine, not evidence of measured capacity.
     pub fn defaults_for(profile: MachineProfile) -> Self {
         let base = Self {
+            physical_host: None,
             revision: 1,
             profile,
             accept_builds: true,

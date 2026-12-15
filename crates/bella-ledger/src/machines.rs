@@ -79,6 +79,15 @@ pub(crate) fn load(c: &Ctx<'_>, machine: &MachineId) -> Result<MachineRow> {
     .ok_or_else(|| LedgerError::NotFound(format!("machine {machine}")))
 }
 
+pub(crate) fn guests(c: &Ctx<'_>, host: &MachineId) -> Result<Vec<MachineId>> {
+    all_rows(
+        c.conn,
+        "SELECT id FROM machines WHERE json_extract(policy,'$.physical_host')=?1",
+        params![host.as_str()],
+        |r| id(r, 0),
+    )
+}
+
 impl MachineRow {
     pub(crate) fn is_live(&self) -> bool {
         !matches!(
@@ -382,13 +391,49 @@ impl Ledger {
         machine: &MachineId,
         policy: &MachinePolicy,
     ) -> Result<MachinePolicy> {
+        self.update_machine_policy(actor, machine, policy, true)
+    }
+
+    /// Preserve membership atomically on ordinary policy edits.
+    pub fn update_machine_policy(
+        &self,
+        actor: &PrincipalId,
+        machine: &MachineId,
+        policy: &MachinePolicy,
+        change_physical_host: bool,
+    ) -> Result<MachinePolicy> {
         self.write(|c| {
             let actor = require_role(c, actor, Role::Admin)?;
             let row = load(c, machine)?;
             let mut next = policy.clone();
+            if !change_physical_host {
+                next.physical_host.clone_from(&row.policy.physical_host);
+            }
             next.revision = row.policy.revision;
             if next == row.policy {
                 return Ok(row.policy);
+            }
+            if next.physical_host != row.policy.physical_host {
+                if row.policy.physical_host.is_some()
+                    && !attempts::held_on_machine(c, machine)?.is_empty()
+                {
+                    return Err(LedgerError::Conflict(
+                        "wait for guest reservations to be released before detaching".into(),
+                    ));
+                }
+                if let Some(parent) = &next.physical_host {
+                    let host = load(c, parent)?;
+                    if parent == machine
+                        || host.policy.physical_host.is_some()
+                        || !host.is_live()
+                        || !guests(c, machine)?.is_empty()
+                    {
+                        return Err(LedgerError::Invalid(
+                            "physical host must be a distinct enrolled root, without nested guests"
+                                .into(),
+                        ));
+                    }
+                }
             }
             next.revision = row.policy.revision + 1;
             exec(

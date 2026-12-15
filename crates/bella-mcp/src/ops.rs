@@ -85,6 +85,12 @@ pub trait FleetOps: Send + Sync {
     /// Returns as soon as the job exists; it does not wait for the build.
     fn submit(&self, req: SubmitArgs) -> Result<SubmitOutcome, ApiError>;
 
+    fn plan_build(
+        &self,
+        workspace: &Path,
+        build: BuildSelection,
+    ) -> Result<Vec<TaskPlan>, ApiError>;
+
     fn submit_build(
         &self,
         workspace: &Path,
@@ -136,7 +142,16 @@ pub trait FleetOps: Send + Sync {
     fn fleet(&self) -> Result<FleetOverview, ApiError>;
 }
 
-/// A set of independent named recipes resolved against one source capture.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TaskPlan {
+    pub name: String,
+    pub requires: Vec<bella_core::platform::CapabilityRequirement>,
+    pub reservation: bella_core::resources::ResourceVector,
+    pub imports: Vec<Import>,
+    pub plan: PlanResponse,
+}
+
+/// A set of recipes or one-shot agent tasks resolved against one source capture.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildSelection {
@@ -144,12 +159,66 @@ pub struct BuildSelection {
     /// Override the selected recipes' priorities for this submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<Priority>,
+    #[serde(default)]
     pub components: Vec<ComponentSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<BuildTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Import {
+    pub from: String,
+    pub path: String,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShardRunner {
+    Node,
+    Playwright,
+    Nextest,
+}
+
+/// An agent's one-shot recipe. No shell interpolation or implicit portability.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildTask {
+    pub name: String,
+    pub command: Vec<String>,
+    pub cacheable: bool,
+    pub cache_context: Option<String>,
+    #[serde(default)]
+    pub share: bool,
+    pub priority: Option<Priority>,
+    pub cpu: Option<f64>,
+    pub memory: Option<String>,
+    pub disk: Option<String>,
+    pub timeout: Option<String>,
+    pub target: Option<String>,
+    #[serde(default)]
+    pub tokens: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub imports: Vec<Import>,
+    pub shards: Option<u32>,
+    pub runner: Option<ShardRunner>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentSelection {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share: bool,
     pub recipe: String,
     pub cacheable: bool,
     pub cache_context: Option<String>,

@@ -26,7 +26,7 @@ fn ratio(value: u64, total: u64) -> u64 {
 impl Totals {
     pub(crate) fn of(machines: &[&MachineState]) -> Self {
         let mut total = ResourceVector::ZERO;
-        for machine in machines {
+        for machine in machines.iter().filter(|m| m.policy.physical_host.is_none()) {
             total = total.saturating_add(&machine.managed_ceiling);
         }
         Self { total }

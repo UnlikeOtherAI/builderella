@@ -43,6 +43,7 @@ pub fn snapshot_id() -> SnapshotId {
 
 pub fn job_view(id: &JobId, phase: JobPhase) -> JobView {
     JobView {
+        failure_help: None,
         submission: None,
         id: id.clone(),
         project_id: ProjectId::derive(b"project"),
@@ -418,6 +419,13 @@ fn not_found(what: &str) -> ApiError {
 }
 
 impl FleetOps for FakeFleet {
+    fn plan_build(
+        &self,
+        _workspace: &Path,
+        _build: bella_mcp::BuildSelection,
+    ) -> Result<Vec<bella_mcp::TaskPlan>, ApiError> {
+        Ok(Vec::new())
+    }
     fn plan(&self, req: PlanArgs) -> Result<PlanResponse, ApiError> {
         let mut state = self.enter("plan")?;
         state.plans.push(req);

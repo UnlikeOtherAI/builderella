@@ -203,8 +203,31 @@ pub(super) fn plan(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
 // -------------------------------------------------------------- submit_job
 
 pub(super) fn build_input() -> Value {
+    let paths = json!({"type":"array","items":{"type":"string","minLength":1},"maxItems":256});
+    let task = object_schema(
+        as_map(json!({
+            "name":{"type":"string","minLength":1,"maxLength":64,"description":"Unique task name, using a-z, digits, underscore and dash."},
+            "command":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Program and arguments. Run without a shell."},
+            "hosts": {"type":"array","items":{"type":"string"},"description":"Compatible build hosts, e.g. linux-x86_64 or any. Omit to stay on the origin platform."},
+            "requires":{"type":"array","items":{"type":"string"},"description":"Required worker capabilities, e.g. node>=22 and pnpm."},
+            "inputs":paths, "artifacts":paths,
+            "imports":{"type":"array","maxItems":256,"description":"Wait for each producer, then materialize its exact published file at the same relative path.",
+                "items":{"type":"object","additionalProperties":false,"required":["from","path"],"properties":{"from":{"type":"string"},"path":{"type":"string"}}}},
+            "priority":work::properties()["priority"],
+            "cpu":{"type":"number","minimum":0.001}, "memory":{"type":"string"}, "disk":{"type":"string"},
+            "timeout":{"type":"string"},"target":{"type":"string"},
+            "tokens":{"type":"object","additionalProperties":{"type":"integer","minimum":1}},
+            "cacheable":{"type":"boolean","description":"False for fresh checks and every consumer of imports."},
+            "cache_context":{"type":"string","minLength":1,"maxLength":256},
+            "share":{"type":"boolean","description":"Opt in to sharing an identical running cacheable producer. Detach with the build key."},
+            "shards":{"type":"integer","minimum":2,"maximum":128},
+            "runner":{"type":"string","enum":["node","playwright","nextest"],"description":"Used with shards. Bella appends runner-native partition flags."}
+        })),
+        &["name", "command", "cacheable"],
+    );
     let component = object_schema(
         as_map(json!({
+            "share":{"type":"boolean","description":"Share an identical in-flight cacheable producer."},
             "recipe": {"type":"string","minLength":1,"description":"Named recipe defining this component's execution and captured inputs."},
             "cacheable": {"type":"boolean","description":"Choose true to reuse verified reproducible output, or false to require a fresh execution."},
             "cache_context": {"type":"string","minLength":1,"maxLength":256,"description":"Required only when cacheable. Give the pinned toolchain and other external input versions in at most 256 bytes."}
@@ -216,10 +239,116 @@ pub(super) fn build_input() -> Value {
             "workspace":work::properties()["workspace"],
             "priority":work::properties()["priority"],
             "build_key":{"type":"string","minLength":8,"maxLength":128,"description":"Stable key for retrying the same source and selection, including after reconnect. Use a new key for a changed selection."},
+            "tasks":{"type":"array","minItems":1,"maxItems":128,"items":task,"description":"One-shot compile, link or test tasks. Use tasks or components."},
+            "project":{"type":"string","minLength":1,"description":"Canonical project name when no builderella.toml exists."},
             "components":{"type":"array","minItems":1,"maxItems":32,"items":component,"description":"Independent named recipes from this workspace. Include every component affected by changed shared inputs."}
         })),
-        &["build_key", "components"],
+        &["build_key"],
     )
+}
+
+pub(super) fn plan_build_output() -> Value {
+    output_schema(
+        as_map(
+            json!({"tasks":{"type":"array","items":{"type":"object"}},"feasible":{"type":"boolean"}}),
+        ),
+        &["tasks", "feasible"],
+    )
+}
+
+pub(super) fn plan_build(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResult {
+    let workspace = work::workspace(call, arguments)?;
+    let mut selection = arguments.clone();
+    selection.remove("workspace");
+    let build = serde_json::from_value(Value::Object(selection))
+        .map_err(|e| Failure::Invalid(e.to_string()))?;
+    let mut plans = call.fleet.plan_build(&workspace, build)?;
+    let mut lines = Vec::new();
+    let feasible = plans
+        .iter()
+        .all(|p| p.plan.feasible && p.plan.issues.is_empty());
+    for item in &mut plans {
+        let eligible = item
+            .plan
+            .placements
+            .iter()
+            .filter(|p| p.eligible_now)
+            .count();
+        lines.push(format!("{} — {eligible} eligible now", name(&item.name)));
+        item.plan.placements.sort_by_key(|p| !p.eligible_now);
+        item.plan.placements.truncate(MAX_PLACEMENTS);
+        item.plan.advice.truncate(MAX_WARNINGS);
+        for p in &item.plan.placements {
+            if let Some(b) = &p.blocker
+                && b.code == bella_core::job::QueueReasonCode::MissingCapability
+                && lines.len() < 60
+            {
+                lines.push(format!(
+                    "{} — {}",
+                    name(&p.machine_name),
+                    message(&b.message)
+                ));
+            }
+        }
+    }
+    Ok(Output::new(
+        lines,
+        as_map(json!({"tasks":plans,"feasible":feasible})),
+    ))
+}
+
+pub(super) fn status_input() -> Value {
+    object_schema(
+        as_map(
+            json!({"job_ids":{"type":"array","description":"All job IDs from the build receipt, including reused and shared jobs.","items":job_id_schema(),"minItems":1,"maxItems":128}}),
+        ),
+        &["job_ids"],
+    )
+}
+
+pub(super) fn status_output() -> Value {
+    output_schema(
+        as_map(
+            json!({"jobs":{"type":"array","items":{"type":"object"}},"settled":{"type":"boolean"},"successful":{"type":"boolean"}}),
+        ),
+        &["jobs", "settled", "successful"],
+    )
+}
+
+pub(super) fn status(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResult {
+    let ids: Vec<bella_core::JobId> = serde_json::from_value(arguments["job_ids"].clone())
+        .map_err(|_| Failure::Invalid("invalid job id".into()))?;
+    let mut jobs = Vec::new();
+    let mut lines = Vec::new();
+    let mut settled = true;
+    let mut successful = true;
+    for id in ids {
+        if call.abandoned() {
+            return Err(Failure::Abandoned);
+        }
+        let job = call.fleet.job(&id)?;
+        settled &= job.is_settled();
+        successful &= job.is_settled()
+            && job.cleanup == bella_core::job::CleanupState::Released
+            && job
+                .outcome
+                .as_ref()
+                .is_some_and(bella_core::job::Outcome::is_success);
+        lines.push(format!("{} {} {}", name(&job.recipe), id, tag(&job.phase)));
+        if let Some(help) = &job.failure_help {
+            lines.push(format!(
+                "{} — {}",
+                name(&help.machine),
+                message(&help.message)
+            ));
+        }
+        jobs.push(json!({"job_id":id,"task":name(&job.recipe),"phase":job.phase,"outcome":job.outcome,
+            "machine":job.current_attempt().map(|a|name(&a.machine_name)),"cleanup":job.cleanup,"failure_help":job.failure_help,"snapshot_id":job.snapshot_id}));
+    }
+    Ok(Output::new(
+        lines,
+        as_map(json!({"jobs":jobs,"successful":successful,"settled":settled})),
+    ))
 }
 
 pub(super) fn build_output() -> Value {
@@ -722,6 +851,7 @@ pub(super) fn cancel_input() -> Value {
     object_schema(
         as_map(
             json!({"job_id": job_id_schema(), "replacement_job_id":job_id_schema(),
+        "build_key":{"type":"string","minLength":8,"maxLength":128,"description":"For shared execution, detach this subscription. Only the last subscriber requests cancellation."},
         "confirmed_no_consumers":{"type":"boolean","description":"Required true for replacement after checking downstream consumers of the old revision."}}),
         ),
         &["job_id"],
@@ -731,6 +861,7 @@ pub(super) fn cancel_input() -> Value {
 pub(super) fn cancel_output() -> Value {
     job_output_schema(
         json!({
+            "detached":{"type":"boolean","description":"This subscription ended while the shared execution continues."},
             "cancel_accepted": {
                 "type": "boolean",
                 "description": "The fleet accepted the request. It does not mean the job has stopped."
@@ -753,6 +884,7 @@ pub(super) fn cancel(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
         ));
     }
     let guard = bella_core::api::SessionCancellation {
+        build_key: text_arg(arguments, "build_key").map(str::to_owned),
         session_id: call.config.session.id.clone(),
         replacement,
         confirmed_no_consumers: confirmed,
@@ -760,6 +892,15 @@ pub(super) fn cancel(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
     let job = call.fleet.cancel(&id, &guard)?;
     let (mut fields, mut lines) = job_summary(&job, call.config);
     fields.insert("cancel_accepted".into(), json!(true));
+    fields.insert("detached".into(), json!(false));
+    if guard.build_key.is_some() && !job.cancel_requested && !job.is_settled() {
+        fields.insert("detached".into(), json!(true));
+        lines.insert(
+            1,
+            "Subscription detached. Other consumers still need the job.".into(),
+        );
+        return Ok(Output::new(lines, fields));
+    }
     lines.insert(1, "cancel request accepted".into());
     let note = if job.is_settled() {
         "The job is finished and its resources are released."

@@ -200,6 +200,8 @@ pub enum ReleaseOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CancelOutcome {
+    /// This subscriber detached. Other consumers still own the execution.
+    Detached,
     /// The job is finished as cancelled. `revoked` names an offer that was
     /// withdrawn and that the worker should be told to drop.
     Cancelled { revoked: Option<AttemptTarget> },

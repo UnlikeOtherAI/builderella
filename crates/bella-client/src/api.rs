@@ -151,7 +151,13 @@ impl Client {
                 "the idempotency key contains characters that cannot be sent in a header",
             )
         })?;
-        let route = if request.build.is_some() {
+        let route = if request
+            .build
+            .as_ref()
+            .is_some_and(|b| b.share || !b.imports.is_empty())
+        {
+            "distributed-jobs"
+        } else if request.build.is_some() {
             "component-jobs"
         } else {
             "jobs"

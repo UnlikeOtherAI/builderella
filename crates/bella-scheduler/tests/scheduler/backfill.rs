@@ -384,3 +384,39 @@ fn no_machine_is_kept_free_for_a_job_that_needs_quarantined_capacity() {
         waiting.message
     );
 }
+
+#[test]
+fn a02_shared_host_budget_applies_to_offers_in_the_same_pass() {
+    let p = project("app");
+    let host = machine("host", 8, 16);
+    let mut guest = machine("guest", 8, 16);
+    guest.policy.physical_host = Some(host.id.clone());
+    let mut state = fleet(
+        vec![host, guest],
+        vec![p.clone()],
+        vec![job("one", &p, 0, spec(6, 1)), job("two", &p, 0, spec(6, 1))],
+    );
+    let plan = schedule(&state);
+    assert_eq!(plan.offers.len(), 1);
+    assert!(
+        plan.reasons
+            .values()
+            .any(|r| r.message.contains("shared physical"))
+    );
+    state.machines[0].connected = false;
+    assert!(schedule(&state).offers.is_empty());
+}
+
+#[test]
+fn a09_predictions_only_rank_eligible_workers_with_comparable_history() {
+    let p = project("app");
+    let fast = machine("fast", 4, 8);
+    let big = machine("big", 16, 64);
+    let mut work = job("one", &p, 0, spec(1, 1));
+    work.service_ms.insert(fast.id.clone(), 50);
+    work.service_ms.insert(big.id.clone(), 200);
+    let mut state = fleet(vec![fast.clone(), big.clone()], vec![p], vec![work.clone()]);
+    assert_eq!(offered_machine(&schedule(&state), &work), fast.id);
+    state.machines[0].admitting = false;
+    assert_eq!(offered_machine(&schedule(&state), &work), big.id);
+}

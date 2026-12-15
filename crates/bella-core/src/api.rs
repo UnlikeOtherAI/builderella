@@ -230,7 +230,20 @@ pub struct SessionInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactInput {
+    pub job_id: JobId,
+    /// Exact artifact path and destination in the consumer's main source root.
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildClaim {
+    /// Consumers are always fresh. Dependencies must belong to this principal and project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<ArtifactInput>,
+    /// Only opt-in reproducible producers may share a running job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share: bool,
     pub key: String,
     pub digest: Digest,
 }
@@ -305,10 +318,14 @@ pub enum SubmissionKind {
     Created,
     ReplayedRequest,
     ReusedSuccess,
+    JoinedRunning,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobView {
+    /// Advisory only. A log hint never changes admission, inventory or outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_help: Option<FailureHelp>,
     /// Only a submission receipt carries a disposition. Earlier controllers omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<SubmissionKind>,
@@ -347,6 +364,16 @@ pub struct JobView {
     pub spec: Option<JobSpec>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureHelp {
+    pub machine_id: MachineId,
+    pub machine: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
+    pub message: String,
+}
+
 impl JobView {
     /// Finished, with its resources released.
     pub fn is_settled(&self) -> bool {
@@ -360,6 +387,8 @@ impl JobView {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCancellation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_key: Option<String>,
     pub session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<JobId>,
@@ -608,6 +637,10 @@ pub struct FleetOverview {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateMachineRequest {
+    /// Opt in to editing physical host membership. A legacy client replacing
+    /// an unrelated policy cannot drop the shared reservation constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_physical_host: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Replaces the policy; the controller assigns the new revision.

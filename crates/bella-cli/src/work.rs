@@ -94,6 +94,7 @@ impl WorkError {
 }
 
 /// A resolved job, not yet captured.
+#[derive(Clone)]
 pub struct Prepared {
     pub project: String,
     pub spec: JobSpec,
@@ -338,8 +339,13 @@ pub fn plan(
         spec: prepared.spec.clone(),
         origin_platform: origin_platform()?,
     })?;
-    response.advice =
-        crate::components::related(client, &prepared.project, &prepared.spec, None, None);
+    response.advice.extend(crate::components::related(
+        client,
+        &prepared.project,
+        &prepared.spec,
+        None,
+        None,
+    ));
     if !prepared.inputs.is_empty() {
         response.advice.insert(0, format!("Component inputs: {}. A change to any captured input invalidates this component snapshot.", prepared.inputs.join(", ")));
     }
@@ -569,13 +575,7 @@ pub(super) fn require_component_support(client: &BlockingClient) -> Result<(), W
     Ok(())
 }
 
-/// Validate every component before queueing the first. All components use the same local spool.
-pub fn submit_build(
-    client: &BlockingClient,
-    workspace: &Path,
-    build: bella_mcp::BuildSelection,
-    session: Option<SessionInfo>,
-) -> Result<bella_mcp::BuildReceipt, WorkError> {
+fn validate_key(build: &bella_mcp::BuildSelection) -> Result<(), WorkError> {
     if !(8..=128).contains(&build.build_key.len())
         || !build
             .build_key
@@ -586,53 +586,74 @@ pub fn submit_build(
             "build_key requires 8 to 128 letters, digits or .:_-".into(),
         ));
     }
-    if build.components.is_empty() || build.components.len() > 32 {
-        return Err(WorkError::Local(
-            "select between one and 32 independent components".into(),
-        ));
+    Ok(())
+}
+
+pub fn plan_build(
+    client: &BlockingClient,
+    workspace: &Path,
+    build: &bella_mcp::BuildSelection,
+) -> Result<Vec<bella_mcp::TaskPlan>, WorkError> {
+    validate_key(build)?;
+    let units = crate::distribute::units(client, workspace, build)?;
+    let features = client.version()?;
+    let mut plans = Vec::new();
+    for unit in units {
+        let prepared = unit.prepared;
+        let mut plan = client.plan(&PlanRequest {
+            project: prepared.project,
+            spec: prepared.spec.clone(),
+            origin_platform: origin_platform()?,
+        })?;
+        if features["component_builds_v1"] != true
+            || ((unit.share || !unit.imports.is_empty())
+                && features["distributed_builds_v1"] != true)
+        {
+            plan.feasible = false;
+            plan.issues
+                .push("Upgrade the controller to support this build selection.".into());
+        }
+        plan.advice.extend(prepared.warnings);
+        if plan.placements.iter().any(|p| {
+            p.blocker
+                .as_ref()
+                .is_some_and(|b| b.code == bella_core::job::QueueReasonCode::MissingCapability)
+        }) {
+            plan.advice.push("Check the named worker's service account PATH and required versions. Install missing tools there and refresh its inventory. Keep the capability requirements in place.".into());
+        }
+        plans.push(bella_mcp::TaskPlan {
+            name: prepared.spec.recipe,
+            requires: prepared.spec.compatibility.requires,
+            reservation: prepared.spec.envelope.peak,
+            imports: unit.imports,
+            plan,
+        });
     }
+    Ok(plans)
+}
+
+/// Validate every component before queueing the first. All components use the same local spool.
+pub fn submit_build(
+    client: &BlockingClient,
+    workspace: &Path,
+    build: bella_mcp::BuildSelection,
+    session: Option<SessionInfo>,
+) -> Result<bella_mcp::BuildReceipt, WorkError> {
+    validate_key(&build)?;
     require_component_support(client)?;
     let selection_bytes =
         serde_json::to_vec(&build).map_err(|e| WorkError::Local(e.to_string()))?;
-    let mut seen = BTreeSet::new();
-    let mut jobs = Vec::new();
-    for part in build.components {
-        if !seen.insert(part.recipe.clone()) {
-            return Err(WorkError::Local(format!(
-                "duplicate component {}",
-                part.recipe
-            )));
-        }
-        let context =
-            crate::components::cache_context(part.cacheable, part.cache_context.as_deref())
-                .map_err(WorkError::Local)?;
-        let request = WorkRequest {
-            workspace: workspace.to_owned(),
-            recipe: Some(part.recipe),
-            overrides: Overrides {
-                priority: build.priority,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let prepared = prepare(client, &request)?;
-        if context.is_some()
-            && (prepared.spec.environment.is_some()
-                || prepared
-                    .spec
-                    .steps
-                    .iter()
-                    .any(|s| s.kind == bella_core::job::StepKind::Service))
-        {
-            return Err(WorkError::Local(format!(
-                "{} runs a service and needs cacheable=false",
-                prepared.spec.recipe
-            )));
-        }
-        jobs.push((prepared, context));
+    let jobs = crate::distribute::units(client, workspace, &build)?;
+    if jobs.iter().any(|j| j.share || !j.imports.is_empty())
+        && client.version()?["distributed_builds_v1"].as_bool() != Some(true)
+    {
+        return Err(WorkError::Local(
+            "upgrade the controller before using artifact imports or in-flight sharing".into(),
+        ));
     }
-    let first = &jobs[0].0;
-    if jobs.iter().any(|(p, _)| {
+    let first = &jobs[0].prepared;
+    if jobs.iter().any(|unit| {
+        let p = &unit.prepared;
         p.roots != first.roots
             || p.capture_policy != first.capture_policy
             || p.project != first.project
@@ -658,7 +679,7 @@ pub fn submit_build(
             }
             _ => None,
         });
-    if config_entry.is_none() || config_entry != first.config_digest.as_ref() {
+    if config_entry != first.config_digest.as_ref() {
         return Err(WorkError::Local(
             "build selection needs the same captured builderella.toml used to resolve its recipes"
                 .into(),
@@ -668,6 +689,8 @@ pub fn submit_build(
     let digest =
         Digest::of_bytes(format!("{}:{}", source, Digest::of_bytes(&selection_bytes)).as_bytes());
     let claim = bella_core::api::BuildClaim {
+        share: false,
+        imports: Vec::new(),
         key: build.build_key.clone(),
         digest,
     };
@@ -677,12 +700,32 @@ pub fn submit_build(
         stopped_at: None,
         error: None,
     };
-    for (prepared, _) in &jobs {
+    for unit in &jobs {
+        let prepared = &unit.prepared;
         if !prepared.inputs.is_empty() {
             crate::components::scope(&mut pinned.source.manifest.clone(), &prepared.inputs)?;
         }
     }
-    for (prepared, context) in jobs {
+    let mut published = std::collections::BTreeMap::new();
+    for crate::distribute::Unit {
+        prepared,
+        context,
+        share,
+        imports,
+    } in jobs
+    {
+        let mut selected = claim.clone();
+        selected.share = share;
+        for import in imports {
+            let job_id = published
+                .get(&import.from)
+                .cloned()
+                .ok_or_else(|| WorkError::Local("producer missing from plan".into()))?;
+            selected.imports.push(bella_core::api::ArtifactInput {
+                job_id,
+                path: import.path,
+            });
+        }
         let recipe = prepared.spec.recipe.clone();
         let key = format!(
             "build-{}",
@@ -693,20 +736,23 @@ pub fn submit_build(
         let mut captured = pinned.source.clone();
         scope(&mut captured, &prepared.inputs)?;
         let params = Submission {
-            build: Some(claim.clone()),
+            build: Some(selected),
             cache_context: context,
             key: &key,
             session: session.clone(),
             source: source.clone(),
         };
         match publish(client, prepared, params, &pinned.local, captured) {
-            Ok(submitted) => receipt.components.push(bella_mcp::ComponentReceipt {
-                recipe,
-                job_id: submitted.job.id,
-                snapshot_id: submitted.snapshot.id,
-                submission: submitted.job.submission,
-                advice: submitted.warnings,
-            }),
+            Ok(submitted) => {
+                published.insert(recipe.clone(), submitted.job.id.clone());
+                receipt.components.push(bella_mcp::ComponentReceipt {
+                    recipe,
+                    job_id: submitted.job.id,
+                    snapshot_id: submitted.job.snapshot_id,
+                    submission: submitted.job.submission,
+                    advice: submitted.warnings,
+                });
+            }
             Err(error) => {
                 receipt.stopped_at = Some(recipe);
                 receipt.error = Some(error.into_api_error());

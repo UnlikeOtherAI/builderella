@@ -352,7 +352,9 @@ async fn cancel_checked(
                 .send(&target.machine_id, revoke, app.epoch, app.now());
         }
         CancelOutcome::Requested { target } => send_cancel(&app, target, reason).await,
-        CancelOutcome::Cancelled { revoked: None } | CancelOutcome::AlreadyFinished => {}
+        CancelOutcome::Cancelled { revoked: None }
+        | CancelOutcome::AlreadyFinished
+        | CancelOutcome::Detached => {}
     }
     app.changed();
     info!(job_id = %id, principal_id = %principal.id, ?outcome, "cancel requested");
@@ -550,6 +552,7 @@ fn planning_job(
     now: bella_core::UnixMillis,
 ) -> QueuedJob {
     QueuedJob {
+        service_ms: Default::default(),
         id: JobId::generate(),
         project,
         session: None,
@@ -612,8 +615,15 @@ pub(crate) async fn plan(
             if let Some(reason) = bella_scheduler::job_blocker(&state, &job) {
                 issues.push(reason.message);
             }
+            let profile=app.ledger.execution_profile(&job.project,&job.spec,origin_platform).unwrap_or_default();
+            let mut advice=profile.advice;
+            for option in placements.iter().filter(|p|p.eligible_now) {
+                if let Some(ms)=profile.service_ms.get(&option.machine_id){
+                    advice.push(format!("{} estimated {} ms from offer through cleanup, including setup and transfer.",option.machine_name,ms));
+                }
+            }
             Ok(PlanResponse {
-                advice: Vec::new(),
+                advice,
                 feasible,
                 placements,
                 issues,

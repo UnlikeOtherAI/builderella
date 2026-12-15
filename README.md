@@ -104,6 +104,17 @@ Agents can call **`list_job_reports`** or read **`bella --json reports`** for ac
 
 Inspect the job ID with `get_job` and review its output before deciding to stop it. To stop that job, call `cancel_job` with its ID, or run `bella cancel <job-id>`. Follow it with `wait_job` or `bella wait <job-id>` to verify the terminal outcome and released reservation. An unreachable worker keeps its reservation until it reconnects and proves cleanup.
 
+## Distribute a build from an agent
+
+Give `plan_build` and `submit_build` a list of tasks with commands, compatible
+hosts, required tools and resource budgets. Two workers can compile separate
+source files and a third job can link their object files once cleanup is
+confirmed. Use `build_status` to follow the group. When a dependency fails,
+`get_job` can identify the worker and suggest what to check.
+
+The [compile and link example](docs/distributed-builds.md) also covers
+runner-native test shards, reusable results and opt-in sharing between agents.
+
 ## Documentation
 
 | Document | What it covers |

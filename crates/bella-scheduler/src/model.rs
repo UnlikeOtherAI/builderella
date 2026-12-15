@@ -66,6 +66,8 @@ pub struct MachineState {
 /// One job waiting in the queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedJob {
+    /// Risk-adjusted offer-to-release estimates from matching completed jobs.
+    pub service_ms: BTreeMap<MachineId, u64>,
     pub id: JobId,
     pub project: ProjectId,
     pub session: Option<SessionId>,

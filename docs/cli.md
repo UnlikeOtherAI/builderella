@@ -300,6 +300,11 @@ could not, without capturing or uploading anything.
 
 ## Agents
 
+### `bella setup-agent codex|claude [-C DIR] [--dry-run]`
+
+Register the installed CLI with one agent profile, using the default login
+and an explicit workspace. See [agent setup](agents.md#connecting).
+
 ### `bella mcp [--root DIR]… [--max-wait DURATION]`
 
 Serves the fleet to a coding agent over the Model Context Protocol on
@@ -324,6 +329,15 @@ This binary's version and protocol version, and the controller's
 | Worker data directory | `journal.sqlite`, `machine-token`, `worker.lock`, `commissioning.json`, `inventory.json`, `cache/`, `spool/`, and `work/` unless `--work-root` says otherwise. |
 | Service logs | `<data-dir>/logs` unless `--log-dir` is given; the journal on Linux. |
 
-## Component build selection
+## Distributed builds and component selection
+
+Use `bella doctor -C <worktree> --file selection.json` to check a selection
+before submission. It reports per-task requirements, reservation, worker
+blockers and advice as JSON. Exit 4 means at least one task is infeasible
+or the controller lacks a required feature. For shared jobs, use
+`bella cancel <job-id> --build-key <key>` to detach. Administrators can
+group a guest using `bella machine policy <guest> --physical-host <host-id>`.
+See [distributed builds](distributed-builds.md).
+
 
 Run `bella submit-build -C <worktree> --file selection.json` to capture once and receive a JSON job receipt per selected recipe. `bella mergify-config` prints the optional merge queue configuration. [Scheduling components](components.md)

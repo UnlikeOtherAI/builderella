@@ -447,6 +447,7 @@ async fn every_route_round_trips(tls: bool) {
     assert_plain(&take(&mock));
 
     let update = UpdateMachineRequest {
+        change_physical_host: None,
         name: Some("builder-one".into()),
         policy: Some(machine.policy.clone()),
         drain: Some(true),

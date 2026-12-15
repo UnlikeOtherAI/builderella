@@ -203,7 +203,7 @@ pub fn plan(ctx: &Ctx, args: &PlanArgs) -> CliResult<Exit> {
     Ok(Exit::Success)
 }
 
-pub fn submit_build(ctx: &Ctx, dir: &Path, path: &Path) -> CliResult<Exit> {
+pub fn submit_build(ctx: &Ctx, dir: &Path, path: &Path, doctor: bool) -> CliResult<Exit> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -214,6 +214,20 @@ pub fn submit_build(ctx: &Ctx, dir: &Path, path: &Path) -> CliResult<Exit> {
     }
     let build = serde_json::from_slice(&bytes)
         .map_err(|e| CliError::local(format!("invalid JSON build selection: {e}")))?;
+    if doctor {
+        let plans = work::plan_build(&ctx.blocking()?, dir, &build).map_err(work_error)?;
+        ctx.out.print_json(&plans);
+        return Ok(
+            if plans
+                .iter()
+                .all(|p| p.plan.feasible && p.plan.issues.is_empty())
+            {
+                Exit::Success
+            } else {
+                Exit::Refused
+            },
+        );
+    }
     let receipt = work::submit_build(&ctx.blocking()?, dir, build, None).map_err(work_error)?;
     ctx.out.print_json(&receipt);
     Ok(if receipt.error.is_some() {
@@ -523,6 +537,9 @@ fn finish_wait(
             .map(outcome_text)
             .unwrap_or_else(|| wire_name(&job.phase));
         crate::output::print_line(&format!("job {} {outcome}", job.id));
+        if let Some(help) = &job.failure_help {
+            ctx.out.note(format!("{} — {}", help.machine, help.message));
+        }
     }
     Ok(exit)
 }
@@ -701,12 +718,34 @@ pub fn job(ctx: &Ctx, args: &JobIdArg) -> CliResult<Exit> {
     Ok(Exit::Success)
 }
 
-pub fn cancel(ctx: &Ctx, args: &JobIdArg) -> CliResult<Exit> {
+pub fn cancel(ctx: &Ctx, args: &crate::cli::CancelArgs) -> CliResult<Exit> {
     let id = parse_job_id(&args.id)?;
     let client = ctx.blocking()?;
-    let job = client.cancel_job(&id)?;
+    let job = if let Some(key) = &args.build_key {
+        if client.version()?["distributed_builds_v1"] != true {
+            return Err(CliError::local(
+                "upgrade the controller before detaching a subscription",
+            ));
+        }
+        client.cancel_session_job(
+            &id,
+            &bella_core::api::SessionCancellation {
+                build_key: Some(key.clone()),
+                session_id: bella_core::SessionId::generate(),
+                replacement: None,
+                confirmed_no_consumers: false,
+            },
+        )?
+    } else {
+        client.cancel_job(&id)?
+    };
     ctx.out.emit(&job, || {
-        if job.phase.is_terminal() {
+        if args.build_key.is_some() && !job.is_settled() && !job.cancel_requested {
+            format!(
+                "Detached from {}. Other consumers still need this job.",
+                job.id
+            )
+        } else if job.phase.is_terminal() {
             format!(
                 "job {} is finished ({}); its resources are released",
                 job.id,

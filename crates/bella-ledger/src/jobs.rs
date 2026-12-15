@@ -126,6 +126,13 @@ pub(crate) fn finish(
          WHERE id = ?3",
         params![to_json(outcome)?, enum_text(&cleanup)?, job.id.as_str()],
     )?;
+    if job.phase == JobPhase::Queued {
+        exec(
+            c.conn,
+            "UPDATE build_inputs SET resolved=1 WHERE consumer=?1 AND resolved=0",
+            params![job.id.as_str()],
+        )?;
+    }
     let finished_seq = emit(
         c,
         EntityKind::Job,
@@ -186,6 +193,7 @@ const JOB_VIEW: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.pri
 fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let phase: JobPhase = enumeration(row, "phase")?;
     Ok(JobView {
+        failure_help: None,
         submission: None,
         id: id(row, "id")?,
         project_id: id(row, "project_id")?,
@@ -432,6 +440,23 @@ fn submit(
             });
         }
     }
+    let share = request.build.as_ref().filter(|b| b.share);
+    if share.is_some() && (request.cache_context.is_none() || spec.retry_class != RetryClass::Pure)
+    {
+        return Err(LedgerError::Invalid(
+            "sharing requires pure work and a pinned cache context".into(),
+        ));
+    }
+    if request
+        .build
+        .as_ref()
+        .is_some_and(|b| !b.imports.is_empty())
+        && (request.cache_context.is_some() || !spec.source_lan_only || spec.environment.is_some())
+    {
+        return Err(LedgerError::Invalid(
+            "artifact consumers must be fresh LAN-only tasks without a lease".into(),
+        ));
+    }
     let cache_key = match &request.cache_context {
         Some(context) => {
             if context.trim().is_empty()
@@ -491,6 +516,13 @@ fn submit(
                 bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
                 return receipt(&job, SubmissionKind::ReusedSuccess);
             }
+            if let Some(build) = share
+                && let Some(job) =
+                    crate::distribution::join(c, &project.id, principal, &digest, &build.key)?
+            {
+                bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
+                return receipt(&job, SubmissionKind::JoinedRunning);
+            }
             Some(digest)
         }
         None => None,
@@ -543,6 +575,9 @@ fn submit(
             "priority": spec.priority,
         }),
     )?;
+    if let Some(build) = &request.build {
+        crate::distribution::attach(c, &job, build)?;
+    }
     receipt(&job, SubmissionKind::Created)
 }
 
@@ -632,7 +667,11 @@ impl Ledger {
 
     /// One job with its attempts, steps and specification.
     pub fn job(&self, job: &JobId) -> Result<JobView> {
-        self.read(|c| view(c, job, true))
+        self.read(|c| {
+            let mut result = view(c, job, true)?;
+            result.failure_help = crate::logs::failure_help(c, &result);
+            Ok(result)
+        })
     }
 
     /// Jobs matching `query`, newest first, without specifications. The
@@ -685,6 +724,7 @@ impl Ledger {
                  JOIN projects p ON p.id = j.project_id
                  JOIN snapshots s ON s.id = j.snapshot_id
                  WHERE j.phase = 'queued'
+                   AND NOT EXISTS (SELECT 1 FROM build_inputs b WHERE b.consumer=j.id AND b.resolved=0)
                  ORDER BY j.seq LIMIT ?1",
                 params![i64::from(limit.max(1))],
                 queued_from,
@@ -719,7 +759,7 @@ impl Ledger {
     }
 }
 
-fn set_queue_reason(c: &Ctx<'_>, job: &JobId, reason: &QueueReason) -> Result<bool> {
+pub(crate) fn set_queue_reason(c: &Ctx<'_>, job: &JobId, reason: &QueueReason) -> Result<bool> {
     let changed = exec(
         c.conn,
         "UPDATE jobs SET queue_reason = ?1 WHERE id = ?2 AND phase = 'queued'",

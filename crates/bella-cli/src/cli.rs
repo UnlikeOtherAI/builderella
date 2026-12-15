@@ -41,7 +41,14 @@ pub enum Command {
     Token(TokenCmd),
     /// Snapshot the working tree and submit a job.
     Submit(SubmitArgs),
-    /// Schedule a JSON selection of independent recipes from one capture.
+    /// Check every task's requirements, reservations and worker eligibility without submitting.
+    Doctor {
+        #[arg(short = 'C', long, default_value = ".")]
+        dir: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Schedule selected recipes or agent-defined tasks from one capture.
     SubmitBuild {
         #[arg(short = 'C', long, default_value = ".")]
         dir: PathBuf,
@@ -61,7 +68,7 @@ pub enum Command {
     /// Print a job's log output.
     Logs(LogsArgs),
     /// Ask the fleet to stop a job.
-    Cancel(JobIdArg),
+    Cancel(CancelArgs),
     /// List or download a job's artifacts.
     Artifacts(ArtifactsArgs),
     /// Why a job is waiting.
@@ -83,8 +90,24 @@ pub enum Command {
     Project(ProjectCmd),
     /// Serve the fleet to a coding agent over MCP on standard input and output.
     Mcp(McpArgs),
+    /// Register this CLI as a local stdio MCP server using the agent's own CLI.
+    SetupAgent {
+        #[arg(value_enum)]
+        agent: Agent,
+        #[arg(short = 'C', long, default_value = ".")]
+        dir: PathBuf,
+        /// Show the exact argument list without changing client settings.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Versions of this binary and of the controller.
     Version,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Agent {
+    Claude,
+    Codex,
 }
 
 // ------------------------------------------------------------- controller
@@ -444,6 +467,14 @@ pub struct JobsArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct CancelArgs {
+    pub id: String,
+    /// Detach this subscription from a shared job. Only the last detach cancels.
+    #[arg(long)]
+    pub build_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct JobIdArg {
     pub id: String,
 }
@@ -523,6 +554,9 @@ pub struct MachineRenameArgs {
 
 #[derive(Debug, Args)]
 pub struct MachinePolicyArgs {
+    /// Share the budget of this physical host (machine ID). Use standalone to detach an idle guest.
+    #[arg(long)]
+    pub physical_host: Option<String>,
     pub machine: String,
     #[arg(long, value_enum)]
     pub profile: Option<Profile>,

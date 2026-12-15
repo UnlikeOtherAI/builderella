@@ -326,6 +326,9 @@ fn machine_detail(machine: &MachineView) -> String {
         crate::output::human_bytes(machine.inventory.hardware.memory_bytes)
     ));
     let policy = &machine.policy;
+    if let Some(parent) = &policy.physical_host {
+        lines.push(format!("  shares physical budget with {parent}"));
+    }
     lines.push(format!(
         "  policy revision {}: {}, builds {}, foreground {}% CPU / {}% memory, low priority {}",
         policy.revision,
@@ -426,11 +429,17 @@ pub fn machine(ctx: &Ctx, command: &MachineCmd) -> CliResult<Exit> {
         MachineCmd::Policy(args) => {
             let id = resolve_machine(&client, &args.machine)?;
             let current = client.machine(&id)?;
+            if args.physical_host.is_some() && client.version()?["distributed_builds_v1"] != true {
+                return Err(CliError::local(
+                    "upgrade the controller before binding guest workers",
+                ));
+            }
             let policy = patched_policy(current.policy, args)?;
             (
                 id,
                 UpdateMachineRequest {
                     policy: Some(policy),
+                    change_physical_host: args.physical_host.as_ref().map(|_| true),
                     ..UpdateMachineRequest::default()
                 },
             )
@@ -445,6 +454,16 @@ fn patched_policy(
     mut policy: bella_core::machine::MachinePolicy,
     args: &MachinePolicyArgs,
 ) -> CliResult<bella_core::machine::MachinePolicy> {
+    if let Some(value) = &args.physical_host {
+        policy.physical_host =
+            if value == "standalone" {
+                None
+            } else {
+                Some(value.parse().map_err(|_| {
+                    CliError::local("physical host must be the enrolled machine ID")
+                })?)
+            };
+    }
     if let Some(value) = args.profile {
         policy.profile = profile(value);
     }

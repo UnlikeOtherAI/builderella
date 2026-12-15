@@ -2,7 +2,7 @@
 //!
 //! `bella mcp` runs [`serve`] on its standard streams. The server speaks the
 //! Model Context Protocol as hand-written JSON-RPC 2.0 over
-//! newline-delimited JSON and offers thirteen tools (see [`TOOL_NAMES`]) for
+//! newline-delimited JSON and offers sixteen tools (see [`TOOL_NAMES`]) for
 //! planning, submitting, following and cancelling fleet jobs. Everything it
 //! does to the fleet goes through the [`FleetOps`] trait, which the binary
 //! implements with capture, upload and REST calls.
@@ -37,8 +37,8 @@ mod server;
 mod tools;
 
 pub use ops::{
-    BuildReceipt, BuildSelection, ComponentReceipt, ComponentSelection, FleetOps, PlanArgs,
-    SubmitArgs, SubmitOutcome,
+    BuildReceipt, BuildSelection, BuildTask, ComponentReceipt, ComponentSelection, FleetOps,
+    Import, PlanArgs, ShardRunner, SubmitArgs, SubmitOutcome, TaskPlan,
 };
 pub use rpc::SUPPORTED_PROTOCOL_VERSIONS;
 pub use server::{ServerOptions, serve};

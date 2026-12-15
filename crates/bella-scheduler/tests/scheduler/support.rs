@@ -107,6 +107,7 @@ pub fn spec(cpus: u64, memory_gib: u64) -> JobSpec {
 /// A job of `project`, submitted from Linux, that has waited `age_ms`.
 pub fn job(name: &str, project: &ProjectState, age_ms: u64, spec: JobSpec) -> QueuedJob {
     QueuedJob {
+        service_ms: Default::default(),
         id: JobId::derive(name.as_bytes()),
         project: project.id.clone(),
         session: None,

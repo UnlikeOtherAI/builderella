@@ -1,7 +1,7 @@
 # Using the fleet from a coding agent
 
 `bella mcp` is a local [Model Context Protocol](https://modelcontextprotocol.io)
-server. A coding agent starts it as a subprocess and gets thirteen tools for
+server. A coding agent starts it as a subprocess and gets sixteen tools for
 planning, submitting, following and cancelling fleet jobs. The server captures
 the working tree on the machine where the agent runs, so it has to run there;
 it talks to the controller with the credentials `bella` is already configured
@@ -11,6 +11,13 @@ The server owns no build. Closing it, a `wait_job` timeout, or the agent
 giving up on a call cancels nothing. Only an explicit `cancel_job` call does.
 
 ## Connecting
+
+After logging into Bella, run `bella setup-agent codex -C .` or
+`bella setup-agent claude -C .` from the project. This invokes the selected
+client's CLI with the absolute Bella executable and project root. Codex
+registration applies to the current user profile. Claude Code registration
+uses local project scope. Add `--dry-run` to inspect the argument list.
+Existing registrations are left in place. The manual options follow.
 
 Use absolute paths. Replace `/absolute/path/to/bella` with the installed
 binary and `/absolute/path/to/project` with the checkout the agent works in.
@@ -95,6 +102,9 @@ on its standard input and output. Standard error carries diagnostics only.
 | --- | --- | --- |
 | `plan_job` | Dry run: can the fleet run this recipe or command, and on which machines? | No |
 | `submit_job` | Snapshots the workspace, uploads it and creates the job. Returns the job id at once. | Creates a job |
+| `plan_build` | Check [a selection of tasks](distributed-builds.md), resources, controller support and worker eligibility. | No |
+| `submit_build` | Capture once, distribute tasks or recipes and return job receipts. | Creates jobs or subscribes to eligible work |
+| `build_status` | Check all supplied job IDs, release state and failure advice. | No |
 | `get_job` | Phase, outcome, failing step and exit code, machine, attempts, cleanup state, snapshot id. | No |
 | `wait_job` | Blocks until the outcome is known or the timeout passes. A timeout cancels nothing. | No |
 | `read_logs` | One bounded page of log output with a cursor for the next. | No |
@@ -213,7 +223,7 @@ requires an explicit `cacheable` boolean. The component guide includes the JSON
 request, shared input boundaries, result identity and the ownership checks for
 cancelling an older job. [Scheduling components](components.md)
 
-The `submit_build` tool accepts a stable build key and a JSON component selection.
+The `submit_build` tool accepts a stable build key and a JSON component or task selection.
 Inspect each receipt and follow its job ID. A partial result includes the earlier
 receipts and identifies which component failed to submit. Retry the original
 selection after repairing the cause. [Component build contract](components.md)

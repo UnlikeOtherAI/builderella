@@ -157,6 +157,113 @@ pub(crate) fn ensure_complete(app: &Shared, id: &SnapshotId) -> ApiResult<()> {
     Ok(())
 }
 
+/// A running controller can recover a pending join without the submitting
+/// client. Keep object I/O outside the reservation transaction.
+pub(crate) async fn advance_builds(app: &App) -> Result<(), bella_ledger::LedgerError> {
+    let work = app.db(bella_ledger::Ledger::pending_inputs).await?;
+    if work.is_empty() {
+        return Ok(());
+    }
+    let _gate = app.gc_gate.read().await;
+    for item in work {
+        let job = item.job.clone();
+        let result = app
+            .blocking(move |app| {
+                let outcome = derive_snapshot(app, &item)?;
+                app.ledger.resolve_inputs(&item, outcome)?;
+                Ok(())
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%job, ?error, "could not prepare build inputs, will retry");
+        } else {
+            app.events.touch();
+        }
+    }
+    Ok(())
+}
+
+fn derive_snapshot(
+    app: &Shared,
+    item: &bella_ledger::PendingInputs,
+) -> ApiResult<Result<SnapshotId, String>> {
+    use bella_core::job::{CleanupState, Outcome};
+    use bella_core::protocol::ArtifactKind;
+    use std::collections::BTreeMap;
+    let mut outputs = BTreeMap::new();
+    for input in &item.imports {
+        if outputs.contains_key(&input.job_id) {
+            continue;
+        }
+        let parent = app.ledger.job(&input.job_id)?;
+        if parent.is_settled()
+            && (parent.outcome != Some(Outcome::Succeeded)
+                || parent.cancel_requested
+                || parent.cleanup != CleanupState::Released)
+        {
+            return Ok(Err(format!(
+                "Build input {} did not succeed with verified cleanup",
+                input.job_id
+            )));
+        }
+        outputs.insert(
+            input.job_id.clone(),
+            app.ledger.job_artifacts(&input.job_id)?,
+        );
+    }
+    let mut meta = app.ledger.snapshot(&item.base)?.meta;
+    let bytes = get_bytes(app.store.as_ref(), item.base.digest())?;
+    let mut manifest: Manifest = serde_json::from_slice(&bytes)
+        .map_err(|_| Failure::internal("unreadable build manifest"))?;
+    let Some(root) = manifest.roots.iter_mut().find(|r| r.mount == ".") else {
+        return Ok(Err("Build inputs require a main root".into()));
+    };
+    for input in &item.imports {
+        let Some(output) = outputs
+            .get(&input.job_id)
+            .into_iter()
+            .flatten()
+            .find(|a| a.kind == ArtifactKind::Artifact && a.path == input.path)
+        else {
+            return Ok(Err(format!(
+                "{} did not publish required artifact {}",
+                input.job_id, input.path
+            )));
+        };
+        let Some(size) = app.store.size(&output.digest)? else {
+            return Ok(Err(format!(
+                "Missing stored artifact {} from {}",
+                input.path, input.job_id
+            )));
+        };
+        root.entries.push(Entry::File {
+            path: input.path.clone(),
+            digest: output.digest.clone(),
+            size,
+            executable: false,
+        });
+    }
+    let manifest = Manifest::new(manifest.roots);
+    if let Err(error) = manifest.validate() {
+        return Ok(Err(format!("Conflicting build inputs: {error}")));
+    }
+    harden(&mut meta, &manifest);
+    let id = manifest.id();
+    app.store.put(
+        &mut manifest.canonical_bytes().as_slice(),
+        Some(id.digest()),
+    )?;
+    app.ledger.register_snapshot(&NewSnapshot {
+        id: &id,
+        project: &item.project,
+        manifest_digest: id.digest(),
+        file_count: manifest.file_count(),
+        total_bytes: manifest.total_bytes(),
+        meta: &meta,
+    })?;
+    Ok(Ok(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

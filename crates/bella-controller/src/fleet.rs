@@ -174,6 +174,7 @@ pub(crate) fn fleet_state(shared: &Shared, ledger: &Ledger) -> Result<FleetState
     let queue = queued
         .into_iter()
         .map(|job| QueuedJob {
+            service_ms: Default::default(),
             recently_rejected_by: rejections.get(&job.job_id).cloned().unwrap_or_default(),
             id: job.job_id,
             project: job.project_id,

@@ -1,4 +1,4 @@
-//! The thirteen tools: their published contracts and their implementations.
+//! The sixteen tools: their published contracts and their implementations.
 //!
 //! The list is fixed. There is deliberately no tool that changes machine
 //! policy, project policy, cloud budgets or enrollment.
@@ -23,10 +23,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The names of every tool, in the order `tools/list` returns them.
-pub const TOOL_NAMES: [&str; 14] = [
+pub const TOOL_NAMES: [&str; 16] = [
     "plan_job",
     "submit_job",
     "submit_build",
+    "plan_build",
+    "build_status",
     "get_job",
     "wait_job",
     "read_logs",
@@ -45,7 +47,7 @@ pub const TOOL_NAMES: [&str; 14] = [
 pub(crate) const INSTRUCTIONS: &str = "\
 Builderella runs builds, tests and other heavy commands on a shared fleet of machines. Use these tools for that work instead of running it on this machine.
 
-Workflow: select each independently verifiable component by recipe. Use plan_job to see declared shared inputs and earlier active jobs. Use cacheable=true only for reproducible work with a pinned cache_context; use false for live, deployment or side-effecting work. Review the owner and consumers before cancelling an older job. Workflow: plan_job (optional dry run) -> submit_job (returns a job id at once) -> wait_job and read_logs -> get_artifacts. Use list_job_reports for active dependency, quiet-output and resource findings. Use cancel_job only when the job should stop.
+Call plan_build before submit_build for independent compilation units, a link with imports, or native test shards. Check stopped_at and error before following all returned IDs with build_status. When a task fails, read failure_help with get_job and verify the diagnosis on the named worker. Declare the same compatible ABI and toolchain on producers and consumers. For existing recipes select each independently verifiable component by recipe. Use plan_job to see declared shared inputs and earlier active jobs. Use cacheable=true only for reproducible work with a pinned cache_context; use false for live, deployment or side-effecting work. Review the owner and consumers before cancelling an older job. Workflow: plan_job (optional dry run) -> submit_job (returns a job id at once) -> wait_job and read_logs -> get_artifacts. Use list_job_reports for active dependency, quiet-output and resource findings. Use cancel_job only when the job should stop.
 
 Rules:
 - submit_job snapshots the workspace as it is on disk at that moment. Later edits are not part of the job, and a result applies only to the snapshot it reports.
@@ -153,7 +155,7 @@ pub(crate) struct Tool {
     run: fn(&Call<'_>, &Map<String, Value>) -> ToolResult,
 }
 
-static TOOLS: [Tool; 14] = [
+static TOOLS: [Tool; 16] = [
     Tool {
         name: "plan_job",
         title: "Plan a fleet job",
@@ -179,7 +181,7 @@ static TOOLS: [Tool; 14] = [
     Tool {
         name: "submit_build",
         title: "Submit selected build components",
-        description: "Choose independent recipes, an explicit cache decision for each, and a stable build_key. Bella captures the workspace once. Follow each returned job ID, including accepted jobs in a partial receipt.",
+        description: "Give a stable build_key and a list of tasks with argv, requirements, artifact imports and explicit cache decisions, or select named components. Independent compile tasks can run on different workers. Use imports for a final link and runner with shards for node --test, Playwright or nextest. Bella captures the workspace once. Follow each returned job ID, including accepted jobs in a partial receipt.",
         input: jobs::build_input,
         output: jobs::build_output,
         hints: Hints {
@@ -188,6 +190,24 @@ static TOOLS: [Tool; 14] = [
             idempotent: true,
         },
         run: jobs::build,
+    },
+    Tool {
+        name: "plan_build",
+        title: "Check build requirements",
+        description: "Dry run a submit_build selection. See reservations, missing dependencies, worker choices and historical sizing advice. Checks requirements without capturing or uploading files.",
+        input: jobs::build_input,
+        output: jobs::plan_build_output,
+        hints: READ,
+        run: jobs::plan_build,
+    },
+    Tool {
+        name: "build_status",
+        title: "Summarize a group of jobs",
+        description: "Check all job_ids from the receipt. Reports successful only after every supplied job succeeds with cleanup. Check the original receipt for partial submission.",
+        input: jobs::status_input,
+        output: jobs::status_output,
+        hints: READ,
+        run: jobs::status,
     },
     Tool {
         name: "get_job",

@@ -53,14 +53,38 @@ pub fn effective_capacity(
 /// What a machine holds while a schedule is being computed.
 #[derive(Clone, Debug)]
 pub(crate) struct MachineLoad {
+    pub physical: Option<PhysicalLoad>,
     pub capacity: ResourceVector,
     pub reserved: ResourceVector,
     pub held_attempts: u32,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PhysicalLoad {
+    pub capacity: ResourceVector,
+    pub reserved: ResourceVector,
+    pub quarantined: ResourceVector,
+    pub attempts: u32,
+    pub limit: Option<u32>,
+}
+
+impl MachineState {
+    pub(crate) fn host(&self) -> &MachineId {
+        self.policy.physical_host.as_ref().unwrap_or(&self.id)
+    }
+}
+
 impl MachineLoad {
+    pub(crate) fn free(&self) -> ResourceVector {
+        let free = self.capacity.saturating_sub(&self.reserved);
+        match &self.physical {
+            Some(p) => free.min(&p.capacity.saturating_sub(&p.reserved)),
+            None => free,
+        }
+    }
     pub(crate) fn of(machine: &MachineState) -> Self {
         Self {
+            physical: None,
             capacity: effective_capacity(
                 &machine.managed_ceiling,
                 machine.effective_budget.as_ref(),
@@ -158,6 +182,29 @@ impl<'a> Fleet<'a> {
         }
     }
 
+    pub(crate) fn load(&self, machine: &MachineState) -> MachineLoad {
+        let mut load = MachineLoad::of(machine);
+        let Some(host) = self.machines.iter().find(|m| &m.id == machine.host()) else {
+            return load;
+        };
+        let mut group = PhysicalLoad {
+            capacity: effective_capacity(&host.managed_ceiling, host.effective_budget.as_ref()),
+            reserved: ResourceVector::ZERO,
+            quarantined: ResourceVector::ZERO,
+            attempts: 0,
+            limit: host.policy.max_concurrent_attempts,
+        };
+        let mut shared = false;
+        for member in self.machines.iter().filter(|m| m.host() == machine.host()) {
+            shared |= member.policy.physical_host.is_some();
+            group.reserved = group.reserved.saturating_add(&member.reserved);
+            group.quarantined = group.quarantined.saturating_add(&member.quarantined);
+            group.attempts = group.attempts.saturating_add(member.held_attempts);
+        }
+        load.physical = shared.then_some(group);
+        load
+    }
+
     /// The first reason `machine` cannot take `job` that does not depend on
     /// what is currently reserved. A permanent reason wins over a temporary
     /// one.
@@ -168,6 +215,57 @@ impl<'a> Fleet<'a> {
     ) -> Option<MachineBlocker> {
         if let Some(found) = self.permanent_blocker(job, machine) {
             return Some(found);
+        }
+        if let Some(parent) = &machine.policy.physical_host {
+            let Some(host) = self.machines.iter().find(|m| &m.id == parent) else {
+                return Some(blocker(
+                    machine,
+                    Code::MachineUnreachable,
+                    false,
+                    "physical host is unavailable",
+                ));
+            };
+            if !host.policy.accept_builds
+                || host
+                    .policy
+                    .allowed_projects
+                    .as_ref()
+                    .is_some_and(|p| !p.contains(&job.project))
+            {
+                return Some(blocker(
+                    machine,
+                    Code::ProjectNotAllowed,
+                    true,
+                    "physical host policy excludes this job",
+                ));
+            }
+            if !host.connected
+                || !host.admitting
+                || !host.reconciled
+                || host.effective_budget.is_none()
+                || host
+                    .telemetry_age_ms
+                    .is_none_or(|age| age > self.state.config.stale_telemetry_ms)
+                || host.flags.iter().any(|f| *f != Flag::Quarantined)
+            {
+                return Some(blocker(
+                    machine,
+                    Code::ForegroundProtection,
+                    false,
+                    format!(
+                        "physical host {} has no fresh, admitting budget",
+                        label(host)
+                    ),
+                ));
+            }
+            if !job.spec.envelope.peak.fits_within(&host.managed_ceiling) {
+                return Some(blocker(
+                    machine,
+                    Code::MachineTooSmall,
+                    true,
+                    "request exceeds the physical host ceiling",
+                ));
+            }
         }
         self.temporary_blocker(job, machine)
     }
@@ -603,6 +701,34 @@ pub(crate) fn load_blocker(
     }
 
     let peak = &job.spec.envelope.peak;
+    if let Some(p) = &load.physical {
+        if p.limit.is_some_and(|limit| p.attempts >= limit) {
+            return Some(blocker(
+                machine,
+                Code::MachineConcurrencyLimit,
+                false,
+                "physical host concurrency limit reached",
+            ));
+        }
+        if let Some(short) = p.reserved.saturating_add(peak).first_shortfall(&p.capacity) {
+            let dim = &short.dimension;
+            return Some(blocker(
+                machine,
+                Code::WaitingForCapacity,
+                false,
+                format!(
+                    "shared physical host budget needs {}, {} free across host and guests",
+                    units::amount(dim, units::dimension_of(peak, dim)),
+                    units::amount(
+                        dim,
+                        short
+                            .available
+                            .saturating_sub(units::dimension_of(&p.reserved, dim))
+                    )
+                ),
+            ));
+        }
+    }
     // `reserved + peak <= capacity`, the same test the ledger repeats. A
     // saturated sum only fits a capacity that is itself unbounded.
     let needed = load.reserved.saturating_add(peak);
@@ -672,7 +798,7 @@ pub(crate) fn evaluate(
         .map(|machine| {
             let found = fleet
                 .standing_blocker(job, machine)
-                .or_else(|| load_blocker(job, machine, &MachineLoad::of(machine)));
+                .or_else(|| load_blocker(job, machine, &fleet.load(machine)));
             (machine.id.clone(), found.map_or(Ok(()), Err))
         })
         .collect()
