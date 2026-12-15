@@ -123,10 +123,20 @@ impl Journal {
     /// file is left as the worker has it, so a tool can never take back
     /// space the worker released on a full disk.
     pub fn open_existing(path: impl AsRef<Path>, clock: Arc<dyn Clock>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_present(path.as_ref(), clock, Upgrade::Refuse)
+    }
+
+    /// Open the daemon's existing journal for its initial enrollment lookup.
+    /// Apply pending migrations before reading it, without creating a file
+    /// when the worker has never enrolled. Tools must use `open_existing`.
+    pub fn open_for_startup(path: impl AsRef<Path>, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::open_present(path.as_ref(), clock, Upgrade::Apply)
+    }
+
+    fn open_present(path: &Path, clock: Arc<dyn Clock>, upgrade: Upgrade) -> Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut conn = Connection::open_with_flags(path, flags).map_err(JournalError::sqlite)?;
-        prepare(&mut conn, true, Upgrade::Refuse)?;
+        prepare(&mut conn, true, upgrade)?;
         Ok(Self::assemble(conn, clock, Some(path.to_owned()), None))
     }
 
@@ -432,6 +442,26 @@ mod tests {
         // 2 is FULL.
         assert_eq!(pragma(&journal, "synchronous"), "2");
         assert_eq!(pragma(&journal, "foreign_keys"), "1");
+    }
+
+    #[test]
+    fn only_daemon_startup_migrates_an_existing_v1_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.db");
+        assert!(Journal::open_for_startup(&path, clock()).is_err());
+        assert!(!path.exists());
+        let journal = Journal::open(&path, clock()).unwrap();
+        let mut control = journal.local_control().unwrap();
+        control.draining = true;
+        journal.set_local_control(control).unwrap();
+        drop(journal);
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "DROP INDEX attempts_active_state; DROP INDEX attempts_reportable; PRAGMA user_version=1;"
+        ).unwrap();
+        assert!(Journal::open_existing(&path, clock()).is_err());
+        let owner = Journal::open_for_startup(&path, clock()).unwrap();
+        assert!(owner.local_control().unwrap().draining);
+        assert!(Journal::open_existing(&path, clock()).is_ok());
     }
 
     #[test]
