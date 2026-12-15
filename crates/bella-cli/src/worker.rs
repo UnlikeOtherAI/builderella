@@ -285,15 +285,21 @@ fn worker_config(args: &WorkerRunArgs, handle: tokio::runtime::Handle) -> CliRes
         Some(root) => absolute("work-root", root)?,
         None => default_work_root(&data_dir),
     };
-    let enrollment = bella_worker::load_enrollment(&data_dir)
-        .map_err(|error| CliError::local(error.to_string()))?
-        .ok_or_else(|| {
-            CliError::local(format!(
-                "{} holds no enrollment; run `bella worker enroll <string> --data-dir {}` first",
-                data_dir.display(),
-                data_dir.display()
-            ))
-        })?;
+    let path = data_dir.join(bella_worker::JOURNAL_FILE);
+    let enrollment = if path.exists() {
+        bella_journal::Journal::open_for_startup(path, Arc::new(SystemClock))
+            .and_then(|journal| journal.enrollment())
+            .map_err(|error| CliError::local(error.to_string()))?
+    } else {
+        None
+    }
+    .ok_or_else(|| {
+        CliError::local(format!(
+            "{} holds no enrollment; run `bella worker enroll <string> --data-dir {}` first",
+            data_dir.display(),
+            data_dir.display()
+        ))
+    })?;
     let token = bella_worker::load_machine_token(&data_dir)
         .map_err(|error| CliError::local(error.to_string()))?;
     // The address was checked against the transport rule when the machine
