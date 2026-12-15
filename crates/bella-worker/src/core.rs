@@ -405,6 +405,10 @@ struct ConnState {
     reconciled: bool,
     /// Highest event sequence handed to this connection, per attempt.
     event_sent: HashMap<AttemptId, u64>,
+    /// When unacknowledged in-flight events last made progress, per attempt.
+    event_in_flight_since: HashMap<AttemptId, UnixMillis>,
+    /// Coalesces bursts of duplicate `EventsAcked` replies from a sequence gap.
+    event_last_rewind: HashMap<AttemptId, (u64, UnixMillis)>,
 }
 
 /// The daemon.
@@ -427,6 +431,11 @@ pub(crate) struct Core {
     pub system_env: BTreeMap<String, String>,
     state: Mutex<State>,
     conn: Mutex<ConnState>,
+    /// Serializes outbound collection, connection resets, and delivery
+    /// acknowledgements so an orphaned `spawn_blocking` call from a dropped
+    /// connection can never advance `sent` cursors after a new connection
+    /// calls `reset_sent()`.
+    outbound_lock: Mutex<()>,
     sampler: Mutex<Box<dyn TelemetrySource>>,
     /// Attempts with events the connection has not been handed yet.
     pending_events: Mutex<BTreeSet<AttemptId>>,
@@ -523,6 +532,7 @@ impl Core {
                 last_journal_gc: Instant::now(),
             }),
             conn: Mutex::new(ConnState::default()),
+            outbound_lock: Mutex::new(()),
             sampler: Mutex::new(sampler),
             pending_events: Mutex::new(BTreeSet::new()),
             threads: Mutex::new(Vec::new()),
@@ -889,6 +899,85 @@ impl Core {
             self.heartbeat_wake.notify_one();
         }
         self.housekeeping(now);
+        self.recover_stalled_delivery(now);
+    }
+
+    /// Rewind any unacknowledged log streams or attempt events that have made
+    /// no acknowledgement progress for `delivery_stall_timeout`, so a dropped
+    /// chunk, gap, or transient controller refusal self-heals on the live
+    /// connection without manual intervention.
+    fn recover_stalled_delivery(&self, now: UnixMillis) {
+        let _outbound = self
+            .outbound_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.conn().reconciled {
+            return;
+        }
+        let timeout = self.tuning.delivery_stall_timeout;
+        let _ = self.logs.requeue_stalled(now, timeout);
+
+        let stalled_events: Vec<AttemptId> = {
+            let conn = self.conn();
+            conn.event_in_flight_since
+                .iter()
+                .filter(|(_, since)| now.since(**since) >= timeout)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut wake = false;
+        for id in stalled_events {
+            let Ok(record) = self.journal.attempt(&id) else {
+                continue;
+            };
+            let mut conn = self.conn();
+            match record {
+                Some(record) if record.acked_event_seq < record.last_event_seq => {
+                    let sent = conn.event_sent.get(&id).copied().unwrap_or(0);
+                    if sent > record.acked_event_seq {
+                        tracing::warn!(
+                            attempt = %id,
+                            acked = record.acked_event_seq,
+                            sent,
+                            last = record.last_event_seq,
+                            "resending unacknowledged attempt events after acknowledgement timeout"
+                        );
+                        conn.event_sent.insert(id.clone(), record.acked_event_seq);
+                        conn.event_in_flight_since.remove(&id);
+                        conn.event_last_rewind
+                            .insert(id.clone(), (record.acked_event_seq, now));
+                        self.pending_events
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(id);
+                        wake = true;
+                    } else {
+                        conn.event_in_flight_since.remove(&id);
+                    }
+                }
+                _ => {
+                    conn.event_in_flight_since.remove(&id);
+                    conn.event_last_rewind.remove(&id);
+                }
+            }
+        }
+        // If a released attempt is waiting in `pending_events` and its log
+        // spool has finished draining, nudge the writer.
+        let pending_ready = {
+            let pending = self
+                .pending_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pending.iter().any(|id| {
+                !self
+                    .logs
+                    .get(id)
+                    .is_some_and(|logs| logs.awaiting_delivery())
+            })
+        };
+        if wake || pending_ready {
+            self.wake.notify_one();
+        }
     }
 
     /// Retry cleanup of quarantined attempts, restore the journal reserve
@@ -981,13 +1070,18 @@ impl Core {
 
     // ---------------------------------------------------------- connection
 
-    /// A new connection is about to say `Hello`.
-    pub(crate) fn hello(&self) -> Result<WorkerMsg, JournalError> {
+    /// A new connection is about to say `Hello`. Returns the connection
+    /// generation alongside the `Hello` frame.
+    pub(crate) fn hello(&self) -> Result<(u64, WorkerMsg), JournalError> {
         let generation = self.journal.next_connection_generation()?;
         let attempts = self.journal.reports()?;
         let known_epoch = self.journal.known_epoch()?;
         let local_control = self.journal.local_control()?;
         {
+            let _outbound = self
+                .outbound_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut conn = self.conn();
             *conn = ConnState {
                 connected: false,
@@ -995,22 +1089,26 @@ impl Core {
                 ..ConnState::default()
             };
         }
-        Ok(WorkerMsg::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            machine_id: self.machine_id.clone(),
-            boot_id: self.boot_id.clone(),
-            connection_generation: generation,
-            known_epoch,
-            inventory: Box::new(self.inventory.borrow().clone()),
-            policy_revision: self.state().policy.revision,
-            local_control,
-            attempts,
-        })
+        Ok((
+            generation,
+            WorkerMsg::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                machine_id: self.machine_id.clone(),
+                boot_id: self.boot_id.clone(),
+                connection_generation: generation,
+                known_epoch,
+                inventory: Box::new(self.inventory.borrow().clone()),
+                policy_revision: self.state().policy.revision,
+                local_control,
+                attempts,
+            },
+        ))
     }
 
     /// Apply `Welcome`. An error means the connection must be dropped.
     pub(crate) fn welcome(
         &self,
+        generation: u64,
         protocol_version: u32,
         controller_epoch: u64,
         fleet_id: &FleetId,
@@ -1031,8 +1129,6 @@ impl Core {
             .observe_epoch(controller_epoch)
             .map_err(|error| error.to_string())?;
         self.adopt_policy(policy);
-        // Everything unacknowledged goes out again, in order.
-        self.logs.reset_sent();
         let unacked: Vec<AttemptId> = self
             .journal
             .attempts()
@@ -1041,18 +1137,36 @@ impl Core {
             .filter(|record| record.last_event_seq > record.acked_event_seq)
             .map(|record| record.attempt.attempt_id)
             .collect();
+        // Serialize against any in-flight `collect_outbound` from a prior
+        // connection so nothing can advance `sent` cursors after `reset_sent`.
+        let _outbound = self
+            .outbound_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut conn = self.conn();
+        if conn.generation != generation {
+            return Err("connection superseded during greeting".to_string());
+        }
+        // Everything unacknowledged goes out again, in order.
+        self.logs.reset_sent();
         self.pending_events
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(unacked);
-        self.conn().connected = true;
+        conn.connected = true;
         Ok(())
     }
 
-    pub(crate) fn disconnected(&self) {
+    pub(crate) fn disconnected(&self, generation: u64) {
+        let _outbound = self
+            .outbound_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut conn = self.conn();
-        conn.connected = false;
-        conn.reconciled = false;
+        if conn.generation == generation {
+            conn.connected = false;
+            conn.reconciled = false;
+        }
     }
 
     /// Take a policy whose revision is newer than the one in force.
@@ -1122,12 +1236,21 @@ impl Core {
         })
     }
 
-    /// Events and log chunks to send next. Nothing flows before the
-    /// controller's reconciliation was applied.
-    pub(crate) fn collect_outbound(&self) -> Vec<WorkerMsg> {
-        if !self.conn().reconciled {
-            return Vec::new();
+    /// Events and log chunks to send next for `generation`. Nothing flows
+    /// before the controller's reconciliation was applied or after the
+    /// connection has been superseded.
+    pub(crate) fn collect_outbound(&self, generation: u64) -> Vec<WorkerMsg> {
+        let _outbound = self
+            .outbound_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        {
+            let conn = self.conn();
+            if !conn.reconciled || conn.generation != generation {
+                return Vec::new();
+            }
         }
+        let now = self.clock.now();
         let mut out = Vec::new();
         let pending: Vec<AttemptId> = std::mem::take(
             &mut *self
@@ -1142,42 +1265,55 @@ impl Core {
                 continue;
             };
             let mut conn = self.conn();
-            let sent = conn.event_sent.entry(attempt.clone()).or_insert(0);
-            for event in events {
-                if event.seq > *sent {
-                    // The ledger seals output when it processes Released. The
-                    // preceding events and control traffic can flow while log
-                    // acknowledgements make room for the rest of the spool.
-                    if matches!(event.event, AttemptEvent::Released { .. })
-                        && self
-                            .logs
-                            .get(&attempt)
-                            .is_some_and(|logs| logs.awaiting_delivery())
-                    {
-                        self.pending_events
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(attempt.clone());
-                        break;
+            let mut sent_any = false;
+            {
+                let sent = conn.event_sent.entry(attempt.clone()).or_insert(0);
+                for event in events {
+                    if event.seq > *sent {
+                        // The ledger seals output when it processes Released. The
+                        // preceding events and control traffic can flow while log
+                        // acknowledgements make room for the rest of the spool.
+                        if matches!(event.event, AttemptEvent::Released { .. })
+                            && self
+                                .logs
+                                .get(&attempt)
+                                .is_some_and(|logs| logs.awaiting_delivery())
+                        {
+                            self.pending_events
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(attempt.clone());
+                            break;
+                        }
+                        *sent = event.seq;
+                        sent_any = true;
+                        out.push(WorkerMsg::AttemptEvent { event });
                     }
-                    *sent = event.seq;
-                    out.push(WorkerMsg::AttemptEvent { event });
                 }
             }
+            if sent_any {
+                conn.event_in_flight_since
+                    .entry(attempt.clone())
+                    .or_insert(now);
+            }
         }
-        let chunks = self
-            .logs
-            .next_chunks(&self.journal, self.tuning.max_unacked_log_bytes, 32);
+        let chunks =
+            self.logs
+                .next_chunks(&self.journal, self.tuning.max_unacked_log_bytes, 32, now);
         out.extend(chunks.into_iter().map(|chunk| WorkerMsg::Log { chunk }));
         out
     }
 
-    /// Handle one message from the controller and return the replies.
-    /// `Err` asks for the connection to be closed.
+    /// Handle one message from the controller on `generation` and return the
+    /// replies. `Err` asks for the connection to be closed.
     pub(crate) fn on_message(
         self: &Arc<Self>,
+        generation: u64,
         message: ControllerMsg,
     ) -> Result<Vec<WorkerMsg>, String> {
+        if self.conn().generation != generation {
+            return Ok(Vec::new());
+        }
         match message {
             ControllerMsg::Welcome { .. } => Ok(Vec::new()),
             ControllerMsg::Ping { nonce } => Ok(vec![WorkerMsg::Pong { nonce }]),
@@ -1186,8 +1322,67 @@ impl Core {
                 attempt_id,
                 through_seq,
             } => {
-                if let Err(error) = self.journal.ack_events(&attempt_id, through_seq) {
-                    tracing::debug!(attempt = %attempt_id, %error, "ignoring an event acknowledgement");
+                let acked = self.journal.with_transaction(|tx| {
+                    let prev = tx
+                        .attempt(&attempt_id)?
+                        .map(|record| record.acked_event_seq);
+                    tx.ack_events(&attempt_id, through_seq)?;
+                    Ok(prev)
+                });
+                match acked {
+                    Ok(Some(prev_acked)) => {
+                        let now = self.clock.now();
+                        let _outbound = self
+                            .outbound_lock
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let mut conn = self.conn();
+                        if conn.generation != generation {
+                            return Ok(Vec::new());
+                        }
+                        let sent = conn.event_sent.get(&attempt_id).copied().unwrap_or(0);
+                        if through_seq > prev_acked {
+                            conn.event_last_rewind.remove(&attempt_id);
+                            if sent > through_seq {
+                                conn.event_in_flight_since.insert(attempt_id, now);
+                            } else {
+                                conn.event_in_flight_since.remove(&attempt_id);
+                            }
+                        } else if sent > through_seq {
+                            // The controller answered a SequenceGap with the
+                            // highest contiguous sequence it holds. Rewind
+                            // `event_sent` (coalesced per stall_timeout) so
+                            // missing events resend on this connection.
+                            let recently_rewound = conn
+                                .event_last_rewind
+                                .get(&attempt_id)
+                                .is_some_and(|&(at_acked, at_time)| {
+                                    at_acked == through_seq
+                                        && now.since(at_time) < self.tuning.delivery_stall_timeout
+                                });
+                            if !recently_rewound {
+                                tracing::warn!(
+                                    attempt = %attempt_id,
+                                    through_seq,
+                                    sent,
+                                    "rewinding attempt events after sequence gap acknowledgement"
+                                );
+                                conn.event_sent.insert(attempt_id.clone(), through_seq);
+                                conn.event_in_flight_since.remove(&attempt_id);
+                                conn.event_last_rewind
+                                    .insert(attempt_id.clone(), (through_seq, now));
+                                self.pending_events
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(attempt_id);
+                                self.wake.notify_one();
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(attempt = %attempt_id, %error, "ignoring an event acknowledgement");
+                    }
                 }
                 Ok(Vec::new())
             }
@@ -1197,8 +1392,23 @@ impl Core {
                 stream,
                 through_offset,
             } => {
-                self.logs
-                    .ack(&self.journal, &attempt_id, &step, stream, through_offset);
+                let now = self.clock.now();
+                let _outbound = self
+                    .outbound_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if self.conn().generation != generation {
+                    return Ok(Vec::new());
+                }
+                self.logs.ack(
+                    &self.journal,
+                    &attempt_id,
+                    &step,
+                    stream,
+                    through_offset,
+                    now,
+                    self.tuning.delivery_stall_timeout,
+                );
                 Ok(Vec::new())
             }
             ControllerMsg::Command { envelope } => Ok(self.on_command(envelope)),

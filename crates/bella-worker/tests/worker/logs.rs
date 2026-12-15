@@ -210,3 +210,104 @@ fn a68_a_log_flood_does_not_delay_commands_or_heartbeats() {
     assert_eq!(h.ctl.cancel(&offer.attempt, 0), CommandResult::Applied);
     h.ctl.wait_released(&id);
 }
+
+#[test]
+fn gap_ack_unblocks_released_attempt_without_reconnect() {
+    let mut h = Harness::new();
+    h.tuning.max_unacked_log_bytes = 64 * 1024;
+    h.start_connected();
+    h.ctl.emulate_gaps = true;
+    // Drop the first stdout chunk; subsequent chunks will trigger controller
+    // `LogsAcked(0)` gap replies, which must rewind `sent` and deliver the full
+    // log + `Released` on the same connection.
+    h.ctl.drop_next_stdout_chunks = 1;
+    let offer = h.launch(spec(vec![helper("flood", "flood|40000")]));
+    let id = offer.attempt.attempt_id.clone();
+    h.ctl.wait_released(&id);
+    assert_eq!(h.ctl.outcome(&id), Some(Outcome::Succeeded));
+    assert!(
+        h.ctl
+            .log(&id, "flood", LogStream::Stdout)
+            .contains("flood-done"),
+        "the full log tail must arrive before Released"
+    );
+    assert_eq!(
+        h.connector
+            .attempts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "recovered on the same connection without reconnecting"
+    );
+}
+
+#[test]
+fn stalled_unacked_log_tail_recovers_after_timeout_without_reconnect() {
+    let mut options = Options {
+        manual_clock: true,
+        ..Options::default()
+    };
+    options.tuning.delivery_stall_timeout = Duration::from_secs(5);
+    let mut h = Harness::with(options);
+    h.start_connected();
+    h.ctl.emulate_gaps = true;
+    // Drop the single stdout chunk silently (no subsequent chunk arrives to
+    // trigger a LogGap reply, so only the stall timer can recover it).
+    h.ctl.drop_next_stdout_chunks = 1;
+    let offer = h.launch(spec(vec![helper("build", "lines|3|0")]));
+    let id = offer.attempt.attempt_id.clone();
+    assert_eq!(h.ctl.wait_outcome(&id), Outcome::Succeeded);
+    // Wait until the worker locally releases the attempt while stdout is still
+    // unacknowledged.
+    wait_until("attempt locally released with unacked tail", || {
+        h.journal()
+            .attempt(&id)
+            .unwrap()
+            .is_some_and(|r| r.state == bella_core::protocol::LocalAttemptState::Released)
+    });
+    assert!(
+        h.ctl.log(&id, "build", LogStream::Stdout).is_empty(),
+        "dropped stdout chunk has not arrived yet"
+    );
+    // Advance the manual clock past `delivery_stall_timeout`; the protection
+    // tick must rewind and resend the tail, then deliver `Released`.
+    h.manual
+        .as_ref()
+        .expect("manual clock")
+        .advance(Duration::from_secs(6));
+    h.ctl.wait_released(&id);
+    assert!(
+        h.ctl
+            .log(&id, "build", LogStream::Stdout)
+            .contains("line 0002"),
+        "missing stdout tail was resent after stall timeout"
+    );
+    assert_eq!(
+        h.connector
+            .attempts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "recovered on the same connection without reconnecting"
+    );
+}
+
+#[test]
+fn sequence_gap_event_ack_rewinds_and_delivers_released() {
+    let mut h = Harness::new();
+    h.start_connected();
+    h.ctl.emulate_gaps = true;
+    // Drop one intermediate attempt event; subsequent events hit SequenceGap
+    // and trigger `EventsAcked(last)`, which must rewind `event_sent` and
+    // deliver every event through `Released` on the same connection.
+    h.ctl.drop_next_events = 1;
+    let offer = h.launch(spec(vec![helper("build", "lines|2|0")]));
+    let id = offer.attempt.attempt_id.clone();
+    h.ctl.wait_released(&id);
+    assert_eq!(h.ctl.outcome(&id), Some(Outcome::Succeeded));
+    assert_eq!(
+        h.connector
+            .attempts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "recovered on the same connection without reconnecting"
+    );
+}

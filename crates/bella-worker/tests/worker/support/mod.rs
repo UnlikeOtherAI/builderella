@@ -609,6 +609,16 @@ pub struct Ctl {
     conn_events: BTreeSet<(AttemptId, u64)>,
     /// End of the log bytes received per stream on the current connection.
     conn_log_end: BTreeMap<StreamKey, u64>,
+    /// When set, permit intentional same-connection retransmissions and
+    /// emulate controller gap replies (`LogsAcked(expected)` /
+    /// `EventsAcked(expected - 1)`) during fault-injection tests.
+    pub emulate_gaps: bool,
+    /// Number of incoming `Stdout` chunks on the target step to silently drop
+    /// (without storing or acking) to simulate a lost chunk.
+    pub drop_next_stdout_chunks: usize,
+    /// Number of incoming `AttemptEvent` messages (after seq 1) to silently
+    /// drop to simulate a lost event.
+    pub drop_next_events: usize,
     /// Check the worker's numbering. Off only while a failed test unwinds.
     strict: bool,
 }
@@ -715,14 +725,22 @@ impl Ctl {
                 self.received_on_connection += 1;
                 let id = event.attempt.attempt_id.clone();
                 let last = self.event_seq.get(&id).copied().unwrap_or(0);
+                if self.emulate_gaps && event.seq > 1 && self.drop_next_events > 0 {
+                    self.drop_next_events -= 1;
+                    return;
+                }
                 // An acknowledgement can be lost with its connection, so a
                 // new connection may repeat acknowledged events; one
-                // connection never carries an event twice.
-                assert!(
-                    self.conn_events.insert((id.clone(), event.seq)),
-                    "event {} of {id} was sent twice on one connection",
-                    event.seq
-                );
+                // connection never carries an event twice unless gap recovery
+                // is under test.
+                let inserted = self.conn_events.insert((id.clone(), event.seq));
+                if !self.emulate_gaps {
+                    assert!(
+                        inserted,
+                        "event {} of {id} was sent twice on one connection",
+                        event.seq
+                    );
+                }
                 if event.seq <= last {
                     let known = self
                         .events
@@ -731,6 +749,13 @@ impl Ctl {
                         .expect("a known sequence");
                     assert_eq!(*known, event, "a resent event must be identical");
                     self.resent_events += 1;
+                } else if self.emulate_gaps && event.seq > last + 1 {
+                    // Emulate controller `LedgerError::SequenceGap`.
+                    self.try_send(ControllerMsg::EventsAcked {
+                        attempt_id: id,
+                        through_seq: last,
+                    });
+                    return;
                 } else {
                     assert_eq!(event.seq, last + 1, "event sequence of {id} has a gap");
                     self.event_seq.insert(id.clone(), event.seq);
@@ -752,16 +777,36 @@ impl Ctl {
                     chunk.step.clone(),
                     chunk.stream,
                 );
+                if self.emulate_gaps
+                    && chunk.stream == LogStream::Stdout
+                    && self.drop_next_stdout_chunks > 0
+                {
+                    self.drop_next_stdout_chunks -= 1;
+                    return;
+                }
                 let sent_here = self.conn_log_end.get(&key).copied().unwrap_or(0);
-                assert!(
-                    chunk.offset >= sent_here,
-                    "log bytes at {} of {key:?} were sent twice on one connection (already through {sent_here})",
-                    chunk.offset
-                );
+                if !self.emulate_gaps {
+                    assert!(
+                        chunk.offset >= sent_here,
+                        "log bytes at {} of {key:?} were sent twice on one connection (already through {sent_here})",
+                        chunk.offset
+                    );
+                }
                 self.conn_log_end
                     .insert(key.clone(), chunk.offset + data.len() as u64);
                 let have = self.logs.entry(key.clone()).or_default();
                 let offset = chunk.offset as usize;
+                if self.emulate_gaps && offset > have.len() {
+                    // Emulate controller `LedgerError::LogGap { expected }`.
+                    let expected = have.len() as u64;
+                    self.try_send(ControllerMsg::LogsAcked {
+                        attempt_id: key.0,
+                        step: key.1,
+                        stream: key.2,
+                        through_offset: expected,
+                    });
+                    return;
+                }
                 assert!(
                     offset <= have.len(),
                     "log stream {key:?} has a hole at {offset}"
@@ -1224,6 +1269,9 @@ impl Harness {
                 received_on_connection: 0,
                 conn_events: BTreeSet::new(),
                 conn_log_end: BTreeMap::new(),
+                emulate_gaps: false,
+                drop_next_stdout_chunks: 0,
+                drop_next_events: 0,
                 strict: true,
             },
             rt,

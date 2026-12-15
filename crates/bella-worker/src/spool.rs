@@ -12,9 +12,9 @@
 //! connection, never after.
 
 use crate::b64;
-use bella_core::AttemptId;
 use bella_core::defaults::LOG_CHUNK_BYTES;
 use bella_core::protocol::{AttemptRef, LogChunk, LogStream};
+use bella_core::{AttemptId, UnixMillis};
 use bella_journal::Journal;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -22,7 +22,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// Bytes a pump reads from a pipe at a time.
@@ -73,6 +73,13 @@ struct Stream {
     /// What the journal was told.
     journal_produced: u64,
     journal_truncated: bool,
+    /// When the current unacknowledged in-flight bytes last made progress.
+    /// Cleared whenever `sent == acked`.
+    in_flight_since: Option<UnixMillis>,
+    /// Coalesces bursts of duplicate gap-acknowledgements at the same `acked`
+    /// offset so pipelined chunks past a gap trigger one rewind instead of
+    /// multiplying resends.
+    last_rewind: Option<(u64, UnixMillis)>,
 }
 
 impl Stream {
@@ -161,7 +168,13 @@ impl AttemptLogs {
             let (Some(stream), Ok(start)) = (stream_from_name(stream), start.parse::<u64>()) else {
                 continue;
             };
-            let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            // Query the file handle's metadata rather than `DirEntry::metadata`
+            // so NTFS returns the current byte length even if another handle
+            // still has the segment open for writing.
+            let len = File::open(&path)
+                .and_then(|file| file.metadata())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             files.push(((step.to_string(), stream), start, path, len));
         }
         files.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
@@ -337,7 +350,48 @@ impl AttemptLogs {
             stream.sent = stream.acked;
             stream.unavailable = false;
             stream.truncation_sent = false;
+            stream.in_flight_since = None;
+            stream.last_rewind = None;
         }
+    }
+
+    /// Rewind any stream whose unacknowledged bytes have sat in flight for at
+    /// least `timeout` without acknowledgement progress.
+    fn requeue_stalled(&self, now: UnixMillis, timeout: Duration) -> bool {
+        let mut inner = self.lock();
+        let mut requeued = false;
+        for ((step, stream_kind), stream) in &mut inner.streams {
+            if stream.unavailable || stream.acked >= stream.produced {
+                stream.in_flight_since = None;
+                continue;
+            }
+            if stream.sent <= stream.acked {
+                continue;
+            }
+            match stream.in_flight_since {
+                Some(since) if now.since(since) >= timeout => {
+                    tracing::warn!(
+                        attempt = %self.attempt.attempt_id,
+                        step,
+                        stream = ?stream_kind,
+                        acked = stream.acked,
+                        sent = stream.sent,
+                        produced = stream.produced,
+                        "resending unacknowledged log tail after acknowledgement timeout"
+                    );
+                    stream.sent = stream.acked;
+                    stream.truncation_sent = false;
+                    stream.in_flight_since = None;
+                    stream.last_rewind = Some((stream.acked, now));
+                    requeued = true;
+                }
+                None => {
+                    stream.in_flight_since = Some(now);
+                }
+                Some(_) => {}
+            }
+        }
+        requeued
     }
 
     pub(crate) fn awaiting_delivery(&self) -> bool {
@@ -373,7 +427,12 @@ impl AttemptLogs {
     /// the one served last (in key order, wrapping) that has unsent bytes
     /// or an unsent truncation mark. The journal learns of the bytes
     /// first. Returns the chunk and the number of bytes it carries.
-    fn next_chunk(&self, journal: &Journal, max: usize) -> Option<(LogChunk, u64)> {
+    fn next_chunk(
+        &self,
+        journal: &Journal,
+        max: usize,
+        now: UnixMillis,
+    ) -> Option<(LogChunk, u64)> {
         let mut inner = self.lock();
         let key = {
             let turn = inner.turn.as_ref();
@@ -433,6 +492,9 @@ impl AttemptLogs {
         if last {
             stream.truncation_sent = true;
         }
+        if stream.sent > stream.acked && stream.in_flight_since.is_none() {
+            stream.in_flight_since = Some(now);
+        }
         let chunk = LogChunk {
             attempt: self.attempt.clone(),
             step: key.0.clone(),
@@ -445,7 +507,21 @@ impl AttemptLogs {
     }
 
     /// Record an acknowledgement and delete the segments it covers.
-    fn ack(&self, journal: &Journal, step: &str, stream: LogStream, through: u64) {
+    ///
+    /// When the controller replies with `through <= acked` while bytes are in
+    /// flight (`sent > acked`), the controller is reporting a log gap at
+    /// `through` (or a duplicate). Rewind `sent` to `acked` (coalesced per
+    /// `stall_timeout` so a burst of pipelined chunks triggers one rewind) so
+    /// the missing bytes are resent on the same connection.
+    fn ack(
+        &self,
+        journal: &Journal,
+        step: &str,
+        stream: LogStream,
+        through: u64,
+        now: UnixMillis,
+        stall_timeout: Duration,
+    ) {
         let id = &self.attempt.attempt_id;
         let mut inner = self.lock();
         let closed = inner.closed;
@@ -454,6 +530,26 @@ impl AttemptLogs {
         };
         let through = through.min(entry.produced);
         if through <= entry.acked {
+            if entry.sent > entry.acked {
+                let recently_rewound = entry.last_rewind.is_some_and(|(at_acked, at_time)| {
+                    at_acked == entry.acked && now.since(at_time) < stall_timeout
+                });
+                if !recently_rewound {
+                    tracing::warn!(
+                        attempt = %id,
+                        step,
+                        ?stream,
+                        acked = entry.acked,
+                        sent = entry.sent,
+                        through,
+                        "rewinding log stream after gap acknowledgement"
+                    );
+                    entry.sent = entry.acked;
+                    entry.truncation_sent = false;
+                    entry.in_flight_since = None;
+                    entry.last_rewind = Some((entry.acked, now));
+                }
+            }
             return;
         }
         if entry.journal_produced < through {
@@ -468,6 +564,8 @@ impl AttemptLogs {
         }
         entry.acked = through;
         entry.sent = entry.sent.max(through);
+        entry.last_rewind = None;
+        entry.in_flight_since = (entry.sent > entry.acked).then_some(now);
         while let Some(first) = entry.segments.front() {
             let end = first.start + first.len;
             let active = entry.segments.len() == 1 && entry.writer.is_some() && !closed;
@@ -592,6 +690,22 @@ impl LogHub {
         }
     }
 
+    /// Rewind any stream whose unacknowledged bytes have stalled past `timeout`
+    /// and wake the writer when anything was requeued.
+    pub(crate) fn requeue_stalled(&self, now: UnixMillis, timeout: Duration) -> bool {
+        let attempts: Vec<Arc<AttemptLogs>> = self.attempts().values().cloned().collect();
+        let mut requeued = false;
+        for logs in attempts {
+            if logs.requeue_stalled(now, timeout) {
+                requeued = true;
+            }
+        }
+        if requeued {
+            self.wake.notify_one();
+        }
+        requeued
+    }
+
     /// The next log chunks for the connection, at most `limit`, keeping the
     /// bytes sent and not yet acknowledged at or below `window`. Attempts
     /// take turns, and within an attempt its streams do.
@@ -600,6 +714,7 @@ impl LogHub {
         journal: &Journal,
         window: u64,
         limit: usize,
+        now: UnixMillis,
     ) -> Vec<LogChunk> {
         let attempts: Vec<Arc<AttemptLogs>> = self.attempts().values().cloned().collect();
         if attempts.is_empty() {
@@ -614,7 +729,7 @@ impl LogHub {
             let max = LOG_CHUNK_BYTES.min(usize::try_from(room).unwrap_or(usize::MAX));
             let logs = &attempts[*turn % attempts.len()];
             *turn = (*turn % attempts.len()) + 1;
-            match logs.next_chunk(journal, max) {
+            match logs.next_chunk(journal, max, now) {
                 Some((chunk, len)) => {
                     outstanding = outstanding.saturating_add(len);
                     chunks.push(chunk);
@@ -627,6 +742,7 @@ impl LogHub {
     }
 
     /// The controller confirmed a stream up to `through`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ack(
         &self,
         journal: &Journal,
@@ -634,9 +750,11 @@ impl LogHub {
         step: &str,
         stream: LogStream,
         through: u64,
+        now: UnixMillis,
+        stall_timeout: Duration,
     ) {
         if let Some(logs) = self.get(attempt) {
-            logs.ack(journal, step, stream, through);
+            logs.ack(journal, step, stream, through, now, stall_timeout);
         }
         self.wake.notify_one();
     }
@@ -780,11 +898,13 @@ mod tests {
     #[test]
     fn chunks_carry_contiguous_offsets_and_acks_trim_segments() {
         let (dir, journal, hub, logs) = fixture(1 << 20, 10);
+        let t0 = UnixMillis(1_000_000);
+        let stall = Duration::from_secs(15);
         logs.append("build", LogStream::Stdout, b"0123456789abcdefghij-tail");
         let attempt_dir = dir.path().join(logs.attempt.attempt_id.as_str());
         assert_eq!(fs::read_dir(&attempt_dir).unwrap().count(), 3);
 
-        let chunks = hub.next_chunks(&journal, 1 << 20, 16);
+        let chunks = hub.next_chunks(&journal, 1 << 20, 16, t0);
         let mut joined = Vec::new();
         let mut expected_offset = 0;
         for chunk in &chunks {
@@ -794,7 +914,7 @@ mod tests {
             joined.extend(data);
         }
         assert_eq!(joined, b"0123456789abcdefghij-tail");
-        assert!(hub.next_chunks(&journal, 1 << 20, 16).is_empty());
+        assert!(hub.next_chunks(&journal, 1 << 20, 16, t0).is_empty());
 
         hub.ack(
             &journal,
@@ -802,6 +922,8 @@ mod tests {
             "build",
             LogStream::Stdout,
             20,
+            t0,
+            stall,
         );
         assert_eq!(fs::read_dir(&attempt_dir).unwrap().count(), 1);
         let offsets = journal
@@ -811,7 +933,7 @@ mod tests {
 
         // A new connection resends only what was not acknowledged.
         hub.reset_sent();
-        let again = hub.next_chunks(&journal, 1 << 20, 16);
+        let again = hub.next_chunks(&journal, 1 << 20, 16, t0);
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].offset, 20);
         assert_eq!(decode(&again[0].data_b64), b"-tail");
@@ -820,30 +942,35 @@ mod tests {
     #[test]
     fn the_window_bounds_unacknowledged_bytes() {
         let (_dir, journal, hub, logs) = fixture(1 << 20, 1 << 20);
+        let t0 = UnixMillis(1_000_000);
+        let stall = Duration::from_secs(15);
         logs.append("build", LogStream::Stdout, &[b'x'; 100]);
-        let first = hub.next_chunks(&journal, 40, 16);
+        let first = hub.next_chunks(&journal, 40, 16, t0);
         let sent: usize = first.iter().map(|c| decode(&c.data_b64).len()).sum();
         assert_eq!(sent, 40);
-        assert!(hub.next_chunks(&journal, 40, 16).is_empty());
+        assert!(hub.next_chunks(&journal, 40, 16, t0).is_empty());
         hub.ack(
             &journal,
             &logs.attempt.attempt_id,
             "build",
             LogStream::Stdout,
             40,
+            t0,
+            stall,
         );
-        let second = hub.next_chunks(&journal, 40, 16);
+        let second = hub.next_chunks(&journal, 40, 16, t0);
         assert_eq!(second[0].offset, 40);
     }
 
     #[test]
     fn the_allowance_truncates_with_a_system_notice() {
         let (_dir, journal, hub, logs) = fixture(8, 1 << 20);
+        let t0 = UnixMillis(1_000_000);
         logs.append("build", LogStream::Stdout, b"12345");
         logs.append("build", LogStream::Stderr, b"abcdef");
         logs.append("build", LogStream::Stdout, b"dropped");
         assert!(logs.truncated());
-        let chunks = hub.next_chunks(&journal, 1 << 20, 16);
+        let chunks = hub.next_chunks(&journal, 1 << 20, 16, t0);
         let text = |stream: LogStream| -> Vec<u8> {
             chunks
                 .iter()
@@ -874,14 +1001,18 @@ mod tests {
     #[test]
     fn a_spool_is_rebuilt_from_disk_and_the_journal() {
         let (dir, journal, hub, logs) = fixture(1 << 20, 8);
+        let t0 = UnixMillis(1_000_000);
+        let stall = Duration::from_secs(15);
         logs.append("build", LogStream::Stdout, b"0123456789abcdef-rest");
-        hub.next_chunks(&journal, 1 << 20, 16);
+        hub.next_chunks(&journal, 1 << 20, 16, t0);
         hub.ack(
             &journal,
             &logs.attempt.attempt_id,
             "build",
             LogStream::Stdout,
             16,
+            t0,
+            stall,
         );
         let attempt = logs.attempt.clone();
         drop(logs);
@@ -889,11 +1020,88 @@ mod tests {
         let fresh = LogHub::new(dir.path().to_path_buf(), 8, Arc::new(Notify::new()));
         let loaded = fresh.open(&attempt, &journal);
         drop(loaded);
-        let chunks = fresh.next_chunks(&journal, 1 << 20, 16);
+        let chunks = fresh.next_chunks(&journal, 1 << 20, 16, t0);
         assert_eq!(chunks[0].offset, 16);
         assert_eq!(decode(&chunks[0].data_b64), b"-rest");
         fresh.remove(&attempt.attempt_id);
         assert!(!dir.path().join(attempt.attempt_id.as_str()).exists());
+    }
+
+    #[test]
+    fn gap_ack_rewinds_sent_and_coalesces_duplicate_burst() {
+        let (_dir, journal, hub, logs) = fixture(1 << 20, 10);
+        let t0 = UnixMillis(1_000_000);
+        let stall = Duration::from_secs(15);
+        logs.append("build", LogStream::Stdout, b"0123456789abcdefghij-tail");
+        let sent = hub.next_chunks(&journal, 1 << 20, 16, t0);
+        assert_eq!(sent.len(), 3);
+        hub.ack(
+            &journal,
+            &logs.attempt.attempt_id,
+            "build",
+            LogStream::Stdout,
+            10,
+            t0,
+            stall,
+        );
+        // Simulate a LogGap reply for offset 10 while bytes 10..25 are in flight.
+        assert!(hub.next_chunks(&journal, 1 << 20, 16, t0).is_empty());
+        hub.ack(
+            &journal,
+            &logs.attempt.attempt_id,
+            "build",
+            LogStream::Stdout,
+            10,
+            UnixMillis(t0.0 + 100),
+            stall,
+        );
+        // Rewound back to 10; next_chunks resends 10..25.
+        let resent = hub.next_chunks(&journal, 1 << 20, 16, UnixMillis(t0.0 + 100));
+        assert_eq!(resent.len(), 2);
+        assert_eq!(resent[0].offset, 10);
+        let joined: Vec<u8> = resent.iter().flat_map(|c| decode(&c.data_b64)).collect();
+        assert_eq!(joined, b"abcdefghij-tail");
+
+        // A second gap ack in the same burst within stall_timeout is coalesced.
+        hub.ack(
+            &journal,
+            &logs.attempt.attempt_id,
+            "build",
+            LogStream::Stdout,
+            10,
+            UnixMillis(t0.0 + 200),
+            stall,
+        );
+        assert!(
+            hub.next_chunks(&journal, 1 << 20, 16, UnixMillis(t0.0 + 200))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stalled_unacked_tail_requeues_after_timeout() {
+        let (_dir, journal, hub, logs) = fixture(1 << 20, 1 << 20);
+        let t0 = UnixMillis(1_000_000);
+        let stall = Duration::from_secs(15);
+        logs.append("build", LogStream::Stdout, b"final-tail");
+        let first = hub.next_chunks(&journal, 1 << 20, 16, t0);
+        assert_eq!(first.len(), 1);
+        assert!(logs.awaiting_delivery());
+        assert!(hub.next_chunks(&journal, 1 << 20, 16, t0).is_empty());
+
+        // Before the stall timeout nothing is requeued.
+        assert!(!hub.requeue_stalled(UnixMillis(t0.0 + 14_999), stall));
+        assert!(
+            hub.next_chunks(&journal, 1 << 20, 16, UnixMillis(t0.0 + 14_999))
+                .is_empty()
+        );
+
+        // Once the stall timeout elapses with no ack, the tail is resent.
+        assert!(hub.requeue_stalled(UnixMillis(t0.0 + 15_000), stall));
+        let resent = hub.next_chunks(&journal, 1 << 20, 16, UnixMillis(t0.0 + 15_000));
+        assert_eq!(resent.len(), 1);
+        assert_eq!(resent[0].offset, 0);
+        assert_eq!(decode(&resent[0].data_b64), b"final-tail");
     }
 
     #[test]
