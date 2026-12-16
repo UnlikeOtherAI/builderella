@@ -60,6 +60,7 @@
 //!
 //! [`FleetOverview::reconciling`]: bella_core::api::FleetOverview::reconciling
 
+mod alerts;
 mod auth;
 mod checks;
 mod config;
@@ -76,6 +77,7 @@ mod sweeps;
 mod warnings;
 mod worker;
 
+pub use alerts::AlertConfig;
 pub use config::{ControllerConfig, EnrollLimits, Tls, Tuning};
 pub use error::ControllerError;
 pub use fleet::{CAP_CASE_SENSITIVE_FS, CAP_SYMLINKS};
@@ -327,6 +329,13 @@ impl Controller {
         {
             return Err(ControllerError::InsecureListen(config.listen));
         }
+        let alerts = match &config.alerts {
+            Some(alerts) => Some((
+                alerts.clone(),
+                alerts::client(alerts).map_err(ControllerError::Alerts)?,
+            )),
+            None => None,
+        };
 
         let for_open = config.clone();
         let opened = tokio::task::spawn_blocking(move || open_data_dir(&for_open))
@@ -383,13 +392,16 @@ impl Controller {
         );
 
         let router = http::router(app.clone());
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(pump_events(app.clone())),
             tokio::spawn(dispatch::run(app.clone())),
             tokio::spawn(sweeps::run(app.clone())),
             tokio::spawn(sweeps::run_gc(app.clone())),
             tokio::spawn(server::run(app.clone(), listener, tls, router)),
         ];
+        if let Some((config, client)) = alerts {
+            tasks.push(tokio::spawn(alerts::run(app.clone(), config, client)));
+        }
         Ok(ControllerHandle {
             local_addr,
             fingerprint,

@@ -222,7 +222,11 @@ pub(crate) fn fleet(
 
 /// A machine that should be connected and has not been heard from for at
 /// least `threshold`. Laptops and cloud machines come and go by design.
-fn offline_for(machine: &MachineView, now: UnixMillis, threshold: Duration) -> Option<Duration> {
+pub(crate) fn offline_for(
+    machine: &MachineView,
+    now: UnixMillis,
+    threshold: Duration,
+) -> Option<Duration> {
     let expected = matches!(
         machine.lifecycle,
         MachineLifecycle::Ready | MachineLifecycle::Probing

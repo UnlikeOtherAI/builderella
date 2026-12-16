@@ -107,6 +107,69 @@ On macOS the limits are advisory: process groups cannot cap memory, so the
 worker watches usage and evicts work that exceeds its reservation under
 pressure. Linux and Windows enforce them in the kernel.
 
+## Alerts
+
+The controller can push its [warnings](cli.md#warnings) to a webhook, so a
+job no machine can run, or a machine that has gone quiet, reaches someone
+without anyone asking the queue.
+
+```sh
+bella controller run … \
+  --alert-webhook https://alerts.example.com/hooks/bella \
+  --alert-secret-file /etc/bella/alert-secret
+```
+
+Every `--alert-interval` (default `1m`) the controller works out which
+conditions hold:
+
+| `condition` | Holds while |
+| --- | --- |
+| `never_runnable/<job id>` | No enrolled machine can ever run the queued job as submitted. |
+| `no_machine_online/<job id>` | Every machine that could run the queued job is out of contact. |
+| `machine_offline/<machine id>` | The machine has been out of contact longer than `--warn-offline-after`. |
+| `queued_too_long` | One or more jobs have waited longer than `--warn-queued-after`; `warning.jobs` lists them. |
+
+A condition that starts holding is sent once as `alert.raised`, and once as
+`alert.cleared` when it stops (the job ran, was cancelled, or the machine came
+back). A change in wording alone, such as a growing age, sends nothing. Each
+delivery is a JSON `POST`:
+
+```json
+{
+  "event": "alert.raised",
+  "delivery_id": "cmd_…",
+  "condition": "never_runnable/job_…",
+  "fleet_id": "flt_…",
+  "controller": "https://192.168.1.182:7420",
+  "at": 1800000000000,
+  "warning": {"scope": "job", "code": "never_runnable", "message": "…", "fix": "…", "jobs": ["job_…"], "since": 1799990000000},
+  "job": {"id": "job_…", "project": "nessie", "recipe": "test", "created_at": 1799990000000, "dashboard": "https://192.168.1.182:7420/#/jobs/job_…"}
+}
+```
+
+`job` is present for job conditions only. Headers:
+
+| Header | Value |
+| --- | --- |
+| `X-Bella-Event` | `alert.raised` or `alert.cleared` |
+| `X-Bella-Delivery` | The `delivery_id`; the same on every retry of a delivery. |
+| `X-Bella-Timestamp` | Unix seconds of `at`. |
+| `X-Bella-Signature` | `sha256=` and the hex HMAC-SHA256 of `<timestamp>.<raw body>` keyed with the secret file's contents (surrounding whitespace trimmed). Sent only with `--alert-secret-file`. |
+
+To verify a delivery, compute the HMAC over the timestamp header, a `.` and
+the raw request body, compare it with the signature in constant time, and
+reject timestamps far from your clock.
+
+Any 2xx answer counts as delivered. Otherwise, or after 10 seconds without
+an answer, the delivery and everything queued behind it are retried at the
+next check, in order; up to 1,000 wait, the oldest dropped beyond that.
+Which conditions were raised is kept in memory: after a controller restart
+the conditions that still hold are raised again with the same `condition`,
+so a receiver should treat a repeated `alert.raised` for an open condition
+as a repeat. HTTPS receivers are checked against the operating system's
+trust store; plain `http://` is accepted for a receiver on the local
+network.
+
 ## Backups and restore
 
 Everything the controller knows is in its data directory: `ledger.sqlite`

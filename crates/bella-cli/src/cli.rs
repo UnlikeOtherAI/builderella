@@ -115,7 +115,7 @@ pub enum Agent {
 #[derive(Debug, Subcommand)]
 pub enum ControllerCmd {
     /// Run the controller in the foreground.
-    Run(ControllerRunArgs),
+    Run(Box<ControllerRunArgs>),
     /// Create a pairing code for a new machine (administrators).
     Pair(PairArgs),
     /// Install or manage the controller as an operating-system service.
@@ -157,6 +157,21 @@ pub struct ControllerRunArgs {
     /// contact this long.
     #[arg(long, value_name = "DURATION", default_value = "10m")]
     pub warn_offline_after: String,
+    /// POST each stuck job and silent machine, when it starts and when it
+    /// ends, to this https:// URL as JSON.
+    #[arg(long, value_name = "URL")]
+    pub alert_webhook: Option<String>,
+    /// File holding the key that signs each alert (`X-Bella-Signature`).
+    #[arg(long, value_name = "FILE", requires = "alert_webhook")]
+    pub alert_secret_file: Option<PathBuf>,
+    /// How often alerts are checked and failed deliveries retried.
+    #[arg(
+        long,
+        value_name = "DURATION",
+        default_value = "1m",
+        requires = "alert_webhook"
+    )]
+    pub alert_interval: String,
 }
 
 #[derive(Debug, Args)]

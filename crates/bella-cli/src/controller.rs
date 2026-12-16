@@ -4,7 +4,9 @@ use crate::cli::{ControllerRunArgs, PairArgs};
 use crate::ctx::{Ctx, runtime, shutdown_signal};
 use crate::error::{CliError, CliResult, Exit};
 use crate::output::utc;
-use bella_controller::{ADMIN_TOKEN_FILE, Controller, ControllerConfig, ControllerHandle, Tls};
+use bella_controller::{
+    ADMIN_TOKEN_FILE, AlertConfig, Controller, ControllerConfig, ControllerHandle, Tls,
+};
 use bella_core::api::CreatePairingCodeRequest;
 use bella_recipe::units::parse_duration_secs;
 use serde_json::json;
@@ -31,7 +33,34 @@ fn config(args: &ControllerRunArgs) -> CliResult<ControllerConfig> {
     };
     config.tuning.warnings.queued = duration("warn-queued-after", &args.warn_queued_after)?;
     config.tuning.warnings.offline = duration("warn-offline-after", &args.warn_offline_after)?;
+    if let Some(url) = &args.alert_webhook {
+        let secret = match &args.alert_secret_file {
+            Some(path) => Some(alert_secret(path)?),
+            None => None,
+        };
+        config.alerts = Some(AlertConfig {
+            url: url.clone(),
+            secret,
+            interval: duration("alert-interval", &args.alert_interval)?,
+        });
+    }
     Ok(config)
+}
+
+/// The signing key, read from a file so that it stays out of the process
+/// list and shell history. Surrounding whitespace is not part of it.
+fn alert_secret(path: &Path) -> CliResult<Vec<u8>> {
+    let text = std::fs::read(path).map_err(|error| {
+        CliError::local(format!("--alert-secret-file {}: {error}", path.display()))
+    })?;
+    let secret = text.trim_ascii();
+    if secret.is_empty() {
+        return Err(CliError::local(format!(
+            "--alert-secret-file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(secret.to_vec())
 }
 
 /// Tell the operator what is running, and hand out the bootstrap token on

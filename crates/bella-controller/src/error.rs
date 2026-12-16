@@ -19,6 +19,8 @@ pub enum ControllerError {
     InsecureListen(SocketAddr),
     #[error("invalid public URL: {0}")]
     PublicUrl(String),
+    #[error("invalid alert webhook: {0}")]
+    Alerts(String),
     #[error("could not prepare the data directory: {0}")]
     DataDir(#[source] std::io::Error),
     #[error("could not open the ledger: {0}")]
