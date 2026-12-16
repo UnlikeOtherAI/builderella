@@ -384,6 +384,135 @@ impl CapabilityRequirement {
     }
 }
 
+/// Requirement names people write for a capability the probe reports under
+/// another name. `python3` is the `python` capability whose `command` is
+/// `python3`; the others are plain synonyms.
+/// `(alias, probed name, attribute the alias implies)`.
+type Alias = (
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+);
+
+const CAPABILITY_ALIASES: &[Alias] = &[
+    ("python3", "python", Some(("command", "python3"))),
+    ("nodejs", "node", None),
+    ("rustc", "rust", None),
+    ("golang", "go", None),
+    ("java", "jdk", None),
+    ("nextest", "cargo-nextest", None),
+];
+
+impl CapabilityRequirement {
+    /// Whether this requirement already uses the name the probe reports.
+    pub fn is_canonical(&self) -> bool {
+        !self.name.bytes().any(|b| b.is_ascii_uppercase())
+            && !CAPABILITY_ALIASES
+                .iter()
+                .any(|(alias, ..)| *alias == self.name)
+    }
+
+    /// The same requirement under the name the probe reports: lowercase,
+    /// with a known alias such as `python3` or `nodejs` replaced. An alias
+    /// that implies an attribute adds it unless the requirement sets that
+    /// attribute itself.
+    pub fn canonical(mut self) -> Self {
+        if self.is_canonical() {
+            return self;
+        }
+        self.name.make_ascii_lowercase();
+        if let Some((_, name, attribute)) = CAPABILITY_ALIASES
+            .iter()
+            .find(|(alias, ..)| *alias == self.name)
+        {
+            self.name = (*name).to_string();
+            if let Some((key, value)) = attribute {
+                self.attributes
+                    .entry((*key).to_string())
+                    .or_insert_with(|| (*value).to_string());
+            }
+        }
+        self
+    }
+}
+
+impl Compatibility {
+    /// Rewrite every requirement to its canonical form. Returns whether
+    /// anything changed.
+    pub fn canonicalize(&mut self) -> bool {
+        if self
+            .requires
+            .iter()
+            .all(CapabilityRequirement::is_canonical)
+        {
+            return false;
+        }
+        self.requires = std::mem::take(&mut self.requires)
+            .into_iter()
+            .map(CapabilityRequirement::canonical)
+            .collect();
+        true
+    }
+}
+
+/// The candidate closest to `wanted`, for "did you mean" hints: a
+/// case-insensitive match first, then the smallest edit distance, at most
+/// a third of the longer name. Ties go to the earlier candidate.
+pub fn closest_name<'a>(
+    wanted: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let wanted_lower = wanted.to_ascii_lowercase();
+    let mut best: Option<(usize, &'a str)> = None;
+    for candidate in candidates {
+        if candidate == wanted {
+            continue;
+        }
+        let lower = candidate.to_ascii_lowercase();
+        let distance = if lower == wanted_lower {
+            0
+        } else {
+            let distance = edit_distance(&wanted_lower, &lower);
+            let limit = wanted_lower.chars().count().max(lower.chars().count()) / 3;
+            if distance == 0 || distance > limit.max(1) {
+                continue;
+            }
+            distance
+        };
+        if best.is_none_or(|(d, _)| distance < d) {
+            best = Some((distance, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// Edit distance over characters, counting a swap of two neighbours as one
+/// edit (optimal string alignment), so `maxsi` is one edit from `maxis`.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = best;
+        }
+    }
+    rows[a.len()][b.len()]
+}
+
 /// Isolation an attempt requires from its executor.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -514,5 +643,73 @@ mod tests {
             attributes: BTreeMap::new(),
         };
         assert!(need.check(&caps).is_ok());
+    }
+
+    #[test]
+    fn python3_means_the_python3_command() {
+        let python3 = |command: &str| Capability {
+            attributes: [("command".to_string(), command.to_string())].into(),
+            ..cap("python", "3.14.4")
+        };
+        let need = CapabilityRequirement::named("python3");
+        assert!(!need.is_canonical());
+        let need = need.canonical();
+        assert_eq!(need.name, "python");
+        assert_eq!(need.attributes["command"], "python3");
+        assert!(need.check(&[python3("python3")]).is_ok());
+        assert!(need.check(&[python3("python")]).is_err());
+
+        let versioned = CapabilityRequirement {
+            version: Some(">=3.12".into()),
+            ..CapabilityRequirement::named("Python3")
+        }
+        .canonical();
+        assert_eq!(versioned.version.as_deref(), Some(">=3.12"));
+        assert!(versioned.check(&[python3("python3")]).is_ok());
+
+        let own_command = CapabilityRequirement {
+            attributes: [("command".to_string(), "python".to_string())].into(),
+            ..CapabilityRequirement::named("python3")
+        }
+        .canonical();
+        assert_eq!(own_command.attributes["command"], "python");
+    }
+
+    #[test]
+    fn synonyms_become_the_probed_name() {
+        assert_eq!(
+            CapabilityRequirement::named("nodejs").canonical().name,
+            "node"
+        );
+        assert_eq!(
+            CapabilityRequirement::named("Node").canonical().name,
+            "node"
+        );
+        let rust = CapabilityRequirement::named("rust");
+        assert!(rust.is_canonical());
+        assert_eq!(rust.clone().canonical(), rust);
+
+        let mut compatibility = Compatibility {
+            requires: vec![CapabilityRequirement::named("git")],
+            ..Compatibility::default()
+        };
+        assert!(!compatibility.canonicalize());
+        compatibility
+            .requires
+            .push(CapabilityRequirement::named("python3"));
+        assert!(compatibility.canonicalize());
+        assert_eq!(compatibility.requires[1].name, "python");
+        assert!(!compatibility.canonicalize());
+    }
+
+    #[test]
+    fn closest_name_prefers_case_then_small_edits() {
+        let names = ["maxis", "maxis-linux", "minis", "server1"];
+        assert_eq!(closest_name("Maxis", names), Some("maxis"));
+        assert_eq!(closest_name("maxsi", names), Some("maxis"));
+        assert_eq!(closest_name("server", names), Some("server1"));
+        assert_eq!(closest_name("liberator", names), None);
+        assert_eq!(closest_name("maxis", names), None);
+        assert_eq!(closest_name("pyhton", ["python", "node"]), Some("python"));
     }
 }

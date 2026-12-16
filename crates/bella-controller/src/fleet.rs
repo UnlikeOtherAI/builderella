@@ -3,13 +3,14 @@
 use crate::state::{Shared, lock};
 use bella_core::api::ProjectPolicy;
 use bella_core::ids::{JobId, MachineId, ProjectId};
-use bella_core::job::JobPhase;
+use bella_core::job::{JobPhase, JobSpec};
 use bella_core::machine::{Inventory, MachineProfile};
-use bella_core::platform::{CapabilityState, Os};
+use bella_core::platform::{CapabilityRequirement, CapabilityState, Os};
 use bella_core::resources::ResourceVector;
 use bella_ledger::{Ledger, LedgerError, MachineStatus};
 use bella_scheduler::{FleetState, HeldAttempt, MachineState, ProjectState, QueuedJob};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// A capability a worker reports when its work volume tells names apart
 /// that differ only by case. Without it the operating system's usual
@@ -180,7 +181,7 @@ fn build_fleet_state(
                     id: job.job_id,
                     project: job.project_id,
                     session: job.session_id,
-                    spec: job.spec,
+                    spec: canonical_spec(job.spec),
                     origin_platform: job.origin_platform,
                     queued_at: job.queued_at,
                     attempts_made: job.started_attempts,
@@ -203,6 +204,23 @@ fn build_fleet_state(
         held,
         config: shared.tuning.scheduler.clone(),
     })
+}
+
+/// The job as the scheduler should see it: requirements under the names the
+/// probe reports. Jobs stored before an alias was known (`python3`, say)
+/// become placeable without being resubmitted.
+fn canonical_spec(spec: Arc<JobSpec>) -> Arc<JobSpec> {
+    if spec
+        .compatibility
+        .requires
+        .iter()
+        .all(CapabilityRequirement::is_canonical)
+    {
+        return spec;
+    }
+    let mut owned = JobSpec::clone(&spec);
+    owned.compatibility.canonicalize();
+    Arc::new(owned)
 }
 
 /// Machine display names by id, for views that name machines.

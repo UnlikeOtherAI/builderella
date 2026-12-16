@@ -1580,3 +1580,25 @@ no_output_timeout = "1m"
     assert!(errs[0].message.contains("service"), "{}", errs[0]);
     assert!(errs[1].message.contains("cleanup"), "{}", errs[1]);
 }
+
+#[test]
+fn python3_is_the_python_capability_run_as_python3() {
+    let text = r#"
+[project]
+name = "demo"
+
+[recipes.gates]
+hosts = ["linux"]
+cpu = 2
+memory = "2GiB"
+requires = ["node>=22", "python3", { name = "nodejs", version = ">=22" }]
+run = "python3 scripts/check.py"
+"#;
+    let Resolved { spec, warnings } = resolved(text, "gates", &none(), &free());
+    assert!(warnings.is_empty(), "{}", render(&warnings));
+    let requires = &spec.compatibility.requires;
+    assert_eq!(requires[1].name, "python");
+    assert_eq!(requires[1].attributes["command"], "python3");
+    assert_eq!(requires[2].name, "node");
+    assert_eq!(requires[2].version.as_deref(), Some(">=22"));
+}

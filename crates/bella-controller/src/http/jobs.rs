@@ -3,6 +3,7 @@
 use super::snapshots::ensure_complete;
 use super::{ApiJson, ApiPath, ApiQuery, parse_id, validate_project_name};
 use crate::auth::{Developer, Viewer};
+use crate::checks::resolve_machine_pin;
 use crate::error::{ApiResult, Failure};
 use crate::fleet::{fleet_state, fleet_state_for_planning, machine_names, unborn_project};
 use crate::state::App;
@@ -20,6 +21,7 @@ use bella_core::ids::JobId;
 use bella_core::job::{
     CloudMode, JobPhase, JobSpec, Priority, QueueReason, QueueReasonCode, StepKind,
 };
+use bella_core::platform::PlacementChoice;
 use bella_core::protocol::ControllerCommand;
 use bella_core::store::ObjectStore;
 use bella_ledger::{CancelOutcome, LedgerError};
@@ -202,10 +204,20 @@ pub(crate) async fn submit(
             let policy = project_policy(app, &request.project)?;
             apply_project_policy(&mut request.spec, &policy, &request.project)?;
             ensure_complete(app, &request.snapshot_id)?;
+            request.spec.compatibility.canonicalize();
+            let mut fleet = None;
+            if matches!(request.spec.placement, PlacementChoice::Machine { .. }) {
+                let state = fleet_state_for_planning(app, &app.ledger)?;
+                resolve_machine_pin(&mut request.spec, &state.machines)?;
+                fleet = Some(state);
+            }
             let warnings = if request.spec.compatibility.requires.is_empty() {
                 Vec::new()
             } else {
-                let mut state = fleet_state_for_planning(app, &app.ledger)?;
+                let mut state = match fleet {
+                    Some(state) => state,
+                    None => fleet_state_for_planning(app, &app.ledger)?,
+                };
                 let project = planned_project(&mut state, &request.project);
                 let mut job = planning_job(
                     project.id,
@@ -590,7 +602,11 @@ pub(crate) async fn plan(
             if let Err(invalid) = validate_spec(&spec) {
                 issues.push(invalid.message().to_string());
             }
+            spec.compatibility.canonicalize();
             let mut state = fleet_state_for_planning(app, &app.ledger)?;
+            if let Err(unknown) = resolve_machine_pin(&mut spec, &state.machines) {
+                issues.push(unknown.message().to_string());
+            }
             let project = planned_project(&mut state, &project);
             if let Err(denied) = apply_project_policy(&mut spec, &project.policy, &project.name) {
                 issues.push(denied.message().to_string());

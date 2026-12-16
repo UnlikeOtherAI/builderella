@@ -132,6 +132,83 @@ fn a_failing_step_exits_1_with_its_last_lines() {
     assert_eq!(document["job"]["outcome"]["exit_code"], 3);
 }
 
+/// Submission checks: a machine named in another case runs there, a name no
+/// machine answers to is refused with the closest one, and a capability no
+/// machine reports is explained as such instead of as a missing install.
+#[test]
+fn a_machine_pin_and_a_capability_name_are_checked_at_submission() {
+    let fleet = Fleet::start(Options::default());
+    let hello = script("echo pinned-run", "echo pinned-run");
+    let repo = fleet.repo(
+        "pins",
+        &[(
+            "builderella.toml",
+            &recipe(
+                "pins",
+                &format!(
+                    "[recipes.build]\ncpu = 1\nmemory = \"256MiB\"\nrun = {hello}\n\n\
+                     [recipes.typo]\ncpu = 1\nmemory = \"256MiB\"\nrequires = [\"gti\"]\n\
+                     run = {hello}\n"
+                ),
+            ),
+        )],
+    );
+
+    let run = fleet
+        .bella_in(
+            &repo,
+            &[
+                "--json",
+                "submit",
+                "build",
+                "--machine",
+                "WORKER-0",
+                "--wait",
+            ],
+            None,
+        )
+        .ok();
+    let document = run.json();
+    assert_eq!(
+        document["job"]["outcome"]["type"], "succeeded",
+        "{document}"
+    );
+    let job = fleet.job(document["job"]["id"].as_str().expect("a job id"));
+    assert_eq!(last_attempt(&job)["machine_name"], "worker-0", "{job}");
+
+    let refused = fleet.bella_in(
+        &repo,
+        &["--json", "submit", "build", "--machine", "worker-9"],
+        None,
+    );
+    assert_eq!(refused.code, 4, "{}", refused.stderr);
+    let error = &refused.json()["error"];
+    assert_eq!(error["code"], "bad_request", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("did you mean `worker-0`?")),
+        "{error}"
+    );
+
+    let typo = fleet
+        .bella_in(&repo, &["--json", "submit", "typo"], None)
+        .ok();
+    let id = typo.json()["job"]["id"]
+        .as_str()
+        .expect("a job id")
+        .to_string();
+    let explain = fleet.bella(&["explain", &id]).ok();
+    assert!(
+        explain.stdout.contains(
+            "no machine in this fleet reports a capability named `gti`; did you mean `git`?"
+        ),
+        "{}",
+        explain.stdout
+    );
+    fleet.bella(&["cancel", &id]).ok();
+}
+
 /// A21 end to end: a wait that times out exits 3 and cancels nothing; the
 /// job still runs to completion.
 #[test]

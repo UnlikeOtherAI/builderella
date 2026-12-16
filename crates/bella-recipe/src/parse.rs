@@ -800,8 +800,12 @@ fn selector(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<PlatformSelector> {
 
 fn requirements(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CapabilityRequirement>> {
     let items = elements(ctx, f, "an array of requirements")?;
-    let parsed: Vec<Option<CapabilityRequirement>> =
-        items.iter().map(|item| requirement(ctx, item)).collect();
+    // Requirements are kept under the names the probe reports, so
+    // `python3` asks for the `python` capability whose command is `python3`.
+    let parsed: Vec<Option<CapabilityRequirement>> = items
+        .iter()
+        .map(|item| requirement(ctx, item).map(CapabilityRequirement::canonical))
+        .collect();
     parsed.into_iter().collect()
 }
 

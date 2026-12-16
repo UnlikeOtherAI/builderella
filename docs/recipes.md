@@ -179,12 +179,17 @@ run = ["python", "-m", "unittest", "discover"]
 
 Use `command = "python3"` for a step that calls `python3`. Bella checks the version
 reported by that command. A plain `"python>=3"` requirement accepts either command.
-Workers running an older probe must update their inventory before they can satisfy
-a command-specific requirement.
+`"python3"` on its own is shorthand for the same thing: the `python` capability
+whose command is `python3`. Workers running an older probe must update their
+inventory before they can satisfy a command-specific requirement.
 
 Capability names are the ones workers report, for example `rust`, `cargo`,
 `node`, `pnpm`, `jdk`, `gradle`, `xcode`, `swift`, `msvc`, `cmake`, `ninja`,
-`docker`, `android-sdk` and `git`.
+`docker`, `android-sdk` and `git`. A few other common names are read as the
+reported one: `nodejs` as `node`, `rustc` as `rust`, `golang` as `go`, `java`
+as `jdk` and `nextest` as `cargo-nextest`. A name no machine in the fleet
+reports at all is explained that way when the job waits, with the closest
+reported name when there is one, so a typo does not read as a missing install.
 
 ```toml
 [project]

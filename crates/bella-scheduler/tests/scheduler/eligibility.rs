@@ -252,6 +252,97 @@ fn a_machine_choice_matches_the_id_or_a_unique_name() {
 }
 
 #[test]
+fn a_machine_name_matches_ignoring_case_unless_one_matches_exactly() {
+    let p = project("app");
+    let maxis = machine("maxis", 8, 32);
+    let minis = machine("minis", 8, 32);
+    let pinned = |name: &str| {
+        let mut s = spec(2, 4);
+        s.placement = PlacementChoice::Machine {
+            machine: name.to_string(),
+        };
+        job(name, &p, 0, s)
+    };
+
+    // `Maxis` was submitted for a machine enrolled as `maxis`.
+    let capital = pinned("Maxis");
+    let state = fleet(
+        vec![maxis.clone(), minis.clone()],
+        vec![p.clone()],
+        vec![capital.clone()],
+    );
+    assert_eq!(offered_machine(&schedule(&state), &capital), maxis.id);
+
+    // An exact name wins over one that differs only by case.
+    let mut upper = machine("maxis-upper", 8, 32);
+    upper.name = "Maxis".to_string();
+    let both = fleet(
+        vec![maxis.clone(), upper.clone()],
+        vec![p.clone()],
+        vec![capital.clone()],
+    );
+    assert_eq!(offered_machine(&schedule(&both), &capital), upper.id);
+
+    // With no exact match, two case-insensitive matches identify neither.
+    let shouted = pinned("MAXIS");
+    let both = fleet(vec![maxis, upper], vec![p], vec![shouted.clone()]);
+    let reason = reason_for(&schedule(&both), &shouted).clone();
+    assert_eq!(reason.code, Code::NoCompatibleMachine);
+    assert!(
+        reason.message.contains("a name 2 machines share"),
+        "{}",
+        reason.message
+    );
+}
+
+#[test]
+fn a_capability_no_machine_reports_is_named_as_unknown() {
+    let p = project("app");
+    let mut linux = machine("linux", 8, 32);
+    let mut python = capability("python", "3.14.4");
+    python
+        .attributes
+        .insert("command".to_string(), "python3".to_string());
+    linux.capabilities = vec![python, capability("node", "22.12.0")];
+    let mut other = machine("other", 8, 32);
+    other.capabilities = vec![capability("node", "22.12.0")];
+
+    let mut typo = spec(2, 4);
+    typo.compatibility.requires = vec![CapabilityRequirement::named("pyhton")];
+    let typo = job("typo", &p, 0, typo);
+    let mut missing = spec(2, 4);
+    missing.compatibility.requires = vec![CapabilityRequirement {
+        attributes: [("command".to_string(), "python3".to_string())].into(),
+        ..CapabilityRequirement::named("python")
+    }];
+    let missing = job("missing", &p, 0, missing);
+    let state = fleet(
+        vec![linux, other],
+        vec![p],
+        vec![typo.clone(), missing.clone()],
+    );
+    let plan = schedule(&state);
+
+    let reason = reason_for(&plan, &typo);
+    assert_eq!(reason.code, Code::NoCompatibleMachine);
+    assert_eq!(
+        reason.message,
+        "none of the 2 enrolled machines can run this job as specified: linux, other: no \
+         machine in this fleet reports a capability named `pyhton`; did you mean `python`?"
+    );
+
+    // A name some machine reports keeps the plain per-machine wording.
+    assert_eq!(offered_machine(&plan, &missing), machine("linux", 8, 32).id);
+    let other_id = machine("other", 8, 32).id;
+    let blocker = evaluate(&state, &missing)
+        .into_iter()
+        .find(|(id, _)| *id == other_id)
+        .and_then(|(_, verdict)| verdict.err())
+        .expect("other has no python");
+    assert_eq!(blocker.message, "`python` is not installed");
+}
+
+#[test]
 fn a_pool_choice_matches_the_machine_policy() {
     let p = project("app");
     let mut pooled = spec(2, 4);
@@ -330,8 +421,11 @@ fn a40_a_gui_session_requirement_excludes_headless_machines() {
     let found = sole_blocker(headless.clone(), queued.clone());
     assert_eq!(found.code, Code::MissingCapability);
     assert!(found.permanent);
+    // The only machine is headless, so no machine reports the capability.
     assert!(
-        found.message.contains("`gui-session` is not installed"),
+        found
+            .message
+            .contains("no machine in this fleet reports a capability named `gui-session`"),
         "{}",
         found.message
     );

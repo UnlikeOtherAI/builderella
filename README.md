@@ -500,7 +500,7 @@ run = ["python", "-m", "unittest", "discover"]
 
 A worker that has only `python3` reports the missing `python` command, and
 the job goes elsewhere. Use `command = "python3"` when the step calls that
-name.
+name; `requires = ["python3"]` is shorthand for it.
 
 For browser tests on a preinstalled Playwright Chromium headless shell, add
 the browser revision your project pins, such as `"playwright-chromium=1255"`,

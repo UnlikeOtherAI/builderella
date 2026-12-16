@@ -252,7 +252,7 @@ where it stopped when the same command is run again.
 | `--priority <band>` | `maintenance`, `background`, `normal`, `interactive`, `urgent`. For example, `bella submit --priority urgent <recipe>` requests the highest queue band and prefers the eligible worker with the most CPU available now, then available RAM. The project must allow urgent jobs. |
 | `--platform <platform>` | Prefer a platform among eligible workers. Accepts selectors such as `any`, `linux` and `macos-aarch64`. |
 | `--require` | Use the selected platform as a requirement. For a bare command this replaces the submitting-platform default. A recipe's declared host and capability requirements still apply. |
-| `--machine <id or name>` | Run only on this machine. Leave it out unless the build needs that exact machine; a pinned job waits for it while other machines sit idle. |
+| `--machine <id or name>` | Run only on this machine. Leave it out unless the build needs that exact machine; a pinned job waits for it while other machines sit idle. A name is matched ignoring case when no machine has it exactly (`Maxis` finds `maxis`). A name no enrolled machine answers to is refused at submission, with the closest enrolled name. |
 | `--env KEY=VALUE` | Extra environment variable for the steps; repeatable. Stored with the job, so no secrets. |
 | `--timeout <duration>` | Job timeout, within policy. |
 | `--no-output-timeout <duration>` | Idle silence timeout for `task` and `test` steps (default `10m`; `0s`/`none`/`off` disables). Only triggers when the step produces neither output nor active CPU. |
