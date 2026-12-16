@@ -148,12 +148,16 @@ pub(crate) fn for_job(
     let reason = reason.or(job.queue_reason.as_ref());
     if let Some(reason) = reason {
         if reason.code == Code::NoCompatibleMachine {
+            // The scheduler's reason opens with "none of the N enrolled
+            // machines can run this job as specified: "; keep only the
+            // per-machine part after it.
+            let detail = reason
+                .message
+                .split_once(" as specified: ")
+                .map_or(reason.message.as_str(), |(_, detail)| detail);
             return vec![job_warning(
                 WarningCode::NeverRunnable,
-                format!(
-                    "no machine can ever run this job as submitted: {}",
-                    reason.message
-                ),
+                format!("no machine can ever run this job as submitted: {detail}"),
                 never_runnable_fix(reason, &job.id),
                 job.created_at,
             )];
@@ -434,6 +438,22 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].code, WarningCode::NeverRunnable);
         assert_eq!(found[0].scope, WarningScope::Job);
+        let worded = QueueReason {
+            message: "none of the 1 enrolled machine can run this job as specified: box: \
+                      `gti`"
+                .into(),
+            ..python.clone()
+        };
+        assert_eq!(
+            for_job(
+                &job("gates", MINUTE, None),
+                Some(&worded),
+                UnixMillis(NOW),
+                &limits()
+            )[0]
+            .message,
+            "no machine can ever run this job as submitted: box: `gti`"
+        );
         let fix = found[0].fix.as_deref().unwrap();
         assert!(fix.starts_with("correct the requirement's name"), "{fix}");
         assert!(fix.contains("then cancel job_"), "{fix}");
