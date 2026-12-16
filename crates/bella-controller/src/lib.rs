@@ -61,6 +61,7 @@
 //! [`FleetOverview::reconciling`]: bella_core::api::FleetOverview::reconciling
 
 mod auth;
+mod checks;
 mod config;
 mod dashboard;
 mod dispatch;

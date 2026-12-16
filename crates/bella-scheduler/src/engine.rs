@@ -572,8 +572,7 @@ impl<'a> Pass<'a> {
         }
 
         // Seed session heaps and project heaps once per band.
-        for band in 0..BANDS {
-            let band_state = &mut lanes.bands[band];
+        for band_state in &mut lanes.bands {
             let project_keys: Vec<usize> = band_state.projects.keys().copied().collect();
             for pi in project_keys {
                 if let Some(proj_state) = band_state.projects.get_mut(&pi) {
@@ -597,8 +596,7 @@ impl<'a> Pass<'a> {
             if offered {
                 // `offer()` bumped `projects[pi].version` and `session_versions[si]`.
                 // Push updated heap entries in every band where `pi` still has work.
-                for b in 0..BANDS {
-                    let band_state = &mut lanes.bands[b];
+                for band_state in &mut lanes.bands {
                     if let Some(proj_state) = band_state.projects.get_mut(&pi) {
                         if let Some(queue) = proj_state.sessions.get(&si)
                             && let Some(&head_job_idx) = queue.front()
@@ -1122,13 +1120,23 @@ fn summarize(blockers: Vec<MachineBlocker>) -> QueueReason {
             "no machines are enrolled in this fleet".to_string(),
         ),
         None => {
-            let mut listed: Vec<String> = blockers
+            // Machines that fail for the same reason are named together, so
+            // a requirement no machine meets reads once, not once per machine.
+            let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+            for b in &blockers {
+                match groups.iter_mut().find(|(message, _)| *message == b.message) {
+                    Some((_, machines)) => machines.push(&b.machine),
+                    None => groups.push((&b.message, vec![&b.machine])),
+                }
+            }
+            let mut listed: Vec<String> = groups
                 .iter()
                 .take(LISTED)
-                .map(|b| format!("{}: {}", b.machine, b.message))
+                .map(|(message, machines)| format!("{}: {message}", machines.join(", ")))
                 .collect();
-            if blockers.len() > LISTED {
-                listed.push(format!("and {} more", blockers.len() - LISTED));
+            if groups.len() > LISTED {
+                let more: usize = groups[LISTED..].iter().map(|(_, m)| m.len()).sum();
+                listed.push(format!("and {more} more"));
             }
             let count = blockers.len();
             let noun = if count == 1 { "machine" } else { "machines" };
@@ -1184,13 +1192,36 @@ mod tests {
     #[test]
     fn long_lists_are_shortened_in_the_message_but_not_in_the_blockers() {
         let blockers: Vec<MachineBlocker> = (0..8)
-            .map(|i| blocker(&format!("m{i}"), Code::WrongPlatform, true))
+            .map(|i| MachineBlocker {
+                message: format!("reason {i}"),
+                ..blocker(&format!("m{i}"), Code::WrongPlatform, true)
+            })
             .collect();
         let reason = summarize(blockers);
-        assert!(reason.message.contains("m5:"));
+        assert!(reason.message.contains("m5: reason 5"));
         assert!(reason.message.contains("and 2 more"));
         assert!(!reason.message.contains("m6:"));
         assert_eq!(reason.blockers.len(), 8);
+    }
+
+    #[test]
+    fn machines_blocked_for_the_same_reason_are_named_together() {
+        let missing = |machine: &str| MachineBlocker {
+            message: "no machine in this fleet reports a capability named `python4`".into(),
+            ..blocker(machine, Code::MissingCapability, true)
+        };
+        let reason = summarize(vec![
+            missing("a"),
+            blocker("b", Code::WrongPlatform, true),
+            missing("c"),
+        ]);
+        assert_eq!(reason.code, Code::NoCompatibleMachine);
+        assert_eq!(
+            reason.message,
+            "none of the 3 enrolled machines can run this job as specified: a, c: no machine \
+             in this fleet reports a capability named `python4`; b: WrongPlatform"
+        );
+        assert_eq!(reason.blockers.len(), 3);
     }
 
     #[test]

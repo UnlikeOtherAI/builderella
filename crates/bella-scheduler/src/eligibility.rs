@@ -18,11 +18,11 @@ use bella_core::job::{MachineBlocker, QueueReasonCode as Code};
 use bella_core::machine::AvailabilityFlag as Flag;
 use bella_core::platform::{
     Capability, CapabilityMismatch, CapabilityRequirement, CapabilityState, IsolationLevel, Os,
-    PlacementChoice, PlatformSelector,
+    PlacementChoice, PlatformSelector, closest_name,
 };
 use bella_core::resources::ResourceVector;
 use bella_core::{MachineId, ProjectId};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// The total a machine can hold right now: the static ceiling, narrowed by
 /// the worker's current protection budget. With a budget this is exactly
@@ -89,6 +89,15 @@ impl MachineLoad {
     }
 }
 
+/// How a `Machine` placement relates to one machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PinMatch {
+    Yes,
+    No,
+    /// The name matches, but this many machines answer to it.
+    Shared(usize),
+}
+
 /// Precomputed per-machine lookup tables built once per scheduling pass.
 pub(crate) struct MachineIndex<'a> {
     pub label: String,
@@ -116,6 +125,8 @@ pub(crate) struct Fleet<'a> {
     pub projects: HashMap<&'a ProjectId, &'a ProjectState>,
     pub totals: Totals,
     name_counts: HashMap<&'a str, usize>,
+    /// Every capability name any machine reports, in any state.
+    pub capability_names: BTreeSet<&'a str>,
     /// Pre-evaluated capability requirements across all `machines` for every
     /// distinct requirement appearing in `state.queue`.
     cap_cache: HashMap<&'a CapabilityRequirement, Vec<Option<CachedCap>>>,
@@ -189,7 +200,33 @@ fn mismatch_is_permanent(mismatch: &CapabilityMismatch) -> bool {
     )
 }
 
+/// What a capability mismatch means. A name no machine in the fleet reports
+/// at all is not "not installed": the requirement names a capability the
+/// workers never probe for, often a typo or another tool's name for it.
+fn mismatch_message(
+    known: &BTreeSet<&str>,
+    requirement: &CapabilityRequirement,
+    mismatch: &CapabilityMismatch,
+) -> String {
+    if matches!(mismatch, CapabilityMismatch::Missing { .. })
+        && !known.contains(requirement.name.as_str())
+    {
+        return unknown_capability(known, &requirement.name);
+    }
+    mismatch.to_string()
+}
+
+/// The explanation for a required capability name that no machine reports.
+pub(crate) fn unknown_capability(known: &BTreeSet<&str>, name: &str) -> String {
+    let mut message = format!("no machine in this fleet reports a capability named `{name}`");
+    if let Some(close) = closest_name(name, known.iter().copied()) {
+        message.push_str(&format!("; did you mean `{close}`?"));
+    }
+    message
+}
+
 fn evaluate_cap_cached(
+    known: &BTreeSet<&str>,
     requirement: &CapabilityRequirement,
     mi_idx: &MachineIndex<'_>,
 ) -> Option<CachedCap> {
@@ -202,7 +239,7 @@ fn evaluate_cap_cached(
         return None;
     };
     let permanent = mismatch_is_permanent(&mismatch);
-    let message = mismatch.to_string();
+    let message = mismatch_message(known, requirement, &mismatch);
     let mut dep_message: Option<String> = None;
     if requirement.name == "playwright-chromium"
         && matches!(&mismatch, CapabilityMismatch::NotUsable { .. })
@@ -368,6 +405,10 @@ impl<'a> Fleet<'a> {
         let totals = Totals::of(&machines);
         let any_project_restriction = machines.iter().any(|m| m.policy.allowed_projects.is_some());
 
+        let capability_names: BTreeSet<&'a str> = machine_idx
+            .iter()
+            .flat_map(|index| index.caps_by_name.keys().copied())
+            .collect();
         let mut cap_cache: HashMap<&'a CapabilityRequirement, Vec<Option<CachedCap>>> =
             HashMap::new();
         for job in &state.queue {
@@ -375,7 +416,7 @@ impl<'a> Fleet<'a> {
                 cap_cache.entry(req).or_insert_with(|| {
                     machine_idx
                         .iter()
-                        .map(|mi_idx| evaluate_cap_cached(req, mi_idx))
+                        .map(|mi_idx| evaluate_cap_cached(&capability_names, req, mi_idx))
                         .collect()
                 });
             }
@@ -388,8 +429,38 @@ impl<'a> Fleet<'a> {
             projects,
             totals,
             name_counts,
+            capability_names,
             cap_cache,
             any_project_restriction,
+        }
+    }
+
+    /// Whether a `Machine` placement naming `wanted` means `machine`: its
+    /// id, or its name. A name matches exactly when some machine has it
+    /// exactly, and otherwise ignoring ASCII case, so `Maxis` finds `maxis`.
+    /// A name more than one machine answers to matches none of them.
+    pub(crate) fn pin_match(&self, machine: &MachineState, wanted: &str) -> PinMatch {
+        if machine.id.as_str() == wanted {
+            return PinMatch::Yes;
+        }
+        let exact = self.name_counts.get(wanted).copied().unwrap_or(0);
+        let sharing = if exact > 0 {
+            if machine.name != wanted {
+                return PinMatch::No;
+            }
+            exact
+        } else if machine.name.eq_ignore_ascii_case(wanted) {
+            self.machines
+                .iter()
+                .filter(|other| other.name.eq_ignore_ascii_case(wanted))
+                .count()
+        } else {
+            return PinMatch::No;
+        };
+        if sharing > 1 {
+            PinMatch::Shared(sharing)
+        } else {
+            PinMatch::Yes
         }
     }
 
@@ -496,14 +567,8 @@ impl<'a> Fleet<'a> {
                 }
             }
             PlacementChoice::Machine { machine: wanted } => {
-                if machine.id.as_str() != wanted {
-                    if machine.name != *wanted {
-                        return true;
-                    }
-                    let sharing = self.name_counts.get(wanted.as_str()).copied().unwrap_or(0);
-                    if sharing > 1 {
-                        return true;
-                    }
+                if self.pin_match(machine, wanted) != PinMatch::Yes {
+                    return true;
                 }
             }
             PlacementChoice::Pool { pool } => {
@@ -749,7 +814,7 @@ impl<'a> Fleet<'a> {
                             &idx.label,
                             Code::MissingCapability,
                             true,
-                            mismatch.to_string(),
+                            mismatch_message(&self.capability_names, requirement, &mismatch),
                         ));
                     }
                     if first_temp_msg.is_none() {
@@ -878,23 +943,21 @@ impl<'a> Fleet<'a> {
                     )));
                 }
             }
-            PlacementChoice::Machine { machine: wanted } => {
-                if machine.id.as_str() != wanted {
-                    if machine.name != *wanted {
-                        return Some(placement(format!(
-                            "the submission requires machine `{wanted}`"
-                        )));
-                    }
-                    let sharing = self.name_counts.get(wanted.as_str()).copied().unwrap_or(0);
-                    if sharing > 1 {
-                        return Some(placement(format!(
-                            "the submission requires machine `{wanted}`, a name {sharing} \
-                             machines share; request it by id ({})",
-                            machine.id
-                        )));
-                    }
+            PlacementChoice::Machine { machine: wanted } => match self.pin_match(machine, wanted) {
+                PinMatch::Yes => {}
+                PinMatch::No => {
+                    return Some(placement(format!(
+                        "the submission requires machine `{wanted}`"
+                    )));
                 }
-            }
+                PinMatch::Shared(sharing) => {
+                    return Some(placement(format!(
+                        "the submission requires machine `{wanted}`, a name {sharing} \
+                         machines share; request it by id ({})",
+                        machine.id
+                    )));
+                }
+            },
             PlacementChoice::Pool { pool } => {
                 if !machine.policy.pools.iter().any(|p| p == pool) {
                     let member_of = if machine.policy.pools.is_empty() {
@@ -1037,7 +1100,8 @@ impl<'a> Fleet<'a> {
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 if let Err(mismatch) = requirement.check_candidates(cands) {
-                    let mut message = mismatch.to_string();
+                    let mut message =
+                        mismatch_message(&self.capability_names, requirement, &mismatch);
                     if requirement.name == "playwright-chromium"
                         && matches!(&mismatch, CapabilityMismatch::NotUsable { .. })
                     {
