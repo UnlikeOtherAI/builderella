@@ -153,16 +153,22 @@ delivery is a JSON `POST`:
 | --- | --- |
 | `X-Bella-Event` | `alert.raised` or `alert.cleared` |
 | `X-Bella-Delivery` | The `delivery_id`; the same on every retry of a delivery. |
-| `X-Bella-Timestamp` | Unix seconds of `at`. |
+| `X-Bella-Timestamp` | Unix seconds when this attempt was sent. A retry carries its own time and signature; `at` in the body stays when the change was noticed. |
 | `X-Bella-Signature` | `sha256=` and the hex HMAC-SHA256 of `<timestamp>.<raw body>` keyed with the secret file's contents (surrounding whitespace trimmed). Sent only with `--alert-secret-file`. |
 
 To verify a delivery, compute the HMAC over the timestamp header, a `.` and
 the raw request body, compare it with the signature in constant time, and
 reject timestamps far from your clock.
 
-Any 2xx answer counts as delivered. Otherwise, or after 10 seconds without
-an answer, the delivery and everything queued behind it are retried at the
-next check, in order; up to 1,000 wait, the oldest dropped beyond that.
+Any 2xx answer counts as delivered. A 4xx answer other than 408 and 429
+refuses that delivery for good: it is logged and dropped, and the next one
+is sent. Any other answer, or none within 10 seconds, leaves the delivery
+and everything queued behind it to be retried at the next check, in order;
+up to 1,000 wait, the oldest dropped beyond that. A receiver that rejects a
+wrong signature with 401 therefore loses those alerts: correct the secret
+and restart the controller, which raises the conditions still holding
+again.
+
 Which conditions were raised is kept in memory: after a controller restart
 the conditions that still hold are raised again with the same `condition`,
 so a receiver should treat a repeated `alert.raised` for an open condition

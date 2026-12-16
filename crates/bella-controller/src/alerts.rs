@@ -7,7 +7,8 @@
 //! condition for all jobs that have waited too long. A condition that
 //! starts holding is delivered as `alert.raised`, one that stops as
 //! `alert.cleared`, each once. Deliveries go out in order; one that fails
-//! is retried on the next check, and the queue behind it waits.
+//! is retried on the next check, and the queue behind it waits. One the
+//! receiver refuses with a client error is dropped.
 //!
 //! Which conditions were raised is kept in memory only. After a restart
 //! the conditions that still hold are raised again, with the same
@@ -317,13 +318,36 @@ pub(crate) fn client(config: &AlertConfig) -> Result<reqwest::Client, String> {
         .map_err(|error| format!("alert webhook client: {error}"))
 }
 
+/// What became of one delivery attempt.
+#[derive(Debug)]
+enum Sent {
+    Delivered,
+    /// The receiver turned this delivery down for good: sending it again
+    /// would not change the answer.
+    Refused(String),
+    /// Worth another try at the next check.
+    Failed(String),
+}
+
+/// A 4xx answer refuses the delivery itself, except 408 and 429, which ask
+/// for a later try.
+pub(crate) fn refused_for_good(status: u16) -> bool {
+    (400..500).contains(&status) && status != 408 && status != 429
+}
+
+/// Send one delivery. The timestamp and signature are those of this
+/// attempt, so a retry after an outage is as fresh as a first try.
 async fn deliver(
     client: &reqwest::Client,
     config: &AlertConfig,
     payload: &Payload,
-) -> Result<(), String> {
-    let body = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
-    let timestamp = payload.at.0 / 1000;
+    sent_at: UnixMillis,
+) -> Sent {
+    let body = match serde_json::to_vec(payload) {
+        Ok(body) => body,
+        Err(error) => return Sent::Refused(format!("could not encode the alert: {error}")),
+    };
+    let timestamp = sent_at.0 / 1000;
     let mut request = client
         .post(&config.url)
         .header("content-type", "application/json")
@@ -333,15 +357,13 @@ async fn deliver(
     if let Some(secret) = &config.secret {
         request = request.header("x-bella-signature", signature(secret, timestamp, &body));
     }
-    let response = request
-        .body(body)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(format!("the receiver answered {}", response.status()))
+    match request.body(body).send().await {
+        Err(error) => Sent::Failed(error.to_string()),
+        Ok(response) if response.status().is_success() => Sent::Delivered,
+        Ok(response) if refused_for_good(response.status().as_u16()) => {
+            Sent::Refused(format!("the receiver answered {}", response.status()))
+        }
+        Ok(response) => Sent::Failed(format!("the receiver answered {}", response.status())),
     }
 }
 
@@ -401,14 +423,20 @@ pub(crate) async fn run(app: App, config: AlertConfig, client: reqwest::Client) 
         while let Some(next) = outbox.front() {
             let sent = tokio::select! {
                 () = app.shutdown.cancelled() => return,
-                sent = deliver(&client, &config, next) => sent,
+                sent = deliver(&client, &config, next, app.now()) => sent,
             };
             match sent {
-                Ok(()) => {
+                Sent::Delivered => {
                     info!(condition = %next.condition, event = next.event, "alert delivered");
                     outbox.pop_front();
                 }
-                Err(error) => {
+                // One alert the receiver will never take must not hold up
+                // the ones behind it.
+                Sent::Refused(error) => {
+                    warn!(%error, condition = %next.condition, event = next.event, "alerts: the receiver refused the delivery; dropped it");
+                    outbox.pop_front();
+                }
+                Sent::Failed(error) => {
                     warn!(%error, condition = %next.condition, waiting = outbox.len(), "alerts: delivery failed; retrying at the next check");
                     break;
                 }
@@ -464,6 +492,16 @@ mod tests {
         );
         assert_eq!(next[1].0, Event::Raised);
         assert_eq!(next[1].1.id, "c");
+    }
+
+    #[test]
+    fn only_a_final_client_error_drops_a_delivery() {
+        for status in [400, 401, 403, 404, 410, 422] {
+            assert!(refused_for_good(status), "{status}");
+        }
+        for status in [200, 302, 408, 429, 500, 502, 503] {
+            assert!(!refused_for_good(status), "{status}");
+        }
     }
 
     #[test]
