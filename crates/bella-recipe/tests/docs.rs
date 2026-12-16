@@ -1,5 +1,6 @@
 //! `docs/recipes.md` is the reference for the file format. Every example
-//! in it is parsed here, so the page cannot drift from the parser.
+//! in it is parsed here, so the page cannot drift from the parser. The
+//! README's recipe examples are checked the same way.
 
 mod common;
 
@@ -7,6 +8,7 @@ use bella_recipe::{Overrides, PolicyLimits, parse, resolve};
 use common::*;
 
 const DOCS: &str = include_str!("../../../docs/recipes.md");
+const README: &str = include_str!("../../../README.md");
 
 struct Block {
     /// The text after the opening fence: `toml`, `toml invalid`, `text`.
@@ -17,9 +19,13 @@ struct Block {
 }
 
 fn blocks() -> Vec<Block> {
+    blocks_in(DOCS)
+}
+
+fn blocks_in(page: &str) -> Vec<Block> {
     let mut out = Vec::new();
     let mut open: Option<Block> = None;
-    for (index, line) in DOCS.lines().enumerate() {
+    for (index, line) in page.lines().enumerate() {
         match (open.take(), line.strip_prefix("```")) {
             (None, Some(info)) => {
                 open = Some(Block {
@@ -52,17 +58,31 @@ fn examples() -> Vec<Block> {
 fn every_example_is_a_valid_file_without_warnings() {
     let examples = examples();
     assert!(examples.len() >= 6, "found {} examples", examples.len());
-    for block in &examples {
+    check_examples("docs/recipes.md", &examples);
+}
+
+#[test]
+fn every_readme_example_is_a_valid_file_without_warnings() {
+    let examples: Vec<Block> = blocks_in(README)
+        .into_iter()
+        .filter(|b| b.info == "toml")
+        .collect();
+    assert!(examples.len() >= 6, "found {} examples", examples.len());
+    check_examples("README.md", &examples);
+}
+
+fn check_examples(page: &str, examples: &[Block]) {
+    for block in examples {
         let file = parse(&block.text).unwrap_or_else(|issues| {
             panic!(
-                "the example at line {} of docs/recipes.md is not valid:\n{}",
+                "the example at line {} of {page} is not valid:\n{}",
                 block.line,
                 render(&issues)
             )
         });
         assert!(
             file.warnings.is_empty(),
-            "the example at line {} has warnings:\n{}",
+            "the example at line {} of {page} has warnings:\n{}",
             block.line,
             render(&file.warnings)
         );
