@@ -221,6 +221,9 @@ pub struct ControllerConfig {
     /// Source of wall-clock time for every deadline the controller keeps.
     pub clock: Arc<dyn Clock>,
     pub tuning: Tuning,
+    /// Where to push alerts about stuck jobs and silent machines. `None`
+    /// sends none; the warnings stay readable in every view.
+    pub alerts: Option<crate::AlertConfig>,
 }
 
 impl ControllerConfig {
@@ -237,6 +240,7 @@ impl ControllerConfig {
             allow_insecure: false,
             clock: Arc::new(SystemClock),
             tuning: Tuning::default(),
+            alerts: None,
         }
     }
 }
@@ -250,6 +254,7 @@ impl std::fmt::Debug for ControllerConfig {
             .field("tls", &self.tls)
             .field("allow_insecure", &self.allow_insecure)
             .field("tuning", &self.tuning)
+            .field("alerts", &self.alerts)
             .finish_non_exhaustive()
     }
 }

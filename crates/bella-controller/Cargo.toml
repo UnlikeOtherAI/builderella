@@ -30,6 +30,11 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tokio-util = { version = "0.7", default-features = false, features = ["io", "io-util"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 bytes = "1"
+sha2.workspace = true
+# Alert webhook deliveries. TLS uses the `ring` provider above and the
+# operating system's trust store.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
 tempfile.workspace = true

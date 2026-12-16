@@ -99,6 +99,9 @@ Runs the controller in the foreground until Ctrl-C or `SIGTERM`.
 | `--ready-file <file>` | none | Once listening, write `{"url": …, "fingerprint": …}` to this file. Scripts use it with `--listen 127.0.0.1:0`. |
 | `--warn-queued-after <duration>` | `30m` | Report a queued job as a [warning](#warnings) once it has waited this long. |
 | `--warn-offline-after <duration>` | `10m` | Report an enrolled machine as a warning once it has been out of contact this long. Portable builders and cloud machines are left out. |
+| `--alert-webhook <url>` | none | Send each warning that starts or stops holding to this URL as a JSON `POST`. See [alerts](operations.md#alerts). |
+| `--alert-secret-file <file>` | none | Sign each alert with the key in this file (`X-Bella-Signature`). |
+| `--alert-interval <duration>` | `1m` | How often alerts are checked and failed deliveries retried. |
 
 It logs whether a built dashboard is embedded or the placeholder page is
 served. With `--json` it prints `{url, fingerprint, listen, epoch}` once
@@ -306,7 +309,9 @@ fleet warnings, the `jobs` or `machines` it concerns. A submission receipt
 also carries the fleet's warnings with `scope = "fleet"`, so whoever submits
 work hears about jobs stuck elsewhere. In `bella fleet`, queued jobs are
 grouped by code. Warnings are computed when the view is read and nothing is
-stored: a warning disappears with its cause.
+stored: a warning disappears with its cause. With `--alert-webhook`, the
+controller also pushes them as they start and stop
+([alerts](operations.md#alerts)).
 
 ## Fleet administration
 

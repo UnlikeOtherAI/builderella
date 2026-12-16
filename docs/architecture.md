@@ -449,6 +449,11 @@ in-process on port 0.
   retries, object-store garbage collection from `ledger.live_digests()`.
 * A start bumps the epoch. A machine is excluded from scheduling until it
   has reconnected and reconciled.
+* Warnings (stuck queued jobs, silent machines) are derived from the queue
+  reasons and machine views when a view is read; nothing about them is
+  stored. With an alert webhook configured, the controller's only outbound
+  HTTP connection posts each warning condition when it starts and stops,
+  signed with HMAC-SHA256, from an in-memory outbox.
 * Covers end to end: A01, A02, A12, A13, A14, A15, A21, A22, A37, A59, A60, A61.
 
 Wire details the client and the controller share:

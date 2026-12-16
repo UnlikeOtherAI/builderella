@@ -126,6 +126,7 @@ fn bench_http_upload() {
                 ..Tuning::default()
             },
             clock: Arc::new(ManualClock::at(START)),
+            alerts: None,
         }))
         .unwrap();
     let token = handle.bootstrap_admin_token.clone().unwrap();
