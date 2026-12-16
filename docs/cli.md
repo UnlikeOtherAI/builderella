@@ -97,6 +97,8 @@ Runs the controller in the foreground until Ctrl-C or `SIGTERM`.
 | `--insecure-http` | off | Plain HTTP. Refused on anything but loopback unless `--allow-insecure` is also given. |
 | `--allow-insecure` | off | With `--insecure-http`: allow a non-loopback address. Tokens and source then cross the network unencrypted. |
 | `--ready-file <file>` | none | Once listening, write `{"url": …, "fingerprint": …}` to this file. Scripts use it with `--listen 127.0.0.1:0`. |
+| `--warn-queued-after <duration>` | `30m` | Report a queued job as a [warning](#warnings) once it has waited this long. |
+| `--warn-offline-after <duration>` | `10m` | Report an enrolled machine as a warning once it has been out of contact this long. Portable builders and cloud machines are left out. |
 
 It logs whether a built dashboard is embedded or the placeholder page is
 served. With `--json` it prints `{url, fingerprint, listen, epoch}` once
@@ -284,11 +286,33 @@ could not, without capturing or uploading anything.
 | `bella explain <id>` | Why a job is waiting, per machine, with suggestions. |
 | `bella env list`, `env show <id>`, `env renew <id>`, `env finish <id>` | Environments kept alive after a job. |
 
+### Warnings
+
+The controller tells submitters what stops a job, instead of leaving it to
+wait. Every job view (`bella submit`, `bella job`, `bella jobs`, `bella
+wait`, `bella queue`, each with `--json`) carries a `warnings` array while
+the job is queued and something is wrong; `bella fleet` carries the fleet's.
+
+| `code` | Scope | When |
+| --- | --- | --- |
+| `never_runnable` | job | No enrolled machine can ever run the job as submitted: a capability no machine has, a platform the fleet lacks, a machine pin, a request larger than any machine. |
+| `no_machine_online` | job | Every machine that could run the job is out of contact. |
+| `queued_too_long` | job | The job has waited longer than `--warn-queued-after`. |
+| `machine_offline` | fleet | An enrolled machine has been out of contact longer than `--warn-offline-after`. |
+
+Each warning has a `message`, a `fix` (what to change, and whether the job
+then starts by itself or must be resubmitted), the `since` time and, for
+fleet warnings, the `jobs` or `machines` it concerns. A submission receipt
+also carries the fleet's warnings with `scope = "fleet"`, so whoever submits
+work hears about jobs stuck elsewhere. In `bella fleet`, queued jobs are
+grouped by code. Warnings are computed when the view is read and nothing is
+stored: a warning disappears with its cause.
+
 ## Fleet administration
 
 | Command | Meaning |
 | --- | --- |
-| `bella fleet` | Machines with their state, flags, reservations, ceilings and enforcement strength. |
+| `bella fleet` | Machines with their state, flags, reservations, ceilings and enforcement strength, then the fleet's [warnings](#warnings). |
 | `bella reports` | Review job and attempt findings. Use `--json` for structured output and `bella cancel <job-id>` to request a stop. |
 | `bella queue` | Queued jobs in order and each project's fair-share standing. |
 | `bella machine show <machine>` | One machine. `<machine>` is an id or a unique name. |

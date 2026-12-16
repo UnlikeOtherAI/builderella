@@ -344,8 +344,15 @@ pub(super) fn status(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
                 message(&help.message)
             ));
         }
+        let warnings: Vec<String> = job
+            .warnings
+            .iter()
+            .take(MAX_WARNINGS)
+            .map(|warning| message(&warning.line()))
+            .collect();
+        lines.extend(warnings.iter().map(|warning| format!("warning: {warning}")));
         jobs.push(json!({"job_id":id,"task":name(&job.recipe),"phase":job.phase,"outcome":job.outcome,
-            "machine":job.current_attempt().map(|a|name(&a.machine_name)),"cleanup":job.cleanup,"failure_help":job.failure_help,"snapshot_id":job.snapshot_id}));
+            "machine":job.current_attempt().map(|a|name(&a.machine_name)),"cleanup":job.cleanup,"failure_help":job.failure_help,"snapshot_id":job.snapshot_id,"warnings":warnings}));
     }
     Ok(Output::new(
         lines,
@@ -359,9 +366,16 @@ pub(super) fn build_output() -> Value {
             "source_snapshot_id":{"type":"string"},
             "components":{"type":"array","items":{"type":"object"}},
             "stopped_at":{"type":["string","null"]},
-            "error":{"type":["object","null"]}
+            "error":{"type":["object","null"]},
+            "warnings":{"type":"array","items":{"type":"string"},"description":"The controller's warnings across the components, each once, with their fixes: a component no machine can run, machines out of contact, stuck jobs."}
         })),
-        &["source_snapshot_id", "components", "stopped_at", "error"],
+        &[
+            "source_snapshot_id",
+            "components",
+            "stopped_at",
+            "error",
+            "warnings",
+        ],
     )
 }
 

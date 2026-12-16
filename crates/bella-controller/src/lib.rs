@@ -73,11 +73,13 @@ mod ratelimit;
 mod server;
 mod state;
 mod sweeps;
+mod warnings;
 mod worker;
 
 pub use config::{ControllerConfig, EnrollLimits, Tls, Tuning};
 pub use error::ControllerError;
 pub use fleet::{CAP_CASE_SENSITIVE_FS, CAP_SYMLINKS};
+pub use warnings::WarningThresholds;
 
 use bella_core::api::Role;
 use bella_ledger::Ledger;

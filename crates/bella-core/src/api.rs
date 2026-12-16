@@ -350,6 +350,11 @@ pub struct JobView {
     /// Dependencies unavailable on otherwise compatible workers when this job was placed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependency_warnings: Vec<crate::job::MachineBlocker>,
+    /// What stops this job from making progress, computed when the view is
+    /// read. A submission receipt also carries the fleet's warnings, with
+    /// `scope = "fleet"`. Earlier controllers omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
     pub envelope: ResourceEnvelope,
     pub created_at: UnixMillis,
     pub updated_at: UnixMillis,
@@ -362,6 +367,63 @@ pub struct JobView {
     /// Only on `GET /jobs/{id}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<JobSpec>,
+}
+
+/// A condition someone should act on: a job that cannot make progress, or a
+/// machine out of contact. Computed from current state each time it is
+/// read; nothing is stored, and the warning goes away with its cause.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Warning {
+    pub scope: WarningScope,
+    pub code: WarningCode,
+    pub message: String,
+    /// What would clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    /// The jobs it concerns. A job's own warnings leave this empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<JobId>,
+    /// The machines it concerns, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<String>,
+    /// When the condition began, as far as the controller knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<UnixMillis>,
+}
+
+impl Warning {
+    /// One line for people and agents: the message, then the fix.
+    pub fn line(&self) -> String {
+        match &self.fix {
+            Some(fix) => format!("{} Fix: {fix}", self.message),
+            None => self.message.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningScope {
+    /// About the job whose view carries it.
+    Job,
+    /// About the fleet: other jobs or machines.
+    Fleet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarningCode {
+    /// No enrolled machine can ever run the job as submitted.
+    NeverRunnable,
+    /// Every machine that could run the job is out of contact.
+    NoMachineOnline,
+    /// The job has waited longer than the controller's threshold.
+    QueuedTooLong,
+    /// An enrolled machine has been out of contact longer than the threshold.
+    MachineOffline,
+    /// A code this client does not know yet.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -633,6 +695,10 @@ pub struct FleetOverview {
     pub queued: u32,
     pub running: u32,
     pub environments: u32,
+    /// Jobs that cannot make progress and machines out of contact. Earlier
+    /// controllers omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -569,6 +569,23 @@ fn machine_policy_can_refuse_builds_and_projects() {
     assert_eq!(offered_machine(&plan, &allowed), private.id);
 }
 
+/// A disconnected machine reports no network location, so LAN-only work
+/// waits for it as unreachable rather than calling it off the LAN for good.
+#[test]
+fn lan_only_work_waits_for_a_disconnected_machine_as_unreachable() {
+    let mut p = project("secret");
+    p.policy.source_lan_only = true;
+    let mut away = machine("away", 8, 32);
+    away.connected = false;
+    away.on_lan = false;
+    let queued = job("lan", &p, 0, spec(2, 4));
+    let plan = schedule(&fleet(vec![away], vec![p], vec![queued.clone()]));
+    assert!(plan.offers.is_empty());
+    let reason = reason_for(&plan, &queued);
+    assert_eq!(reason.code, Code::MachineUnreachable, "{reason:?}");
+    assert!(!blocker_on(reason, "away").permanent);
+}
+
 /// Source marked LAN-only never goes to a machine off the LAN, whatever
 /// the priority or placement choice says.
 #[test]

@@ -1,6 +1,6 @@
 //! `list_fleet`: a compact view of every machine.
 
-use super::render::{bytes, cpus, name, tag, yes_no};
+use super::render::{bytes, cpus, message, name, tag, yes_no};
 use super::{Call, Output, ToolResult};
 use bella_core::api::MachineView;
 use serde_json::{Map, Value, json};
@@ -29,7 +29,7 @@ pub(super) fn output() -> Value {
     };
     json!({
         "type": "object",
-        "required": ["controller_version", "reconciling", "queued", "running", "environments", "machine_count", "machines", "machines_omitted"],
+        "required": ["controller_version", "reconciling", "queued", "running", "environments", "machine_count", "machines", "machines_omitted", "warnings"],
         "properties": {
             "controller_version": {"type": "string"},
             "reconciling": {"type": "boolean", "description": "The controller is reconciling after a start and is not dispatching yet."},
@@ -79,7 +79,8 @@ pub(super) fn output() -> Value {
                     }
                 }
             },
-            "machines_omitted": {"type": "integer"}
+            "machines_omitted": {"type": "integer"},
+            "warnings": {"type": "array", "items": {"type": "string"}, "description": "Queued jobs that cannot make progress and machines out of contact, each with its fix."}
         }
     })
 }
@@ -219,6 +220,13 @@ pub(super) fn list(call: &Call<'_>, _arguments: &Map<String, Value>) -> ToolResu
                 .into(),
         );
     }
+    let warnings: Vec<String> = overview
+        .warnings
+        .iter()
+        .take(super::jobs::MAX_WARNINGS)
+        .map(|warning| message(&warning.line()))
+        .collect();
+    lines.extend(warnings.iter().map(|warning| format!("warning: {warning}")));
 
     let mut fields = Map::new();
     fields.insert(
@@ -232,6 +240,7 @@ pub(super) fn list(call: &Call<'_>, _arguments: &Map<String, Value>) -> ToolResu
     fields.insert("machine_count".into(), json!(count));
     fields.insert("machines".into(), Value::Array(machines));
     fields.insert("machines_omitted".into(), json!(omitted));
+    fields.insert("warnings".into(), json!(warnings));
     Ok(Output::new(lines, fields))
 }
 

@@ -237,6 +237,16 @@ pub(crate) fn job_summary(job: &JobView, config: &Config) -> (Map<String, Value>
         }
         fields.insert("dependency_warnings".into(), json!(warnings));
     }
+    if !job.warnings.is_empty() {
+        let warnings: Vec<String> = job
+            .warnings
+            .iter()
+            .take(super::jobs::MAX_WARNINGS)
+            .map(|w| message(&w.line()))
+            .collect();
+        lines.extend(warnings.iter().map(|w| format!("warning: {w}")));
+        fields.insert("warnings".into(), json!(warnings));
+    }
     let mut notes: Vec<&str> = Vec::new();
     if let Some(help) = &job.failure_help {
         fields.insert("failure_help".into(), json!(help));
@@ -355,6 +365,7 @@ pub(crate) fn job_summary_properties() -> Map<String, Value> {
         "attempts": {"type": "integer"},
         "dependency_warnings": {"type":"array","items":{"type":"string"}},
         "dependency_warnings_omitted": {"type":"integer"},
+        "warnings": {"type":"array","items":{"type":"string"},"description":"What stops this job from making progress, each with its fix: no machine can ever run it, every machine that could is offline, or it has waited too long."},
         "failure_help":{"type":"object"},
         "outcome": {
             "type": "object",

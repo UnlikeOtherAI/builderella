@@ -24,6 +24,13 @@ fn config(args: &ControllerRunArgs) -> CliResult<ControllerConfig> {
             subject_alt_names: args.subject_alt_names.clone(),
         }
     };
+    let duration = |flag: &str, text: &str| {
+        parse_duration_secs(text)
+            .map(std::time::Duration::from_secs)
+            .map_err(|error| CliError::local(format!("--{flag}: {error}")))
+    };
+    config.tuning.warnings.queued = duration("warn-queued-after", &args.warn_queued_after)?;
+    config.tuning.warnings.offline = duration("warn-offline-after", &args.warn_offline_after)?;
     Ok(config)
 }
 

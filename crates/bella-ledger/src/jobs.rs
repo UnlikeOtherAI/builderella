@@ -236,6 +236,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         environment_id: opt_id(row, 16)?,
         last_event: uint(row, 17)?,
         dependency_warnings: json(row, 18)?,
+        warnings: Vec::new(),
         spec: if with_spec {
             Some(json(row, 19)?)
         } else {
@@ -678,6 +679,7 @@ fn submit(
         cancel_requested: false,
         queue_reason: None,
         dependency_warnings: warnings.to_vec(),
+        warnings: Vec::new(),
         envelope: spec.envelope.clone(),
         created_at: c.now,
         updated_at: c.now,

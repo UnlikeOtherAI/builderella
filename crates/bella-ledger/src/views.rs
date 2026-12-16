@@ -164,6 +164,7 @@ impl Ledger {
                 queued: jobs::counts(c)?.queued,
                 running: u32::try_from(running).unwrap_or(u32::MAX),
                 environments: u32::try_from(environments::live_count(c)?).unwrap_or(u32::MAX),
+                warnings: Vec::new(),
             })
         })
     }

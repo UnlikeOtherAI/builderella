@@ -150,6 +150,13 @@ pub struct ControllerRunArgs {
     /// Write `{"url", "fingerprint"}` as JSON to this file once listening.
     #[arg(long, value_name = "FILE")]
     pub ready_file: Option<PathBuf>,
+    /// Report a queued job as a warning once it has waited this long.
+    #[arg(long, value_name = "DURATION", default_value = "30m")]
+    pub warn_queued_after: String,
+    /// Report an enrolled machine as a warning once it has been out of
+    /// contact this long.
+    #[arg(long, value_name = "DURATION", default_value = "10m")]
+    pub warn_offline_after: String,
 }
 
 #[derive(Debug, Args)]

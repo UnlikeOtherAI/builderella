@@ -152,6 +152,8 @@ pub struct Tuning {
     pub ws_ack_queue: usize,
     /// How long shutdown waits for open requests and worker sockets.
     pub shutdown_grace: Duration,
+    /// When queued jobs and silent machines are reported as warnings.
+    pub warnings: crate::WarningThresholds,
 }
 
 impl Default for Tuning {
@@ -191,6 +193,7 @@ impl Default for Tuning {
             ws_control_queue: 1024,
             ws_ack_queue: 256,
             shutdown_grace: Duration::from_secs(5),
+            warnings: crate::WarningThresholds::default(),
         }
     }
 }
