@@ -336,6 +336,8 @@ pub struct Fleet {
     pub fingerprint: String,
     pub port: u16,
     pub controller_dir: PathBuf,
+    /// Extra arguments for `bella controller run`.
+    controller_args: Vec<String>,
     /// Declared last: removed after every process above has stopped.
     pub root: tempfile::TempDir,
     _slot: Slot,
@@ -344,6 +346,8 @@ pub struct Fleet {
 pub struct Options {
     pub workers: usize,
     pub profile: &'static str,
+    /// Extra arguments for `bella controller run`.
+    pub controller_args: &'static [&'static str],
 }
 
 impl Default for Options {
@@ -351,6 +355,7 @@ impl Default for Options {
         Options {
             workers: 1,
             profile: "dedicated-builder",
+            controller_args: &[],
         }
     }
 }
@@ -371,6 +376,11 @@ impl Fleet {
             fingerprint: String::new(),
             port: 0,
             controller_dir,
+            controller_args: options
+                .controller_args
+                .iter()
+                .map(|arg| (*arg).to_string())
+                .collect(),
             root,
             _slot: slot,
         };
@@ -403,20 +413,20 @@ impl Fleet {
     fn start_controller(&mut self, listen: &str) {
         let ready = self.path().join("ready.json");
         let _ = std::fs::remove_file(&ready);
-        let daemon = Daemon::spawn(
+        let data_dir = self.controller_dir.display().to_string();
+        let ready_file = ready.display().to_string();
+        let mut args = vec![
             "controller",
-            self.root.path(),
-            &[
-                "controller",
-                "run",
-                "--data-dir",
-                &self.controller_dir.display().to_string(),
-                "--listen",
-                listen,
-                "--ready-file",
-                &ready.display().to_string(),
-            ],
-        );
+            "run",
+            "--data-dir",
+            &data_dir,
+            "--listen",
+            listen,
+            "--ready-file",
+            &ready_file,
+        ];
+        args.extend(self.controller_args.iter().map(String::as_str));
+        let daemon = Daemon::spawn("controller", self.root.path(), &args);
         self.controller = Some(daemon);
         let document: Value = eventually("the controller's ready file", PATIENCE, || {
             let text = std::fs::read_to_string(&ready).ok()?;

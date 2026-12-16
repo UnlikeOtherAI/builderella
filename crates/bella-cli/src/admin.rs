@@ -249,6 +249,12 @@ pub fn fleet(ctx: &Ctx) -> CliResult<Exit> {
             lines.push("no machines enrolled".into());
         }
         lines.extend(fleet.machines.iter().map(machine_line));
+        lines.extend(
+            fleet
+                .warnings
+                .iter()
+                .map(|warning| format!("warning: {}", warning.line())),
+        );
         lines.join("\n")
     });
     Ok(Exit::Success)

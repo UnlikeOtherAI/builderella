@@ -114,7 +114,7 @@ on its standard input and output. Standard error carries diagnostics only.
 | `renew_environment` | Extends the lease and reports the deadline that now applies. | Extends a lease |
 | `finish_environment` | Requests teardown of an environment. | Requests a stop |
 | `explain_queue` | Why a job is waiting: permanent and temporary blockers per machine, suggestions. | No |
-| `list_fleet` | Machines with availability flags, free and reserved CPU and memory, enforcement strength. | No |
+| `list_fleet` | Machines with availability flags, free and reserved CPU and memory, enforcement strength, and the fleet's warnings. | No |
 | `list_job_reports` | Active dependency warnings, quiet builds, per-attempt CPU or memory findings and unverified cleanup. Pass `next_offset` as `offset` to continue past the first 20 findings. | No |
 
 Every tool returns compact text and, for clients that support it, the same
@@ -159,6 +159,12 @@ Arguments worth knowing:
    `read_logs` in between shows progress.
 4. On failure, `get_job` names the failing step and exit code and `read_logs`
    has the output. If the job stays queued, `explain_queue` says why.
+   `submit_job`, `submit_build`, `get_job`, `wait_job`, `build_status` and
+   `list_fleet` return a `warnings` array of lines, each with its fix, when
+   a job cannot make progress: no machine can ever run it, every machine
+   that could is offline, or it has waited too long. A submission also lists
+   the fleet's stuck jobs and silent machines. Act on a `never_runnable`
+   warning at once; waiting does not help it.
 5. `get_artifacts` to list or fetch outputs.
 6. `finish_environment` as soon as an environment is no longer needed.
 

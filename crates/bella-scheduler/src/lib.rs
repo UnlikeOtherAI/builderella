@@ -208,6 +208,23 @@ pub fn evaluate(
     eligibility::evaluate(state, job)
 }
 
+/// Why no machine could take `job` right now, judged on the machines alone
+/// as [`evaluate`] judges them, summarised as the queue would explain it:
+/// `NoCompatibleMachine` when every machine has a permanent blocker.
+/// `None` when some machine could take it now.
+///
+/// This is what a submission can be told before the next scheduling pass.
+pub fn placement_reason(state: &FleetState, job: &QueuedJob) -> Option<QueueReason> {
+    let mut blockers = Vec::with_capacity(state.machines.len());
+    for (_, verdict) in evaluate(state, job) {
+        match verdict {
+            Ok(()) => return None,
+            Err(blocker) => blockers.push(blocker),
+        }
+    }
+    Some(engine::summarize(blockers))
+}
+
 /// The reason `job` cannot be offered to any machine at the moment,
 /// whatever the machines look like: the controller is reconciling, an
 /// earlier attempt is unresolved, its project is unknown, or its project

@@ -634,6 +634,7 @@ fn publish(
             warning.machine, warning.message
         )
     }));
+    warnings.extend(job.warnings.iter().map(bella_core::api::Warning::line));
     warnings.extend(
         captured
             .warnings
@@ -783,6 +784,7 @@ pub fn submit_build(
         components: Vec::with_capacity(jobs.len()),
         stopped_at: None,
         error: None,
+        warnings: Vec::new(),
     };
     // Validate AND materialize each unit's scoped capture in ONE pass (no double clone/scope).
     let mut scoped_jobs = Vec::with_capacity(jobs.len());
@@ -845,6 +847,16 @@ pub fn submit_build(
         match publish(client, prepared, params, &pinned.local, captured) {
             Ok(submitted) => {
                 published.insert(recipe.clone(), submitted.job.id.clone());
+                for line in submitted
+                    .job
+                    .warnings
+                    .iter()
+                    .map(bella_core::api::Warning::line)
+                {
+                    if !receipt.warnings.contains(&line) {
+                        receipt.warnings.push(line);
+                    }
+                }
                 receipt.components.push(bella_mcp::ComponentReceipt {
                     recipe,
                     job_id: submitted.job.id,

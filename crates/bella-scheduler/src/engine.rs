@@ -1083,7 +1083,7 @@ fn rank(code: Code) -> u8 {
 /// clearing, taken from the first machine (in id order) that has it. When
 /// that machine is the only one the submission allows, the reason says so,
 /// so a pinned job does not look like a fleet that cannot spread work.
-fn summarize(blockers: Vec<MachineBlocker>) -> QueueReason {
+pub(crate) fn summarize(blockers: Vec<MachineBlocker>) -> QueueReason {
     const LISTED: usize = 6;
     let mut temp_count = 0usize;
     let mut best_temp: Option<(u8, usize)> = None;

@@ -8,6 +8,7 @@ use crate::error::{ApiResult, Failure};
 use crate::fleet::{fleet_state, fleet_state_for_planning, machine_names, unborn_project};
 use crate::state::App;
 use crate::sweeps::send_cancel;
+use crate::warnings;
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -21,7 +22,6 @@ use bella_core::ids::JobId;
 use bella_core::job::{
     CloudMode, JobPhase, JobSpec, Priority, QueueReason, QueueReasonCode, StepKind,
 };
-use bella_core::platform::PlacementChoice;
 use bella_core::protocol::ControllerCommand;
 use bella_core::store::ObjectStore;
 use bella_ledger::{CancelOutcome, LedgerError};
@@ -199,41 +199,48 @@ pub(crate) async fn submit(
     // objects between the check below and the job that makes them live.
     let _no_collection = app.gc_gate.read().await;
     let submitter = principal.id.clone();
+    let thresholds = app.tuning.warnings;
     let view = app
         .blocking(move |app| {
             let policy = project_policy(app, &request.project)?;
             apply_project_policy(&mut request.spec, &policy, &request.project)?;
             ensure_complete(app, &request.snapshot_id)?;
             request.spec.compatibility.canonicalize();
-            let mut fleet = None;
-            if matches!(request.spec.placement, PlacementChoice::Machine { .. }) {
-                let state = fleet_state_for_planning(app, &app.ledger)?;
-                resolve_machine_pin(&mut request.spec, &state.machines)?;
-                fleet = Some(state);
-            }
-            let warnings = if request.spec.compatibility.requires.is_empty() {
+            let mut state = fleet_state_for_planning(app, &app.ledger)?;
+            resolve_machine_pin(&mut request.spec, &state.machines)?;
+            let project = planned_project(&mut state, &request.project);
+            let mut job = planning_job(
+                project.id,
+                request.spec.clone(),
+                request.origin_platform,
+                state.now,
+            );
+            let meta = app.ledger.snapshot(&request.snapshot_id)?.meta;
+            job.snapshot_windows_incompatible = meta.windows_incompatible;
+            job.snapshot_case_sensitive_only = meta.case_sensitive_only;
+            job.snapshot_has_symlinks = meta.has_symlinks;
+            let dependencies = if request.spec.compatibility.requires.is_empty() {
                 Vec::new()
             } else {
-                let mut state = match fleet {
-                    Some(state) => state,
-                    None => fleet_state_for_planning(app, &app.ledger)?,
-                };
-                let project = planned_project(&mut state, &request.project);
-                let mut job = planning_job(
-                    project.id,
-                    request.spec.clone(),
-                    request.origin_platform,
-                    state.now,
-                );
-                let meta = app.ledger.snapshot(&request.snapshot_id)?.meta;
-                job.snapshot_windows_incompatible = meta.windows_incompatible;
-                job.snapshot_case_sensitive_only = meta.case_sensitive_only;
-                job.snapshot_has_symlinks = meta.has_symlinks;
                 bella_scheduler::dependency_warnings(&state, &job)
             };
-            Ok(app
-                .ledger
-                .submit_with_warnings(&submitter, key.as_deref(), &request, &warnings)?)
+            // What the first scheduling pass would say, told now.
+            let reason = bella_scheduler::placement_reason(&state, &job);
+            let mut view = app.ledger.submit_with_warnings(
+                &submitter,
+                key.as_deref(),
+                &request,
+                &dependencies,
+            )?;
+            let now = app.now();
+            view.warnings = warnings::for_job(&view, reason.as_ref(), now, &thresholds);
+            view.warnings.extend(warnings::fleet(
+                &app.ledger,
+                Some(&view.id),
+                now,
+                &thresholds,
+            )?);
+            Ok(view)
         })
         .await?;
     match view.submission {
@@ -257,7 +264,12 @@ pub(crate) async fn list(
     _viewer: Viewer,
     ApiQuery(query): ApiQuery<ListJobsQuery>,
 ) -> ApiResult<Json<Vec<JobView>>> {
-    Ok(Json(app.db(move |ledger| ledger.list_jobs(&query)).await?))
+    let mut jobs = app.db(move |ledger| ledger.list_jobs(&query)).await?;
+    let now = app.now();
+    for job in &mut jobs {
+        warnings::annotate(job, now, &app.tuning.warnings);
+    }
+    Ok(Json(jobs))
 }
 
 /// `GET /jobs/{id}`, with the frozen specification.
@@ -267,7 +279,9 @@ pub(crate) async fn show(
     ApiPath(id): ApiPath,
 ) -> ApiResult<Json<JobView>> {
     let id: JobId = parse_id(&id)?;
-    Ok(Json(app.db(move |ledger| ledger.job(&id)).await?))
+    let mut job = app.db(move |ledger| ledger.job(&id)).await?;
+    warnings::annotate(&mut job, app.now(), &app.tuning.warnings);
+    Ok(Json(job))
 }
 
 /// `GET /jobs/{id}/wait`: hold the request until the job has an event newer
@@ -289,7 +303,8 @@ pub(crate) async fn wait(
     let mut events = app.events.subscribe();
     loop {
         let wanted = id.clone();
-        let job = app.db(move |ledger| ledger.job(&wanted)).await?;
+        let mut job = app.db(move |ledger| ledger.job(&wanted)).await?;
+        warnings::annotate(&mut job, app.now(), &app.tuning.warnings);
         let done = match query.after_event {
             Some(after) => job.last_event > after,
             None => job.outcome.is_some() || job.phase.is_terminal(),

@@ -4,6 +4,7 @@ use super::{ApiJson, ApiPath, CONTROLLER_VERSION, parse_id};
 use crate::auth::{Admin, Viewer};
 use crate::error::{ApiResult, Failure};
 use crate::state::App;
+use crate::warnings;
 use axum::Json;
 use axum::extract::State;
 use bella_core::api::{FleetOverview, MachineView, QueueView, UpdateMachineRequest};
@@ -26,9 +27,15 @@ pub(crate) async fn overview(
     _viewer: Viewer,
 ) -> ApiResult<Json<FleetOverview>> {
     let reconciling = app.is_reconciling();
+    let now = app.now();
+    let thresholds = app.tuning.warnings;
     Ok(Json(
-        app.db(move |ledger| ledger.fleet_overview(CONTROLLER_VERSION, reconciling))
-            .await?,
+        app.db(move |ledger| {
+            let mut overview = ledger.fleet_overview(CONTROLLER_VERSION, reconciling)?;
+            overview.warnings = warnings::fleet(ledger, None, now, &thresholds)?;
+            Ok(overview)
+        })
+        .await?,
     ))
 }
 
@@ -166,5 +173,10 @@ pub(crate) async fn update_machine(
 
 /// `GET /queue`.
 pub(crate) async fn queue(State(app): State<App>, _viewer: Viewer) -> ApiResult<Json<QueueView>> {
-    Ok(Json(app.db(|ledger| ledger.queue_view()).await?))
+    let mut view = app.db(|ledger| ledger.queue_view()).await?;
+    let now = app.now();
+    for entry in &mut view.entries {
+        warnings::annotate(&mut entry.job, now, &app.tuning.warnings);
+    }
+    Ok(Json(view))
 }

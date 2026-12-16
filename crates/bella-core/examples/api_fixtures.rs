@@ -757,6 +757,7 @@ fn job(key: &str, project: &Project, spec: JobSpec, phase: JobPhase, age_secs: u
         cleanup: CleanupState::NotStarted,
         cancel_requested: false,
         dependency_warnings: Vec::new(),
+        warnings: Vec::new(),
         queue_reason: None,
         envelope: spec.envelope.clone(),
         created_at: ago(age_secs),
@@ -2247,6 +2248,7 @@ fn fixtures() -> Fixtures {
             .filter(|e| e.state != EnvironmentState::Ended)
             .count() as u32,
         machines,
+        warnings: Vec::new(),
     };
 
     let events = events(&placed);

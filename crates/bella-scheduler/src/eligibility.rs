@@ -601,7 +601,12 @@ impl<'a> Fleet<'a> {
         {
             return true;
         }
-        if !machine.on_lan && (spec.source_lan_only || project.policy.source_lan_only) {
+        // Whether a machine is on the LAN is known only from its live
+        // connection; a disconnected one is held back as unreachable instead.
+        if machine.connected
+            && !machine.on_lan
+            && (spec.source_lan_only || project.policy.source_lan_only)
+        {
             return true;
         }
         if !spec.envelope.peak.fits_within(&machine.managed_ceiling) {
@@ -1037,7 +1042,10 @@ impl<'a> Fleet<'a> {
                 ),
             ));
         }
-        if !machine.on_lan && (spec.source_lan_only || project.policy.source_lan_only) {
+        if machine.connected
+            && !machine.on_lan
+            && (spec.source_lan_only || project.policy.source_lan_only)
+        {
             let source = if spec.source_lan_only {
                 "the recipe".to_string()
             } else {

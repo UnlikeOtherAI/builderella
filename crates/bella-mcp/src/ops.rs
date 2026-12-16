@@ -248,6 +248,9 @@ pub struct BuildReceipt {
     /// If publication stopped, earlier receipts still identify real jobs.
     pub stopped_at: Option<String>,
     pub error: Option<ApiError>,
+    /// The controller's warnings across the components, each once: a
+    /// component no machine can run, machines out of contact, stuck jobs.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]

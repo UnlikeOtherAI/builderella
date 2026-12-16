@@ -1,7 +1,7 @@
 //! Submitting and following jobs: success, failure, timeouts, what the
 //! snapshot contains, idempotency and services.
 
-use crate::support::{Fleet, Options, script, sleep_script, write};
+use crate::support::{Fleet, Options, PATIENCE, eventually, script, sleep_script, write};
 use serde_json::Value;
 
 fn recipe(project: &str, body: &str) -> String {
@@ -205,6 +205,92 @@ fn a_machine_pin_and_a_capability_name_are_checked_at_submission() {
         ),
         "{}",
         explain.stdout
+    );
+    fleet.bella(&["cancel", &id]).ok();
+}
+
+/// Warnings: a job no machine can run says so, with a fix, in its receipt,
+/// in `bella jobs` and in `bella fleet`; a stopped worker is reported as
+/// out of contact once the threshold passes.
+#[test]
+fn warnings_name_a_job_no_machine_can_run_and_a_silent_machine() {
+    let mut fleet = Fleet::start(Options {
+        controller_args: &["--warn-queued-after", "1s", "--warn-offline-after", "1s"],
+        ..Options::default()
+    });
+    let hello = script("echo hi", "echo hi");
+    let repo = fleet.repo(
+        "warn",
+        &[(
+            "builderella.toml",
+            &recipe(
+                "warn",
+                &format!(
+                    "[recipes.typo]\ncpu = 1\nmemory = \"256MiB\"\nrequires = [\"gti\"]\nrun = {hello}\n"
+                ),
+            ),
+        )],
+    );
+
+    let receipt = fleet
+        .bella_in(&repo, &["--json", "submit", "typo"], None)
+        .ok()
+        .json();
+    let id = receipt["job"]["id"].as_str().expect("a job id").to_string();
+    let warning = &receipt["job"]["warnings"][0];
+    assert_eq!(warning["code"], "never_runnable", "{receipt}");
+    assert_eq!(warning["scope"], "job", "{receipt}");
+    assert!(
+        warning["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.starts_with("correct the requirement's name")),
+        "{receipt}"
+    );
+    assert!(
+        receipt["warnings"].as_array().is_some_and(|lines| lines
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|line| line.starts_with("no machine can ever run this job as submitted"))),
+        "{receipt}"
+    );
+
+    let jobs = fleet
+        .bella_in(&repo, &["--json", "jobs", "--state", "queued"], None)
+        .ok()
+        .json();
+    let listed = jobs
+        .as_array()
+        .and_then(|jobs| jobs.iter().find(|job| job["id"] == id.as_str()))
+        .expect("the job is listed");
+    assert_eq!(listed["warnings"][0]["code"], "never_runnable", "{listed}");
+
+    fleet.stop_worker(0);
+    let warnings = eventually("the stopped worker to be reported", PATIENCE, || {
+        let overview = fleet.bella_json(&["fleet"]);
+        let warnings = overview["warnings"].as_array()?.clone();
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == "machine_offline")
+            .then_some(warnings)
+    });
+    let offline = warnings
+        .iter()
+        .find(|warning| warning["code"] == "machine_offline")
+        .expect("an offline warning");
+    assert_eq!(offline["scope"], "fleet");
+    assert_eq!(offline["machines"][0], "worker-0", "{offline}");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning["code"] == "never_runnable" && warning["jobs"][0] == id.as_str()),
+        "{warnings:?}"
+    );
+    let text = fleet.bella(&["fleet"]).ok();
+    assert!(
+        text.stdout
+            .contains("warning: 1 machine has been out of contact for over 1 s: worker-0"),
+        "{}",
+        text.stdout
     );
     fleet.bella(&["cancel", &id]).ok();
 }

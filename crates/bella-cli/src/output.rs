@@ -164,6 +164,9 @@ pub fn job_detail(job: &JobView) -> String {
             warning.machine, warning.message
         ));
     }
+    for warning in &job.warnings {
+        lines.push(format!("warning   {}", warning.line()));
+    }
     if let Some(outcome) = &job.outcome {
         lines.push(format!("outcome   {}", outcome_text(outcome)));
         if let Some(help) = &job.failure_help {
