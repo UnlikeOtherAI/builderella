@@ -71,8 +71,8 @@ pub fn work_request(args: &WorkArgs) -> CliResult<WorkRequest> {
             argv: args.command.clone(),
         })
     };
-    let placement = match (&args.platform, &args.machine) {
-        (Some(text), _) => {
+    let placement = match (&args.platform, &args.machine, &args.pool) {
+        (Some(text), _, _) => {
             let platform = bella_recipe::parse_platform(text)
                 .map_err(|error| CliError::local(format!("--platform: {error}")))?;
             Some(if args.require {
@@ -81,10 +81,19 @@ pub fn work_request(args: &WorkArgs) -> CliResult<WorkRequest> {
                 PlacementChoice::Prefer { platform }
             })
         }
-        (None, Some(machine)) => Some(PlacementChoice::Machine {
+        (None, Some(machine), _) => Some(PlacementChoice::Machine {
             machine: machine.clone(),
         }),
-        (None, None) => None,
+        (None, None, Some(pool)) => {
+            let pool = pool.trim();
+            if pool.is_empty() {
+                return Err(CliError::local("--pool must not be empty"));
+            }
+            Some(PlacementChoice::Pool {
+                pool: pool.to_string(),
+            })
+        }
+        (None, None, None) => None,
     };
     let mut env = BTreeMap::new();
     for pair in &args.env {

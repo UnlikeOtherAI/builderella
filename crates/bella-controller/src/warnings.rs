@@ -94,6 +94,11 @@ fn never_runnable_fix(reason: &QueueReason, job: &JobId) -> String {
              relax the requirement and {resubmit}",
             blocker.machine, blocker.message
         ),
+        Code::PlacementConstraint if blocker.message.contains("dedicated to") => format!(
+            "{} is dedicated ({}); pass `--platform any --require` for portable work, or declare \
+             the matching platform, target, capability or pool, and {resubmit}",
+            blocker.machine, blocker.message
+        ),
         Code::PlacementConstraint => format!(
             "choose a machine, pool or platform the fleet has (`bella fleet` or list_fleet \
              lists them), {resubmit}"

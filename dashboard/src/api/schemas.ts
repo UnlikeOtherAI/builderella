@@ -499,6 +499,18 @@ export const MachineProfile = openEnum([
 ]);
 export type MachineProfile = z.infer<typeof MachineProfile>;
 
+export const DedicationRule = z.union([
+  z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('platform'), platform: PlatformSelector }),
+    z.object({ kind: z.literal('target'), target: z.string() }),
+    z.object({ kind: z.literal('capability'), capability: z.string() }),
+    z.object({ kind: z.literal('pool'), pool: z.string() }),
+    z.object({ kind: z.literal('pinned_only') }),
+  ]),
+  z.looseObject({ kind: z.string() }),
+]);
+export type DedicationRule = z.infer<typeof DedicationRule>;
+
 // Loose: the policy is sent back whole on save, so fields this dashboard
 // does not know must survive the round trip.
 export const MachinePolicy = z.looseObject({
@@ -519,6 +531,7 @@ export const MachinePolicy = z.looseObject({
   allowed_projects: opt(z.array(ProjectId)),
   tokens: opt(Tokens),
   pools: list(z.string()),
+  dedicated_to: list(DedicationRule),
   max_disconnected_secs: u64,
   cleanup_grace_secs: u64,
 });
@@ -653,6 +666,8 @@ export type FleetOverview = z.infer<typeof FleetOverview>;
 
 /** Body of `PATCH /machines/{id}`. Absent fields are left unchanged. */
 export interface UpdateMachineRequest {
+  change_physical_host?: boolean;
+  change_dedicated_to?: boolean;
   name?: string;
   policy?: MachinePolicy;
   drain?: boolean;

@@ -32,7 +32,7 @@ import {
   profileDetail,
   profileLabel,
 } from '../lib/labels';
-import { diskFloorBytes } from '../lib/policy';
+import { diskFloorBytes, formatDedicationRule } from '../lib/policy';
 import { machineFlags, machineStatus, phaseStatus } from '../lib/status';
 
 /** Telemetry older than this is no longer fresh (`TELEMETRY_STALE_AFTER` in bella-core). */
@@ -329,6 +329,9 @@ function PolicyCard({ machine }: { machine: MachineView }) {
         {p.min_battery_percent !== null && p.min_battery_percent !== undefined ? (
           <Fact label="Minimum battery">{p.min_battery_percent}%</Fact>
         ) : null}
+        <Fact label="Dedicated to">
+          {p.dedicated_to.length > 0 ? p.dedicated_to.map(formatDedicationRule).join(', ') : 'general purpose'}
+        </Fact>
         <Fact label="Pools">{p.pools.length > 0 ? p.pools.join(', ') : 'none'}</Fact>
         <Fact label="Projects">
           {p.allowed_projects && p.allowed_projects.length > 0 ? `${p.allowed_projects.length} allowed` : 'all'}

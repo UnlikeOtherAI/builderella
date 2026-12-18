@@ -107,6 +107,40 @@ On macOS the limits are advisory: process groups cannot cap memory, so the
 worker watches usage and evicts work that exceeds its reservation under
 pressure. Linux and Windows enforce them in the kernel.
 
+## Dedicating machines to specific workloads
+
+By default every enrolled build machine takes any compatible job, including
+portable recipes (`hosts = ["any"]`). To keep a machine exclusively for
+specific work — for example keeping a Mac free for macOS and iOS builds, or
+reserving an Ubuntu box for Android builds — set dedication rules on its
+policy:
+
+```sh
+bella machine policy dictator \
+  --dedicate platform:macos \
+  --dedicate target:ios \
+  --dedicate target:macos \
+  --dedicate capability:xcode \
+  --dedicate capability:ios-simulator \
+  --dedicate capability:swift
+```
+
+A dedicated machine accepts a job only when it matches at least one rule, or
+is explicitly pinned to that machine with `--machine`:
+
+| Rule | Matches jobs that… |
+| --- | --- |
+| `platform:<os[-arch]>` | Explicitly require that platform (every declared `hosts` entry matches it, `test_runtime` matches it, or `--platform … --require` matches it). Portable (`hosts = ["any"]`), multi-OS (`["linux", "macos"]`), and unflagged bare commands do not match. |
+| `target:<name>` | Declare a matching `target` (such as `ios`, `macos`, `android`, or an exact triple like `aarch64-apple-ios`). |
+| `capability:<name>` | Declare a matching tool in `requires` (such as `xcode`, `ios-simulator`, `swift`, `android-sdk`). |
+| `pool:<name>` | Explicitly request `--pool <name>`. |
+| `pinned` | Explicitly request `--machine <this machine>`. |
+
+Use `--clear-dedication` (or clear the field in Settings on the dashboard) to
+return a machine to general-purpose scheduling. You can also restrict a machine
+to specific projects with `--allow-project <name>` (`--allow-all-projects` to
+undo).
+
 ## Alerts
 
 The controller can push its [warnings](cli.md#warnings) to a webhook, so a

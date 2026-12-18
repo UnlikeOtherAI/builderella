@@ -258,6 +258,7 @@ where it stopped when the same command is run again.
 | `--platform <platform>` | Prefer a platform among eligible workers. Accepts selectors such as `any`, `linux` and `macos-aarch64`. |
 | `--require` | Use the selected platform as a requirement. For a bare command this replaces the submitting-platform default. A recipe's declared host and capability requirements still apply. |
 | `--machine <id or name>` | Run only on this machine. Leave it out unless the build needs that exact machine; a pinned job waits for it while other machines sit idle. A name is matched ignoring case when no machine has it exactly (`Maxis` finds `maxis`). A name no enrolled machine answers to is refused at submission, with the closest enrolled name. |
+| `--pool <pool>` | Run only on machines that belong to this pool (via `bella machine policy --pool` or `--dedicate pool:<name>`). |
 | `--env KEY=VALUE` | Extra environment variable for the steps; repeatable. Stored with the job, so no secrets. |
 | `--timeout <duration>` | Job timeout, within policy. |
 | `--no-output-timeout <duration>` | Idle silence timeout for `task` and `test` steps (default `10m`; `0s`/`none`/`off` disables). Only triggers when the step produces neither output nor active CPU. |
@@ -324,7 +325,7 @@ controller also pushes them as they start and stop
 | `bella machine rename <machine> <name>` | Administrators. |
 | `bella machine drain <machine>`, `undrain <machine>` | Administrators. Stop or resume offering new work. |
 | `bella machine retire <machine>` | Administrators. Stop offering work and revoke the machine's credentials. |
-| `bella machine policy <machine> [flags]` | Administrators. `--profile`, `--accept-builds true\|false`, `--foreground-cpu PERCENT`, `--foreground-memory PERCENT`, `--max-concurrent N` (0 removes the limit), `--low-priority true\|false`, `--max-disconnected DURATION`, `--disk-floor SIZE` (free space always kept on the work volume, default 50 GiB), `--disk-floor-percent PERCENT` (also keep this share free; the larger applies; 0, the default, turns it off). |
+| `bella machine policy <machine> [flags]` | Administrators. `--profile`, `--accept-builds true\|false`, `--foreground-cpu PERCENT`, `--foreground-memory PERCENT`, `--max-concurrent N` (0 removes the limit), `--low-priority true\|false`, `--max-disconnected DURATION`, `--disk-floor SIZE` (free space always kept on the work volume, default 50 GiB), `--disk-floor-percent PERCENT` (also keep this share free; the larger applies; 0, the default, turns it off), `--dedicate RULE` (repeat; restrict the machine to matching workloads such as `platform:macos`, `target:ios`, `capability:xcode`, `pool:apple`, or `pinned`), `--clear-dedication`, `--pool POOL` / `--clear-pools`, `--allow-project PROJECT` / `--allow-all-projects`. |
 | `bella project list`, `project show <name>` | Projects and their policy. |
 | `bella project set <name> [flags]` | Administrators. `--weight N`, `--max-concurrent N`, `--max-environments N` (0 removes a limit), `--cloud existing-only\|manual\|auto-overflow\|hybrid`, `--lan-only true\|false`, `--allow-urgent true\|false`. |
 

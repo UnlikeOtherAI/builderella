@@ -5,11 +5,17 @@
 
 use crate::defaults::GIB;
 use crate::ids::ProjectId;
-use crate::platform::{Capability, IsolationLevel, Platform};
+use crate::job::JobSpec;
+use crate::platform::{
+    Arch, Capability, CapabilityRequirement, IsolationLevel, Os, PlacementChoice, Platform,
+    PlatformSelector,
+};
 use crate::resources::{EnforcementReport, ResourceVector};
 use crate::time::UnixMillis;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +31,299 @@ pub enum MachineProfile {
     InfrastructureOnly,
     /// Fleet-created cloud worker with a fixed expiry.
     EphemeralCloud,
+}
+
+/// A rule restricting which jobs a dedicated machine accepts.
+///
+/// When [`MachinePolicy::dedicated_to`] is non-empty, a machine accepts a job
+/// only when the job matches at least one rule here, or explicitly pins this
+/// machine with [`PlacementChoice::Machine`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DedicationRule {
+    /// Only jobs that explicitly require this platform: every declared
+    /// `build_hosts` selector is narrowed to it, `test_runtime` is narrowed to
+    /// it, or `PlacementChoice::Require` is narrowed to it. Portable recipes
+    /// (`hosts = ["any"]`), multi-OS recipes (`["linux", "macos"]`), and
+    /// unflagged ad-hoc commands do not match.
+    Platform { platform: PlatformSelector },
+    /// Only jobs whose `artifact_target` matches this target name or keyword
+    /// (for example `ios`, `macos`, `android`, `aarch64-apple-ios`).
+    Target { target: String },
+    /// Only jobs whose `requires` declares this capability (canonicalized,
+    /// for example `xcode`, `ios-simulator`, `swift`, `android-sdk`).
+    Capability { capability: String },
+    /// Only jobs that explicitly request this pool (`PlacementChoice::Pool`).
+    Pool { pool: String },
+    /// Only jobs explicitly pinned to this machine (`PlacementChoice::Machine`).
+    PinnedOnly,
+}
+
+impl DedicationRule {
+    /// Normalize names so saved rules compare and match consistently.
+    pub fn canonical(self) -> Self {
+        match self {
+            Self::Platform { platform } => Self::Platform { platform },
+            Self::Target { target } => Self::Target {
+                target: target.trim().to_ascii_lowercase(),
+            },
+            Self::Capability { capability } => Self::Capability {
+                capability: CapabilityRequirement::named(capability.trim())
+                    .canonical()
+                    .name,
+            },
+            Self::Pool { pool } => Self::Pool {
+                pool: pool.trim().to_string(),
+            },
+            Self::PinnedOnly => Self::PinnedOnly,
+        }
+    }
+
+    /// Whether this rule carries a meaningful, non-empty constraint.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Platform { platform } => {
+                platform.os.is_some() || platform.arch.is_some() || platform.os_version.is_some()
+            }
+            Self::Target { target } => {
+                let t = target.trim();
+                !t.is_empty() && t.chars().count() <= 128 && !t.chars().any(char::is_control)
+            }
+            Self::Capability { capability } => {
+                let c = capability.trim();
+                !c.is_empty() && c.chars().count() <= 128 && !c.chars().any(char::is_control)
+            }
+            Self::Pool { pool } => {
+                let p = pool.trim();
+                !p.is_empty() && p.chars().count() <= 128 && !p.chars().any(char::is_control)
+            }
+            Self::PinnedOnly => true,
+        }
+    }
+
+    /// Whether `spec` satisfies this dedication rule on its own.
+    pub fn matches_spec(&self, spec: &JobSpec) -> bool {
+        match self {
+            Self::Platform { platform } => spec_requires_platform(spec, platform),
+            Self::Target { target } => spec
+                .compatibility
+                .artifact_target
+                .as_deref()
+                .is_some_and(|actual| target_matches(actual, target)),
+            Self::Capability { capability } => {
+                let wanted = CapabilityRequirement::named(capability.trim())
+                    .canonical()
+                    .name;
+                spec.compatibility
+                    .requires
+                    .iter()
+                    .any(|req| req.clone().canonical().name == wanted)
+            }
+            Self::Pool { pool } => {
+                matches!(&spec.placement, PlacementChoice::Pool { pool: p } if p == pool)
+            }
+            Self::PinnedOnly => false,
+        }
+    }
+
+    /// Short human-readable phrase for explanations and summaries.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Platform { platform } => format!("{} builds", format_platform_short(platform)),
+            Self::Target { target } => format!("{target} targets"),
+            Self::Capability { capability } => format!("`{capability}` jobs"),
+            Self::Pool { pool } => format!("pool `{pool}`"),
+            Self::PinnedOnly => "explicitly pinned jobs".to_string(),
+        }
+    }
+}
+
+fn format_platform_short(platform: &PlatformSelector) -> String {
+    match (platform.os, platform.arch, platform.os_version.as_deref()) {
+        (Some(os), None, None) => os.as_str().to_string(),
+        (Some(os), Some(arch), None) => format!("{}-{}", os.as_str(), arch.as_str()),
+        _ => platform.to_string(),
+    }
+}
+
+impl fmt::Display for DedicationRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Platform { platform } => {
+                write!(f, "platform:{}", format_platform_short(platform))
+            }
+            Self::Target { target } => write!(f, "target:{target}"),
+            Self::Capability { capability } => write!(f, "capability:{capability}"),
+            Self::Pool { pool } => write!(f, "pool:{pool}"),
+            Self::PinnedOnly => f.write_str("pinned"),
+        }
+    }
+}
+
+impl FromStr for DedicationRule {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("pinned")
+            || trimmed.eq_ignore_ascii_case("pinned-only")
+            || trimmed.eq_ignore_ascii_case("pinned_only")
+        {
+            return Ok(Self::PinnedOnly);
+        }
+        let Some((kind, raw_value)) = trimmed.split_once(':') else {
+            return Err(format!(
+                "invalid dedication rule `{text}`; use `platform:<os[-arch]>`, `target:<name>`, \
+                 `capability:<name>`, `pool:<name>`, or `pinned`"
+            ));
+        };
+        let value = raw_value.trim();
+        if value.is_empty() {
+            return Err(format!("dedication rule `{text}` is missing a value"));
+        }
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "platform" | "os" => {
+                let lower = value.to_ascii_lowercase();
+                if lower == "any" || lower == "any-any" {
+                    return Err(
+                        "a platform dedication must name a specific OS or architecture, not `any`"
+                            .into(),
+                    );
+                }
+                let selector = if let Ok(os) = lower.parse::<Os>() {
+                    PlatformSelector::os(os)
+                } else if let Ok(arch) = lower.parse::<Arch>() {
+                    PlatformSelector {
+                        os: None,
+                        arch: Some(arch),
+                        os_version: None,
+                    }
+                } else if let Some((os_part, arch_part)) = lower.split_once('-') {
+                    let os = if os_part == "any" {
+                        None
+                    } else {
+                        Some(os_part.parse::<Os>()?)
+                    };
+                    let arch = if arch_part == "any" {
+                        None
+                    } else {
+                        Some(arch_part.parse::<Arch>()?)
+                    };
+                    if os.is_none() && arch.is_none() {
+                        return Err(
+                            "a platform dedication must name a specific OS or architecture, not `any`"
+                                .into(),
+                        );
+                    }
+                    PlatformSelector {
+                        os,
+                        arch,
+                        os_version: None,
+                    }
+                } else {
+                    return Err(format!(
+                        "unknown platform `{value}`; expected e.g. `macos`, `macos-aarch64`, \
+                         `linux`, or `windows`"
+                    ));
+                };
+                Ok(Self::Platform { platform: selector })
+            }
+            "target" => {
+                let rule = Self::Target {
+                    target: value.to_ascii_lowercase(),
+                };
+                if !rule.is_valid() {
+                    return Err(format!("invalid target `{value}`"));
+                }
+                Ok(rule)
+            }
+            "capability" | "cap" => {
+                let rule = Self::Capability {
+                    capability: value.to_string(),
+                }
+                .canonical();
+                if !rule.is_valid() {
+                    return Err(format!("invalid capability `{value}`"));
+                }
+                Ok(rule)
+            }
+            "pool" => {
+                let rule = Self::Pool {
+                    pool: value.to_string(),
+                };
+                if !rule.is_valid() {
+                    return Err(format!("invalid pool `{value}`"));
+                }
+                Ok(rule)
+            }
+            other => Err(format!(
+                "unknown dedication kind `{other}`; expected `platform`, `target`, `capability`, \
+                 `pool`, or `pinned`"
+            )),
+        }
+    }
+}
+
+fn selector_narrowed_to(actual: &PlatformSelector, required: &PlatformSelector) -> bool {
+    required.os.is_none_or(|os| actual.os == Some(os))
+        && required.arch.is_none_or(|arch| actual.arch == Some(arch))
+        && required
+            .os_version
+            .as_deref()
+            .is_none_or(|ver| actual.os_version.as_deref() == Some(ver))
+}
+
+fn spec_requires_platform(spec: &JobSpec, required: &PlatformSelector) -> bool {
+    if !spec.compatibility.build_hosts.is_empty()
+        && spec
+            .compatibility
+            .build_hosts
+            .iter()
+            .all(|host| selector_narrowed_to(host, required))
+    {
+        return true;
+    }
+    if spec
+        .compatibility
+        .test_runtime
+        .as_ref()
+        .is_some_and(|runtime| selector_narrowed_to(runtime, required))
+    {
+        return true;
+    }
+    matches!(
+        &spec.placement,
+        PlacementChoice::Require { platform } if selector_narrowed_to(platform, required)
+    )
+}
+
+fn target_matches(actual: &str, rule: &str) -> bool {
+    let actual = actual.trim().to_ascii_lowercase();
+    let rule = rule.trim().to_ascii_lowercase();
+    if rule.is_empty() || actual.is_empty() {
+        return false;
+    }
+    if rule.contains(['-', '_', '/', ' ', '.']) {
+        return actual == rule;
+    }
+    actual
+        .split(['-', '_', '/', ' ', '.'])
+        .any(|token| target_token_matches(token, &rule))
+}
+
+fn target_token_matches(token: &str, rule: &str) -> bool {
+    if token == rule {
+        return true;
+    }
+    match rule {
+        "ios" => matches!(token, "iphoneos" | "iphonesimulator"),
+        "macos" => matches!(token, "darwin" | "macosx"),
+        "tvos" => matches!(token, "appletvos" | "appletvsimulator"),
+        "watchos" => matches!(token, "watchsimulator"),
+        "visionos" => matches!(token, "xros" | "xrsimulator"),
+        "android" => matches!(token, "androideabi"),
+        _ => false,
+    }
 }
 
 /// Machine-owner policy. A project recipe can never lower these floors.
@@ -73,6 +372,11 @@ pub struct MachinePolicy {
     pub tokens: BTreeMap<String, u64>,
     #[serde(default)]
     pub pools: Vec<String>,
+    /// When non-empty, this machine is dedicated: it accepts a job only when
+    /// the job matches at least one rule here (or explicitly pins this
+    /// machine). Empty means general-purpose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedicated_to: Vec<DedicationRule>,
     /// Longest an attempt may keep running without controller contact,
     /// regardless of what its recipe asks for.
     pub max_disconnected_secs: u64,
@@ -102,6 +406,7 @@ impl MachinePolicy {
             allowed_projects: None,
             tokens: BTreeMap::new(),
             pools: Vec::new(),
+            dedicated_to: Vec::new(),
             max_disconnected_secs: 15 * 60,
             cleanup_grace_secs: 10,
         };
@@ -174,6 +479,41 @@ impl MachinePolicy {
     pub fn disk_floor_bytes(&self, volume_total_bytes: u64) -> u64 {
         (volume_total_bytes / 100 * u64::from(self.disk_free_floor_percent.min(100)))
             .max(self.disk_free_floor_min_bytes)
+    }
+
+    /// Whether this machine belongs to `pool`, either via `pools` or via a
+    /// `pool:<name>` rule in `dedicated_to`.
+    pub fn in_pool(&self, pool: &str) -> bool {
+        self.pools.iter().any(|p| p == pool)
+            || self
+                .dedicated_to
+                .iter()
+                .any(|rule| matches!(rule, DedicationRule::Pool { pool: p } if p == pool))
+    }
+
+    /// Whether this machine's dedication rules accept `spec`.
+    ///
+    /// A general-purpose machine (`dedicated_to` empty) accepts every workload.
+    /// An explicitly pinned job (`PlacementChoice::Machine`) is accepted here
+    /// once the caller has verified the pin names this machine.
+    pub fn accepts_workload(&self, spec: &JobSpec) -> bool {
+        if self.dedicated_to.is_empty() {
+            return true;
+        }
+        if matches!(spec.placement, PlacementChoice::Machine { .. }) {
+            return true;
+        }
+        self.dedicated_to.iter().any(|rule| rule.matches_spec(spec))
+    }
+
+    /// Human-readable summary of `dedicated_to`, e.g.
+    /// `"macos builds, ios targets, `xcode` jobs"`.
+    pub fn dedication_summary(&self) -> String {
+        self.dedicated_to
+            .iter()
+            .map(DedicationRule::describe)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -418,5 +758,121 @@ mod tests {
         policy.disk_free_floor_percent = 15;
         assert_eq!(policy.disk_floor_bytes(100 * GIB), 50 * GIB);
         assert_eq!(policy.disk_floor_bytes(1000 * GIB), 150 * GIB);
+    }
+
+    fn base_spec() -> JobSpec {
+        use crate::ids::Digest;
+        use crate::job::{CloudMode, OutputSpec, Priority, RetryClass};
+        use crate::platform::Compatibility;
+        use crate::resources::ResourceEnvelope;
+        JobSpec {
+            recipe: "build".into(),
+            recipe_digest: Digest::of_bytes(b"build"),
+            steps: Vec::new(),
+            envelope: ResourceEnvelope::fixed(ResourceVector::ZERO),
+            compatibility: Compatibility::default(),
+            placement: PlacementChoice::Any,
+            priority: Priority::Normal,
+            retry_class: RetryClass::Pure,
+            max_attempts: 1,
+            timeout_secs: 60,
+            no_output_timeout_secs: None,
+            cleanup_timeout_secs: 10,
+            cloud: CloudMode::ExistingOnly,
+            source_lan_only: false,
+            outputs: OutputSpec::default(),
+            environment: None,
+            env: BTreeMap::new(),
+            disconnected_continuation_secs: 0,
+            parallelism: None,
+        }
+    }
+
+    #[test]
+    fn dedication_rules_parse_display_and_match() {
+        let mut policy = MachinePolicy::defaults_for(MachineProfile::ProtectedWorkstation);
+        policy.dedicated_to = vec![
+            "platform:macos".parse().unwrap(),
+            "target:ios".parse().unwrap(),
+            "capability:xcode".parse().unwrap(),
+            "pool:apple".parse().unwrap(),
+        ];
+        assert_eq!(policy.dedicated_to[0].to_string(), "platform:macos");
+        assert_eq!(policy.dedicated_to[1].to_string(), "target:ios");
+        assert_eq!(policy.dedicated_to[2].to_string(), "capability:xcode");
+        assert_eq!(policy.dedicated_to[3].to_string(), "pool:apple");
+        assert!(policy.in_pool("apple"));
+
+        // Portable recipe (`hosts = ["any"]`) is rejected.
+        let mut portable = base_spec();
+        portable.compatibility.build_hosts = vec![PlatformSelector::default()];
+        assert!(!policy.accepts_workload(&portable));
+
+        // Multi-OS recipe (`hosts = ["linux", "macos"]`) is rejected.
+        let mut multi = base_spec();
+        multi.compatibility.build_hosts = vec![
+            PlatformSelector::os(Os::Linux),
+            PlatformSelector::os(Os::Macos),
+        ];
+        assert!(!policy.accepts_workload(&multi));
+
+        // Unflagged bare command (`build_hosts = []`, `placement = Any`) is rejected.
+        assert!(!policy.accepts_workload(&base_spec()));
+
+        // Preferring macOS without requiring it is rejected.
+        let mut prefer = base_spec();
+        prefer.compatibility.build_hosts = vec![PlatformSelector::default()];
+        prefer.placement = PlacementChoice::Prefer {
+            platform: PlatformSelector::os(Os::Macos),
+        };
+        assert!(!policy.accepts_workload(&prefer));
+
+        // Requiring macOS in `hosts` matches.
+        let mut mac_recipe = base_spec();
+        mac_recipe.compatibility.build_hosts = vec![PlatformSelector::os(Os::Macos)];
+        assert!(policy.accepts_workload(&mac_recipe));
+
+        // Requiring macos-aarch64 via `--platform macos-aarch64 --require` matches.
+        let mut mac_req = base_spec();
+        mac_req.placement = PlacementChoice::Require {
+            platform: PlatformSelector::exact(Platform {
+                os: Os::Macos,
+                arch: Arch::Aarch64,
+            }),
+        };
+        assert!(policy.accepts_workload(&mac_req));
+
+        // iOS artifact target matches, while unrelated substrings like "curious" do not.
+        let mut ios = base_spec();
+        ios.compatibility.artifact_target = Some("aarch64-apple-ios-sim".into());
+        assert!(policy.accepts_workload(&ios));
+        ios.compatibility.artifact_target = Some("my-curious-app".into());
+        assert!(!policy.accepts_workload(&ios));
+
+        // Required capability matches.
+        let mut xcode = base_spec();
+        xcode.compatibility.requires = vec![CapabilityRequirement::named("Xcode")];
+        assert!(policy.accepts_workload(&xcode));
+
+        // Pool placement matches.
+        let mut pooled = base_spec();
+        pooled.placement = PlacementChoice::Pool {
+            pool: "apple".into(),
+        };
+        assert!(policy.accepts_workload(&pooled));
+
+        // Explicit machine pin matches.
+        let mut pinned = base_spec();
+        pinned.placement = PlacementChoice::Machine {
+            machine: "dictator".into(),
+        };
+        assert!(policy.accepts_workload(&pinned));
+
+        // `platform:any` is rejected by parser.
+        assert!("platform:any".parse::<DedicationRule>().is_err());
+        assert_eq!(
+            "pinned".parse::<DedicationRule>().unwrap(),
+            DedicationRule::PinnedOnly
+        );
     }
 }

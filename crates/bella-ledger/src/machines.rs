@@ -478,7 +478,7 @@ impl Ledger {
         machine: &MachineId,
         policy: &MachinePolicy,
     ) -> Result<MachinePolicy> {
-        self.update_machine_policy(actor, machine, policy, true)
+        self.update_machine_policy_fields(actor, machine, policy, true, true)
     }
 
     /// Preserve membership atomically on ordinary policy edits.
@@ -489,12 +489,42 @@ impl Ledger {
         policy: &MachinePolicy,
         change_physical_host: bool,
     ) -> Result<MachinePolicy> {
+        self.update_machine_policy_fields(actor, machine, policy, change_physical_host, false)
+    }
+
+    /// Replace a machine's policy while optionally preserving opt-in fields
+    /// that older clients do not send.
+    pub fn update_machine_policy_fields(
+        &self,
+        actor: &PrincipalId,
+        machine: &MachineId,
+        policy: &MachinePolicy,
+        change_physical_host: bool,
+        change_dedicated_to: bool,
+    ) -> Result<MachinePolicy> {
         self.write(|c| {
             let actor = require_role(c, actor, Role::Admin)?;
             let row = load(c, machine)?;
             let mut next = policy.clone();
             if !change_physical_host {
                 next.physical_host.clone_from(&row.policy.physical_host);
+            }
+            if !change_dedicated_to {
+                next.dedicated_to.clone_from(&row.policy.dedicated_to);
+            } else {
+                let mut normalized = Vec::with_capacity(next.dedicated_to.len());
+                for rule in next.dedicated_to {
+                    let rule = rule.canonical();
+                    if !rule.is_valid() {
+                        return Err(LedgerError::Invalid(format!(
+                            "invalid dedication rule `{rule}`"
+                        )));
+                    }
+                    if !normalized.contains(&rule) {
+                        normalized.push(rule);
+                    }
+                }
+                next.dedicated_to = normalized;
             }
             next.revision = row.policy.revision;
             if next == row.policy {

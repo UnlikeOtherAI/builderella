@@ -42,7 +42,7 @@ import {
 import { formatBytes, formatCpu, formatResources, formatTimestamp, shellQuote } from '../lib/format';
 import { cloudModeLabel, lifecycleLabel, profileDetail, profileLabel, roleLabel } from '../lib/labels';
 import { formatCountdown } from '../lib/lease';
-import { managedCeiling } from '../lib/policy';
+import { formatDedicationRule, managedCeiling, parseDedicationRules } from '../lib/policy';
 import { sameJson } from '../lib/same';
 import { machineStatus } from '../lib/status';
 
@@ -255,6 +255,7 @@ interface MachineDraft {
   diskMinGib: number | null;
   maxAttempts: number | null;
   requireAc: boolean;
+  dedicatedTo: string;
 }
 
 function draftOf(machine: MachineView): MachineDraft {
@@ -270,6 +271,7 @@ function draftOf(machine: MachineView): MachineDraft {
     diskMinGib: toGib(p.disk_free_floor_min_bytes),
     maxAttempts: p.max_concurrent_attempts ?? null,
     requireAc: p.require_ac_power,
+    dedicatedTo: p.dedicated_to.map(formatDedicationRule).join(', '),
   };
 }
 
@@ -281,6 +283,7 @@ export function policyFromDraft(base: MachinePolicy, draft: MachineDraft): Machi
       : null;
   const amount = (value: number | null, what: string) =>
     value === null || value < 0 ? `${what} must be zero or more.` : null;
+  const parsedDedication = parseDedicationRules(draft.dedicatedTo ?? '');
   const problem =
     percent(draft.cpuPercent, 'The CPU kept for the owner') ??
     percent(draft.memoryPercent, 'The memory kept for the owner') ??
@@ -290,7 +293,8 @@ export function policyFromDraft(base: MachinePolicy, draft: MachineDraft): Machi
     amount(draft.diskMinGib, 'The minimum free disk') ??
     (draft.maxAttempts !== null && (!Number.isInteger(draft.maxAttempts) || draft.maxAttempts < 1)
       ? 'Jobs at once must be a whole number of at least 1, or empty for no limit.'
-      : null);
+      : null) ??
+    (typeof parsedDedication === 'string' ? parsedDedication : null);
   if (problem) return problem;
   return {
     ...base,
@@ -303,6 +307,7 @@ export function policyFromDraft(base: MachinePolicy, draft: MachineDraft): Machi
     disk_free_floor_min_bytes: fromGib(draft.diskMinGib as number),
     max_concurrent_attempts: draft.maxAttempts ?? undefined,
     require_ac_power: draft.requireAc,
+    dedicated_to: parsedDedication as MachinePolicy['dedicated_to'],
   };
 }
 
@@ -315,7 +320,7 @@ function MachineForm({
   machine: MachineView;
   disabled: boolean;
   saving: boolean;
-  onSave: (body: { name?: string; policy?: MachinePolicy }) => void;
+  onSave: (body: { name?: string; policy?: MachinePolicy; change_dedicated_to?: boolean }) => void;
 }) {
   const initial = draftOf(machine);
   const [draft, setDraft] = useState(initial);
@@ -327,7 +332,9 @@ function MachineForm({
   const problem = nameProblem ?? (typeof policy === 'string' ? policy : null);
   const nameChanged = draft.name.trim() !== machine.name;
   const policyChanged = !sameJson(draftOf(machine), { ...draft, name: machine.name });
+  const dedicatedChanged = draft.dedicatedTo.trim() !== initial.dedicatedTo.trim();
   const hardware = machine.inventory.hardware;
+  const os = machine.inventory.os.platform.os;
   const after = typeof policy === 'string' ? null : managedCeiling(policy, hardware);
   const before = machine.managed_ceiling;
 
@@ -337,6 +344,7 @@ function MachineForm({
     onSave({
       ...(nameChanged ? { name: draft.name.trim() } : {}),
       ...(policyChanged ? { policy } : {}),
+      ...(dedicatedChanged ? { change_dedicated_to: true } : {}),
     });
   };
 
@@ -427,6 +435,50 @@ function MachineForm({
           checked={draft.requireAc}
           onChange={(value) => set('requireAc', value)}
         />
+        <h3 className="subhead">Dedicated workloads</h3>
+        <Field
+          label="Only accept matching jobs"
+          hint="Leave empty for general-purpose builds. Comma-separated rules: platform:<os>, target:<name>, capability:<name>, pool:<name>, or pinned."
+        >
+          {(id, hintId) => (
+            <input
+              id={id}
+              value={draft.dedicatedTo}
+              aria-describedby={hintId}
+              placeholder="general purpose (any compatible job)"
+              onChange={(event) => set('dedicatedTo', event.target.value)}
+              autoComplete="off"
+            />
+          )}
+        </Field>
+        <div className="actions actions-start">
+          {os === 'macos' ? (
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={() =>
+                set(
+                  'dedicatedTo',
+                  'platform:macos, target:ios, target:macos, capability:xcode, capability:ios-simulator, capability:swift',
+                )
+              }
+            >
+              Mac &amp; iOS only
+            </button>
+          ) : (
+            <button type="button" className="btn btn-small" onClick={() => set('dedicatedTo', `platform:${os}`)}>
+              This OS only
+            </button>
+          )}
+          <button type="button" className="btn btn-small" onClick={() => set('dedicatedTo', 'pinned')}>
+            Pinned only
+          </button>
+          {draft.dedicatedTo.trim() !== '' ? (
+            <button type="button" className="btn btn-small" onClick={() => set('dedicatedTo', '')}>
+              Clear (general purpose)
+            </button>
+          ) : null}
+        </div>
 
         <div className="ceiling" aria-live="polite">
           <p>

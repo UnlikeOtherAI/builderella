@@ -27,6 +27,46 @@ pub(super) fn output() -> Value {
             }
         })
     };
+    let machine = json!({
+        "type": "object",
+        "required": ["name", "id", "platform", "os_version", "profile", "lifecycle", "connected", "accepts_builds", "flags", "cpus", "memory_bytes", "enforcement", "active_attempts"],
+        "properties": {
+            "name": {"type": "string"},
+            "id": {"type": "string"},
+            "platform": {"type": "string", "description": "For example `macos-aarch64`."},
+            "os_version": {"type": "string"},
+            "profile": {"type": "string"},
+            "lifecycle": {"type": "string"},
+            "connected": {"type": "boolean"},
+            "accepts_builds": {"type": "boolean"},
+            "dedicated_to": {"type": "array", "items": {"type": "string"}, "description": "When present, this machine only accepts matching workloads (or jobs explicitly pinned to it)."},
+            "flags": {"type": "array", "items": {"type": "string"}, "description": "Conditions that currently limit the machine, such as draining, on_battery or stale."},
+            "cpus": amounts("CPUs"),
+            "memory_bytes": amounts("Bytes of memory"),
+            "tokens_free": {"type": "object", "description": "Free countable resources such as simulators, by name."},
+            "disk_bytes": {
+                "type": "object",
+                "description": "The work volume as last reported by the worker, and the free space it always keeps (the floor); below the floor the machine takes no new work.",
+                "properties": {
+                    "free": {"type": "integer"},
+                    "total": {"type": "integer"},
+                    "floor": {"type": "integer"}
+                }
+            },
+            "enforcement": {
+                "type": "object",
+                "description": "How strongly limits are enforced here: none, advisory, bounded_guest or hard.",
+                "required": ["cpu", "memory", "process_tree", "verified"],
+                "properties": {
+                    "cpu": {"type": "string"},
+                    "memory": {"type": "string"},
+                    "process_tree": {"type": "string"},
+                    "verified": {"type": "boolean", "description": "The controls were exercised by a self-test, not just detected."}
+                }
+            },
+            "active_attempts": {"type": "integer"}
+        }
+    });
     json!({
         "type": "object",
         "required": ["controller_version", "reconciling", "queued", "running", "environments", "machine_count", "machines", "machines_omitted", "warnings"],
@@ -39,45 +79,7 @@ pub(super) fn output() -> Value {
             "machine_count": {"type": "integer"},
             "machines": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "required": ["name", "id", "platform", "os_version", "profile", "lifecycle", "connected", "accepts_builds", "flags", "cpus", "memory_bytes", "enforcement", "active_attempts"],
-                    "properties": {
-                        "name": {"type": "string"},
-                        "id": {"type": "string"},
-                        "platform": {"type": "string", "description": "For example `macos-aarch64`."},
-                        "os_version": {"type": "string"},
-                        "profile": {"type": "string"},
-                        "lifecycle": {"type": "string"},
-                        "connected": {"type": "boolean"},
-                        "accepts_builds": {"type": "boolean"},
-                        "flags": {"type": "array", "items": {"type": "string"}, "description": "Conditions that currently limit the machine, such as draining, on_battery or stale."},
-                        "cpus": amounts("CPUs"),
-                        "memory_bytes": amounts("Bytes of memory"),
-                        "tokens_free": {"type": "object", "description": "Free countable resources such as simulators, by name."},
-                        "disk_bytes": {
-                            "type": "object",
-                            "description": "The work volume as last reported by the worker, and the free space it always keeps (the floor); below the floor the machine takes no new work.",
-                            "properties": {
-                                "free": {"type": "integer"},
-                                "total": {"type": "integer"},
-                                "floor": {"type": "integer"}
-                            }
-                        },
-                        "enforcement": {
-                            "type": "object",
-                            "description": "How strongly limits are enforced here: none, advisory, bounded_guest or hard.",
-                            "required": ["cpu", "memory", "process_tree", "verified"],
-                            "properties": {
-                                "cpu": {"type": "string"},
-                                "memory": {"type": "string"},
-                                "process_tree": {"type": "string"},
-                                "verified": {"type": "boolean", "description": "The controls were exercised by a self-test, not just detected."}
-                            }
-                        },
-                        "active_attempts": {"type": "integer"}
-                    }
-                }
+                "items": machine
             },
             "machines_omitted": {"type": "integer"},
             "warnings": {"type": "array", "items": {"type": "string"}, "description": "Queued jobs that cannot make progress and machines out of contact, each with its fix."}
@@ -108,6 +110,15 @@ fn machine(view: &MachineView) -> (Value, String) {
     entry.insert("lifecycle".into(), json!(tag(&view.lifecycle)));
     entry.insert("connected".into(), json!(view.connected));
     entry.insert("accepts_builds".into(), json!(view.policy.accept_builds));
+    if !view.policy.dedicated_to.is_empty() {
+        let rules: Vec<String> = view
+            .policy
+            .dedicated_to
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        entry.insert("dedicated_to".into(), json!(rules));
+    }
     entry.insert("flags".into(), json!(flags));
     entry.insert(
         "cpus".into(),
@@ -155,8 +166,13 @@ fn machine(view: &MachineView) -> (Value, String) {
     );
     entry.insert("active_attempts".into(), json!(view.attempts.len()));
 
+    let dedicated = if view.policy.dedicated_to.is_empty() {
+        String::new()
+    } else {
+        format!(" (dedicated to {})", view.policy.dedication_summary())
+    };
     let line = format!(
-        "- {label} [{platform} {}] {}{}, {}; cpu free {:.1} of {:.1} ({:.1} reserved); memory free {} of {} ({} reserved); enforcement cpu={} memory={} tree={}{}; flags: {}; active attempts: {}",
+        "- {label} [{platform} {}] {}{}, {}{dedicated}; cpu free {:.1} of {:.1} ({:.1} reserved); memory free {} of {} ({} reserved); enforcement cpu={} memory={} tree={}{}; flags: {}; active attempts: {}",
         name(&view.inventory.os.os_version),
         tag(&view.lifecycle),
         if view.connected {
