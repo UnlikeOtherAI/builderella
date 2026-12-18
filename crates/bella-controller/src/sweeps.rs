@@ -108,6 +108,19 @@ async fn expire_offers(app: &App) -> Result<(), LedgerError> {
             &target.machine_id,
             bella_scheduler::OfferSetback::Expired,
         );
+        let adaptive_update = lock(&app.adaptive).record_unresponsive(
+            &target.machine_id,
+            "offer expired unanswered",
+            now,
+        );
+        if let Some(record) = adaptive_update {
+            warn!(
+                machine_id = %target.machine_id,
+                cpu_scale_bps = record.cpu_scale_bps,
+                "lowered adaptive load cap after expired offer"
+            );
+            app.save_adaptive(record).await;
+        }
         let revoke = ControllerCommand::Revoke {
             attempt: target.attempt,
             reason: "the offer expired".into(),
@@ -207,6 +220,20 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
                 if stale && !flagged_stale {
                     changed |= ledger.set_machine_condition(&view.id, AvailabilityFlag::Stale, true)?;
                     warn!(machine_id = %view.id, silent_ms = silent.as_millis() as u64, "machine is stale: no new offers");
+                    if view.has_held_attempts {
+                        let reason = format!(
+                            "heartbeat went stale ({}ms silent) while running work",
+                            silent.as_millis() as u64
+                        );
+                        if let Some(record) = lock(&shared.adaptive).record_unresponsive(&view.id, reason, now) {
+                            warn!(
+                                machine_id = %view.id,
+                                cpu_scale_bps = record.cpu_scale_bps,
+                                "lowered adaptive load cap after worker went stale under load"
+                            );
+                            ledger.save_machine_adaptation(&record)?;
+                        }
+                    }
                 }
                 if unreachable && !flagged_unreachable {
                     changed |=
@@ -217,6 +244,20 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
                         has_held_attempts = view.has_held_attempts,
                         "machine is unreachable: its reservations stay held and its attempts are uncertain"
                     );
+                    if view.has_held_attempts {
+                        let reason = format!(
+                            "machine became unreachable ({}ms silent) while running work",
+                            silent.as_millis() as u64
+                        );
+                        if let Some(record) = lock(&shared.adaptive).record_unresponsive(&view.id, reason, now) {
+                            warn!(
+                                machine_id = %view.id,
+                                cpu_scale_bps = record.cpu_scale_bps,
+                                "lowered adaptive load cap after worker became unreachable under load"
+                            );
+                            ledger.save_machine_adaptation(&record)?;
+                        }
+                    }
                 }
                 if !stale && view.connected && (flagged_stale || flagged_unreachable) {
                     // Heard from again, but the flags were not cleared by a

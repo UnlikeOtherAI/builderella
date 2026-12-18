@@ -5,7 +5,9 @@
 //! projects and sessions by id), so equal inputs give equal outputs however
 //! the caller ordered its vectors.
 
-use crate::eligibility::{Fleet, MachineLoad, held_back_blocker_labeled, load_blocker_labeled};
+use crate::eligibility::{
+    Fleet, MachineLoad, held_back_blocker_labeled, load_blocker_labeled, scaled_cpu_milli,
+};
 use crate::model::{FleetState, PlannedOffer, ProjectState, QueuedJob, Schedule, SchedulerConfig};
 use crate::share::cmp_weighted;
 use crate::units;
@@ -32,8 +34,10 @@ const BAND_ORDER: [Priority; BANDS] = [
 type MachineRankKey = (
     bool,
     Option<Reverse<(u64, u64)>>,
-    bool,
     u32,
+    bool,
+    bool,
+    u64,
     Option<u64>,
     Reverse<u64>,
     usize,
@@ -746,11 +750,36 @@ impl<'a> Pass<'a> {
         let free_mem = free_mem.saturating_sub(peak.memory_bytes);
         let free_disk = free_disk.saturating_sub(peak.disk_bytes);
         let headroom = fleet.totals.headroom_scalars(free_cpu, free_mem, free_disk);
+        let ratio_bps = |used: u64, cap: u64| -> u64 {
+            if cap == 0 || used == 0 {
+                0
+            } else {
+                u64::try_from((u128::from(used) * 10_000) / u128::from(cap))
+                    .unwrap_or(u64::MAX)
+                    .min(20_000)
+            }
+        };
+        let own_cpu_cap = scaled_cpu_milli(load.capacity.cpu_milli, load.adaptive_cpu_scale_bps);
+        let own_total_cpu = scaled_cpu_milli(load.total_cpu_milli, load.adaptive_cpu_scale_bps);
+        let mut current_cpu_bps = ratio_bps(load.reserved.cpu_milli, own_cpu_cap)
+            .max(ratio_bps(load.live_cpu_used_milli, own_total_cpu));
+        if let Some(p) = &load.physical {
+            let p_cap = scaled_cpu_milli(p.capacity.cpu_milli, p.adaptive_cpu_scale_bps);
+            let p_total = scaled_cpu_milli(p.total_cpu_milli, p.adaptive_cpu_scale_bps);
+            current_cpu_bps = current_cpu_bps
+                .max(ratio_bps(p.reserved.cpu_milli, p_cap))
+                .max(ratio_bps(p.live_cpu_used_milli, p_total));
+        }
+        let spillover_bps = u64::from(fleet.state.config.cpu_spillover_bps);
+        let over_spillover = spillover_bps > 0 && current_cpu_bps >= spillover_bps;
+        let saturated_cpu_bps = if over_spillover { current_cpu_bps } else { 0 };
         (
             misses_preference,
             urgent.then_some(Reverse((free_cpu, free_mem))),
-            protected,
             depended_on,
+            over_spillover,
+            protected,
+            saturated_cpu_bps,
             service_ms,
             Reverse(headroom),
             mi,

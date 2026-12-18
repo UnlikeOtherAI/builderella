@@ -51,6 +51,38 @@ pub fn effective_capacity(
     }
 }
 
+/// Normalize an adaptive CPU scale into `1000..=10_000` basis points.
+/// `0` or values `>= 10_000` mean 100% (no reduction).
+pub(crate) fn normalized_scale_bps(scale_bps: u16) -> u16 {
+    if scale_bps == 0 || scale_bps >= 10_000 {
+        10_000
+    } else {
+        scale_bps.max(1000)
+    }
+}
+
+/// Scale a CPU capacity in milli-CPUs by `scale_bps` (in basis points),
+/// never dropping below 1 CPU (or `cpu_milli` itself when smaller).
+pub(crate) fn scaled_cpu_milli(cpu_milli: u64, scale_bps: u16) -> u64 {
+    let scale = normalized_scale_bps(scale_bps);
+    if scale >= 10_000 || cpu_milli == 0 {
+        return cpu_milli;
+    }
+    let scaled =
+        u64::try_from(u128::from(cpu_milli) * u128::from(scale) / 10_000).unwrap_or(cpu_milli);
+    scaled.max(cpu_milli.min(1000))
+}
+
+/// Total host CPU capacity in milli-CPUs from `logical_cpus`, falling back to
+/// `managed_ceiling.cpu_milli`.
+pub(crate) fn total_cpu_milli(machine: &MachineState) -> u64 {
+    if machine.logical_cpus > 0 {
+        u64::from(machine.logical_cpus) * 1000
+    } else {
+        machine.managed_ceiling.cpu_milli
+    }
+}
+
 /// What a machine holds while a schedule is being computed.
 #[derive(Clone, Debug)]
 pub(crate) struct MachineLoad {
@@ -58,6 +90,9 @@ pub(crate) struct MachineLoad {
     pub capacity: ResourceVector,
     pub reserved: ResourceVector,
     pub held_attempts: u32,
+    pub live_cpu_used_milli: u64,
+    pub total_cpu_milli: u64,
+    pub adaptive_cpu_scale_bps: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +102,9 @@ pub(crate) struct PhysicalLoad {
     pub quarantined: ResourceVector,
     pub attempts: u32,
     pub limit: Option<u32>,
+    pub live_cpu_used_milli: u64,
+    pub total_cpu_milli: u64,
+    pub adaptive_cpu_scale_bps: u16,
 }
 
 impl MachineState {
@@ -85,6 +123,9 @@ impl MachineLoad {
             ),
             reserved: machine.reserved.clone(),
             held_attempts: machine.held_attempts,
+            live_cpu_used_milli: machine.live_cpu_used_milli,
+            total_cpu_milli: total_cpu_milli(machine),
+            adaptive_cpu_scale_bps: normalized_scale_bps(machine.adaptive_cpu_scale_bps),
         }
     }
 }
@@ -475,14 +516,25 @@ impl<'a> Fleet<'a> {
             quarantined: ResourceVector::ZERO,
             attempts: 0,
             limit: host.policy.max_concurrent_attempts,
+            live_cpu_used_milli: host.live_cpu_used_milli,
+            total_cpu_milli: total_cpu_milli(host),
+            adaptive_cpu_scale_bps: normalized_scale_bps(host.adaptive_cpu_scale_bps),
         };
         let mut shared = false;
+        let mut guest_live_cpu = 0u64;
         for member in self.machines.iter().filter(|m| m.host() == machine.host()) {
-            shared |= member.policy.physical_host.is_some();
+            if member.policy.physical_host.is_some() {
+                shared = true;
+                guest_live_cpu = guest_live_cpu.saturating_add(member.live_cpu_used_milli);
+            }
             group.reserved.add_assign_saturating(&member.reserved);
             group.quarantined.add_assign_saturating(&member.quarantined);
             group.attempts = group.attempts.saturating_add(member.held_attempts);
+            group.adaptive_cpu_scale_bps = group
+                .adaptive_cpu_scale_bps
+                .min(normalized_scale_bps(member.adaptive_cpu_scale_bps));
         }
+        group.live_cpu_used_milli = group.live_cpu_used_milli.max(guest_live_cpu);
         load.physical = shared.then_some(group);
         load
     }
@@ -667,12 +719,33 @@ impl<'a> Fleet<'a> {
             {
                 return false;
             }
+            if p.attempts > 0 && p.adaptive_cpu_scale_bps < 10_000 {
+                let cap = scaled_cpu_milli(p.capacity.cpu_milli, p.adaptive_cpu_scale_bps);
+                if p.reserved
+                    .cpu_milli
+                    .saturating_add(job.spec.envelope.peak.cpu_milli)
+                    > cap
+                {
+                    return false;
+                }
+            }
         }
         if !load
             .reserved
             .sum_fits_within(&job.spec.envelope.peak, &load.capacity)
         {
             return false;
+        }
+        if load.held_attempts > 0 && load.adaptive_cpu_scale_bps < 10_000 {
+            let cap = scaled_cpu_milli(load.capacity.cpu_milli, load.adaptive_cpu_scale_bps);
+            if load
+                .reserved
+                .cpu_milli
+                .saturating_add(job.spec.envelope.peak.cpu_milli)
+                > cap
+            {
+                return false;
+            }
         }
         if self.is_host_blocked(job, mi) || self.physical_host_blocked(job, machine) {
             return false;
@@ -1208,46 +1281,86 @@ pub(crate) fn load_blocker_labeled(
                 ),
             ));
         }
+        if p.attempts > 0 && p.adaptive_cpu_scale_bps < 10_000 {
+            let cap = scaled_cpu_milli(p.capacity.cpu_milli, p.adaptive_cpu_scale_bps);
+            if p.reserved.cpu_milli.saturating_add(peak.cpu_milli) > cap {
+                let pct = p.adaptive_cpu_scale_bps / 100;
+                let free = cap.saturating_sub(p.reserved.cpu_milli);
+                return Some(blocker_labeled(
+                    machine_label,
+                    Code::WaitingForCapacity,
+                    false,
+                    format!(
+                        "shared physical host adaptive load cap ({pct}%) needs {}; {} free ({} of {} reserved)",
+                        units::amount("cpu", peak.cpu_milli),
+                        units::bare("cpu", free),
+                        units::bare("cpu", p.reserved.cpu_milli),
+                        units::bare("cpu", cap),
+                    ),
+                ));
+            }
+        }
     }
-    let short = load.reserved.sum_first_shortfall(peak, &load.capacity)?;
-    let dim = short.dimension.as_str();
-    let capacity = short.available;
-    let reserved = units::dimension_of(&load.reserved, dim);
-    let wanted = units::dimension_of(peak, dim);
-    let free = capacity.saturating_sub(reserved);
+    if let Some(short) = load.reserved.sum_first_shortfall(peak, &load.capacity) {
+        let dim = short.dimension.as_str();
+        let capacity = short.available;
+        let reserved = units::dimension_of(&load.reserved, dim);
+        let wanted = units::dimension_of(peak, dim);
+        let free = capacity.saturating_sub(reserved);
 
-    let mut message = if wanted == 0 {
-        format!(
-            "{} is over-committed: {} reserved of {} grantable{}",
-            dim.strip_prefix("token:").unwrap_or(dim),
-            units::bare(dim, reserved),
-            units::bare(dim, capacity),
-            rounded_shortfall(dim, reserved, capacity)
-        )
-    } else {
-        format!(
-            "needs {}; {} free ({} of {} reserved){}",
-            units::amount(dim, wanted),
-            units::bare(dim, free),
-            units::bare(dim, reserved),
-            units::bare(dim, capacity),
-            rounded_shortfall(dim, wanted, free)
-        )
-    };
-    let ceiling = units::dimension_of(&machine.managed_ceiling, dim);
-    if capacity < ceiling {
-        message.push_str(&format!(
-            "; the worker currently grants {} of its {} ceiling",
-            units::bare(dim, capacity),
-            units::bare(dim, ceiling)
+        let mut message = if wanted == 0 {
+            format!(
+                "{} is over-committed: {} reserved of {} grantable{}",
+                dim.strip_prefix("token:").unwrap_or(dim),
+                units::bare(dim, reserved),
+                units::bare(dim, capacity),
+                rounded_shortfall(dim, reserved, capacity)
+            )
+        } else {
+            format!(
+                "needs {}; {} free ({} of {} reserved){}",
+                units::amount(dim, wanted),
+                units::bare(dim, free),
+                units::bare(dim, reserved),
+                units::bare(dim, capacity),
+                rounded_shortfall(dim, wanted, free)
+            )
+        };
+        let ceiling = units::dimension_of(&machine.managed_ceiling, dim);
+        if capacity < ceiling {
+            message.push_str(&format!(
+                "; the worker currently grants {} of its {} ceiling",
+                units::bare(dim, capacity),
+                units::bare(dim, ceiling)
+            ));
+        }
+        return Some(blocker_labeled(
+            machine_label,
+            Code::WaitingForCapacity,
+            false,
+            message,
         ));
     }
-    Some(blocker_labeled(
-        machine_label,
-        Code::WaitingForCapacity,
-        false,
-        message,
-    ))
+    if load.held_attempts > 0 && load.adaptive_cpu_scale_bps < 10_000 {
+        let cap = scaled_cpu_milli(load.capacity.cpu_milli, load.adaptive_cpu_scale_bps);
+        if load.reserved.cpu_milli.saturating_add(peak.cpu_milli) > cap {
+            let pct = load.adaptive_cpu_scale_bps / 100;
+            let free = cap.saturating_sub(load.reserved.cpu_milli);
+            return Some(blocker_labeled(
+                machine_label,
+                Code::WaitingForCapacity,
+                false,
+                format!(
+                    "adaptive load cap ({pct}%) needs {}; {} free ({} of {} reserved)",
+                    units::amount("cpu", peak.cpu_milli),
+                    units::bare("cpu", free),
+                    units::bare("cpu", load.reserved.cpu_milli),
+                    units::bare("cpu", cap),
+                ),
+            ));
+        }
+    }
+    None
 }
 
 /// Two different byte counts can round to the same display value.

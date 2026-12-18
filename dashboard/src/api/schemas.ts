@@ -632,6 +632,17 @@ export const ActiveAttemptView = z.object({
 });
 export type ActiveAttemptView = z.infer<typeof ActiveAttemptView>;
 
+export const AdaptiveLoadView = z.object({
+  cpu_scale_bps: z.number(),
+  avg_cpu_used_milli: u64,
+  avg_cpu_percent: z.number(),
+  clean_runs: u32,
+  distress_events: u32,
+  last_distress_at: opt(millis),
+  last_distress_reason: opt(z.string()),
+});
+export type AdaptiveLoadView = z.infer<typeof AdaptiveLoadView>;
+
 export const MachineView = z.object({
   id: MachineId,
   name: z.string(),
@@ -648,6 +659,7 @@ export const MachineView = z.object({
   reserved: ResourceVector,
   enforcement: EnforcementReport,
   attempts: list(ActiveAttemptView),
+  adaptive: opt(AdaptiveLoadView),
 });
 export type MachineView = z.infer<typeof MachineView>;
 

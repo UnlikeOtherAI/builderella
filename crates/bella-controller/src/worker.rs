@@ -292,6 +292,7 @@ async fn handshake(app: &App, conn: &Arc<Conn>, hello: Hello) -> Result<Session,
         .await
         .map_err(|error| error.to_string())?;
     lock(&app.out_of_contact).remove(&machine);
+    lock(&app.adaptive).reset_connection(&machine);
     for verdict in &verdicts {
         info!(
             attempt_id = %verdict.attempt.attempt_id,
@@ -636,6 +637,17 @@ impl Session {
         self.frames_since_heartbeat = 0;
 
         let machine = self.machine().clone();
+        let adaptive_update = {
+            let now = self.app.now();
+            lock(&self.app.adaptive).observe_heartbeat(
+                &machine,
+                &heartbeat.telemetry,
+                &heartbeat.flags,
+                !heartbeat.attempts.is_empty(),
+                self.app.tuning.telemetry_stale_after,
+                now,
+            )
+        };
         let was_out_of_contact = lock(&self.app.out_of_contact).contains(&machine);
         let recorded = self
             .app
@@ -644,6 +656,9 @@ impl Session {
                 if was_out_of_contact {
                     ledger.set_machine_condition(&machine, AvailabilityFlag::Stale, false)?;
                     ledger.set_machine_condition(&machine, AvailabilityFlag::Unreachable, false)?;
+                }
+                if let Some(record) = adaptive_update {
+                    ledger.save_machine_adaptation(&record)?;
                 }
                 let policy = if outcome.policy_stale {
                     Some(ledger.machine_policy(&machine)?)
@@ -967,6 +982,12 @@ impl Session {
                         lock(&self.app.pending_cancels).remove(&attempt.attempt_id);
                         lock(&self.app.finish_sent).remove(&attempt.attempt_id);
                         lock(&self.app.forced_reconciles).remove(&attempt.attempt_id);
+                        let now = self.app.now();
+                        let updated =
+                            lock(&self.app.adaptive).record_clean_run(self.machine(), now);
+                        if let Some(record) = updated {
+                            self.app.save_adaptive(record).await;
+                        }
                     }
                     self.app.changed();
                 }

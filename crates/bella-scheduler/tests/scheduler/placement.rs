@@ -334,3 +334,85 @@ fn an_offer_carries_what_was_reserved_and_what_it_was_checked_against() {
     assert_eq!(offer.max_concurrent, Some(3));
     assert!(plan.reasons.is_empty());
 }
+
+#[test]
+fn busy_powerful_machine_spills_over_to_calmer_smaller_machine() {
+    let p = project("app");
+    let mut big = machine("big", 32, 128);
+    let small = machine("small", 8, 16);
+    let mut work = job("build", &p, 0, spec(4, 8));
+    work.service_ms.insert(big.id.clone(), 10_000);
+    work.service_ms.insert(small.id.clone(), 25_000);
+
+    // Below 75% live CPU: the faster big machine wins.
+    big.live_cpu_used_milli = 16_000; // 50%
+    let calm = fleet(
+        vec![big.clone(), small.clone()],
+        vec![p.clone()],
+        vec![work.clone()],
+    );
+    assert_eq!(offered_machine(&schedule(&calm), &work), big.id);
+
+    // At 80% live CPU (>= 75% spillover threshold): spill to the calmer smaller machine
+    // despite big having faster service_ms and more absolute headroom.
+    big.live_cpu_used_milli = 25_600; // 80%
+    let hot = fleet(
+        vec![big.clone(), small.clone()],
+        vec![p.clone()],
+        vec![work.clone()],
+    );
+    assert_eq!(offered_machine(&schedule(&hot), &work), small.id);
+
+    // Same spillover triggers from high reserved CPU (24/32 = 75%).
+    big.live_cpu_used_milli = 0;
+    big.reserved = vector(24, 16);
+    let reserved_hot = fleet(vec![big, small.clone()], vec![p], vec![work.clone()]);
+    assert_eq!(offered_machine(&schedule(&reserved_hot), &work), small.id);
+}
+
+#[test]
+fn physical_host_live_cpu_spills_guest_work_to_calmer_machine() {
+    let p = project("app");
+    let mut host = machine("maxis", 32, 128);
+    host.live_cpu_used_milli = 29_000; // 90.6% live CPU on physical host
+    let mut guest = machine("maxis-linux", 32, 64);
+    guest.policy.physical_host = Some(host.id.clone());
+    guest.live_cpu_used_milli = 1_500; // 4.7% inside WSL
+    let calm = machine("liberator", 8, 16);
+    let work = job("build", &p, 0, spec(4, 8));
+
+    let state = fleet(vec![host, guest, calm.clone()], vec![p], vec![work.clone()]);
+    assert_eq!(offered_machine(&schedule(&state), &work), calm.id);
+}
+
+#[test]
+fn adaptive_cpu_cap_limits_concurrent_stacking_but_allows_idle_recovery() {
+    let p = project("app");
+    let mut box_ = machine("box", 16, 64);
+    box_.adaptive_cpu_scale_bps = 7500; // 75% -> 12 CPUs effective cap when busy
+
+    // Idle machine can still take a single job up to its normal capacity so it
+    // can run cleanly and recover.
+    let single = job("single", &p, 0, spec(14, 8));
+    let idle_plan = schedule(&fleet(
+        vec![box_.clone()],
+        vec![p.clone()],
+        vec![single.clone()],
+    ));
+    assert_eq!(offered_machine(&idle_plan, &single), box_.id);
+
+    // Once holding an attempt, a second job that crosses the 12-CPU adaptive
+    // cap is held back with an explicit adaptive-cap explanation.
+    box_.held_attempts = 1;
+    box_.reserved = vector(10, 8);
+    let second = job("second", &p, 0, spec(4, 8));
+    let busy_plan = schedule(&fleet(vec![box_], vec![p], vec![second.clone()]));
+    assert!(busy_plan.offers.is_empty());
+    let reason = reason_for(&busy_plan, &second);
+    assert_eq!(reason.code, Code::WaitingForCapacity);
+    assert!(
+        reason.message.contains("adaptive load cap (75%)"),
+        "{}",
+        reason.message
+    );
+}

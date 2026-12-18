@@ -214,6 +214,7 @@ fn machine(host: Host, load: Load) -> MachineView {
         effective_budget: Some(effective_budget),
         reserved: ResourceVector::ZERO,
         attempts: Vec::new(),
+        adaptive: None,
     }
 }
 

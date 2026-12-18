@@ -61,6 +61,15 @@ pub struct MachineState {
     pub case_sensitive_fs: bool,
     /// The worker can create symbolic links on its work volume.
     pub supports_symlinks: bool,
+    /// Total logical CPUs on this host (from inventory). When `0`, falls back
+    /// to `managed_ceiling.cpu_milli / 1000`.
+    pub logical_cpus: u32,
+    /// Smoothed rolling average total CPU usage reported by host telemetry,
+    /// in milli-CPUs (`0` when unknown).
+    pub live_cpu_used_milli: u64,
+    /// Learned adaptive CPU ceiling scale in basis points (`1000..=10000`).
+    /// `0` or `>= 10_000` means 100% (no reduction).
+    pub adaptive_cpu_scale_bps: u16,
 }
 
 /// One job waiting in the queue.
@@ -197,6 +206,10 @@ pub struct SchedulerConfig {
     pub starvation_threshold_ms: u64,
     /// Telemetry older than this makes a machine ineligible for offers.
     pub stale_telemetry_ms: u64,
+    /// CPU utilization threshold in basis points (`0..=10_000`, default 7500 =
+    /// 75%) above which a machine spills overflow to less-busy eligible
+    /// machines even if they are smaller or slower. `0` disables spillover.
+    pub cpu_spillover_bps: u16,
 }
 
 impl Default for SchedulerConfig {
@@ -208,6 +221,7 @@ impl Default for SchedulerConfig {
             starvation_threshold_ms: 10 * 60 * 1000,
             stale_telemetry_ms: u64::try_from(defaults::TELEMETRY_STALE_AFTER.as_millis())
                 .unwrap_or(u64::MAX),
+            cpu_spillover_bps: 7500,
         }
     }
 }

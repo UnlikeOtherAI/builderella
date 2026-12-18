@@ -9,8 +9,9 @@ use crate::db::{
 use crate::events::emit;
 use crate::identity::{consume_pairing_code, ensure_hash_unused, require_role};
 use crate::{
-    EnrolledMachine, HeartbeatOutcome, HeldAttemptSummary, Ledger, LedgerError, MachineLiveness,
-    MachineStatus, NewMachine, Result, SchedulerSnapshot, environments, jobs, projects,
+    AdaptiveRecord, EnrolledMachine, HeartbeatOutcome, HeldAttemptSummary, Ledger, LedgerError,
+    MachineLiveness, MachineStatus, NewMachine, Result, SchedulerSnapshot, environments, jobs,
+    projects,
 };
 use bella_core::UnixMillis;
 use bella_core::api::{ActiveAttemptView, EntityKind, MachineView, Role};
@@ -149,6 +150,7 @@ fn assemble_status(c: &Ctx<'_>, row: MachineRow, held: MachineHeld) -> MachineSt
         effective_budget: row.effective_budget,
         reserved: held.reserved,
         attempts: held.active,
+        adaptive: None,
     };
     MachineStatus {
         view,
@@ -955,6 +957,64 @@ impl Ledger {
                     })
                 },
             )
+        })
+    }
+
+    /// Load every persisted per-machine adaptive load state.
+    pub fn load_machine_adaptations(&self) -> Result<Vec<AdaptiveRecord>> {
+        self.read(|c| {
+            all_rows(
+                c.conn,
+                "SELECT machine_id, cpu_scale_bps, clean_runs, distress_events,
+                        last_distress_at, last_distress_reason, updated_at
+                 FROM machine_adaptation",
+                params![],
+                |r| {
+                    let scale = u16::try_from(uint(r, 1)?).unwrap_or(10_000);
+                    let clean_runs = u32::try_from(uint(r, 2)?).unwrap_or(u32::MAX);
+                    let distress_events = u32::try_from(uint(r, 3)?).unwrap_or(u32::MAX);
+                    let last_distress_reason: Option<String> = r.get(5)?;
+                    Ok(AdaptiveRecord {
+                        machine_id: id(r, 0)?,
+                        cpu_scale_bps: scale,
+                        clean_runs,
+                        distress_events,
+                        last_distress_at: opt_time(r, 4)?,
+                        last_distress_reason,
+                        updated_at: UnixMillis(uint(r, 6)?),
+                    })
+                },
+            )
+        })
+    }
+
+    /// Persist one machine's updated adaptive load state.
+    pub fn save_machine_adaptation(&self, record: &AdaptiveRecord) -> Result<()> {
+        self.write(|c| {
+            exec(
+                c.conn,
+                "INSERT INTO machine_adaptation (
+                     machine_id, cpu_scale_bps, clean_runs, distress_events,
+                     last_distress_at, last_distress_reason, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (machine_id) DO UPDATE SET
+                     cpu_scale_bps = excluded.cpu_scale_bps,
+                     clean_runs = excluded.clean_runs,
+                     distress_events = excluded.distress_events,
+                     last_distress_at = excluded.last_distress_at,
+                     last_distress_reason = excluded.last_distress_reason,
+                     updated_at = excluded.updated_at",
+                params![
+                    record.machine_id.as_str(),
+                    i64::from(record.cpu_scale_bps),
+                    i64::from(record.clean_runs),
+                    i64::from(record.distress_events),
+                    record.last_distress_at.map(ms),
+                    record.last_distress_reason.as_deref(),
+                    ms(record.updated_at),
+                ],
+            )?;
+            Ok(())
         })
     }
 

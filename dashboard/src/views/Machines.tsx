@@ -111,6 +111,14 @@ function MachinesBody({ fleet }: { fleet: FleetOverview }) {
                     </td>
                     <td data-label="CPU" className="cell-bar">
                       <LoadBar label="CPU" capacity={capacity.cpu} format={formatCpu} />
+                      {machine.adaptive ? (
+                        <span className="cell-sub">
+                          Live avg {machine.adaptive.avg_cpu_percent}%
+                          {machine.adaptive.cpu_scale_bps < 10_000
+                            ? ` · adaptive cap ${Math.floor(machine.adaptive.cpu_scale_bps / 100)}%`
+                            : ''}
+                        </span>
+                      ) : null}
                     </td>
                     <td data-label="Memory" className="cell-bar">
                       <LoadBar label="Memory" capacity={capacity.memory} format={formatBytes} />

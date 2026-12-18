@@ -32,14 +32,17 @@ pub(crate) async fn overview(
     let reconciling = app.is_reconciling();
     let now = app.now();
     let thresholds = app.tuning.warnings;
-    Ok(Json(
-        app.db(move |ledger| {
+    let mut overview = app
+        .db(move |ledger| {
             let mut overview = ledger.fleet_overview(CONTROLLER_VERSION, reconciling)?;
             overview.warnings = warnings::fleet(ledger, None, now, &thresholds)?;
             Ok(overview)
         })
-        .await?,
-    ))
+        .await?;
+    for machine in &mut overview.machines {
+        app.attach_adaptive(machine);
+    }
+    Ok(Json(overview))
 }
 
 /// `GET /machines/{id}`.
@@ -49,7 +52,9 @@ pub(crate) async fn machine(
     ApiPath(id): ApiPath,
 ) -> ApiResult<Json<MachineView>> {
     let id: MachineId = parse_id(&id)?;
-    Ok(Json(app.db(move |ledger| ledger.machine_view(&id)).await?))
+    let mut view = app.db(move |ledger| ledger.machine_view(&id)).await?;
+    app.attach_adaptive(&mut view);
+    Ok(Json(view))
 }
 
 fn validate_policy(policy: &MachinePolicy) -> ApiResult<()> {
@@ -180,6 +185,8 @@ pub(crate) async fn update_machine(
         retire,
         "machine updated"
     );
+    let mut view = view;
+    app.attach_adaptive(&mut view);
     Ok(Json(view))
 }
 

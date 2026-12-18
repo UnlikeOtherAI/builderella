@@ -1,6 +1,7 @@
 //! State shared by the HTTP handlers, the worker hub, the dispatch loop
 //! and the sweeps.
 
+use crate::adaptive::AdaptiveTracker;
 use crate::config::Tuning;
 use crate::error::Failure;
 use crate::hub::Hub;
@@ -147,6 +148,8 @@ pub(crate) struct Shared {
     /// collection. Objects only disappear through a collection, so these
     /// need no second look until the next one.
     pub complete_snapshots: Mutex<HashSet<SnapshotId>>,
+    /// Learned per-machine adaptive load caps and rolling CPU usage samples.
+    pub adaptive: Mutex<AdaptiveTracker>,
     pub shutdown: CancellationToken,
 }
 
@@ -161,6 +164,10 @@ impl Shared {
         public_url: ControllerUrl,
     ) -> Self {
         let limiter = EnrollLimiter::new(tuning.enroll_limits);
+        let mut adaptive = AdaptiveTracker::default();
+        if let Ok(records) = ledger.load_machine_adaptations() {
+            adaptive.hydrate(records);
+        }
         Self {
             epoch: ledger.epoch(),
             fleet_id: ledger.fleet_id().clone(),
@@ -185,6 +192,7 @@ impl Shared {
             auth_cache: Mutex::new((0, HashMap::new())),
             gc_gate: RwLock::new(()),
             complete_snapshots: Mutex::new(HashSet::new()),
+            adaptive: Mutex::new(adaptive),
             shutdown: CancellationToken::new(),
         }
     }
@@ -254,5 +262,22 @@ impl Shared {
         let entry = rejections.entry(job.clone()).or_default();
         entry.retain(|(id, _, _)| id != machine);
         entry.push((machine.clone(), until, setback));
+    }
+
+    /// Persist a machine's updated adaptive load record to the ledger.
+    pub(crate) async fn save_adaptive(self: &Arc<Self>, record: bella_ledger::AdaptiveRecord) {
+        if let Err(error) = self
+            .db(move |ledger| ledger.save_machine_adaptation(&record))
+            .await
+        {
+            tracing::warn!(%error, "could not persist machine adaptive load state");
+        }
+    }
+
+    /// Populate `MachineView::adaptive` from the in-memory tracker.
+    pub(crate) fn attach_adaptive(&self, view: &mut bella_core::api::MachineView) {
+        let fallback_cpu = view.telemetry.as_ref().map(|t| t.cpu_used_milli);
+        let logical_cpus = view.inventory.hardware.logical_cpus;
+        view.adaptive = Some(lock(&self.adaptive).view(&view.id, logical_cpus, fallback_cpu));
     }
 }

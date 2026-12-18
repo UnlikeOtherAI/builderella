@@ -187,14 +187,26 @@ fn machine_line(machine: &MachineView) -> String {
         ),
         None => String::new(),
     };
+    let live_suffix = match &machine.adaptive {
+        Some(adaptive) if adaptive.cpu_scale_bps < 10_000 => format!(
+            " (live {}%, adaptive {}%)",
+            adaptive.avg_cpu_percent,
+            adaptive.cpu_scale_bps / 100
+        ),
+        Some(adaptive) if machine.telemetry.is_some() => {
+            format!(" (live {}%)", adaptive.avg_cpu_percent)
+        }
+        _ => String::new(),
+    };
     format!(
-        "{:<20} {}  {:<12} {:<10} cpu {}/{}  mem {}/{}  {}{}{}",
+        "{:<20} {}  {:<12} {:<10} cpu {}/{}{}  mem {}/{}  {}{}{}",
         machine.name,
         machine.id,
         state,
         wire_name(&machine.lifecycle),
         format_cpus(machine.reserved.cpu_milli),
         format_cpus(machine.managed_ceiling.cpu_milli),
+        live_suffix,
         crate::output::human_bytes(machine.reserved.memory_bytes),
         crate::output::human_bytes(machine.managed_ceiling.memory_bytes),
         disk,

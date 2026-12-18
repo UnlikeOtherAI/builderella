@@ -59,6 +59,9 @@ pub fn machine(name: &str, cpus: u64, memory_gib: u64) -> MachineState {
         enforcement: EnforcementReport::none(),
         case_sensitive_fs: true,
         supports_symlinks: true,
+        logical_cpus: u32::try_from(cpus).unwrap_or(u32::MAX),
+        live_cpu_used_milli: 0,
+        adaptive_cpu_scale_bps: 10_000,
     }
 }
 
