@@ -230,6 +230,12 @@ fn create_offer(
 
     check_physical_budget(c, &machine, reservation, &held, &job)?;
     let spec = jobs::load_spec(c, job_id)?;
+    if !machine.policy.accepts_workload(&spec) {
+        return Err(LedgerError::PolicyDenied(format!(
+            "machine {machine_id} is dedicated to {}",
+            machine.policy.dedication_summary()
+        )));
+    }
     let snapshot = projects::snapshot(c, &job.snapshot_id)?;
     let attempt = AttemptRef {
         attempt_id: AttemptId::generate(),

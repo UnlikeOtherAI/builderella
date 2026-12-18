@@ -763,3 +763,101 @@ async fn the_dashboard_is_served_with_its_security_headers() {
         assert_eq!(response.status(), 404, "{path}");
     }
 }
+
+#[tokio::test]
+async fn dedicated_machine_policy_round_trips_and_filters_plans() {
+    use bella_core::api::{MachineView, PlanRequest, PlanResponse};
+    use bella_core::machine::DedicationRule;
+    use bella_core::platform::{Arch, Os, Platform, PlatformSelector};
+
+    let harness = Harness::start().await;
+    let developer = harness.developer().await;
+    let enrolled = harness.enroll("dictator", 10, 32).await;
+    let machine_path = format!("/machines/{}", enrolled.machine_id);
+    let view = harness.machine(&enrolled.machine_id).await;
+
+    // Dedicate the machine to Linux-only builds (matching the test harness worker's OS)
+    // and iOS targets.
+    let mut policy = view.policy.clone();
+    policy.dedicated_to = vec![
+        DedicationRule::Platform {
+            platform: PlatformSelector::os(Os::Linux),
+        },
+        DedicationRule::Target {
+            target: "ios".into(),
+        },
+    ];
+    let updated: MachineView = harness
+        .admin_api()
+        .try_patch(
+            &machine_path,
+            &UpdateMachineRequest {
+                policy: Some(policy),
+                change_dedicated_to: Some(true),
+                ..UpdateMachineRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.policy.dedicated_to.len(), 2);
+
+    // An unrelated policy edit without `change_dedicated_to` preserves `dedicated_to`.
+    let mut legacy = updated.policy.clone();
+    legacy.dedicated_to.clear();
+    legacy.foreground_cpu_percent = 25;
+    let preserved: MachineView = harness
+        .admin_api()
+        .try_patch(
+            &machine_path,
+            &UpdateMachineRequest {
+                policy: Some(legacy),
+                ..UpdateMachineRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(preserved.policy.foreground_cpu_percent, 25);
+    assert_eq!(preserved.policy.dedicated_to.len(), 2);
+
+    // Planning a portable (`hosts = ["any"]`) job reports the machine dedicated.
+    let mut portable = spec();
+    portable.compatibility.build_hosts = vec![PlatformSelector::default()];
+    let plan: PlanResponse = developer
+        .post(
+            "/plan",
+            &PlanRequest {
+                project: "app".into(),
+                spec: portable,
+                origin_platform: Platform {
+                    os: Os::Linux,
+                    arch: Arch::X86_64,
+                },
+            },
+        )
+        .await;
+    assert!(!plan.feasible);
+    let blocker = plan.placements[0].blocker.as_ref().unwrap();
+    assert!(
+        blocker.message.contains("dedicated to"),
+        "{}",
+        blocker.message
+    );
+
+    // Planning a matching Linux-only job is feasible.
+    let mut linux_only = spec();
+    linux_only.compatibility.build_hosts = vec![PlatformSelector::os(Os::Linux)];
+    let plan: PlanResponse = developer
+        .post(
+            "/plan",
+            &PlanRequest {
+                project: "app".into(),
+                spec: linux_only,
+                origin_platform: Platform {
+                    os: Os::Linux,
+                    arch: Arch::X86_64,
+                },
+            },
+        )
+        .await;
+    assert!(plan.feasible);
+}

@@ -1342,3 +1342,131 @@ fn dependency_reports_follow_host_constraints_and_leave_a_healthy_route() {
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0].machine, "mac");
 }
+
+#[test]
+fn dedicated_machine_accepts_only_matching_workloads_or_explicit_pins() {
+    use bella_core::machine::DedicationRule;
+    let p = project("app");
+    let linux = machine("linux", 8, 32);
+    let mut dictator = mac("dictator");
+    dictator.capabilities = vec![capability("xcode", "16.2"), capability("swift", "6.0")];
+    dictator.policy.dedicated_to = vec![
+        DedicationRule::Platform {
+            platform: PlatformSelector::os(Os::Macos),
+        },
+        DedicationRule::Target {
+            target: "ios".into(),
+        },
+        DedicationRule::Capability {
+            capability: "xcode".into(),
+        },
+        DedicationRule::Pool {
+            pool: "apple".into(),
+        },
+    ];
+
+    // Portable job (`hosts = ["any"]`) is blocked on dictator and lands on linux.
+    let portable = job("portable", &p, 0, spec(1, 1));
+    let state = fleet(
+        vec![linux.clone(), dictator.clone()],
+        vec![p.clone()],
+        vec![portable.clone()],
+    );
+    let verdicts = evaluate(&state, &portable);
+    let mac_verdict = verdicts
+        .iter()
+        .find(|(id, _)| *id == dictator.id)
+        .unwrap()
+        .1
+        .clone()
+        .expect_err("portable job should not run on dedicated mac");
+    assert_eq!(mac_verdict.code, Code::PlacementConstraint);
+    assert!(mac_verdict.permanent);
+    assert!(
+        mac_verdict.message.contains("dedicated to"),
+        "{}",
+        mac_verdict.message
+    );
+    assert_eq!(offered_machine(&schedule(&state), &portable), linux.id);
+
+    // Multi-OS recipe (`hosts = ["linux", "macos"]`) is also blocked on dictator.
+    let mut multi_spec = spec(1, 1);
+    multi_spec.compatibility.build_hosts = vec![
+        PlatformSelector::os(Os::Linux),
+        PlatformSelector::os(Os::Macos),
+    ];
+    let multi = job("multi", &p, 0, multi_spec);
+    let found = sole_blocker(dictator.clone(), multi);
+    assert_eq!(found.code, Code::PlacementConstraint);
+
+    // Unflagged ad-hoc command originating on macOS (`build_hosts = []`, `placement = Any`)
+    // is blocked on dictator so sloppy commands do not land there.
+    let mut adhoc_spec = spec(1, 1);
+    adhoc_spec.compatibility.build_hosts.clear();
+    let mut adhoc = job("adhoc", &p, 0, adhoc_spec);
+    adhoc.origin_platform = dictator.platform;
+    let found = sole_blocker(dictator.clone(), adhoc);
+    assert_eq!(found.code, Code::PlacementConstraint);
+
+    // macOS-only recipe (`hosts = ["macos"]`) runs on dictator.
+    let mut mac_spec = spec(1, 1);
+    mac_spec.compatibility.build_hosts = vec![PlatformSelector::os(Os::Macos)];
+    let mac_job = job("mac-build", &p, 0, mac_spec);
+    let plan = schedule(&fleet(
+        vec![linux.clone(), dictator.clone()],
+        vec![p.clone()],
+        vec![mac_job.clone()],
+    ));
+    assert_eq!(offered_machine(&plan, &mac_job), dictator.id);
+
+    // iOS target on an otherwise `any` recipe runs on dictator.
+    let mut ios_spec = spec(1, 1);
+    ios_spec.compatibility.artifact_target = Some("aarch64-apple-ios".into());
+    let ios_job = job("ios-build", &p, 0, ios_spec);
+    let plan = schedule(&fleet(
+        vec![dictator.clone()],
+        vec![p.clone()],
+        vec![ios_job.clone()],
+    ));
+    assert_eq!(offered_machine(&plan, &ios_job), dictator.id);
+
+    // Job requiring `xcode` runs on dictator.
+    let mut xcode_spec = spec(1, 1);
+    xcode_spec
+        .compatibility
+        .requires
+        .push(CapabilityRequirement::named("xcode"));
+    let xcode_job = job("xcode-build", &p, 0, xcode_spec);
+    let plan = schedule(&fleet(
+        vec![dictator.clone()],
+        vec![p.clone()],
+        vec![xcode_job.clone()],
+    ));
+    assert_eq!(offered_machine(&plan, &xcode_job), dictator.id);
+
+    // Job requesting `--pool apple` runs on dictator via the pool dedication rule.
+    let mut pool_spec = spec(1, 1);
+    pool_spec.placement = PlacementChoice::Pool {
+        pool: "apple".into(),
+    };
+    let pool_job = job("pool-build", &p, 0, pool_spec);
+    let plan = schedule(&fleet(
+        vec![linux.clone(), dictator.clone()],
+        vec![p.clone()],
+        vec![pool_job.clone()],
+    ));
+    assert_eq!(offered_machine(&plan, &pool_job), dictator.id);
+
+    // Explicit `--machine dictator` runs on dictator.
+    let mut pin_spec = spec(1, 1);
+    pin_spec.placement = PlacementChoice::Machine {
+        machine: "dictator".into(),
+    };
+    let pin_job = job("pin-build", &p, 0, pin_spec);
+    let plan = schedule(&fleet(
+        vec![dictator.clone()],
+        vec![p],
+        vec![pin_job.clone()],
+    ));
+    assert_eq!(offered_machine(&plan, &pin_job), dictator.id);
+}

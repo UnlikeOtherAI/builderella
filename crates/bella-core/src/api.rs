@@ -707,6 +707,10 @@ pub struct UpdateMachineRequest {
     /// an unrelated policy cannot drop the shared reservation constraint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_physical_host: Option<bool>,
+    /// Opt in to editing `policy.dedicated_to`. A legacy client replacing an
+    /// unrelated policy field cannot drop dedication rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_dedicated_to: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Replaces the policy; the controller assigns the new revision.

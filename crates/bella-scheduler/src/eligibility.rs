@@ -572,7 +572,7 @@ impl<'a> Fleet<'a> {
                 }
             }
             PlacementChoice::Pool { pool } => {
-                if !machine.policy.pools.iter().any(|p| p == pool) {
+                if !machine.policy.in_pool(pool) {
                     return true;
                 }
             }
@@ -599,6 +599,9 @@ impl<'a> Fleet<'a> {
         if let Some(allowed) = &machine.policy.allowed_projects
             && !allowed.contains(&job.project)
         {
+            return true;
+        }
+        if !machine.policy.accepts_workload(spec) {
             return true;
         }
         // Whether a machine is on the LAN is known only from its live
@@ -964,11 +967,20 @@ impl<'a> Fleet<'a> {
                 }
             },
             PlacementChoice::Pool { pool } => {
-                if !machine.policy.pools.iter().any(|p| p == pool) {
-                    let member_of = if machine.policy.pools.is_empty() {
+                if !machine.policy.in_pool(pool) {
+                    let mut pools: Vec<&str> =
+                        machine.policy.pools.iter().map(String::as_str).collect();
+                    for rule in &machine.policy.dedicated_to {
+                        if let bella_core::machine::DedicationRule::Pool { pool: p } = rule
+                            && !pools.contains(&p.as_str())
+                        {
+                            pools.push(p.as_str());
+                        }
+                    }
+                    let member_of = if pools.is_empty() {
                         "no pool".to_string()
                     } else {
-                        format!("`{}`", machine.policy.pools.join("`, `"))
+                        format!("`{}`", pools.join("`, `"))
                     };
                     return Some(placement(format!(
                         "the submission requires pool `{pool}`; this machine is in {member_of}"
@@ -1041,6 +1053,12 @@ impl<'a> Fleet<'a> {
                     project.name
                 ),
             ));
+        }
+        if !machine.policy.accepts_workload(spec) {
+            return Some(placement(format!(
+                "this machine is dedicated to {}",
+                machine.policy.dedication_summary()
+            )));
         }
         if machine.connected
             && !machine.on_lan

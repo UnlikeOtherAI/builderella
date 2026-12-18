@@ -408,7 +408,7 @@ pub struct WorkArgs {
     #[arg(long, value_enum)]
     pub priority: Option<PriorityArg>,
     /// Preferred platform, such as `linux` or `macos-aarch64`.
-    #[arg(long, value_name = "PLATFORM", conflicts_with = "machine")]
+    #[arg(long, value_name = "PLATFORM", conflicts_with_all = ["machine", "pool"])]
     pub platform: Option<String>,
     /// With `--platform`: never run anywhere else.
     #[arg(long, requires = "platform")]
@@ -416,8 +416,11 @@ pub struct WorkArgs {
     /// Run only on this machine (id or name). Leave it out unless the build
     /// needs that exact machine: a pinned job waits for that one machine
     /// while others sit idle. Use `--platform` to choose an operating system.
-    #[arg(long, value_name = "MACHINE")]
+    #[arg(long, value_name = "MACHINE", conflicts_with = "pool")]
     pub machine: Option<String>,
+    /// Run only on machines in this pool.
+    #[arg(long, value_name = "POOL")]
+    pub pool: Option<String>,
     /// Extra environment variable for the steps, `KEY=VALUE`.
     #[arg(long = "env", value_name = "KEY=VALUE")]
     pub env: Vec<String>,
@@ -610,6 +613,35 @@ pub struct MachinePolicyArgs {
     /// of the two applies. `0` turns the share off.
     #[arg(long, value_name = "PERCENT")]
     pub disk_floor_percent: Option<u8>,
+    /// Dedicate this machine to matching workloads only; repeat for several
+    /// rules (e.g. `platform:macos`, `target:ios`, `capability:xcode`,
+    /// `pool:apple`, `pinned`). Replaces existing dedication rules.
+    #[arg(
+        long = "dedicate",
+        value_name = "RULE",
+        conflicts_with = "clear_dedication"
+    )]
+    pub dedicate: Vec<String>,
+    /// Remove all dedication rules so the machine accepts any compatible job.
+    #[arg(long)]
+    pub clear_dedication: bool,
+    /// Set the machine's pools; repeat for several. Replaces existing pools.
+    #[arg(long = "pool", value_name = "POOL", conflicts_with = "clear_pools")]
+    pub pools: Vec<String>,
+    /// Remove the machine from all pools.
+    #[arg(long)]
+    pub clear_pools: bool,
+    /// Restrict this machine to these projects (name or id); repeat for
+    /// several. Replaces any existing project allow-list.
+    #[arg(
+        long = "allow-project",
+        value_name = "PROJECT",
+        conflicts_with = "allow_all_projects"
+    )]
+    pub allow_projects: Vec<String>,
+    /// Allow jobs from every project on this machine.
+    #[arg(long)]
+    pub allow_all_projects: bool,
 }
 
 #[derive(Debug, Subcommand)]

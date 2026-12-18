@@ -933,3 +933,66 @@ fn a02_host_and_guest_cannot_both_claim_the_last_capacity() {
         Err(LedgerError::Capacity { .. })
     ));
 }
+
+#[test]
+fn machine_dedication_survives_legacy_policy_edits_and_gates_offers() {
+    use bella_core::machine::DedicationRule;
+    use bella_core::platform::{Os, PlatformSelector};
+
+    let f = fixture();
+    let mac = f.machine("dictator");
+    let mut p = f.ledger.machine_policy(&mac).unwrap();
+    p.dedicated_to = vec![
+        DedicationRule::Platform {
+            platform: PlatformSelector::os(Os::Macos),
+        },
+        DedicationRule::Capability {
+            capability: "Xcode".into(),
+        },
+    ];
+    let updated = f
+        .ledger
+        .update_machine_policy_fields(&f.admin, &mac, &p, false, true)
+        .unwrap();
+    assert_eq!(updated.dedicated_to.len(), 2);
+    assert_eq!(
+        updated.dedicated_to[1],
+        DedicationRule::Capability {
+            capability: "xcode".into()
+        }
+    );
+
+    // A legacy client that omits `dedicated_to` when editing another field keeps the rules.
+    let mut legacy = updated.clone();
+    legacy.dedicated_to.clear();
+    legacy.foreground_cpu_percent = 30;
+    let preserved = f
+        .ledger
+        .update_machine_policy(&f.admin, &mac, &legacy, false)
+        .unwrap();
+    assert_eq!(preserved.foreground_cpu_percent, 30);
+    assert_eq!(preserved.dedicated_to, updated.dedicated_to);
+
+    // Default fixture job does not declare macos/xcode, so the ledger refuses an offer.
+    let generic = f.submit("app");
+    assert!(matches!(
+        f.try_offer(&generic, &mac, &vector(1000, 1)),
+        Err(LedgerError::PolicyDenied(_))
+    ));
+
+    // A job requiring macOS is accepted.
+    let mut mac_spec = spec();
+    mac_spec.compatibility.build_hosts = vec![PlatformSelector::os(Os::Macos)];
+    let mac_job = f.submit_spec("app", mac_spec);
+    f.try_offer(&mac_job, &mac, &vector(1000, 1)).unwrap();
+
+    // Opting in with `change_dedicated_to = true` can clear the dedication.
+    let mut cleared = preserved.clone();
+    cleared.dedicated_to.clear();
+    let after = f
+        .ledger
+        .update_machine_policy_fields(&f.admin, &mac, &cleared, false, true)
+        .unwrap();
+    assert!(after.dedicated_to.is_empty());
+    f.try_offer(&generic, &mac, &vector(1000, 1)).unwrap();
+}

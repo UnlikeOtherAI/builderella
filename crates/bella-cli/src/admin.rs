@@ -360,6 +360,25 @@ fn machine_detail(machine: &MachineView) -> String {
             String::new()
         }
     ));
+    if !policy.dedicated_to.is_empty() {
+        let rules: Vec<String> = policy
+            .dedicated_to
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        lines.push(format!(
+            "  dedicated to: {} ({})",
+            policy.dedication_summary(),
+            rules.join(", ")
+        ));
+    }
+    if !policy.pools.is_empty() {
+        lines.push(format!("  pools: {}", policy.pools.join(", ")));
+    }
+    if let Some(allowed) = &policy.allowed_projects {
+        let ids: Vec<&str> = allowed.iter().map(|id| id.as_str()).collect();
+        lines.push(format!("  allowed projects: {}", ids.join(", ")));
+    }
     let control = &machine.local_control;
     if control.paused || control.draining || control.boost_until.is_some() {
         lines.push(format!(
@@ -440,12 +459,35 @@ pub fn machine(ctx: &Ctx, command: &MachineCmd) -> CliResult<Exit> {
                     "upgrade the controller before binding guest workers",
                 ));
             }
-            let policy = patched_policy(current.policy, args)?;
+            let allowed_projects = if args.allow_all_projects {
+                Some(None)
+            } else if !args.allow_projects.is_empty() {
+                let projects = client.projects()?;
+                let mut resolved = Vec::with_capacity(args.allow_projects.len());
+                for item in &args.allow_projects {
+                    let project_id = if let Ok(id) = item.parse::<bella_core::ProjectId>() {
+                        id
+                    } else if let Some(found) = projects.iter().find(|p| p.name == *item) {
+                        found.id.clone()
+                    } else {
+                        return Err(CliError::local(format!("no project is named `{item}`")));
+                    };
+                    if !resolved.contains(&project_id) {
+                        resolved.push(project_id);
+                    }
+                }
+                Some(Some(resolved))
+            } else {
+                None
+            };
+            let change_dedicated = args.clear_dedication || !args.dedicate.is_empty();
+            let policy = patched_policy(current.policy, args, allowed_projects)?;
             (
                 id,
                 UpdateMachineRequest {
                     policy: Some(policy),
                     change_physical_host: args.physical_host.as_ref().map(|_| true),
+                    change_dedicated_to: change_dedicated.then_some(true),
                     ..UpdateMachineRequest::default()
                 },
             )
@@ -459,6 +501,7 @@ pub fn machine(ctx: &Ctx, command: &MachineCmd) -> CliResult<Exit> {
 fn patched_policy(
     mut policy: bella_core::machine::MachinePolicy,
     args: &MachinePolicyArgs,
+    allowed_projects: Option<Option<Vec<bella_core::ProjectId>>>,
 ) -> CliResult<bella_core::machine::MachinePolicy> {
     if let Some(value) = &args.physical_host {
         policy.physical_host =
@@ -509,6 +552,39 @@ fn patched_policy(
     }
     if let Some(value) = args.disk_floor_percent {
         policy.disk_free_floor_percent = value;
+    }
+    if args.clear_dedication {
+        policy.dedicated_to.clear();
+    } else if !args.dedicate.is_empty() {
+        let mut rules = Vec::with_capacity(args.dedicate.len());
+        for raw in &args.dedicate {
+            let rule: bella_core::machine::DedicationRule = raw
+                .parse()
+                .map_err(|error| CliError::local(format!("--dedicate `{raw}`: {error}")))?;
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        policy.dedicated_to = rules;
+    }
+    if args.clear_pools {
+        policy.pools.clear();
+    } else if !args.pools.is_empty() {
+        let mut pools = Vec::with_capacity(args.pools.len());
+        for raw in &args.pools {
+            let pool = raw.trim();
+            if pool.is_empty() {
+                return Err(CliError::local("--pool must not be empty"));
+            }
+            let pool = pool.to_string();
+            if !pools.contains(&pool) {
+                pools.push(pool);
+            }
+        }
+        policy.pools = pools;
+    }
+    if let Some(allowed) = allowed_projects {
+        policy.allowed_projects = allowed;
     }
     Ok(policy)
 }

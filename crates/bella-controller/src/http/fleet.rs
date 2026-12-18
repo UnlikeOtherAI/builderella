@@ -74,6 +74,13 @@ fn validate_policy(policy: &MachinePolicy) -> ApiResult<()> {
             "max_concurrent_attempts of 0 would accept nothing; set accept_builds to false instead",
         ));
     }
+    for rule in &policy.dedicated_to {
+        if !rule.is_valid() {
+            return Err(Failure::bad_request(format!(
+                "invalid dedication rule `{rule}`"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -90,6 +97,7 @@ pub(crate) async fn update_machine(
     let id: MachineId = parse_id(&id)?;
     let UpdateMachineRequest {
         change_physical_host,
+        change_dedicated_to,
         name,
         policy,
         drain,
@@ -118,11 +126,12 @@ pub(crate) async fn update_machine(
                 ledger.rename_machine(&machine, name.trim())?;
             }
             let new_policy = match policy {
-                Some(policy) => Some(ledger.update_machine_policy(
+                Some(policy) => Some(ledger.update_machine_policy_fields(
                     &actor,
                     &machine,
                     &policy,
                     change_physical_host == Some(true),
+                    change_dedicated_to == Some(true),
                 )?),
                 None => None,
             };
