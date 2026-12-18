@@ -181,6 +181,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/distributed-jobs", post(jobs::submit))
         .route("/jobs/{id}/cancel-session", post(jobs::cancel_session))
         .route("/jobs/{id}/cancel", post(jobs::cancel))
+        .route("/jobs/{id}/unpin", post(jobs::unpin))
         .route("/jobs/{id}/logs", get(jobs::logs))
         .route("/jobs/{id}/artifacts", get(jobs::artifacts))
         .route("/jobs/{id}/explain", get(jobs::explain))
@@ -190,11 +191,13 @@ pub(crate) fn router(app: App) -> Router {
         .route("/environments/{id}/finish", post(environments::finish))
         .route("/reports", get(fleet::reports))
         .route("/fleet", get(fleet::overview))
+        .route("/fleet/compatibility", get(fleet::compatibility))
         .route(
             "/machines/{id}",
             get(fleet::machine).patch(fleet::update_machine),
         )
         .route("/queue", get(fleet::queue))
+        .route("/queue/unpin", post(jobs::unpin_queue))
         .route("/events", get(events::stream))
         .fallback(no_such_route)
         .method_not_allowed_fallback(no_such_route)

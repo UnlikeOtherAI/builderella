@@ -217,8 +217,23 @@ export function createMock(rawFixtures: unknown, options: MockOptions = {}): Moc
     const key = `${method} ${a ?? ''}`;
 
     if (key === 'GET whoami') return ok(state.whoami);
+    if (key === 'GET fleet' && b === 'compatibility') {
+      return ok({
+        machines: state.fleet.machines.map((m) => ({
+          id: m.id,
+          name: m.name,
+          platform: m.inventory.os.platform,
+          os_version: m.inventory.os.os_version,
+          connected: m.connected,
+          managed_ceiling: m.managed_ceiling,
+          dedicated_to: m.policy.dedicated_to,
+        })),
+        jobs: [],
+      });
+    }
     if (key === 'GET fleet') return ok({ ...state.fleet, server_time: now() });
     if (key === 'GET queue') return ok(state.queue);
+    if (key === 'POST queue' && b === 'unpin') return isAdmin() ? ok({ unpinned: [] }) : forbidden();
     if (key === 'GET projects' && !b) return ok(state.projects);
     if (key === 'PUT projects' && b) return isAdmin() ? putProject(b, body) : forbidden();
 

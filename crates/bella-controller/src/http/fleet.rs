@@ -7,7 +7,10 @@ use crate::state::App;
 use crate::warnings;
 use axum::Json;
 use axum::extract::State;
-use bella_core::api::{FleetOverview, MachineView, QueueView, UpdateMachineRequest};
+use bella_core::api::{
+    CompatibilityCell, CompatibilityMachine, FleetCompatibility, FleetOverview, JobCompatibility,
+    MachineView, QueueView, UpdateMachineRequest,
+};
 use bella_core::ids::MachineId;
 use bella_core::machine::{AvailabilityFlag, MachinePolicy};
 use bella_core::protocol::ControllerCommand;
@@ -188,4 +191,83 @@ pub(crate) async fn queue(State(app): State<App>, _viewer: Viewer) -> ApiResult<
         warnings::annotate(&mut entry.job, now, &app.tuning.warnings);
     }
     Ok(Json(view))
+}
+
+/// `GET /fleet/compatibility`: deterministic scheduler evaluation of active
+/// and recent jobs across every enrolled machine.
+pub(crate) async fn compatibility(
+    State(app): State<App>,
+    _viewer: Viewer,
+) -> ApiResult<Json<FleetCompatibility>> {
+    let shared = app.clone();
+    let matrix = app
+        .db(move |ledger| {
+            let state = crate::fleet::fleet_state_for_planning(&shared, ledger)?;
+            let rows = ledger.job_evaluation_rows(30)?;
+            let mut machines: Vec<CompatibilityMachine> = state
+                .machines
+                .iter()
+                .map(|m| CompatibilityMachine {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    platform: m.platform,
+                    os_version: m.os_version.clone(),
+                    connected: m.connected,
+                    managed_ceiling: m.managed_ceiling.clone(),
+                    dedicated_to: m.policy.dedicated_to.clone(),
+                })
+                .collect();
+            machines.sort_by(|a, b| a.id.cmp(&b.id));
+
+            let mut jobs = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut spec = row.spec;
+                spec.compatibility.canonicalize();
+                let placement = spec.placement.clone();
+                let peak = spec.envelope.peak.clone();
+                let queued = bella_scheduler::QueuedJob {
+                    id: row.id.clone(),
+                    project: row.project_id,
+                    session: None,
+                    origin_platform: row.origin_platform,
+                    snapshot_windows_incompatible: row.snapshot_meta.windows_incompatible,
+                    snapshot_case_sensitive_only: row.snapshot_meta.case_sensitive_only,
+                    snapshot_has_symlinks: row.snapshot_meta.has_symlinks,
+                    spec: std::sync::Arc::new(spec),
+                    queued_at: row.queued_at,
+                    attempts_made: 0,
+                    service_ms: Default::default(),
+                    has_unresolved_attempt: false,
+                    recently_rejected_by: Vec::new(),
+                };
+                let cells = bella_scheduler::evaluate(&state, &queued)
+                    .into_iter()
+                    .map(|(machine_id, verdict)| match verdict {
+                        Ok(()) => CompatibilityCell {
+                            machine_id,
+                            eligible_now: true,
+                            blocker: None,
+                        },
+                        Err(blocker) => CompatibilityCell {
+                            machine_id,
+                            eligible_now: false,
+                            blocker: Some(blocker),
+                        },
+                    })
+                    .collect();
+                jobs.push(JobCompatibility {
+                    job_id: row.id,
+                    project: row.project_name,
+                    recipe: row.recipe,
+                    phase: row.phase,
+                    running_on: row.running_on,
+                    placement,
+                    peak,
+                    cells,
+                });
+            }
+            Ok(FleetCompatibility { machines, jobs })
+        })
+        .await?;
+    Ok(Json(matrix))
 }

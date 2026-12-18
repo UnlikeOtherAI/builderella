@@ -6,6 +6,12 @@ together and what to watch for.
 
 ## Layout and network
 
+- **Machines own their dependencies.** Each enrolled machine is responsible for
+  installing and maintaining the toolchains, SDKs, and runtimes (Rust, Node,
+  Docker, Xcode, Android SDK, etc.) needed by the workloads you want it to run.
+  Builderella installs nothing on workers; check the **Compatibility** page in
+  the dashboard to see which machines are missing a tool or too small for
+  active jobs.
 - **One controller per fleet.** It listens on TCP 7420 by default
   (`--listen`). Clients and workers connect to it; it never connects to
   them. Allow inbound 7420 on the controller host from the machines that use

@@ -21,7 +21,7 @@ const jobId = (test: (job: { phase: string; outcome?: { type: string }; recipe: 
 const heading = (name: string | RegExp) => screen.findByRole('heading', { level: 1, name });
 
 describe('navigation', () => {
-  it('has the six sections in the sidebar', async () => {
+  it('has the seven sections in the sidebar', async () => {
     renderApp();
     const nav = screen.getByRole('navigation', { name: 'Sections' });
     expect(within(nav).getAllByRole('link').map((link) => link.textContent?.replace(/\d+.*$/, ''))).toEqual([
@@ -29,6 +29,7 @@ describe('navigation', () => {
       'Machines',
       'Jobs',
       'Queue',
+      'Compatibility',
       'Services',
       'Settings',
     ]);

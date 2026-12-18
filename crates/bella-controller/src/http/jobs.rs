@@ -357,6 +357,54 @@ pub(crate) async fn cancel_session(
     cancel_checked(app, principal, parse_id(&id)?, Some(guard)).await
 }
 
+/// `POST /jobs/{id}/unpin`: clear a queued job's `--machine` pin so the
+/// scheduler can place it on any compatible worker.
+pub(crate) async fn unpin(
+    State(app): State<App>,
+    Developer(principal): Developer,
+    ApiPath(id): ApiPath,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<JobView>> {
+    let id: JobId = parse_id(&id)?;
+    let request: bella_core::api::UnpinJobRequest = if body.is_empty() {
+        Default::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| Failure::bad_request(format!("invalid json body: {error}")))?
+    };
+    let actor = principal.id.clone();
+    let wanted = id.clone();
+    let platform = request.platform;
+    let mut job = app
+        .db(move |ledger| ledger.unpin_job(&actor, &wanted, platform))
+        .await?;
+    app.changed();
+    warnings::annotate(&mut job, app.now(), &app.tuning.warnings);
+    info!(job_id = %id, changed_by = %principal.id, "job unpinned");
+    Ok(Json(job))
+}
+
+/// `POST /queue/unpin`: clear every `--machine` pin on queued jobs
+/// (administrators only).
+pub(crate) async fn unpin_queue(
+    State(app): State<App>,
+    crate::auth::Admin(admin): crate::auth::Admin,
+) -> ApiResult<Json<bella_core::api::UnpinQueueResponse>> {
+    let actor = admin.id.clone();
+    let mut unpinned = app
+        .db(move |ledger| ledger.unpin_queued_jobs(&actor))
+        .await?;
+    if !unpinned.is_empty() {
+        app.changed();
+    }
+    let now = app.now();
+    for job in &mut unpinned {
+        warnings::annotate(job, now, &app.tuning.warnings);
+    }
+    info!(count = unpinned.len(), changed_by = %admin.id, "queue unpinned");
+    Ok(Json(bella_core::api::UnpinQueueResponse { unpinned }))
+}
+
 async fn cancel_checked(
     app: App,
     principal: bella_ledger::Principal,

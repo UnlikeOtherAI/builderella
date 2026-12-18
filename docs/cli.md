@@ -286,6 +286,7 @@ could not, without capturing or uploading anything.
 | `bella wait <id> [--timeout D]` | Wait until the job is finished and released; exit with its status, or 3 on timeout. |
 | `bella logs <id> [--follow] [--step S] [--tail SIZE]` | Print the log. `--follow` keeps printing until the output is complete. Log text is untrusted build output. With `--json`, followed text goes to standard error. |
 | `bella cancel <id>` | Request cancellation. The job ends, and its resources are released, once the worker has stopped and cleaned up. |
+| `bella unpin <id> [--platform P]` / `bella unpin --all` | Clear `--machine` pins on a queued job (submitter or admin) or on every pinned queued job (`--all`, administrators) so the scheduler can place them on any compatible worker. Ad-hoc commands preserve the pinned machine's OS unless `--platform` overrides it. |
 | `bella artifacts <id> [--download DIR]` | List artifacts, or download them below `DIR`, the newest attempt's copy of each path. Each file is verified against its digest and created new: an existing file is never overwritten (exit 2). |
 | `bella explain <id>` | Why a job is waiting, per machine, with suggestions. |
 | `bella env list`, `env show <id>`, `env renew <id>`, `env finish <id>` | Environments kept alive after a job. |

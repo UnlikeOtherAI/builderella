@@ -861,3 +861,72 @@ async fn dedicated_machine_policy_round_trips_and_filters_plans() {
         .await;
     assert!(plan.feasible);
 }
+
+#[tokio::test]
+async fn unpin_clears_machine_pins_for_single_job_and_whole_queue() {
+    use bella_core::api::{JobView, UnpinJobRequest, UnpinQueueResponse};
+    use bella_core::platform::{Os, PlacementChoice, PlatformSelector};
+
+    let harness = Harness::start().await;
+    let developer = harness.developer().await;
+    let _worker = harness.enroll("box-one", 8, 16).await;
+    let snapshot = harness
+        .snapshot(&developer, "app", &[("a", &b"a"[..])])
+        .await;
+
+    // 1. Recipe with build_hosts pinned to `box-one` -> unpinning restores PlacementChoice::Any.
+    let mut recipe_spec = spec();
+    recipe_spec.compatibility.build_hosts = vec![PlatformSelector::os(Os::Linux)];
+    recipe_spec.placement = PlacementChoice::Machine {
+        machine: "box-one".into(),
+    };
+    let job1: JobView = developer
+        .post("/jobs", &request("app", snapshot.clone(), recipe_spec))
+        .await;
+
+    let unpinned1: JobView = developer
+        .post(
+            &format!("/jobs/{}/unpin", job1.id),
+            &UnpinJobRequest::default(),
+        )
+        .await;
+    assert_eq!(unpinned1.spec.unwrap().placement, PlacementChoice::Any);
+
+    // 2. Ad-hoc command (`build_hosts` empty) pinned to Linux `box-one` -> queue unpin
+    //    converts it to `Require { platform: linux }` so it spreads across Linux workers.
+    let mut adhoc_spec = spec();
+    adhoc_spec.compatibility.build_hosts.clear();
+    adhoc_spec.placement = PlacementChoice::Machine {
+        machine: "box-one".into(),
+    };
+    let job2: JobView = developer
+        .post("/jobs", &request("app", snapshot, adhoc_spec))
+        .await;
+
+    let bulk: UnpinQueueResponse = harness
+        .admin_api()
+        .post("/queue/unpin", &serde_json::json!({}))
+        .await;
+    assert_eq!(bulk.unpinned.len(), 1);
+    assert_eq!(bulk.unpinned[0].id, job2.id);
+    assert_eq!(
+        bulk.unpinned[0].spec.as_ref().unwrap().placement,
+        PlacementChoice::Require {
+            platform: PlatformSelector::os(Os::Linux),
+        }
+    );
+
+    // Calling queue unpin again finds nothing left to unpin.
+    let again: UnpinQueueResponse = harness
+        .admin_api()
+        .post("/queue/unpin", &serde_json::json!({}))
+        .await;
+    assert!(again.unpinned.is_empty());
+
+    // Fleet compatibility returns deterministic per-machine verdicts for active jobs.
+    let compat: bella_core::api::FleetCompatibility =
+        harness.admin_api().get("/fleet/compatibility").await;
+    assert_eq!(compat.machines.len(), 1);
+    assert_eq!(compat.jobs.len(), 2);
+    assert!(compat.jobs.iter().all(|j| j.cells.len() == 1));
+}

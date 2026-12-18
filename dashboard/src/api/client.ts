@@ -7,6 +7,7 @@ import {
   ApiErrorBody,
   ArtifactView,
   EnvironmentView,
+  FleetCompatibility,
   FleetOverview,
   JobView,
   LogPage,
@@ -15,6 +16,7 @@ import {
   ProjectView,
   QueueView,
   TokenResponse,
+  UnpinQueueResponse,
   WhoAmI,
   type CreatePairingCodeRequest,
   type CreateTokenRequest,
@@ -241,11 +243,15 @@ export interface LogQuery {
 export const api = {
   whoami: (signal?: AbortSignal, token?: string) => request('GET', '/whoami', WhoAmI, { signal, token }),
   fleet: (signal?: AbortSignal) => request('GET', '/fleet', FleetOverview, { signal }),
+  fleetCompatibility: (signal?: AbortSignal) =>
+    request('GET', '/fleet/compatibility', FleetCompatibility, { signal }),
   queue: (signal?: AbortSignal) => request('GET', '/queue', QueueView, { signal }),
+  unpinQueue: () => request('POST', '/queue/unpin', UnpinQueueResponse, { body: {} }),
   jobs: (q: ListJobsQuery, signal?: AbortSignal) =>
     request('GET', `/jobs${query({ ...q })}`, z.array(JobView), { signal }),
   job: (id: string, signal?: AbortSignal) => request('GET', `/jobs/${seg(id)}`, JobView, { signal }),
   cancelJob: (id: string) => request('POST', `/jobs/${seg(id)}/cancel`, JobView),
+  unpinJob: (id: string) => request('POST', `/jobs/${seg(id)}/unpin`, JobView, { body: {} }),
   logs: (id: string, q: LogQuery, signal?: AbortSignal) =>
     request('GET', `/jobs/${seg(id)}/logs${query({ ...q })}`, LogPage, { signal }),
   artifacts: (id: string, signal?: AbortSignal) =>
