@@ -152,6 +152,14 @@ function LoadCard({ machine, now }: { machine: MachineView; now: number }) {
           These are the last measurements received, {formatDuration(sampleAge)} ago. Use may have changed since.
         </p>
       ) : null}
+      {machine.adaptive && machine.adaptive.cpu_scale_bps < 10_000 ? (
+        <p className="note note-warn">
+          Adaptive load cap at {Math.floor(machine.adaptive.cpu_scale_bps / 100)}% (rolling live CPU{' '}
+          {machine.adaptive.avg_cpu_percent}%, {machine.adaptive.clean_runs} clean run
+          {machine.adaptive.clean_runs === 1 ? '' : 's'} toward next recovery step
+          {machine.adaptive.last_distress_reason ? `; last distress: ${machine.adaptive.last_distress_reason}` : ''}).
+        </p>
+      ) : null}
       <div className="grid-2 grid-tight">
         <LoadBreakdown
           label="CPU"

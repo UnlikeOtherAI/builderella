@@ -321,8 +321,15 @@ input.
 * Placement honors an explicit platform preference among eligible workers.
   In the urgent band, rank those workers by available CPU, then RAM, after
   protection budgets and reservations. Break ties using ordinary placement:
-  prefer a dedicated builder, keep scarce capabilities free, then prefer
-  the most headroom and the lowest machine ID. Offers within one call never double-book.
+  keep scarce capabilities free, spill overflow off machines at or above the
+  CPU spillover threshold (75% of reserved or rolling live host CPU, shared
+  across physical host and guests) onto calmer machines, prefer a dedicated
+  builder, then least-saturated CPU when all candidates are above threshold,
+  then historical service time, most headroom and the lowest machine ID.
+  When a machine becomes unresponsive or hits pressure under load, the
+  controller backs down its learned adaptive CPU scale (AIMD) and recovers
+  it additively across subsequent clean runs. Offers within one call never
+  double-book.
 * Covers: A01, A02, A09, A10, A19, A38, A39, A40, A55.
 
 ### 6.7 bella-probe

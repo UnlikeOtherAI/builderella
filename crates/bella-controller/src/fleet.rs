@@ -50,6 +50,15 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
     let view = status.view;
     let on_lan = view.policy.profile != MachineProfile::EphemeralCloud
         && conn.as_ref().is_some_and(|conn| conn.peer_is_local());
+    let logical_cpus = view.inventory.hardware.logical_cpus;
+    let fallback_cpu = view.telemetry.as_ref().map(|t| t.cpu_used_milli);
+    let (live_cpu_used_milli, adaptive_cpu_scale_bps) = {
+        let adaptive = lock(&shared.adaptive);
+        (
+            adaptive.live_cpu_used_milli(&view.id, fallback_cpu),
+            adaptive.cpu_scale_bps(&view.id),
+        )
+    };
     MachineState {
         platform: view.inventory.os.platform,
         os_version: view.inventory.os.os_version.clone(),
@@ -83,6 +92,9 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
         policy: view.policy,
         name: view.name,
         id: view.id,
+        logical_cpus,
+        live_cpu_used_milli,
+        adaptive_cpu_scale_bps,
     }
 }
 

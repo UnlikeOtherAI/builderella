@@ -154,6 +154,7 @@ pub fn machine_view(name: &str, platform: &str) -> MachineView {
             notes: Vec::new(),
         },
         attempts: Vec::new(),
+        adaptive: None,
     }
 }
 

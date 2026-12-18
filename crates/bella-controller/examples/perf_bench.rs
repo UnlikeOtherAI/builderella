@@ -176,6 +176,7 @@ fn bench_scheduler() {
             if i % 10 == 9 {
                 ceiling = ResourceVector::new(8_000, 16 * GIB, 200 * GIB);
             }
+            let logical_cpus = u32::try_from(ceiling.cpu_milli / 1000).unwrap_or(16);
             MachineState {
                 id: MachineId::derive(format!("machine-{i:03}").as_bytes()),
                 name: format!("worker-{i:03}"),
@@ -197,6 +198,9 @@ fn bench_scheduler() {
                 enforcement: EnforcementReport::none(),
                 case_sensitive_fs: true,
                 supports_symlinks: true,
+                logical_cpus,
+                live_cpu_used_milli: 0,
+                adaptive_cpu_scale_bps: 10_000,
             }
         })
         .collect();

@@ -64,7 +64,18 @@ pub(super) fn output() -> Value {
                     "verified": {"type": "boolean", "description": "The controls were exercised by a self-test, not just detected."}
                 }
             },
-            "active_attempts": {"type": "integer"}
+            "active_attempts": {"type": "integer"},
+            "adaptive": {
+                "type": "object",
+                "description": "Learned adaptive load state: rolling average live CPU % and adaptive CPU cap % (lowered after unresponsiveness, raised after clean runs).",
+                "properties": {
+                    "cpu_scale_percent": {"type": "integer"},
+                    "avg_cpu_percent": {"type": "integer"},
+                    "clean_runs": {"type": "integer"},
+                    "distress_events": {"type": "integer"},
+                    "last_distress_reason": {"type": "string"}
+                }
+            }
         }
     });
     json!({
@@ -165,6 +176,33 @@ fn machine(view: &MachineView) -> (Value, String) {
         }),
     );
     entry.insert("active_attempts".into(), json!(view.attempts.len()));
+    let adaptive_note = if let Some(adaptive) = &view.adaptive {
+        let mut obj = Map::new();
+        obj.insert(
+            "cpu_scale_percent".into(),
+            json!(adaptive.cpu_scale_bps / 100),
+        );
+        obj.insert("avg_cpu_percent".into(), json!(adaptive.avg_cpu_percent));
+        obj.insert("clean_runs".into(), json!(adaptive.clean_runs));
+        obj.insert("distress_events".into(), json!(adaptive.distress_events));
+        if let Some(reason) = &adaptive.last_distress_reason {
+            obj.insert("last_distress_reason".into(), json!(reason));
+        }
+        entry.insert("adaptive".into(), Value::Object(obj));
+        if adaptive.cpu_scale_bps < 10_000 {
+            format!(
+                "; live cpu {}%, adaptive cap {}%",
+                adaptive.avg_cpu_percent,
+                adaptive.cpu_scale_bps / 100
+            )
+        } else if view.telemetry.is_some() {
+            format!("; live cpu {}%", adaptive.avg_cpu_percent)
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
 
     let dedicated = if view.policy.dedicated_to.is_empty() {
         String::new()
@@ -172,7 +210,7 @@ fn machine(view: &MachineView) -> (Value, String) {
         format!(" (dedicated to {})", view.policy.dedication_summary())
     };
     let line = format!(
-        "- {label} [{platform} {}] {}{}, {}{dedicated}; cpu free {:.1} of {:.1} ({:.1} reserved); memory free {} of {} ({} reserved); enforcement cpu={} memory={} tree={}{}; flags: {}; active attempts: {}",
+        "- {label} [{platform} {}] {}{}, {}{dedicated}; cpu free {:.1} of {:.1} ({:.1} reserved){adaptive_note}; memory free {} of {} ({} reserved); enforcement cpu={} memory={} tree={}{}; flags: {}; active attempts: {}",
         name(&view.inventory.os.os_version),
         tag(&view.lifecycle),
         if view.connected {

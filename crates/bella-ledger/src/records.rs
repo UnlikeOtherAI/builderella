@@ -54,6 +54,21 @@ pub struct EnrolledMachine {
     pub policy: MachinePolicy,
 }
 
+/// Persisted adaptive load-scaling state for one machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdaptiveRecord {
+    pub machine_id: MachineId,
+    /// Learned CPU capacity scale in basis points (`4000..=10000`).
+    pub cpu_scale_bps: u16,
+    /// Clean completions counted toward the next additive recovery step.
+    pub clean_runs: u32,
+    /// Cumulative distress events (unresponsive / offer timeout / pressure).
+    pub distress_events: u32,
+    pub last_distress_at: Option<UnixMillis>,
+    pub last_distress_reason: Option<String>,
+    pub updated_at: UnixMillis,
+}
+
 /// A machine's API view plus the facts scheduling needs beyond it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MachineStatus {

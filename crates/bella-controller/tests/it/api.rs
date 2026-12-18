@@ -930,3 +930,48 @@ async fn unpin_clears_machine_pins_for_single_job_and_whole_queue() {
     assert_eq!(compat.jobs.len(), 2);
     assert!(compat.jobs.iter().all(|j| j.cells.len() == 1));
 }
+
+#[tokio::test]
+async fn adaptive_load_backs_off_on_expired_offer_and_persists_across_restart() {
+    let mut harness = Harness::start().await;
+    let mut worker = harness.worker("box-one").await;
+    let machine_id = worker.machine_id.clone();
+
+    let before = harness.machine(&machine_id).await;
+    assert_eq!(
+        before.adaptive.as_ref().map(|a| a.cpu_scale_bps),
+        Some(10_000)
+    );
+
+    // Submit a job; receive the offer on the worker and leave it unanswered
+    // until the offer expires so the controller observes unresponsiveness.
+    let developer = harness.developer().await;
+    let _job = harness.submit(&developer, "app", spec()).await;
+    let (_cmd_id, _offer) = worker.expect_offer().await;
+
+    // Advance the controller clock past offer_expiry so the sweep expires it.
+    harness.clock.advance(Duration::from_secs(60));
+    let lowered = harness
+        .machine_until(&machine_id, "adaptive cap drops below 100%", |m| {
+            m.adaptive
+                .as_ref()
+                .is_some_and(|a| a.cpu_scale_bps < 10_000 && a.distress_events >= 1)
+        })
+        .await;
+    let adaptive = lowered.adaptive.expect("adaptive view present");
+    assert_eq!(adaptive.cpu_scale_bps, 8500);
+    assert_eq!(adaptive.distress_events, 1);
+
+    // Learned adaptive state survives a controller restart.
+    worker.disconnect().await;
+    harness.restart().await;
+    let after_restart = harness.machine(&machine_id).await;
+    assert_eq!(
+        after_restart.adaptive.as_ref().map(|a| a.cpu_scale_bps),
+        Some(8500)
+    );
+    assert_eq!(
+        after_restart.adaptive.as_ref().map(|a| a.distress_events),
+        Some(1)
+    );
+}

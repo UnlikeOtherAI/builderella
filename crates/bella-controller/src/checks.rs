@@ -113,6 +113,9 @@ mod tests {
             enforcement: EnforcementReport::none(),
             case_sensitive_fs: true,
             supports_symlinks: true,
+            logical_cpus: 0,
+            live_cpu_used_milli: 0,
+            adaptive_cpu_scale_bps: 10_000,
         }
     }
 

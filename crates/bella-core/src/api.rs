@@ -717,6 +717,28 @@ pub struct ActiveAttemptView {
     pub uncertain: bool,
 }
 
+/// Learned load-adaptation state for a machine: rolling average live CPU
+/// utilization and the controller's adaptive CPU ceiling scale derived from
+/// recent responsiveness and clean runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdaptiveLoadView {
+    /// Effective scheduling CPU scale in basis points (`4000..=10000`, where
+    /// `10000` is 100% of the machine's normal capacity).
+    pub cpu_scale_bps: u16,
+    /// Rolling average total host CPU usage in milli-CPUs.
+    pub avg_cpu_used_milli: u64,
+    /// Rolling average total host CPU utilization percentage (`0..=100`).
+    pub avg_cpu_percent: u8,
+    /// Clean attempt completions counted toward the next scale recovery step.
+    pub clean_runs: u32,
+    /// Cumulative unresponsiveness or overload distress events observed.
+    pub distress_events: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_distress_at: Option<UnixMillis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_distress_reason: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineView {
     pub id: MachineId,
@@ -742,6 +764,9 @@ pub struct MachineView {
     pub enforcement: EnforcementReport,
     #[serde(default)]
     pub attempts: Vec<ActiveAttemptView>,
+    /// Learned load-adaptation state (rolling CPU average and adaptive cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<AdaptiveLoadView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

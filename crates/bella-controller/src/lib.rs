@@ -60,6 +60,7 @@
 //!
 //! [`FleetOverview::reconciling`]: bella_core::api::FleetOverview::reconciling
 
+mod adaptive;
 mod alerts;
 mod auth;
 mod checks;
