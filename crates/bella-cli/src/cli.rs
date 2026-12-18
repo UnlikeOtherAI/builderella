@@ -69,6 +69,8 @@ pub enum Command {
     Logs(LogsArgs),
     /// Ask the fleet to stop a job.
     Cancel(CancelArgs),
+    /// Clear `--machine` pins on queued jobs so the scheduler can place them anywhere compatible.
+    Unpin(UnpinArgs),
     /// List or download a job's artifacts.
     Artifacts(ArtifactsArgs),
     /// Why a job is waiting.
@@ -501,6 +503,19 @@ pub struct CancelArgs {
     /// Detach this subscription from a shared job. Only the last detach cancels.
     #[arg(long)]
     pub build_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct UnpinArgs {
+    /// Queued job id to unpin. Omit when passing `--all`.
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    pub id: Option<String>,
+    /// Unpin every pinned queued job in the queue (administrators).
+    #[arg(long)]
+    pub all: bool,
+    /// Optional replacement required platform (for example `linux` or `any`).
+    #[arg(long, value_name = "PLATFORM", conflicts_with = "all")]
+    pub platform: Option<String>,
 }
 
 #[derive(Debug, Args)]

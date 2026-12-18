@@ -245,6 +245,23 @@ impl Client {
             .await
     }
 
+    /// `POST /jobs/{id}/unpin`: clear a queued job's machine pin.
+    pub async fn unpin_job(
+        &self,
+        id: &JobId,
+        request: &bella_core::api::UnpinJobRequest,
+    ) -> Result<JobView, ClientError> {
+        let url = self.endpoint(&["jobs", id.as_str(), "unpin"])?;
+        self.json(&Call::new(Method::POST, url).retry().json(request)?)
+            .await
+    }
+
+    /// `POST /queue/unpin`: clear every machine pin on queued jobs (admin).
+    pub async fn unpin_queue(&self) -> Result<bella_core::api::UnpinQueueResponse, ClientError> {
+        let url = self.endpoint(&["queue", "unpin"])?;
+        self.json(&Call::new(Method::POST, url).retry()).await
+    }
+
     /// `GET /jobs/{id}/logs`: one bounded page of log output. The text is
     /// untrusted output of the build.
     pub async fn job_logs(&self, id: &JobId, query: &LogQuery) -> Result<LogPage, ClientError> {

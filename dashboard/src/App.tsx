@@ -5,6 +5,7 @@ import { isMock } from './api/client';
 import { useToken } from './api/hooks';
 import { LiveProvider } from './api/live';
 import { Shell } from './components/Shell';
+import { CompatibilityView } from './views/Compatibility';
 import { JobDetailView } from './views/JobDetail';
 import { JobsView } from './views/Jobs';
 import { MachineDetailView } from './views/MachineDetail';
@@ -56,6 +57,7 @@ export function AppRoutes() {
       <Route path="/jobs" element={<JobsView />} />
       <Route path="/jobs/:id" element={<JobDetailView />} />
       <Route path="/queue" element={<QueueView />} />
+      <Route path="/compatibility" element={<CompatibilityView />} />
       <Route path="/services" element={<ServicesView />} />
       <Route path="/services/:id" element={<ServiceDetailView />} />
       <Route path="/settings" element={<SettingsView />} />

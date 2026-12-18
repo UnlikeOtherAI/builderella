@@ -6,19 +6,20 @@ use crate::db::{
     opt_json, opt_row, opt_time, snapshot_id, text, time, to_json, uint, uint32,
 };
 use crate::events::emit;
-use crate::identity::load_principal;
+use crate::identity::{load_principal, require_role};
 use crate::{
-    JobCounts, Ledger, LedgerError, QueuedJob, QueuedJobSnapshot, Result, phase, projects,
+    JobCounts, Ledger, LedgerError, QueuedJob, QueuedJobSnapshot, Result, machines, phase, projects,
 };
 use bella_core::UnixMillis;
 use bella_core::api::{
-    AttemptView, EntityKind, JobView, ListJobsQuery, StepView, SubmissionKind, SubmitJobRequest,
+    AttemptView, EntityKind, JobView, ListJobsQuery, Role, StepView, SubmissionKind,
+    SubmitJobRequest,
 };
 use bella_core::ids::{Digest, JobId, PrincipalId, ProjectId, SessionId, SnapshotId};
 use bella_core::job::{
     CleanupState, JobPhase, JobSpec, Outcome, Priority, QueueReason, RetryClass,
 };
-use bella_core::platform::Platform;
+use bella_core::platform::{PlacementChoice, Platform, PlatformSelector};
 use bella_core::snapshot::SnapshotMeta;
 use rusqlite::{Row, params};
 use serde_json::json;
@@ -1075,6 +1076,227 @@ impl Ledger {
             Ok(updated)
         })
     }
+
+    /// Clear a queued job's `--machine` pin so the scheduler can place it on
+    /// any compatible worker. Allowed for the submitting principal or a fleet
+    /// administrator.
+    pub fn unpin_job(
+        &self,
+        actor: &PrincipalId,
+        job_id: &JobId,
+        platform: Option<PlatformSelector>,
+    ) -> Result<JobView> {
+        let updated = self.write(|c| {
+            let principal = load_principal(c, actor)?;
+            let current = view(c, job_id, true)?;
+            if principal.revoked_at.is_some()
+                || principal.role < Role::Developer
+                || (current.principal_id != *actor && principal.role != Role::Admin)
+            {
+                return Err(LedgerError::PolicyDenied(
+                    "only the submitting principal or a fleet administrator can unpin this job"
+                        .into(),
+                ));
+            }
+            if current.phase != JobPhase::Queued {
+                return Err(LedgerError::InvalidState(format!(
+                    "job {job_id} is {}, not queued; only queued jobs can be unpinned",
+                    enum_text(&current.phase)?
+                )));
+            }
+            if current.cancel_requested {
+                return Err(LedgerError::InvalidState(format!(
+                    "job {job_id} is being cancelled"
+                )));
+            }
+            let Some(mut spec) = current.spec else {
+                return Err(LedgerError::NotFound(format!("job {job_id}")));
+            };
+            let _ = unpin_spec_in_tx(c, job_id, actor, &mut spec, platform)?;
+            view(c, job_id, true)
+        })?;
+        self.spec_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(job_id);
+        Ok(updated)
+    }
+
+    /// Clear every `--machine` pin on currently queued jobs so the fleet
+    /// scheduler can distribute them across all compatible machines.
+    /// Administrators only.
+    pub fn unpin_queued_jobs(&self, actor: &PrincipalId) -> Result<Vec<JobView>> {
+        let updated = self.write(|c| {
+            require_role(c, actor, Role::Admin)?;
+            let ids = all_rows(
+                c.conn,
+                "SELECT id FROM jobs
+                 WHERE phase = 'queued' AND cancel_requested = 0
+                 ORDER BY seq",
+                params![],
+                |row| id::<JobId, _>(row, 0),
+            )?;
+            let mut changed = Vec::new();
+            for job_id in ids {
+                let mut spec = load_spec(c, &job_id)?;
+                if !matches!(spec.placement, PlacementChoice::Machine { .. }) {
+                    continue;
+                }
+                if unpin_spec_in_tx(c, &job_id, actor, &mut spec, None)? {
+                    changed.push(view(c, &job_id, true)?);
+                }
+            }
+            Ok(changed)
+        })?;
+        if !updated.is_empty() {
+            let mut cache = self
+                .spec_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for job in &updated {
+                cache.remove(&job.id);
+            }
+        }
+        Ok(updated)
+    }
+}
+
+fn unpin_spec_in_tx(
+    c: &Ctx<'_>,
+    job_id: &JobId,
+    actor: &PrincipalId,
+    spec: &mut JobSpec,
+    platform_override: Option<PlatformSelector>,
+) -> Result<bool> {
+    let previous = spec.placement.clone();
+    let replacement = match platform_override {
+        Some(platform) => {
+            if platform == PlatformSelector::default() && !spec.compatibility.build_hosts.is_empty()
+            {
+                PlacementChoice::Any
+            } else {
+                PlacementChoice::Require { platform }
+            }
+        }
+        None => match &previous {
+            PlacementChoice::Machine { machine: pinned } => {
+                if !spec.compatibility.build_hosts.is_empty() {
+                    PlacementChoice::Any
+                } else {
+                    // An ad-hoc command has no `build_hosts`; preserve the
+                    // pinned machine's OS so it spreads across workers of that
+                    // OS instead of falling back to `origin_platform`.
+                    match resolve_machine_os(c, pinned)? {
+                        Some(os) => PlacementChoice::Require {
+                            platform: PlatformSelector::os(os),
+                        },
+                        None => PlacementChoice::Any,
+                    }
+                }
+            }
+            _ => return Ok(false),
+        },
+    };
+    if replacement == previous {
+        return Ok(false);
+    }
+    spec.placement = replacement.clone();
+    let seq = emit(
+        c,
+        EntityKind::Job,
+        job_id.as_str(),
+        Some(job_id),
+        "job.unpinned",
+        json!({ "from": previous, "to": replacement, "by": actor }),
+    )?;
+    exec(
+        c.conn,
+        "UPDATE jobs SET spec = ?1, queue_reason = NULL, updated_at = ?2, last_event = ?3
+         WHERE id = ?4",
+        params![
+            to_json(spec)?,
+            ms(c.now),
+            i64::try_from(seq).unwrap_or(i64::MAX),
+            job_id.as_str()
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Row needed to run `bella_scheduler::evaluate` deterministically on any
+/// active or recent job (not only queued ones).
+#[derive(Clone, Debug)]
+pub struct JobEvaluationRow {
+    pub id: JobId,
+    pub project_id: ProjectId,
+    pub project_name: String,
+    pub recipe: String,
+    pub phase: JobPhase,
+    pub running_on: Option<String>,
+    pub snapshot_meta: SnapshotMeta,
+    pub origin_platform: Platform,
+    pub spec: JobSpec,
+    pub queued_at: UnixMillis,
+}
+
+impl Ledger {
+    /// Active jobs (queued or in progress), plus recent finished jobs up to
+    /// `limit`, with their full specs and snapshot metadata so the controller
+    /// can evaluate every job against every machine deterministically.
+    pub fn job_evaluation_rows(&self, limit: u32) -> Result<Vec<JobEvaluationRow>> {
+        self.read(|c| {
+            let cap = i64::from(limit.clamp(1, 100));
+            all_rows(
+                c.conn,
+                "SELECT j.id, j.project_id, p.name AS project_name, j.recipe, j.phase,
+                        (SELECT m.name FROM attempts a
+                          JOIN machines m ON m.id = a.machine_id
+                          WHERE a.job_id = j.id
+                          ORDER BY a.generation DESC LIMIT 1) AS running_on,
+                        s.meta AS snapshot_meta, j.origin_platform, j.spec, j.queued_at
+                 FROM jobs j
+                 JOIN projects p ON p.id = j.project_id
+                 JOIN snapshots s ON s.id = j.snapshot_id
+                 WHERE j.cancel_requested = 0
+                 ORDER BY CASE WHEN j.phase = 'finished' THEN 1 ELSE 0 END,
+                          j.seq DESC
+                 LIMIT ?1",
+                params![cap],
+                |row| {
+                    let phase: JobPhase = enumeration(row, 4)?;
+                    let running_on = if phase == JobPhase::Queued || phase == JobPhase::Finished {
+                        None
+                    } else {
+                        row.get::<_, Option<String>>(5)?
+                    };
+                    Ok(JobEvaluationRow {
+                        id: id(row, 0)?,
+                        project_id: id(row, 1)?,
+                        project_name: text(row, 2)?,
+                        recipe: text(row, 3)?,
+                        phase,
+                        running_on,
+                        snapshot_meta: json(row, 6)?,
+                        origin_platform: json(row, 7)?,
+                        spec: json(row, 8)?,
+                        queued_at: time(row, 9)?,
+                    })
+                },
+            )
+        })
+    }
+}
+
+fn resolve_machine_os(c: &Ctx<'_>, wanted: &str) -> Result<Option<bella_core::platform::Os>> {
+    let list = machines::views(c)?;
+    if let Some(found) = list
+        .iter()
+        .find(|m| m.id.as_str() == wanted || m.name == wanted)
+        .or_else(|| list.iter().find(|m| m.name.eq_ignore_ascii_case(wanted)))
+    {
+        return Ok(Some(found.inventory.os.platform.os));
+    }
+    Ok(None)
 }
 
 pub(crate) fn set_queue_reason(c: &Ctx<'_>, job: &JobId, reason: &QueueReason) -> Result<bool> {

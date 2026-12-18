@@ -3,7 +3,7 @@
 
 use crate::cli::{
     ArtifactsArgs, EnvCmd, JobIdArg, JobsArgs, LogsArgs, PlanArgs, PriorityArg, SubmitArgs,
-    WaitArgs, WorkArgs,
+    UnpinArgs, WaitArgs, WorkArgs,
 };
 use crate::ctx::{Ctx, interrupted, runtime};
 use crate::error::{CliError, CliResult, Exit, wire_name};
@@ -783,6 +783,45 @@ pub fn cancel(ctx: &Ctx, args: &crate::cli::CancelArgs) -> CliResult<Exit> {
                 job.id
             )
         }
+    });
+    Ok(Exit::Success)
+}
+
+pub fn unpin(ctx: &Ctx, args: &UnpinArgs) -> CliResult<Exit> {
+    let client = ctx.blocking()?;
+    if args.all {
+        let response = client.unpin_queue()?;
+        ctx.out.emit(&response, || {
+            if response.unpinned.is_empty() {
+                "no pinned queued jobs".to_string()
+            } else {
+                let mut lines = vec![format!(
+                    "unpinned {} queued job(s):",
+                    response.unpinned.len()
+                )];
+                lines.extend(response.unpinned.iter().map(job_line));
+                lines.join("\n")
+            }
+        });
+        return Ok(Exit::Success);
+    }
+    let id = parse_job_id(args.id.as_deref().unwrap_or_default())?;
+    let platform = args
+        .platform
+        .as_deref()
+        .map(|text| {
+            bella_recipe::parse_platform(text)
+                .map_err(|error| CliError::local(format!("--platform: {error}")))
+        })
+        .transpose()?;
+    let job = client.unpin_job(&id, &bella_core::api::UnpinJobRequest { platform })?;
+    ctx.out.emit(&job, || {
+        let placement = job
+            .spec
+            .as_ref()
+            .map(|spec| format!("{:?}", spec.placement))
+            .unwrap_or_else(|| "updated".into());
+        format!("job {} unpinned (placement: {placement})", job.id)
     });
     Ok(Exit::Success)
 }

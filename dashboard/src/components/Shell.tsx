@@ -45,6 +45,7 @@ export const NAV: NavItem[] = [
   { to: '/machines', label: 'Machines', icon: 'machines' },
   { to: '/jobs', label: 'Jobs', icon: 'jobs' },
   { to: '/queue', label: 'Queue', icon: 'queue' },
+  { to: '/compatibility', label: 'Compatibility', icon: 'activity' },
   { to: '/services', label: 'Services', icon: 'services' },
   { to: '/settings', label: 'Settings', icon: 'settings' },
 ];

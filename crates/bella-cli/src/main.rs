@@ -97,6 +97,7 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
         Command::Wait(args) => jobs::wait(ctx, args),
         Command::Logs(args) => jobs::logs(ctx, args),
         Command::Cancel(args) => jobs::cancel(ctx, args),
+        Command::Unpin(args) => jobs::unpin(ctx, args),
         Command::Artifacts(args) => jobs::artifacts(ctx, args),
         Command::Explain(args) => jobs::explain(ctx, args),
         Command::Env(command) => jobs::env(ctx, command),

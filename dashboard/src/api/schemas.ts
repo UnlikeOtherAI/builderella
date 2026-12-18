@@ -699,6 +699,47 @@ export const QueueView = z.object({
 });
 export type QueueView = z.infer<typeof QueueView>;
 
+export const UnpinQueueResponse = z.object({
+  unpinned: z.array(JobView),
+});
+export type UnpinQueueResponse = z.infer<typeof UnpinQueueResponse>;
+
+export const CompatibilityMachine = z.object({
+  id: MachineId,
+  name: z.string(),
+  platform: Platform,
+  os_version: z.string(),
+  connected: z.boolean(),
+  managed_ceiling: ResourceVector,
+  dedicated_to: list(DedicationRule),
+});
+export type CompatibilityMachine = z.infer<typeof CompatibilityMachine>;
+
+export const CompatibilityCell = z.object({
+  machine_id: MachineId,
+  eligible_now: z.boolean(),
+  blocker: opt(MachineBlocker),
+});
+export type CompatibilityCell = z.infer<typeof CompatibilityCell>;
+
+export const JobCompatibility = z.object({
+  job_id: JobId,
+  project: z.string(),
+  recipe: z.string(),
+  phase: JobPhase,
+  running_on: opt(z.string()),
+  placement: PlacementChoice,
+  peak: ResourceVector,
+  cells: z.array(CompatibilityCell),
+});
+export type JobCompatibility = z.infer<typeof JobCompatibility>;
+
+export const FleetCompatibility = z.object({
+  machines: z.array(CompatibilityMachine),
+  jobs: z.array(JobCompatibility),
+});
+export type FleetCompatibility = z.infer<typeof FleetCompatibility>;
+
 // --------------------------------------------------- identity and projects
 
 export const Role = openEnum(['viewer', 'developer', 'admin']);

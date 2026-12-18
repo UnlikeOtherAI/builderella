@@ -458,6 +458,67 @@ pub struct SessionCancellation {
     pub confirmed_no_consumers: bool,
 }
 
+/// Optional body for `POST /jobs/{id}/unpin`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnpinJobRequest {
+    /// Replacement required platform when clearing a machine pin. When omitted,
+    /// recipes with declared `build_hosts` revert to `PlacementChoice::Any`,
+    /// while ad-hoc commands keep the pinned machine's OS so they spread across
+    /// compatible workers of that OS instead of falling back to the origin host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<crate::platform::PlatformSelector>,
+}
+
+/// Response for `POST /queue/unpin`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnpinQueueResponse {
+    pub unpinned: Vec<JobView>,
+}
+
+/// Summary of one machine in [`FleetCompatibility`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibilityMachine {
+    pub id: MachineId,
+    pub name: String,
+    pub platform: Platform,
+    pub os_version: String,
+    pub connected: bool,
+    pub managed_ceiling: ResourceVector,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dedicated_to: Vec<crate::machine::DedicationRule>,
+}
+
+/// One machine's deterministic placement verdict for one job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatibilityCell {
+    pub machine_id: MachineId,
+    pub eligible_now: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<MachineBlocker>,
+}
+
+/// One active or recent job evaluated against every enrolled machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCompatibility {
+    pub job_id: JobId,
+    pub project: String,
+    pub recipe: String,
+    pub phase: JobPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_on: Option<String>,
+    pub placement: crate::platform::PlacementChoice,
+    pub peak: ResourceVector,
+    pub cells: Vec<CompatibilityCell>,
+}
+
+/// Deterministic compatibility matrix of active and recent jobs across every
+/// enrolled machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetCompatibility {
+    pub machines: Vec<CompatibilityMachine>,
+    pub jobs: Vec<JobCompatibility>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListJobsQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]

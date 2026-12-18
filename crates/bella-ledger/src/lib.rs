@@ -71,6 +71,7 @@ mod schema;
 mod views;
 
 pub use error::LedgerError;
+pub use jobs::JobEvaluationRow;
 pub use records::*;
 pub use rusqlite;
 

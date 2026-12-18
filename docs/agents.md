@@ -171,6 +171,12 @@ Arguments worth knowing:
 A result always names the snapshot it applies to. The server does not compare
 that snapshot with the current workspace and never claims they still match.
 
+**Do not pin `machine` unless hardware or signing keys require that exact host.**
+Pinning starves idle machines and overloads the pinned worker; declare `hosts`
+or `platform` + `require` and let the fleet distribute work. Enrolled machines
+are responsible for installing and maintaining their own dependencies (Rust,
+Node, Docker, Xcode, etc.); Bella installs nothing at job runtime.
+
 If a job fails for infrastructure reasons (outcome `infra_interrupted`, a
 lost machine, an unavailable controller), the tools say so and tell the agent
 to report it. Running the same build locally without limits is not the

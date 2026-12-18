@@ -50,6 +50,15 @@ export function useQueue() {
   return useQuery({ queryKey: ['queue'], queryFn: ({ signal }) => api.queue(signal), refetchInterval });
 }
 
+export function useFleetCompatibility() {
+  const refetchInterval = usePollInterval();
+  return useQuery({
+    queryKey: ['fleet-compatibility'],
+    queryFn: ({ signal }) => api.fleetCompatibility(signal),
+    refetchInterval,
+  });
+}
+
 export function useJobs(query: ListJobsQuery) {
   const refetchInterval = usePollInterval();
   return useQuery({
@@ -176,4 +185,30 @@ export function usePutProject(name: string) {
 
 export function useCreateToken() {
   return useMutation({ mutationFn: (body: CreateTokenRequest) => api.createToken(body) });
+}
+
+export function useUnpinJob() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.unpinJob(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['fleet-compatibility'] });
+      void queryClient.invalidateQueries({ queryKey: ['queue'] });
+      void queryClient.invalidateQueries({ queryKey: ['jobs'] });
+      void queryClient.invalidateQueries({ queryKey: ['fleet'] });
+    },
+  });
+}
+
+export function useUnpinQueue() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.unpinQueue(),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['fleet-compatibility'] });
+      void queryClient.invalidateQueries({ queryKey: ['queue'] });
+      void queryClient.invalidateQueries({ queryKey: ['jobs'] });
+      void queryClient.invalidateQueries({ queryKey: ['fleet'] });
+    },
+  });
 }
