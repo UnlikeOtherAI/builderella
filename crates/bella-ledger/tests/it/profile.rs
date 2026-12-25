@@ -6,7 +6,7 @@ use bella_core::job::Outcome;
 #[test]
 fn a_remembered_profile_is_replaced_when_another_run_ends() {
     let f = fixture();
-    let machine = f.enroll("box", 8, 32);
+    let machine = f.machine("box");
     f.snapshot("app", "app");
     let project = f.ledger.project_by_name("app").unwrap().id;
     let profile = || {
