@@ -87,6 +87,35 @@ impl JournalTx<'_> {
             .collect()
     }
 
+    /// The highest event sequence acknowledged for `attempt`, without
+    /// deserialising the full attempt record.
+    pub fn acked_event_seq(&self, attempt: &AttemptId) -> Result<Option<u64>> {
+        self.one(
+            "SELECT acked_event_seq FROM attempts WHERE attempt_id = ?1",
+            params![attempt.as_str()],
+            |row| row.get::<_, i64>(0),
+        )?
+        .map(|seq| from_db(seq, "event sequence"))
+        .transpose()
+    }
+
+    /// `(acked_event_seq, last_event_seq)` for `attempt`, without
+    /// deserialising the full attempt record.
+    pub fn event_seqs(&self, attempt: &AttemptId) -> Result<Option<(u64, u64)>> {
+        self.one(
+            "SELECT acked_event_seq, last_event_seq FROM attempts WHERE attempt_id = ?1",
+            params![attempt.as_str()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?
+        .map(|(acked, last)| {
+            Ok((
+                from_db(acked, "event sequence")?,
+                from_db(last, "event sequence")?,
+            ))
+        })
+        .transpose()
+    }
+
     /// Records that the controller holds the attempt's events up to and
     /// including `through_seq`, and drops them from the outbox.
     ///
@@ -148,6 +177,18 @@ impl JournalTx<'_> {
             ],
         )?;
         Ok(inserted == 1)
+    }
+
+    /// Read-only pre-check for [`Self::prune`].
+    pub(crate) fn has_prunable_commands(&self, now: UnixMillis, keep: Duration) -> Result<bool> {
+        let exists: i64 = self
+            .one(
+                "SELECT EXISTS(SELECT 1 FROM commands WHERE recorded_at < ?1)",
+                params![time_to_db(now.minus(keep))],
+                |row| row.get(0),
+            )?
+            .unwrap_or(0);
+        Ok(exists != 0)
     }
 
     /// Forgets command results recorded more than `keep` before `now` and

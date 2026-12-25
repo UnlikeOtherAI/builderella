@@ -182,6 +182,19 @@ pub struct PendingInputs {
 }
 
 impl Ledger {
+    /// Cheap index-only probe for whether any unresolved build input edges exist.
+    pub fn has_unresolved_build_inputs(&self) -> Result<bool> {
+        self.read_single(|c| {
+            Ok(opt_row(
+                c.conn,
+                "SELECT 1 FROM build_inputs WHERE resolved = 0 LIMIT 1",
+                [],
+                |_| Ok(()),
+            )?
+            .is_some())
+        })
+    }
+
     /// Select work only once its inputs have settled, or immediately on a failed edge.
     pub fn pending_inputs(&self) -> Result<Vec<PendingInputs>> {
         const READY: &str = "SELECT j.id,p.name,j.snapshot_id
@@ -195,6 +208,16 @@ impl Ledger {
         const INPUTS: &str = "SELECT producer,path FROM build_inputs
             WHERE consumer=?1 AND resolved=0 ORDER BY path";
         self.read(|c| {
+            if opt_row(
+                c.conn,
+                "SELECT 1 FROM build_inputs WHERE resolved = 0 LIMIT 1",
+                [],
+                |_| Ok(()),
+            )?
+            .is_none()
+            {
+                return Ok(Vec::new());
+            }
             let mut ready = all_rows(c.conn, READY, params![to_json(&Outcome::Succeeded)?], |r| {
                 Ok(PendingInputs {
                     job: id(r, 0)?,

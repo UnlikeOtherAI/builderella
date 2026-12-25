@@ -4,7 +4,7 @@
 //! 2020-12. Validating with the same document that `tools/list` returns
 //! means the advertised contract and the enforced one cannot drift apart.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// Assertion keywords [`validate`] enforces.
 #[cfg(test)]
@@ -30,8 +30,73 @@ pub(crate) const ANNOTATIONS: &[&str] = &["description", "title", "default"];
 
 /// Check `instance` against `schema`. The error names the offending
 /// argument in words an agent can act on.
+#[cfg(test)]
 pub(crate) fn validate(schema: &Value, instance: &Value) -> Result<(), String> {
     check(schema, instance, "")
+}
+
+/// Check a top-level JSON object map against `schema` without cloning it
+/// into a [`Value::Object`].
+pub(crate) fn validate_object(schema: &Value, map: &Map<String, Value>) -> Result<(), String> {
+    let Some(schema) = schema.as_object() else {
+        return match schema {
+            Value::Bool(false) => Err(format!("{} is not allowed", subject(""))),
+            _ => Ok(()),
+        };
+    };
+    if let Some(expected) = schema.get("type") {
+        let names: Vec<&str> = match expected {
+            Value::String(name) => vec![name.as_str()],
+            Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        if !names.contains(&"object") {
+            return Err(format!(
+                "{} must be {}, got an object",
+                subject(""),
+                describe_types(&names)
+            ));
+        }
+    }
+    check_object_map(schema, map, "")
+}
+
+fn check_object_map(
+    schema: &Map<String, Value>,
+    map: &Map<String, Value>,
+    path: &str,
+) -> Result<(), String> {
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for name in required.iter().filter_map(Value::as_str) {
+            if !map.contains_key(name) {
+                return Err(format!(
+                    "missing required argument {}",
+                    subject(&join(path, name))
+                ));
+            }
+        }
+    }
+    if let Some(max) = schema.get("maxProperties").and_then(Value::as_u64)
+        && map.len() as u64 > max
+    {
+        return Err(format!("{} has more than {max} entries", subject(path)));
+    }
+    let properties = schema.get("properties").and_then(Value::as_object);
+    let additional = schema.get("additionalProperties");
+    for (name, value) in map {
+        let child = join(path, name);
+        match properties.and_then(|p| p.get(name)) {
+            Some(sub) => check(sub, value, &child)?,
+            None => match additional {
+                Some(Value::Bool(false)) => {
+                    return Err(format!("unknown argument {}", subject(&child)));
+                }
+                Some(sub) => check(sub, value, &child)?,
+                None => {}
+            },
+        }
+    }
+    Ok(())
 }
 
 fn check(schema: &Value, instance: &Value, path: &str) -> Result<(), String> {
@@ -71,38 +136,7 @@ fn check(schema: &Value, instance: &Value, path: &str) -> Result<(), String> {
     }
 
     match instance {
-        Value::Object(map) => {
-            if let Some(required) = schema.get("required").and_then(Value::as_array) {
-                for name in required.iter().filter_map(Value::as_str) {
-                    if !map.contains_key(name) {
-                        return Err(format!(
-                            "missing required argument {}",
-                            subject(&join(path, name))
-                        ));
-                    }
-                }
-            }
-            if let Some(max) = schema.get("maxProperties").and_then(Value::as_u64)
-                && map.len() as u64 > max
-            {
-                return Err(format!("{} has more than {max} entries", subject(path)));
-            }
-            let properties = schema.get("properties").and_then(Value::as_object);
-            let additional = schema.get("additionalProperties");
-            for (name, value) in map {
-                let child = join(path, name);
-                match properties.and_then(|p| p.get(name)) {
-                    Some(sub) => check(sub, value, &child)?,
-                    None => match additional {
-                        Some(Value::Bool(false)) => {
-                            return Err(format!("unknown argument {}", subject(&child)));
-                        }
-                        Some(sub) => check(sub, value, &child)?,
-                        None => {}
-                    },
-                }
-            }
-        }
+        Value::Object(map) => check_object_map(schema, map, path)?,
         Value::Array(items) => {
             if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
                 && (items.len() as u64) < min

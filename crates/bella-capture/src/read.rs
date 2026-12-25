@@ -162,16 +162,17 @@ impl From<io::Error> for SpoolError {
     }
 }
 
-const READ_BUFFER_BYTES: usize = 64 * 1024;
+pub(crate) const READ_BUFFER_BYTES: usize = 64 * 1024;
 
 impl Spooled {
-    /// Read `path` once, hashing while spooling. Up to `memory` bytes stay
-    /// in memory; larger files go to a temporary file. `opened` runs after
-    /// the file is open and before the first byte is read.
-    pub(crate) fn read(
+    /// Read `path` once, hashing while spooling, reusing `buffer` across files.
+    /// Up to `memory` bytes stay in memory; larger files go to a temporary
+    /// file. `opened` runs after the file is open and before the first byte is read.
+    pub(crate) fn read_with_buf(
         path: &Path,
         limit: u64,
         memory: usize,
+        buffer: &mut [u8],
         opened: impl FnOnce(),
     ) -> Result<Self, SpoolError> {
         let mut file = match File::open(path) {
@@ -183,9 +184,8 @@ impl Spooled {
         let mut hasher = DigestWriter::new();
         let mut held = Vec::new();
         let mut disk: Option<File> = None;
-        let mut buffer = vec![0u8; READ_BUFFER_BYTES];
         loop {
-            let n = match file.read(&mut buffer) {
+            let n = match file.read(buffer) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

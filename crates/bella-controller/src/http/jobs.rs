@@ -227,36 +227,43 @@ pub(crate) async fn submit(
             };
             // What the first scheduling pass would say, told now.
             let reason = bella_scheduler::placement_reason(&state, &job);
-            let mut view = app.ledger.submit_with_warnings(
+            let has_imports = request
+                .build
+                .as_ref()
+                .is_some_and(|build| !build.imports.is_empty());
+            // Persist the initial queue reason inside the same submit
+            // transaction so an immediate `GET /jobs` or `GET /queue` sees
+            // warnings without a second SQLite write commit.
+            let mut view = app.ledger.submit_with_placement(
                 &submitter,
                 key.as_deref(),
                 &request,
                 &dependencies,
+                reason.as_ref(),
             )?;
-            // Persist the initial queue reason for newly queued jobs so an
-            // immediate `GET /jobs` or `GET /queue` sees warnings before the
-            // async dispatch loop finishes its next pass.
-            if view.phase == JobPhase::Queued
-                && view.queue_reason.is_none()
-                && let Some(ref initial_reason) = reason
-                && app
-                    .ledger
-                    .set_queue_reason(&view.id, initial_reason)
-                    .unwrap_or(false)
-            {
-                view.queue_reason = Some(initial_reason.clone());
+            if has_imports {
+                app.mark_pending_builds();
             }
             let now = app.now();
             view.warnings = warnings::for_job(&view, reason.as_ref(), now, &thresholds);
             if view.submission == Some(SubmissionKind::Created) {
                 view.warnings.extend(app.ledger.repeated_failure(&view.id)?);
             }
-            view.warnings.extend(warnings::fleet(
-                &app.ledger,
+            let queued_views: Vec<JobView> = app
+                .ledger
+                .queue_view()?
+                .entries
+                .into_iter()
+                .map(|entry| entry.job)
+                .collect();
+            let machines = app.ledger.machine_views()?;
+            view.warnings.extend(warnings::for_fleet(
+                &queued_views,
+                &machines,
                 Some(&view.id),
                 now,
                 &thresholds,
-            )?);
+            ));
             optimize::annotate_job(&mut view, now);
             if view.current_attempt().is_none()
                 && !matches!(
@@ -272,13 +279,6 @@ pub(crate) async fn submit(
             {
                 optimize::annotate_submit_history(&mut view, &history);
             }
-            let queued_views: Vec<JobView> = app
-                .ledger
-                .queue_view()?
-                .entries
-                .into_iter()
-                .map(|entry| entry.job)
-                .collect();
             let (backlog_hints, _) = optimize::queue_backlog(&queued_views, now);
             for hint in backlog_hints {
                 if hint.title.contains(&view.project_name) {
@@ -291,7 +291,10 @@ pub(crate) async fn submit(
     match view.submission {
         Some(SubmissionKind::ReplayedRequest) => {}
         Some(SubmissionKind::ReusedSuccess) => app.events.touch(),
-        _ => app.changed(),
+        _ => {
+            app.mark_work_queued();
+            app.changed();
+        }
     }
     info!(
         job_id = %view.id,
@@ -353,6 +356,36 @@ pub(crate) async fn show(
     Ok(Json(job))
 }
 
+/// True for event kinds that could have set a job's outcome or moved it to a
+/// terminal phase. Intermediate lifecycle events (`preparing`, `step_changed`,
+/// `artifact_published`, etc.) cannot settle a job, so a `GET /jobs/{id}/wait`
+/// without `after_event` does not need to re-read the ledger on them.
+fn may_settle_job(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "job.queued"
+            | "job.offered"
+            | "job.preparing"
+            | "job.executing"
+            | "job.collecting"
+            | "job.cleaning"
+            | "job.cancel_requested"
+            | "job.dependencies_changed"
+            | "job.unpinned"
+            | "job.subscribed"
+            | "job.unsubscribed"
+            | "job.inputs_ready"
+            | "attempt.preparing"
+            | "attempt.started"
+            | "attempt.step_changed"
+            | "attempt.environment_ready"
+            | "attempt.collecting"
+            | "attempt.artifact_published"
+            | "attempt.cleanup"
+            | "log.truncated"
+    )
+}
+
 /// `GET /jobs/{id}/wait`: hold the request until the job has an event newer
 /// than `after_event`, or, without it, until its outcome is known. Held for
 /// at most the configured maximum (60 s). A timeout cancels nothing.
@@ -399,7 +432,11 @@ pub(crate) async fn wait(
                     return Ok(Json(WaitResponse { job, timed_out: true }));
                 }
                 received = events.recv() => match received {
-                    Ok(event) if event.record.job_id.as_ref() == Some(&id) => break,
+                    Ok(event) if event.record.job_id.as_ref() == Some(&id) => {
+                        if query.after_event.is_some() || may_settle_job(&event.record.kind) {
+                            break;
+                        }
+                    }
                     Ok(_) => {}
                     // Too far behind to know what was missed: look again.
                     Err(RecvError::Lagged(_)) => break,
@@ -453,6 +490,7 @@ pub(crate) async fn unpin(
     let mut job = app
         .db(move |ledger| ledger.unpin_job(&actor, &wanted, platform))
         .await?;
+    app.mark_work_queued();
     app.changed();
     warnings::annotate(&mut job, app.now(), &app.tuning.warnings);
     info!(job_id = %id, changed_by = %principal.id, "job unpinned");
@@ -470,6 +508,7 @@ pub(crate) async fn unpin_queue(
         .db(move |ledger| ledger.unpin_queued_jobs(&actor))
         .await?;
     if !unpinned.is_empty() {
+        app.mark_work_queued();
         app.changed();
     }
     let now = app.now();
@@ -688,7 +727,7 @@ pub(crate) async fn explain(
                 });
             }
             let mut state = fleet_state(app, &app.ledger)?;
-            crate::dispatch::apply_history(&app.ledger, &mut state);
+            crate::dispatch::apply_history(app, &app.ledger, &mut state);
             let position = bella_scheduler::queue_position(&state, &id);
             let reason = bella_scheduler::explain(&state, &id)
                 .or(job.queue_reason)

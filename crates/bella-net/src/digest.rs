@@ -69,6 +69,18 @@ fn lower_hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Encodes a 32-byte digest into 64 lowercase hexadecimal ASCII bytes on the stack.
+pub(crate) fn encode_hex_buf(bytes: &[u8; LEN]) -> [u8; LEN * 2] {
+    let mut out = [0u8; LEN * 2];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+    }
+    out
+}
+
 /// Defines a 32-byte SHA-256 newtype with constant-time equality, lowercase
 /// hexadecimal `Display`, and serde as a string parsed by `$parse`.
 macro_rules! sha256_newtype {
@@ -93,7 +105,8 @@ macro_rules! sha256_newtype {
 
             /// 64 lowercase hexadecimal characters.
             pub fn to_hex(&self) -> String {
-                hex::encode(self.0)
+                let buf = $crate::digest::encode_hex_buf(&self.0);
+                String::from_utf8(buf.to_vec()).unwrap_or_else(|_| hex::encode(self.0))
             }
         }
 
@@ -114,13 +127,21 @@ macro_rules! sha256_newtype {
 
         impl std::fmt::Display for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(&self.to_hex())
+                let buf = $crate::digest::encode_hex_buf(&self.0);
+                match std::str::from_utf8(&buf) {
+                    Ok(s) => f.write_str(s),
+                    Err(_) => Err(std::fmt::Error),
+                }
             }
         }
 
         impl std::fmt::Debug for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, concat!(stringify!($name), "({})"), self.to_hex())
+                let buf = $crate::digest::encode_hex_buf(&self.0);
+                match std::str::from_utf8(&buf) {
+                    Ok(s) => write!(f, concat!(stringify!($name), "({})"), s),
+                    Err(_) => Err(std::fmt::Error),
+                }
             }
         }
 
@@ -134,7 +155,11 @@ macro_rules! sha256_newtype {
 
         impl serde::Serialize for $name {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.to_hex())
+                let buf = $crate::digest::encode_hex_buf(&self.0);
+                match std::str::from_utf8(&buf) {
+                    Ok(s) => serializer.serialize_str(s),
+                    Err(err) => Err(serde::ser::Error::custom(err)),
+                }
             }
         }
 

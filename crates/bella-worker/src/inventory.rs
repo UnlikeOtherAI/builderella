@@ -26,6 +26,12 @@ pub(crate) struct CapabilityHysteresis {
 }
 
 impl CapabilityHysteresis {
+    /// Names of capabilities that failed a recent probe and are awaiting
+    /// confirmation before demotion.
+    pub(crate) fn suspect_names(&self) -> Vec<String> {
+        self.failure_streaks.keys().cloned().collect()
+    }
+
     /// Reconcile freshly probed `observed` capabilities against `previous`.
     /// Returns `(effective_capabilities, any_suspect)` where `any_suspect` is
     /// true when at least one previously healthy capability failed a probe and

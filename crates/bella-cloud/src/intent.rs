@@ -404,6 +404,27 @@ pub fn list_unsettled(conn: &Connection, provider: &str) -> Result<Vec<Intent>> 
     query_intents(conn, "AND settled_at IS NULL ORDER BY rowid", provider)
 }
 
+/// Every intention of `provider` that is still unsettled OR had a create
+/// attempt at or after `history_since`, in creation order.
+pub fn list_overflow_intents(
+    conn: &Connection,
+    provider: &str,
+    history_since: UnixMillis,
+) -> Result<Vec<Intent>> {
+    let sql = format!(
+        "SELECT {INTENT_COLUMNS} FROM cloud_intents \
+         WHERE provider = ?1 AND (settled_at IS NULL OR (last_create_at IS NOT NULL AND last_create_at >= ?2)) \
+         ORDER BY rowid"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let rows = statement.query_map(params![provider, ms(history_since)?], intent_from_row)?;
+    let mut intents = Vec::new();
+    for row in rows {
+        intents.push(row?);
+    }
+    Ok(intents)
+}
+
 /// Create calls issued across a whole retry chain.
 pub fn chain_attempts(conn: &Connection, chain: &CloudIntentId) -> Result<u32> {
     let total: i64 = conn.query_row(

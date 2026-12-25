@@ -14,10 +14,11 @@ use bytes::Bytes;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
 use reqwest::{Method, Response, Url};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -32,9 +33,9 @@ pub const OBJECT_CONTENT_TYPE: &str = "application/vnd.builderella.object";
 pub const OBJECT_LENGTH_HEADER: &str = "x-bella-object-length";
 
 /// Digests asked about in one `POST /objects/missing`.
-const MISSING_BATCH: usize = 1000;
+const MISSING_BATCH: usize = 4000;
 /// Bytes per body chunk of an upload.
-const UPLOAD_CHUNK: usize = 64 * 1024;
+const UPLOAD_CHUNK: usize = 256 * 1024;
 /// The slowest rate at which the controller is expected to verify an upload
 /// it has received, used to allow large objects more time for the answer.
 const VERIFY_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
@@ -104,12 +105,34 @@ impl Default for ObjectStoreOptions {
 ///   accepted, and a download is cut off once it is longer than any valid
 ///   encoding of the length it announced.
 #[derive(Clone)]
+enum StoreRuntime {
+    External(Handle),
+    Owned(Arc<OwnedRuntime>),
+}
+
+impl StoreRuntime {
+    fn handle(&self) -> Result<Handle, StoreError> {
+        match self {
+            Self::External(handle) => Ok(handle.clone()),
+            Self::Owned(runtime) => runtime
+                .handle()
+                .map_err(|e| StoreError::Unavailable(e.to_string())),
+        }
+    }
+
+    fn owned(&self) -> Option<Arc<OwnedRuntime>> {
+        match self {
+            Self::External(_) => None,
+            Self::Owned(runtime) => Some(Arc::clone(runtime)),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct HttpObjectStore {
     client: Client,
-    handle: Handle,
+    runtime: StoreRuntime,
     options: ObjectStoreOptions,
-    /// Keeps the runtime of a blocking client alive while the store exists.
-    _runtime: Option<Arc<OwnedRuntime>>,
 }
 
 impl std::fmt::Debug for HttpObjectStore {
@@ -132,18 +155,16 @@ impl HttpObjectStore {
     pub fn with_options(client: Client, handle: Handle, options: ObjectStoreOptions) -> Self {
         Self {
             client,
-            handle,
+            runtime: StoreRuntime::External(handle),
             options,
-            _runtime: None,
         }
     }
 
     pub(crate) fn with_runtime(client: Client, runtime: Arc<OwnedRuntime>) -> Self {
         Self {
             client,
-            handle: runtime.handle(),
+            runtime: StoreRuntime::Owned(runtime),
             options: ObjectStoreOptions::default(),
-            _runtime: Some(runtime),
         }
     }
 
@@ -163,21 +184,30 @@ impl HttpObjectStore {
     /// can be passed. Blocking; see the type documentation.
     pub fn missing(&self, digests: &[Digest]) -> Result<Vec<Digest>, StoreError> {
         self.guard()?;
-        let mut missing = BTreeSet::new();
-        for batch in digests.chunks(MISSING_BATCH) {
+        if digests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let handle = self.runtime.handle()?;
+        let mut unique: Vec<&Digest> = Vec::with_capacity(digests.len());
+        let mut seen: HashSet<&Digest> = HashSet::with_capacity(digests.len());
+        for digest in digests {
+            if seen.insert(digest) {
+                unique.push(digest);
+            }
+        }
+        let mut missing = HashSet::new();
+        for batch in unique.chunks(MISSING_BATCH) {
             let request = MissingObjectsRequest {
-                digests: batch.to_vec(),
+                digests: batch.iter().map(|d| (*d).clone()).collect(),
             };
-            let response = self
-                .handle
+            let response = handle
                 .block_on(self.client.missing_objects(&request))
                 .map_err(|e| store_error(e, None))?;
             missing.extend(response.missing);
         }
-        let mut seen = BTreeSet::new();
-        Ok(digests
-            .iter()
-            .filter(|digest| missing.contains(*digest) && seen.insert(*digest))
+        Ok(unique
+            .into_iter()
+            .filter(|digest| missing.contains(*digest))
             .cloned()
             .collect())
     }
@@ -223,16 +253,16 @@ impl HttpObjectStore {
         if digests.is_empty() {
             return Ok(0);
         }
+        let handle = self.runtime.handle()?;
         let workers = concurrency.clamp(1, 32).min(digests.len());
         let mem_limit = self.options.memory_spool_bytes;
         let client = self.client.clone();
         let open_ref = &open_compressed;
 
         let upload_all = async {
-            use tokio::sync::Semaphore;
-            let sem = Arc::new(Semaphore::new(workers));
-            let total_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let first_err: Arc<Mutex<Option<StoreError>>> = Arc::new(Mutex::new(None));
+            let total_bytes = AtomicU64::new(0);
+            let failed = AtomicBool::new(false);
+            let first_err: Mutex<Option<StoreError>> = Mutex::new(None);
 
             // Prepare URLs up front so async tasks only own plain data.
             let mut prepared = Vec::with_capacity(digests.len());
@@ -240,54 +270,50 @@ impl HttpObjectStore {
                 prepared.push((digest.clone(), self.object_url(digest)?));
             }
 
-            // Use scoped blocking + async concurrency via `futures_util::stream`
-            // without requiring `F: 'static`.
+            // Use scoped async concurrency via `futures_util::stream`
+            // without requiring `F: 'static`. `buffer_unordered(workers)`
+            // already bounds concurrency to `workers`.
             use futures_util::stream::{self, StreamExt};
-            let results: Vec<Result<u64, StoreError>> = stream::iter(prepared)
+            let mut results = stream::iter(prepared)
                 .map(|(digest, url)| {
-                    let sem = sem.clone();
                     let client = client.clone();
-                    let first_err = first_err.clone();
+                    let failed = &failed;
                     async move {
-                        let _permit = sem
-                            .acquire_owned()
-                            .await
-                            .map_err(|_| StoreError::Unavailable("upload cancelled".into()))?;
-                        if first_err
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .is_some()
-                        {
+                        if failed.load(Ordering::Relaxed) {
                             return Ok(0);
                         }
                         let (mut file, stored_len) = open_ref(&digest)?;
-                        let header =
-                            format::Header::read_from(&mut file).map_err(StoreError::Io)?;
-                        let source = if stored_len <= mem_limit as u64 {
-                            let mut buf = Vec::with_capacity(stored_len as usize);
-                            buf.extend_from_slice(&header.encode());
-                            file.read_to_end(&mut buf).map_err(StoreError::Io)?;
-                            UploadSource::Memory(Bytes::from(buf))
-                        } else {
-                            file.seek(SeekFrom::Start(0)).map_err(StoreError::Io)?;
-                            UploadSource::File(Arc::new(Mutex::new(file)))
-                        };
+                        let (header_len, source) = tokio::task::spawn_blocking(move || {
+                            let header =
+                                format::Header::read_from(&mut file).map_err(StoreError::Io)?;
+                            let source = if stored_len <= mem_limit as u64 {
+                                let mut buf = Vec::with_capacity(stored_len as usize);
+                                buf.extend_from_slice(&header.encode());
+                                file.read_to_end(&mut buf).map_err(StoreError::Io)?;
+                                UploadSource::Memory(Bytes::from(buf))
+                            } else {
+                                file.seek(SeekFrom::Start(0)).map_err(StoreError::Io)?;
+                                UploadSource::File(Arc::new(Mutex::new(file)))
+                            };
+                            Ok::<_, StoreError>((header.len, source))
+                        })
+                        .await
+                        .map_err(|e| StoreError::Unavailable(e.to_string()))??;
                         upload_source_async(&client, &url, &digest, stored_len, &source)
                             .await
                             .map_err(|e| store_error(e, Some(&digest)))?;
-                        Ok(header.len)
+                        Ok(header_len)
                     }
                 })
-                .buffer_unordered(workers)
-                .collect()
-                .await;
+                .buffer_unordered(workers);
 
-            for res in results {
+            while let Some(res) = results.next().await {
                 match res {
                     Ok(len) => {
-                        total_bytes.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                        total_bytes.fetch_add(len, Ordering::Relaxed);
                     }
                     Err(err) => {
+                        failed.store(true, Ordering::Relaxed);
                         let mut slot = first_err.lock().unwrap_or_else(PoisonError::into_inner);
                         if slot.is_none() {
                             *slot = Some(err);
@@ -302,36 +328,60 @@ impl HttpObjectStore {
             {
                 return Err(err);
             }
-            Ok(total_bytes.load(std::sync::atomic::Ordering::Relaxed))
+            Ok(total_bytes.load(Ordering::Relaxed))
         };
 
-        self.handle.block_on(upload_all)
+        handle.block_on(upload_all)
     }
 
     /// Downloads the stored `BOBJ` compressed representation of `digest`
-    /// straight into `sink` without decompressing it (the caller's `FsStore::put_compressed`
+    /// straight into memory without decompressing it (the caller's `FsStore::put_compressed`
     /// verifies both the zstd frame and the SHA-256 digest while storing).
     pub fn download_compressed_bytes(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
         self.guard()?;
+        let handle = self.runtime.handle()?;
         let url = self.object_url(digest)?;
         let client = &self.client;
+        let max_stored = format::max_stored_len(self.options.max_object_bytes);
+        let idle = self.client.options().stream_idle_timeout;
         let fut = async {
             let call = Call::new(Method::GET, url.clone()).accept(OBJECT_CONTENT_TYPE);
             let mut response = client.open(&call).await?;
+            if let Some(len) = response.content_length()
+                && len > max_stored
+            {
+                return Err(ClientError::decode(
+                    "the compressed object exceeds the configured size limit",
+                ));
+            }
             let cap = response
                 .content_length()
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(0)
                 .min(16 * 1024 * 1024);
             let mut out = Vec::with_capacity(cap);
-            while let Some(chunk) = response.chunk().await.map_err(|e| ClientError::Transport {
-                message: e.to_string(),
-            })? {
-                out.extend_from_slice(&chunk);
+            loop {
+                let next = match idle {
+                    Some(timeout) => tokio::time::timeout(timeout, response.chunk())
+                        .await
+                        .map_err(|_| ClientError::Timeout)?,
+                    None => response.chunk().await,
+                };
+                match next.map_err(ClientError::from_reqwest)? {
+                    Some(chunk) => {
+                        if (out.len() as u64).saturating_add(chunk.len() as u64) > max_stored {
+                            return Err(ClientError::decode(
+                                "the compressed object exceeds the configured size limit",
+                            ));
+                        }
+                        out.extend_from_slice(&chunk);
+                    }
+                    None => break,
+                }
             }
             Ok::<_, ClientError>(out)
         };
-        self.handle
+        handle
             .block_on(fut)
             .map_err(|e| store_error(e, Some(digest)))
     }
@@ -370,7 +420,8 @@ impl HttpObjectStore {
             SpoolContent::Memory(bytes) => UploadSource::Memory(Bytes::from(bytes)),
             SpoolContent::File(file) => UploadSource::File(Arc::new(Mutex::new(file))),
         };
-        self.handle
+        let handle = self.runtime.handle()?;
+        handle
             .block_on(upload_source_async(
                 &self.client,
                 &url,
@@ -393,9 +444,10 @@ impl HttpObjectStore {
         if raw {
             url.query_pairs_mut().append_pair("raw", "1");
         }
+        let handle = self.runtime.handle()?;
         let mut attempts = Attempts::new(&self.client.options().retry);
         loop {
-            let error = match self.download_once(&url, digest, raw, sink) {
+            let error = match self.download_once(&handle, &url, digest, raw, sink) {
                 Ok(len) => return Ok(len),
                 Err(Interrupted::Store(error)) => return Err(error),
                 Err(Interrupted::Transfer(error)) => error,
@@ -409,14 +461,14 @@ impl HttpObjectStore {
             tracing::debug!(%error, %digest, "repeating an object download");
             // The timer has to be created inside the runtime, which this
             // thread is not part of.
-            self.handle
-                .block_on(async move { tokio::time::sleep(delay).await });
+            handle.block_on(async move { tokio::time::sleep(delay).await });
             sink.reset()?;
         }
     }
 
     fn download_once(
         &self,
+        handle: &Handle,
         url: &Url,
         digest: &Digest,
         raw: bool,
@@ -429,8 +481,7 @@ impl HttpObjectStore {
         });
         // `download` repeats the whole transfer, so one try is one request.
         call.retry = false;
-        let response = self
-            .handle
+        let response = handle
             .block_on(self.client.open_once(&call))
             .map_err(|failure| Interrupted::Transfer(failure.error))?;
 
@@ -443,7 +494,7 @@ impl HttpObjectStore {
         let failure = RefCell::new(None);
         let mut body = ChunkReader {
             response,
-            handle: &self.handle,
+            handle,
             idle: self.client.options().stream_idle_timeout,
             current: Bytes::new(),
             received: 0,
@@ -526,11 +577,38 @@ impl ObjectStore for HttpObjectStore {
         Ok(Box::new(spool))
     }
 
+    fn open_compressed(&self, digest: &Digest) -> Result<Option<Box<dyn Read + Send>>, StoreError> {
+        self.guard()?;
+        let handle = self.runtime.handle()?;
+        let call = Call::new(Method::GET, self.object_url(digest)?).accept(OBJECT_CONTENT_TYPE);
+        let response = handle
+            .block_on(self.client.open(&call))
+            .map_err(|e| store_error(e, Some(digest)))?;
+        let max_stored = format::max_stored_len(self.options.max_object_bytes);
+        if let Some(len) = response.content_length()
+            && len > max_stored
+        {
+            return Err(StoreError::TooLarge {
+                limit: self.options.max_object_bytes,
+            });
+        }
+        Ok(Some(Box::new(OwnedChunkReader {
+            response,
+            handle,
+            _owned_runtime: self.runtime.owned(),
+            idle: self.client.options().stream_idle_timeout,
+            current: Bytes::new(),
+            received: 0,
+            limit: max_stored,
+        })))
+    }
+
     /// Uses `HEAD /objects/{digest}` and its [`OBJECT_LENGTH_HEADER`].
     fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
         self.guard()?;
+        let handle = self.runtime.handle()?;
         let call = Call::new(Method::HEAD, self.object_url(digest)?);
-        let response = match self.handle.block_on(self.client.open(&call)) {
+        let response = match handle.block_on(self.client.open(&call)) {
             Ok(response) => response,
             Err(error) if is_not_found(&error) => return Ok(None),
             Err(error) => return Err(store_error(error, Some(digest))),
@@ -832,6 +910,67 @@ impl Read for ChunkReader<'_> {
                     self.failure.replace(Some(error.clone()));
                     return Err(io::Error::other(error));
                 }
+            }
+        }
+        let take = buf.len().min(self.current.len());
+        buf[..take].copy_from_slice(&self.current[..take]);
+        self.current = self.current.slice(take..);
+        Ok(take)
+    }
+}
+
+/// An owned streaming response body implementing [`Read`] + [`Send`],
+/// used by [`HttpObjectStore::open_compressed`] to stream `BOBJ` bytes
+/// directly into a local [`bella_store::FsStore::put_compressed`] without
+/// buffering the entire object in memory or decompressing/recompressing it.
+struct OwnedChunkReader {
+    response: Response,
+    handle: Handle,
+    _owned_runtime: Option<Arc<OwnedRuntime>>,
+    idle: Option<Duration>,
+    current: Bytes,
+    received: u64,
+    limit: u64,
+}
+
+impl OwnedChunkReader {
+    fn next_chunk(&mut self) -> Result<Option<Bytes>, ClientError> {
+        let idle = self.idle;
+        let response = &mut self.response;
+        self.handle.block_on(async move {
+            let chunk = match idle {
+                Some(idle) => tokio::time::timeout(idle, response.chunk())
+                    .await
+                    .map_err(|_| ClientError::Timeout)?,
+                None => response.chunk().await,
+            };
+            chunk.map_err(ClientError::from_reqwest)
+        })
+    }
+}
+
+impl Read for OwnedChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if Handle::try_current().is_ok() {
+            return Err(io::Error::other(IN_RUNTIME));
+        }
+        while self.current.is_empty() {
+            match self.next_chunk() {
+                Ok(Some(chunk)) => {
+                    self.received = self.received.saturating_add(chunk.len() as u64);
+                    if self.received > self.limit {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "the object is longer than its permitted stored length",
+                        ));
+                    }
+                    self.current = chunk;
+                }
+                Ok(None) => return Ok(0),
+                Err(error) => return Err(io::Error::other(error)),
             }
         }
         let take = buf.len().min(self.current.len());

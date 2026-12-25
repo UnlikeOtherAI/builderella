@@ -97,6 +97,16 @@ use std::time::{Duration, Instant};
 
 pub type Result<T, E = LedgerError> = std::result::Result<T, E>;
 
+/// Summary of rows and log files removed by [`Ledger::prune_history`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub jobs_logs_pruned: usize,
+    pub log_chunks_deleted: usize,
+    pub log_files_deleted: usize,
+    pub idempotency_keys_deleted: usize,
+    pub pairing_codes_deleted: usize,
+}
+
 struct WriterState {
     conn: Connection,
     sync_full: bool,
@@ -212,15 +222,17 @@ impl Ledger {
         file_backed: bool,
     ) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(10))?;
-        // The ledger uses more distinct statements than the default cache holds.
-        conn.set_prepared_statement_cache_capacity(256);
+        // Keep statement caches and SQLite page caches compact so the
+        // controller stays well under a few tens of MiB RSS.
+        conn.set_prepared_statement_cache_capacity(128);
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "cache_size", -16384i64)?;
+        conn.pragma_update(None, "cache_size", -4096i64)?;
+        conn.pragma_update(None, "journal_size_limit", 33_554_432i64)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         if file_backed {
-            conn.pragma_update(None, "mmap_size", 134_217_728i64)?;
+            conn.pragma_update(None, "mmap_size", 33_554_432i64)?;
         }
         let now = clock.now();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -266,6 +278,130 @@ impl Ledger {
 
     pub(crate) fn bump_auth_generation(&self) {
         self.auth_generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn evict_spec_cache(&self, job: &JobId) {
+        self.spec_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(job);
+    }
+
+    pub(crate) fn close_log_file(&self, attempt_id: &str) {
+        self.log_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .close(attempt_id);
+    }
+
+    /// Run `PRAGMA optimize` on the writer connection so SQLite's query
+    /// planner stays calibrated without full `ANALYZE` scans.
+    pub fn optimize(&self) -> Result<()> {
+        let state = self.lock_writer();
+        state.conn.execute_batch("PRAGMA optimize;")?;
+        Ok(())
+    }
+
+    /// Prune expired idempotency keys, expired pairing codes, and historical
+    /// log chunks/files for finished jobs older than `log_retention` (bounded
+    /// per call so the writer is never stalled).
+    pub fn prune_history(
+        &self,
+        log_retention: Duration,
+        key_retention: Duration,
+    ) -> Result<PruneReport> {
+        let now = self.clock.now();
+        let key_cutoff = db::ms(now.minus(key_retention));
+        let log_cutoff = db::ms(now.minus(log_retention));
+        let now_ms = db::ms(now);
+
+        // Pre-check with a reader so idle runs acquire no write lock.
+        let (has_keys, has_codes, old_jobs) = self.read(|c| {
+            let has_keys = db::opt_row(
+                c.conn,
+                "SELECT 1 FROM idempotency_keys WHERE created_at < ?1 LIMIT 1",
+                rusqlite::params![key_cutoff],
+                |_| Ok(()),
+            )?
+            .is_some();
+            let has_codes = db::opt_row(
+                c.conn,
+                "SELECT 1 FROM pairing_codes WHERE expires_at < ?1 LIMIT 1",
+                rusqlite::params![now_ms],
+                |_| Ok(()),
+            )?
+            .is_some();
+            let old_jobs = db::all_rows(
+                c.conn,
+                "SELECT j.id FROM jobs j
+                 WHERE j.phase = 'finished' AND j.updated_at < ?1
+                   AND EXISTS (SELECT 1 FROM log_chunks lc WHERE lc.job_id = j.id)
+                 ORDER BY j.seq ASC LIMIT 100",
+                rusqlite::params![log_cutoff],
+                |row| db::text(row, 0),
+            )?;
+            Ok((has_keys, has_codes, old_jobs))
+        })?;
+
+        if !has_keys && !has_codes && old_jobs.is_empty() {
+            return Ok(PruneReport::default());
+        }
+
+        let (mut report, attempt_ids) = self.write(|c| {
+            let mut report = PruneReport::default();
+            if has_keys {
+                report.idempotency_keys_deleted = db::exec(
+                    c.conn,
+                    "DELETE FROM idempotency_keys WHERE created_at < ?1",
+                    rusqlite::params![key_cutoff],
+                )?;
+            }
+            if has_codes {
+                report.pairing_codes_deleted = db::exec(
+                    c.conn,
+                    "DELETE FROM pairing_codes WHERE expires_at < ?1",
+                    rusqlite::params![now_ms],
+                )?;
+            }
+            let mut attempt_ids = Vec::new();
+            for job_id in &old_jobs {
+                let job_attempts = db::all_rows(
+                    c.conn,
+                    "SELECT id FROM attempts WHERE job_id = ?1",
+                    rusqlite::params![job_id],
+                    |row| db::text(row, 0),
+                )?;
+                let deleted = db::exec(
+                    c.conn,
+                    "DELETE FROM log_chunks WHERE job_id = ?1",
+                    rusqlite::params![job_id],
+                )?;
+                for aid in &job_attempts {
+                    db::exec(
+                        c.conn,
+                        "DELETE FROM log_streams WHERE attempt_id = ?1",
+                        rusqlite::params![aid],
+                    )?;
+                }
+                if deleted > 0 || !job_attempts.is_empty() {
+                    report.jobs_logs_pruned += 1;
+                    report.log_chunks_deleted += deleted;
+                    attempt_ids.extend(job_attempts);
+                }
+            }
+            Ok((report, attempt_ids))
+        })?;
+
+        if let Some(dir) = &self.log_dir {
+            for aid in &attempt_ids {
+                self.close_log_file(aid);
+                let path = dir.join(format!("{aid}.log"));
+                if std::fs::remove_file(&path).is_ok() {
+                    report.log_files_deleted += 1;
+                }
+            }
+        }
+        Ok(report)
     }
 
     /// The ledger clock's current time.
@@ -458,18 +594,18 @@ impl Ledger {
 }
 
 /// Read-only connections next to the writing one.
-const READERS: usize = 8;
+const READERS: usize = 3;
 
 /// Open a read-only connection to the ledger at `path`.
 fn open_reader(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(10))?;
-    conn.set_prepared_statement_cache_capacity(256);
+    conn.set_prepared_statement_cache_capacity(128);
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "cache_size", -16384i64)?;
+    conn.pragma_update(None, "cache_size", -2048i64)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    conn.pragma_update(None, "mmap_size", 134_217_728i64)?;
+    conn.pragma_update(None, "mmap_size", 33_554_432i64)?;
     Ok(conn)
 }
 

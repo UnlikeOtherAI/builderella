@@ -3,7 +3,7 @@
 use crate::enumerate::{Candidate, Class, Listing, Rules, enumerate, first_difference, link_above};
 use crate::error::CaptureError;
 use crate::git;
-use crate::read::{DirCache, Observed, Sig, SpoolError, Spooled, observe};
+use crate::read::{DirCache, Observed, READ_BUFFER_BYTES, Sig, SpoolError, Spooled, observe};
 use crate::stat_cache::{RACY_MTIME_WINDOW, StatCache, StatEntry};
 use crate::{CaptureBarrier, CapturePolicy, CaptureResult, CaptureStats, RootSpec};
 use bella_core::snapshot::{
@@ -45,7 +45,7 @@ pub(crate) struct Tuning<'a> {
 impl Default for Tuning<'_> {
     fn default() -> Self {
         Self {
-            spool_memory: 4 * 1024 * 1024,
+            spool_memory: 1024 * 1024,
             hooks: None,
             stat_cache_path: None,
         }
@@ -165,10 +165,10 @@ pub(crate) fn run(
                 last_change = path;
             }
             None => {
-                let result = describe(done, consistency, clock, &carried, pass, warnings)?;
-                if let (Some(path), Some(cache)) = (tuning.stat_cache_path, stat_cache.as_ref()) {
+                if let (Some(path), Some(cache)) = (tuning.stat_cache_path, stat_cache.take()) {
                     cache.save(path);
                 }
+                let result = describe(done, consistency, clock, &carried, pass, warnings)?;
                 // The barrier is released only now, after verification.
                 drop(guard);
                 return Ok(result);
@@ -240,6 +240,7 @@ fn capture_pass(
                     dirs: DirCache::default(),
                     symlink_support: vec![None; listing.repos.len()],
                     warnings: Vec::new(),
+                    read_buf: vec![0u8; READ_BUFFER_BYTES],
                 };
                 let mut observed = Vec::with_capacity(listing.candidates.len());
                 let mut entries = Vec::with_capacity(listing.candidates.len());
@@ -292,7 +293,7 @@ fn capture_root_parallel(
     let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4)
-        .clamp(1, 16)
+        .clamp(1, 8)
         .min((n / 16).max(1));
 
     // Pre-resolve `core.symlinks` only for repos that actually have a symlink
@@ -331,9 +332,25 @@ fn capture_root_parallel(
     type WorkerBatch = (Vec<(usize, SlotOutcome)>, Carried, Vec<(String, StatEntry)>);
     let run_worker = || -> WorkerBatch {
         let mut local_carried = Carried::default();
-        let mut dirs = DirCache::default();
+        let mut single_bytes = 0u64;
         let mut out = Vec::new();
-        let mut local_stat_updates = Vec::new();
+        let mut reader = Reader {
+            root,
+            shown_prefix: shown_prefix.to_string(),
+            listing,
+            policy,
+            store,
+            tuning,
+            stat_cache,
+            racy_cutoff,
+            stat_updates: Vec::new(),
+            carried: &mut local_carried,
+            total_bytes: &mut single_bytes,
+            dirs: DirCache::default(),
+            symlink_support: symlink_support.clone(),
+            warnings: Vec::new(),
+            read_buf: vec![0u8; READ_BUFFER_BYTES],
+        };
         loop {
             let start = next.fetch_add(CHUNK, Ordering::Relaxed);
             if start >= n || start > first_failed.load(Ordering::Relaxed) {
@@ -345,23 +362,8 @@ fn capture_root_parallel(
                 if idx > first_failed.load(Ordering::Relaxed) {
                     break;
                 }
-                let mut single_bytes = 0u64;
-                let mut reader = Reader {
-                    root,
-                    shown_prefix: shown_prefix.to_string(),
-                    listing,
-                    policy,
-                    store,
-                    tuning,
-                    stat_cache,
-                    racy_cutoff,
-                    stat_updates: Vec::new(),
-                    carried: &mut local_carried,
-                    total_bytes: &mut single_bytes,
-                    dirs: std::mem::take(&mut dirs),
-                    symlink_support: symlink_support.clone(),
-                    warnings: Vec::new(),
-                };
+                *reader.total_bytes = 0;
+                reader.warnings.clear();
                 // Check total_bytes overflow conservatively using running_bytes
                 // before storing large objects when already over limit.
                 let outcome = capture_one_parallel(
@@ -370,11 +372,9 @@ fn capture_root_parallel(
                     &running_bytes,
                     policy.max_total_bytes,
                 );
-                dirs = reader.dirs;
-                local_stat_updates.extend(reader.stat_updates);
                 match outcome {
                     Ok(Some((entry, observed, file_bytes))) => {
-                        let warning = reader.warnings.into_iter().next();
+                        let warning = reader.warnings.drain(..).next();
                         out.push((
                             idx,
                             SlotOutcome::Ok {
@@ -390,7 +390,7 @@ fn capture_root_parallel(
                         out.push((
                             idx,
                             SlotOutcome::OverLimit {
-                                file_bytes: single_bytes,
+                                file_bytes: *reader.total_bytes,
                                 shown,
                             },
                         ));
@@ -403,6 +403,8 @@ fn capture_root_parallel(
                 }
             }
         }
+        let local_stat_updates = std::mem::take(&mut reader.stat_updates);
+        drop(reader);
         (out, local_carried, local_stat_updates)
     };
 
@@ -494,9 +496,13 @@ fn capture_one_parallel(
     running_bytes: &AtomicU64,
     max_total_bytes: u64,
 ) -> Result<Option<(Option<Entry>, Observed, u64)>, CaptureError> {
-    let shown = format!("{}{}", reader.shown_prefix, candidate.rel);
+    let shown: Cow<'_, str> = if reader.shown_prefix.is_empty() {
+        Cow::Borrowed(&candidate.rel)
+    } else {
+        Cow::Owned(format!("{}{}", reader.shown_prefix, candidate.rel))
+    };
     let io_error = |source| CaptureError::Io {
-        path: shown.clone(),
+        path: shown.as_ref().to_owned(),
         source,
     };
     for attempt in 1..=READ_ATTEMPTS {
@@ -517,7 +523,7 @@ fn capture_one_parallel(
                 let target = target
                     .to_str()
                     .ok_or_else(|| CaptureError::Symlink {
-                        path: shown.clone(),
+                        path: shown.as_ref().to_owned(),
                         target: target.to_string_lossy().into_owned(),
                         reason: "target is not valid UTF-8".into(),
                     })?
@@ -532,7 +538,7 @@ fn capture_one_parallel(
         refuse_tracked_secret(candidate, &shown)?;
         let limit = reader.policy.max_file_bytes;
         let too_large = |size| CaptureError::FileTooLarge {
-            path: shown.clone(),
+            path: shown.as_ref().to_owned(),
             size,
             limit,
         };
@@ -558,7 +564,13 @@ fn capture_one_parallel(
             };
             return Ok(Some((Some(entry), before, sig.len)));
         }
-        let read = Spooled::read(&candidate.abs, limit, reader.tuning.spool_memory, || {});
+        let read = Spooled::read_with_buf(
+            &candidate.abs,
+            limit,
+            reader.tuning.spool_memory,
+            &mut reader.read_buf,
+            || {},
+        );
         let mut spooled = match read {
             Ok(spooled) => Some(spooled),
             Err(SpoolError::Vanished) => None,
@@ -588,7 +600,7 @@ fn capture_one_parallel(
         {
             let bytes = spooled.bytes().map_err(io_error)?;
             let target = String::from_utf8(bytes).map_err(|e| CaptureError::Symlink {
-                path: shown.clone(),
+                path: shown.as_ref().to_owned(),
                 target: String::from_utf8_lossy(e.as_bytes()).into_owned(),
                 reason: "target is not valid UTF-8".into(),
             })?;
@@ -600,7 +612,9 @@ fn capture_one_parallel(
             && git::is_lfs_pointer(&spooled.bytes().map_err(io_error)?)
             && git::has_lfs_filter(&repo.dir, &candidate.rel[candidate.prefix_len..])?
         {
-            return Err(CaptureError::LfsNotHydrated { path: shown });
+            return Err(CaptureError::LfsNotHydrated {
+                path: shown.into_owned(),
+            });
         }
 
         let prev = running_bytes.fetch_add(spooled.len, Ordering::Relaxed);
@@ -610,7 +624,7 @@ fn capture_one_parallel(
         }
 
         let store_error = |source| CaptureError::Store {
-            path: shown.clone(),
+            path: shown.as_ref().to_owned(),
             source,
         };
         if reader
@@ -648,7 +662,7 @@ fn capture_one_parallel(
         return Ok(Some((Some(entry), before, file_bytes)));
     }
     Err(CaptureError::FileChanged {
-        path: shown,
+        path: shown.into_owned(),
         attempts: READ_ATTEMPTS,
     })
 }
@@ -697,6 +711,8 @@ struct Reader<'a> {
     /// Per repository: whether its checkout uses real symlinks.
     symlink_support: Vec<Option<bool>>,
     warnings: Vec<String>,
+    /// Reusable read buffer so each file does not allocate 64 KiB on the heap.
+    read_buf: Vec<u8>,
 }
 
 impl Reader<'_> {
@@ -820,7 +836,13 @@ impl Reader<'_> {
                     hooks.file_opened(&candidate.abs, &candidate.rel, attempt);
                 }
             };
-            let read = Spooled::read(&candidate.abs, limit, self.tuning.spool_memory, opened);
+            let read = Spooled::read_with_buf(
+                &candidate.abs,
+                limit,
+                self.tuning.spool_memory,
+                &mut self.read_buf,
+                opened,
+            );
             let mut spooled = match read {
                 Ok(spooled) => Some(spooled),
                 Err(SpoolError::Vanished) => None,
@@ -1020,7 +1042,7 @@ fn changed_since(
             let workers = std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(4)
-                .clamp(1, 16)
+                .clamp(1, 8)
                 .min((n / 32).max(1));
             if workers > 1 {
                 let next = AtomicUsize::new(0);

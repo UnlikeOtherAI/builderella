@@ -22,6 +22,7 @@ use bella_core::platform::{
 };
 use bella_core::resources::ResourceVector;
 use bella_core::{MachineId, ProjectId};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 /// The total a machine can hold right now: the static ceiling, narrowed by
@@ -229,6 +230,10 @@ pub(crate) struct Fleet<'a> {
     /// Pre-evaluated capability requirements across all `machines` for every
     /// distinct requirement appearing in `state.queue`.
     cap_cache: HashMap<&'a CapabilityRequirement, Vec<Option<CachedCap>>>,
+    /// Machine id -> index into `machines`.
+    pub(crate) machine_pos: HashMap<&'a MachineId, usize>,
+    /// Physical host id -> indices of every machine (host + guests) sharing it.
+    pub(crate) host_members: HashMap<&'a MachineId, Vec<usize>>,
     /// Whether any machine restricts `policy.allowed_projects`.
     pub any_project_restriction: bool,
 }
@@ -465,9 +470,14 @@ impl<'a> Fleet<'a> {
 
         let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(machines.len());
         let mut machine_idx = Vec::with_capacity(machines.len());
+        let mut machine_pos: HashMap<&'a MachineId, usize> = HashMap::with_capacity(machines.len());
+        let mut host_members: HashMap<&'a MachineId, Vec<usize>> =
+            HashMap::with_capacity(machines.len());
         let stale_ms = state.config.stale_telemetry_ms;
 
-        for &machine in &machines {
+        for (mi, &machine) in machines.iter().enumerate() {
+            machine_pos.insert(&machine.id, mi);
+            host_members.entry(machine.host()).or_default().push(mi);
             *name_counts.entry(machine.name.as_str()).or_insert(0) += 1;
 
             let mut caps_by_name: HashMap<&'a str, Vec<&'a Capability>> =
@@ -530,8 +540,17 @@ impl<'a> Fleet<'a> {
             name_counts,
             capability_names,
             cap_cache,
+            machine_pos,
+            host_members,
             any_project_restriction,
         }
+    }
+
+    pub(crate) fn host_members_of(&self, host_id: &MachineId) -> &[usize] {
+        self.host_members
+            .get(host_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Whether a `Machine` placement naming `wanted` means `machine`: its
@@ -565,9 +584,21 @@ impl<'a> Fleet<'a> {
 
     pub(crate) fn load(&self, machine: &MachineState) -> MachineLoad {
         let mut load = MachineLoad::of(machine);
-        let Some(host) = self.machines.iter().find(|m| &m.id == machine.host()) else {
+        let host_id = machine.host();
+        let members = self.host_members_of(host_id);
+        // Fast path for standalone machines with no guests: skip all physical
+        // group aggregation and ResourceVector/token clones.
+        let has_guests = machine.policy.physical_host.is_some()
+            || members
+                .iter()
+                .any(|&mi| self.machines[mi].policy.physical_host.is_some());
+        if !has_guests {
+            return load;
+        }
+        let Some(&host_mi) = self.machine_pos.get(host_id) else {
             return load;
         };
+        let host = self.machines[host_mi];
         let host_os = host.platform.os;
         let machine_os = machine.platform.os;
         let cross_os_guest = machine.policy.physical_host.is_some() && machine_os != host_os;
@@ -597,11 +628,10 @@ impl<'a> Fleet<'a> {
             all_memory_staying: 0,
             host_memory_ceiling: host.managed_ceiling.memory_bytes,
         };
-        let mut shared = false;
         let mut guest_live_cpu = 0u64;
-        for member in self.machines.iter().filter(|m| m.host() == machine.host()) {
+        for &mi in members {
+            let member = self.machines[mi];
             if member.policy.physical_host.is_some() {
-                shared = true;
                 guest_live_cpu = guest_live_cpu.saturating_add(member.live_cpu_used_milli);
             }
             group.reserved.cpu_milli = group
@@ -645,7 +675,7 @@ impl<'a> Fleet<'a> {
             group.attempts = group.attempts.saturating_add(member.held_attempts);
         }
         group.live_cpu_used_milli = group.live_cpu_used_milli.max(guest_live_cpu);
-        load.physical = shared.then_some(group);
+        load.physical = Some(group);
         load
     }
 
@@ -679,9 +709,10 @@ impl<'a> Fleet<'a> {
         let Some(parent) = &machine.policy.physical_host else {
             return false;
         };
-        let Some(host) = self.machines.iter().find(|m| &m.id == parent) else {
+        let Some(&host_mi) = self.machine_pos.get(parent) else {
             return false;
         };
+        let host = self.machines[host_mi];
         !host.policy.accept_builds
             || host
                 .policy
@@ -695,9 +726,10 @@ impl<'a> Fleet<'a> {
         let Some(parent) = &machine.policy.physical_host else {
             return false;
         };
-        let Some(host) = self.machines.iter().find(|m| &m.id == parent) else {
+        let Some(&host_mi) = self.machine_pos.get(parent) else {
             return true;
         };
+        let host = self.machines[host_mi];
         if !host.policy.accept_builds
             || host
                 .policy
@@ -851,17 +883,24 @@ impl<'a> Fleet<'a> {
                 return false;
             }
             let peak = &job.spec.envelope.peak;
-            let shared_peak = if p.cross_os_guest {
-                ResourceVector {
-                    cpu_milli: peak.cpu_milli,
-                    memory_bytes: 0,
-                    disk_bytes: 0,
-                    tokens: peak.tokens.clone(),
-                }
+            let fits_physical = if p.cross_os_guest {
+                p.reserved.cpu_milli.saturating_add(peak.cpu_milli) <= p.capacity.cpu_milli
+                    && p.reserved.tokens.iter().all(|(name, &used)| {
+                        let add = peak.tokens.get(name).copied().unwrap_or(0);
+                        let cap = p.capacity.tokens.get(name).copied().unwrap_or(0);
+                        used.saturating_add(add) <= cap
+                    })
+                    && peak.tokens.iter().all(|(name, &add)| {
+                        add == 0 || {
+                            let used = p.reserved.tokens.get(name).copied().unwrap_or(0);
+                            let cap = p.capacity.tokens.get(name).copied().unwrap_or(0);
+                            used.saturating_add(add) <= cap
+                        }
+                    })
             } else {
-                peak.clone()
+                p.reserved.sum_fits_within(peak, &p.capacity)
             };
-            if !p.reserved.sum_fits_within(&shared_peak, &p.capacity) {
+            if !fits_physical {
                 return false;
             }
             if p.all_memory_reserved.saturating_add(peak.memory_bytes) > p.host_memory_ceiling {
@@ -973,7 +1012,7 @@ impl<'a> Fleet<'a> {
         }
         let mut physical_temp_blocker: Option<MachineBlocker> = None;
         if let Some(parent) = &machine.policy.physical_host {
-            let Some(host) = self.machines.iter().find(|m| &m.id == parent) else {
+            let Some(&host_mi) = self.machine_pos.get(parent) else {
                 physical_temp_blocker = Some(blocker_labeled(
                     &idx.label,
                     Code::MachineUnreachable,
@@ -988,6 +1027,7 @@ impl<'a> Fleet<'a> {
                     physical_temp_blocker,
                 );
             };
+            let host = self.machines[host_mi];
             if !host.policy.accept_builds
                 || host
                     .policy
@@ -1457,15 +1497,15 @@ pub(crate) fn load_blocker_labeled(
                 "physical host concurrency limit reached",
             ));
         }
-        let shared_peak = if p.cross_os_guest {
-            ResourceVector {
+        let shared_peak: Cow<'_, ResourceVector> = if p.cross_os_guest {
+            Cow::Owned(ResourceVector {
                 cpu_milli: peak.cpu_milli,
                 memory_bytes: 0,
                 disk_bytes: 0,
                 tokens: peak.tokens.clone(),
-            }
+            })
         } else {
-            peak.clone()
+            Cow::Borrowed(peak)
         };
         if let Some(short) = p.reserved.sum_first_shortfall(&shared_peak, &p.capacity) {
             let dim = short.dimension.as_str();
@@ -1625,15 +1665,43 @@ pub(crate) fn evaluate(
     job: &QueuedJob,
 ) -> Vec<(MachineId, Result<(), MachineBlocker>)> {
     let fleet = Fleet::new(state);
+    evaluate_with_fleet(&fleet, &fleet_loads(&fleet), job)
+}
+
+/// Evaluate multiple jobs against the same `FleetState` while building the
+/// indexed [`Fleet`] and machine loads only once.
+pub(crate) fn evaluate_batch(
+    state: &FleetState,
+    jobs: &[QueuedJob],
+) -> Vec<Vec<(MachineId, Result<(), MachineBlocker>)>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let fleet = Fleet::new(state);
+    let loads = fleet_loads(&fleet);
+    jobs.iter()
+        .map(|job| evaluate_with_fleet(&fleet, &loads, job))
+        .collect()
+}
+
+fn fleet_loads(fleet: &Fleet<'_>) -> Vec<MachineLoad> {
+    fleet.machines.iter().map(|m| fleet.load(m)).collect()
+}
+
+fn evaluate_with_fleet(
+    fleet: &Fleet<'_>,
+    loads: &[MachineLoad],
+    job: &QueuedJob,
+) -> Vec<(MachineId, Result<(), MachineBlocker>)> {
     fleet
         .machines
         .iter()
         .enumerate()
         .map(|(mi, machine)| {
-            let load = fleet.load(machine);
-            let found = fleet.standing_blocker_mi(job, mi, Some(&load)).or_else(|| {
-                load_blocker_labeled(job, machine, &fleet.machine_idx[mi].label, &load)
-            });
+            let load = &loads[mi];
+            let found = fleet
+                .standing_blocker_mi(job, mi, Some(load))
+                .or_else(|| load_blocker_labeled(job, machine, &fleet.machine_idx[mi].label, load));
             (machine.id.clone(), found.map_or(Ok(()), Err))
         })
         .collect()

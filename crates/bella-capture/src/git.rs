@@ -190,12 +190,19 @@ pub(crate) fn parse_index(output: &[u8]) -> Result<Vec<IndexEntry<'_>>, String> 
     for record in split_nul(output) {
         let bad = || format!("unexpected record `{}`", String::from_utf8_lossy(record));
         let tab = record.iter().position(|b| *b == b'\t').ok_or_else(bad)?;
-        let fields: Vec<&[u8]> = record[..tab].split(|b| *b == b' ').collect();
-        let (tag, mode) = match fields.as_slice() {
-            [tag, mode, _object, _stage] => (*tag, *mode),
-            [mode, _object, _stage] => (&b"H"[..], *mode),
-            _ => return Err(bad()),
+        let mut parts = record[..tab].split(|b| *b == b' ');
+        let f0 = parts.next().ok_or_else(bad)?;
+        let f1 = parts.next().ok_or_else(bad)?;
+        let f2 = parts.next().ok_or_else(bad)?;
+        let f3 = parts.next();
+        if parts.next().is_some() {
+            return Err(bad());
+        }
+        let (tag, mode) = match f3 {
+            Some(_stage) => (f0, f1),
+            None => (&b"H"[..], f0),
         };
+        let _ = f2;
         let mode = std::str::from_utf8(mode)
             .ok()
             .and_then(|m| u32::from_str_radix(m, 8).ok())
@@ -272,20 +279,48 @@ fn text(done: Finished) -> Option<String> {
 /// Where a working tree stood when it was captured. `dirty` covers the
 /// directory being captured, not the rest of the repository.
 pub(crate) fn provenance(dir: &Path, with_untracked: bool) -> Result<GitProvenance, CaptureError> {
-    let head = text(query(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?);
-    let branch = text(query(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?);
     let untracked = if with_untracked {
         "--untracked-files=normal"
     } else {
         "--untracked-files=no"
     };
-    let status = run(dir, &["status", "--porcelain", "-z", untracked, "--", "."])?;
+    // One `git status --porcelain=v2 --branch -z` gives HEAD commit, branch
+    // name, and dirtiness inside `.`, saving two subprocess spawns per capture.
+    let status = run(
+        dir,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            untracked,
+            "--",
+            ".",
+        ],
+    )?;
+    let mut head = None;
+    let mut branch = None;
+    let mut dirty = false;
+    for record in split_nul(&status) {
+        if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
+            if oid != b"(initial)" && !oid.is_empty() {
+                head = Some(String::from_utf8_lossy(oid).into_owned());
+            }
+        } else if let Some(name) = record.strip_prefix(b"# branch.head ") {
+            if name != b"(detached)" && !name.is_empty() {
+                branch = Some(String::from_utf8_lossy(name).into_owned());
+            }
+        } else if !record.starts_with(b"# ") {
+            dirty = true;
+            break;
+        }
+    }
     let remote_url = text(query(dir, &["config", "--get", "remote.origin.url"])?)
         .map(|url| strip_credentials(&url));
     Ok(GitProvenance {
         head,
         branch,
-        dirty: !status.is_empty(),
+        dirty,
         remote_url,
     })
 }

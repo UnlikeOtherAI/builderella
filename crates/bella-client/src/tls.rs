@@ -5,24 +5,22 @@
 use crate::error::ClientError;
 use bella_net::{ALPN_HTTP11, ControllerUrl, Fingerprint};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-/// The TLS configuration for a controller URL, or `None` for plain HTTP.
-///
-/// An `https` URL without a fingerprint is refused, because the only other
-/// way to accept a certificate would be the public web PKI, which a fleet
-/// certificate is not part of. A fingerprint given with an `http` URL is
-/// refused as well: the caller expects a pinned connection and would get an
-/// unauthenticated one.
-///
-/// The configuration offers `http/1.1` only, which both the REST client and
-/// the WebSocket upgrade use.
-pub(crate) fn pinned_config(
+fn ring_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+}
+
+/// Owned variant of [`pinned_config`] for callers that take `rustls::ClientConfig`
+/// by value without cloning an `Arc` unnecessarily.
+pub(crate) fn pinned_client_config(
     url: &ControllerUrl,
     fingerprint: Option<&Fingerprint>,
-) -> Result<Option<Arc<rustls::ClientConfig>>, ClientError> {
+) -> Result<Option<rustls::ClientConfig>, ClientError> {
     match (url.is_tls(), fingerprint) {
         (true, None) => Err(ClientError::Tls {
             pin_mismatch: false,
@@ -42,11 +40,28 @@ pub(crate) fn pinned_config(
                     pin_mismatch: false,
                     message: e.to_string(),
                 })?;
-            let mut config = (*pinned).clone();
+            let mut config = Arc::try_unwrap(pinned).unwrap_or_else(|arc| (*arc).clone());
             config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
-            Ok(Some(Arc::new(config)))
+            Ok(Some(config))
         }
     }
+}
+
+/// The TLS configuration for a controller URL, or `None` for plain HTTP.
+///
+/// An `https` URL without a fingerprint is refused, because the only other
+/// way to accept a certificate would be the public web PKI, which a fleet
+/// certificate is not part of. A fingerprint given with an `http` URL is
+/// refused as well: the caller expects a pinned connection and would get an
+/// unauthenticated one.
+///
+/// The configuration offers `http/1.1` only, which both the REST client and
+/// the WebSocket upgrade use.
+pub(crate) fn pinned_config(
+    url: &ControllerUrl,
+    fingerprint: Option<&Fingerprint>,
+) -> Result<Option<Arc<rustls::ClientConfig>>, ClientError> {
+    Ok(pinned_client_config(url, fingerprint)?.map(Arc::new))
 }
 
 /// A configuration that completes no handshake, for HTTP clients of a
@@ -57,7 +72,7 @@ pub(crate) fn pinned_config(
 /// configuration removes its own default (the platform's trust store) as
 /// well, so even a bug elsewhere cannot make it trust a public certificate.
 pub(crate) fn refusing_config() -> Result<rustls::ClientConfig, ClientError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let schemes = provider
         .signature_verification_algorithms
         .supported_schemes();

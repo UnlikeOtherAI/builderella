@@ -8,7 +8,7 @@
 
 use crate::db::{
     Ctx, all_rows, clamp_int, count, digest, enum_text, enumeration, exec, id, int, json, ms,
-    opt_json, opt_text, opt_uint, text, time, to_json, uint, uint32,
+    opt_json, opt_row, opt_text, opt_uint, text, time, to_json, uint, uint32,
 };
 use crate::failures::{self, Work};
 use crate::{Ledger, LedgerError, Result, jobs};
@@ -434,6 +434,22 @@ impl Ledger {
                     })
                 },
             )
+        })
+    }
+
+    /// Cheap check for whether any recent comparable failure notes exist.
+    pub fn has_open_failure_notes(&self) -> Result<bool> {
+        self.read_single(|c| {
+            Ok(opt_row(
+                c.conn,
+                "SELECT 1
+                 FROM failure_notes n JOIN job_failures f ON f.job_id = n.job_id
+                 WHERE f.finished_at >= ?1 AND n.class <> ?2
+                 LIMIT 1",
+                params![before(c, COMPARED_FOR), enum_text(&FailureClass::NoAnswer)?],
+                |_| Ok(()),
+            )?
+            .is_some())
         })
     }
 

@@ -7,8 +7,8 @@
 //! awaited: the reservation is committed, then the offer is sent, and the
 //! worker's answer is handled by its connection.
 
-use crate::fleet::fleet_state;
-use crate::state::App;
+use crate::fleet::{fleet_state_if_queued, prune_expired_rejections};
+use crate::state::{App, Shared, lock};
 use crate::warnings;
 use bella_core::UnixMillis;
 use bella_core::ids::{JobId, MachineId};
@@ -19,11 +19,16 @@ use bella_ledger::{Ledger, LedgerError};
 use bella_scheduler::{FleetState, OfferSetback, PlannedOffer, QueuedJob, RunHistory};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 /// Distinct kinds of work whose history one pass looks up.
 const MAX_PROFILES: usize = 64;
+/// Maximum entries kept in the shared execution-profile cache.
+const MAX_PROFILE_CACHE: usize = 256;
+/// TTL for cached execution profiles (also invalidated on job completion and
+/// machine inventory updates).
+const PROFILE_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Start-up recovery, then dispatch passes until shutdown.
 pub(crate) async fn run(app: App) {
@@ -50,11 +55,25 @@ pub(crate) async fn run(app: App) {
         .db(|ledger| ledger.queued_never_runnable_timestamps())
         .await
         .unwrap_or_default();
+    let mut idle_ticks: u32 = 0;
+    let skip_idle_ticks = app.tuning.scheduler_tick >= Duration::from_secs(1);
     loop {
-        tokio::select! {
+        let kicked = tokio::select! {
             () = app.shutdown.cancelled() => return,
-            () = app.dispatch_kicked() => {}
-            _ = tick.tick() => {}
+            () = app.dispatch_kicked() => true,
+            _ = tick.tick() => false,
+        };
+        if !kicked
+            && skip_idle_ticks
+            && !app.has_queued_jobs.load(Ordering::Acquire)
+            && !app.has_pending_builds.load(Ordering::Acquire)
+        {
+            idle_ticks = idle_ticks.wrapping_add(1);
+            if !idle_ticks.is_multiple_of(10) {
+                continue;
+            }
+        } else {
+            idle_ticks = 0;
         }
         if let Err(error) = pass(&app, &mut written, &mut reports, &mut never_runnable_since).await
         {
@@ -100,8 +119,10 @@ async fn recover(app: &App) -> Result<(), LedgerError> {
 
 /// Give each queued job what earlier runs of the same work show: how long
 /// it takes, where it runs out of time and how much it really uses. The
-/// reads are bounded, and a job without history is placed as before.
-pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
+/// reads are bounded and cached across passes until a job completes or
+/// machine inventory changes; a job without history is placed as before.
+pub(crate) fn apply_history(shared: &Shared, ledger: &Ledger, state: &mut FleetState) {
+    let now = Instant::now();
     let mut queue = std::mem::take(&mut state.queue);
     let mut profiles = HashMap::new();
     for job in &mut queue {
@@ -126,10 +147,24 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
         if profiles.len() >= MAX_PROFILES && !profiles.contains_key(&key) {
             continue;
         }
-        let profile = profiles.entry(key).or_insert_with(|| {
-            ledger
+        let profile = profiles.entry(key.clone()).or_insert_with(|| {
+            if let Some((cached_at, cached)) = lock(&shared.profile_cache).get(&key)
+                && now.duration_since(*cached_at) < PROFILE_CACHE_TTL
+            {
+                return cached.clone();
+            }
+            let fresh = ledger
                 .execution_profile(&job.project, &job.spec, job.origin_platform)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let mut cache = lock(&shared.profile_cache);
+            if cache.len() >= MAX_PROFILE_CACHE {
+                cache.retain(|_, (ts, _)| now.duration_since(*ts) < PROFILE_CACHE_TTL);
+                if cache.len() >= MAX_PROFILE_CACHE {
+                    cache.clear();
+                }
+            }
+            cache.insert(key, (now, fresh.clone()));
+            fresh
         });
         job.service_ms = profile.service_ms.clone();
         job.history = RunHistory {
@@ -208,24 +243,27 @@ async fn pass(
     reports: &mut HashMap<JobId, Vec<bella_core::job::MachineBlocker>>,
     never_runnable_since: &mut HashMap<JobId, UnixMillis>,
 ) -> Result<(), LedgerError> {
-    crate::http::snapshots::advance_builds(app).await?;
+    if app.has_pending_builds.load(Ordering::Acquire) {
+        crate::http::snapshots::advance_builds(app).await?;
+    }
     let shared = app.clone();
     let state = app
         .db(move |ledger| {
-            let mut state = fleet_state(&shared, ledger)?;
-            if state.queue.is_empty() {
-                return Ok(state);
-            }
-            apply_history(ledger, &mut state);
-            Ok(state)
+            let Some(mut state) = fleet_state_if_queued(&shared, ledger)? else {
+                return Ok(None);
+            };
+            apply_history(&shared, ledger, &mut state);
+            Ok(Some(state))
         })
         .await?;
-    if state.queue.is_empty() {
+    let Some(state) = state else {
         written.clear();
         reports.clear();
         never_runnable_since.clear();
+        app.has_queued_jobs.store(false, Ordering::Release);
+        prune_expired_rejections(app);
         return Ok(());
-    }
+    };
 
     let has_enrolled_machines = !state.machines.is_empty();
     let pass_now = state.now;
@@ -413,6 +451,7 @@ async fn offer(app: &App, planned: PlannedOffer) -> bool {
             warn!(%error, attempt_id = %record.attempt.attempt_id, "could not revoke an unsent offer");
         }
         app.note_rejection(&record.job_id, &record.machine_id, OfferSetback::NotSent);
+        app.mark_work_queued();
         app.kick_dispatch();
     }
     true

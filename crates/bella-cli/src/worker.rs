@@ -2,7 +2,7 @@
 //! controls and the commissioning self-test.
 
 use crate::cli::{BoostArgs, DataDirArg, DrainArgs, EnrollArgs, SelfTestArgs, WorkerRunArgs};
-use crate::ctx::{Ctx, runtime, shutdown_signal};
+use crate::ctx::{Ctx, shutdown_signal, single_thread_runtime, worker_runtime};
 use crate::error::{CliError, CliResult, Exit, wire_name};
 use crate::output::utc;
 use bella_client::{Client, ClientError, HttpObjectStore, WorkerSocket};
@@ -76,7 +76,7 @@ pub fn enroll(ctx: &Ctx, args: &EnrollArgs) -> CliResult<Exit> {
         boot_id: bella_probe::boot_id(),
         inventory,
     };
-    let response = runtime()?.block_on(client.enroll(&request))?;
+    let response = single_thread_runtime()?.block_on(client.enroll(&request))?;
     bella_worker::store_enrollment(
         &data_dir,
         &bella_journal::Enrollment {
@@ -224,6 +224,10 @@ impl ObjectStore for AnyThreadStore {
         self.off_runtime(|store| store.open(digest))
     }
 
+    fn open_compressed(&self, digest: &Digest) -> Result<Option<Box<dyn Read + Send>>, StoreError> {
+        self.off_runtime(|store| store.open_compressed(digest))
+    }
+
     fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
         self.off_runtime(|store| store.size(digest))
     }
@@ -234,7 +238,7 @@ pub fn run(_ctx: &Ctx, args: &WorkerRunArgs) -> CliResult<Exit> {
     if bella_service::running_as_service() {
         return run_as_windows_service(args.clone());
     }
-    let rt = runtime()?;
+    let rt = worker_runtime()?;
     let config = worker_config(args, rt.handle().clone())?;
     let work_root = config.work_root.clone();
     rt.block_on(async {
@@ -340,7 +344,7 @@ fn run_as_windows_service(args: WorkerRunArgs) -> CliResult<Exit> {
     let name = std::env::var(bella_service::ENV_SERVICE_NAME)
         .unwrap_or_else(|_| bella_service::Role::Worker.default_name().to_string());
     bella_service::run_as_service(&name, move |signal| -> Result<(), String> {
-        let rt = runtime().map_err(|error| error.message)?;
+        let rt = worker_runtime().map_err(|error| error.message)?;
         let config = worker_config(&args, rt.handle().clone()).map_err(|error| error.message)?;
         rt.block_on(async {
             absorb_ctrl_break();

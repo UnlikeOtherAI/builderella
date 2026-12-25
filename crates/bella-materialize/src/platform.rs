@@ -2,7 +2,8 @@
 
 use bella_core::platform::Os;
 use bella_core::snapshot::{Entry, Manifest, collision_key, windows_incompatibility};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use unicode_normalization::UnicodeNormalization;
 
@@ -271,7 +272,27 @@ struct Folded {
     /// Other spellings already reported.
     reported: BTreeSet<String>,
     /// Folded child name to its index in the arena.
-    children: BTreeMap<String, usize>,
+    children: HashMap<String, usize>,
+}
+
+fn fold_case_insensitive(name: &str) -> Cow<'_, str> {
+    if name.is_ascii() {
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(name.to_ascii_lowercase())
+        }
+    } else {
+        Cow::Owned(collision_key(name))
+    }
+}
+
+fn fold_macos_nfc(name: &str) -> Cow<'_, str> {
+    if name.is_ascii() {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.nfc().collect())
+    }
 }
 
 /// Pairs of paths, implied directories and mounts included, that are one
@@ -287,10 +308,10 @@ pub(crate) fn collision_problems(
     os: Os,
     case_sensitive: bool,
 ) -> Vec<Incompatibility> {
-    let fold: fn(&str) -> String = if !case_sensitive {
-        collision_key
+    let fold: fn(&str) -> Cow<'_, str> = if !case_sensitive {
+        fold_case_insensitive
     } else if os == Os::Macos {
-        |name: &str| name.nfc().collect::<String>()
+        fold_macos_nfc
     } else {
         return Vec::new();
     };
@@ -326,7 +347,7 @@ pub(crate) fn collision_problems(
                 }
                 this_spelling.push_str(component);
                 let key = fold(component);
-                let child = match arena[level].children.get(&key) {
+                let child = match arena[level].children.get(key.as_ref()) {
                     Some(index) => *index,
                     None => {
                         let index = arena.len();
@@ -334,7 +355,7 @@ pub(crate) fn collision_problems(
                             spelling: component.to_string(),
                             ..Folded::default()
                         });
-                        arena[level].children.insert(key, index);
+                        arena[level].children.insert(key.into_owned(), index);
                         index
                     }
                 };

@@ -8,14 +8,14 @@ use crate::error::{JournalError, Result};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Marks the file as a worker journal (`BJRN`), so another SQLite database
 /// is never migrated by mistake.
 const APPLICATION_ID: i64 = 0x424A_524E;
 
 /// `(version, statements)`, numbered from 1 without gaps.
-const MIGRATIONS: &[(u32, &str)] = &[(1, V1), (2, V2)];
+const MIGRATIONS: &[(u32, &str)] = &[(1, V1), (2, V2), (3, V3)];
 
 const V1: &str = r#"
 CREATE TABLE identity (
@@ -95,6 +95,11 @@ CREATE INDEX IF NOT EXISTS attempts_active_state
     ON attempts (state) WHERE state != 'released';
 CREATE INDEX IF NOT EXISTS attempts_reportable
     ON attempts (state) WHERE state != 'released' OR acked_event_seq < last_event_seq;
+"#;
+
+const V3: &str = r#"
+CREATE INDEX IF NOT EXISTS attempts_released_at
+    ON attempts (released_at) WHERE state = 'released';
 "#;
 
 /// What to do when the stored schema is older than this build's.

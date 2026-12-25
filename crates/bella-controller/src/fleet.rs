@@ -120,7 +120,22 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
 /// Everything one scheduling decision depends on, read from the ledger in a
 /// single consistent snapshot.
 pub(crate) fn fleet_state(shared: &Shared, ledger: &Ledger) -> Result<FleetState, LedgerError> {
-    build_fleet_state(shared, ledger, Some(shared.tuning.max_queue_scan))
+    let now = shared.now();
+    let snapshot = ledger.scheduler_snapshot(Some(shared.tuning.max_queue_scan))?;
+    Ok(build_fleet_state(shared, now, snapshot))
+}
+
+/// Queue-first scheduling snapshot: returns `Ok(None)` without loading machines,
+/// inventories, projects or held attempts when the queue is empty.
+pub(crate) fn fleet_state_if_queued(
+    shared: &Shared,
+    ledger: &Ledger,
+) -> Result<Option<FleetState>, LedgerError> {
+    let now = shared.now();
+    let Some(snapshot) = ledger.scheduler_snapshot_if_queued(shared.tuning.max_queue_scan)? else {
+        return Ok(None);
+    };
+    Ok(Some(build_fleet_state(shared, now, snapshot)))
 }
 
 /// Fleet state without loading the queue — for `POST /plan` and submission-time
@@ -129,17 +144,30 @@ pub(crate) fn fleet_state_for_planning(
     shared: &Shared,
     ledger: &Ledger,
 ) -> Result<FleetState, LedgerError> {
-    build_fleet_state(shared, ledger, None)
+    let now = shared.now();
+    let snapshot = ledger.scheduler_snapshot(None)?;
+    Ok(build_fleet_state(shared, now, snapshot))
+}
+
+/// Drop expired rejection setbacks when no scheduling pass is actively draining
+/// the map.
+pub(crate) fn prune_expired_rejections(shared: &Shared) {
+    let now = shared.now();
+    let mut rejections = lock(&shared.rejections);
+    if rejections.is_empty() {
+        return;
+    }
+    rejections.retain(|_, machines| {
+        machines.retain(|(_, until, _)| *until > now);
+        !machines.is_empty()
+    });
 }
 
 fn build_fleet_state(
     shared: &Shared,
-    ledger: &Ledger,
-    queue_limit: Option<u32>,
-) -> Result<FleetState, LedgerError> {
-    let now = shared.now();
-    let snapshot = ledger.scheduler_snapshot(queue_limit)?;
-
+    now: bella_core::UnixMillis,
+    snapshot: bella_ledger::SchedulerSnapshot,
+) -> FleetState {
     let mut held = Vec::with_capacity(snapshot.held_attempts.len());
     let mut per_project: HashMap<ProjectId, (u32, ResourceVector)> = HashMap::new();
     for attempt in snapshot.held_attempts {
@@ -227,7 +255,7 @@ fn build_fleet_state(
         queue
     };
 
-    Ok(FleetState {
+    FleetState {
         now,
         reconciling: shared.is_reconciling(),
         machines,
@@ -235,7 +263,7 @@ fn build_fleet_state(
         projects,
         held,
         config: shared.tuning.scheduler.clone(),
-    })
+    }
 }
 
 /// The job as the scheduler should see it: requirements under the names the

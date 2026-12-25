@@ -7,7 +7,7 @@ use bella_core::machine::{LocalControl, MachinePolicy};
 use bella_core::{BootId, FleetId, MachineId, UnixMillis};
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// Who this worker is and which controller it belongs to.
 ///
@@ -61,6 +61,8 @@ pub struct JournalTx<'a> {
     pub(crate) boot: RefCell<Option<BootId>>,
     /// The first storage failure seen in this transaction.
     pub(crate) failure: RefCell<Option<String>>,
+    /// Set when `set_local_control` updates `identity.local_control`.
+    pub(crate) local_control_dirty: Cell<bool>,
 }
 
 impl JournalTx<'_> {
@@ -329,6 +331,7 @@ impl JournalTx<'_> {
             "UPDATE identity SET local_control = ?1 WHERE id = 1",
             params![control],
         )?;
+        self.local_control_dirty.set(true);
         Ok(())
     }
 }

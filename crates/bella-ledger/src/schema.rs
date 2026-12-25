@@ -5,7 +5,7 @@ use crate::events;
 use crate::{LedgerError, Result};
 use bella_core::UnixMillis;
 use bella_core::api::EntityKind;
-use bella_core::ids::FleetId;
+use bella_core::ids::{Digest, FleetId};
 use rusqlite::{Connection, params};
 
 /// Component name of the ledger's own tables.
@@ -25,6 +25,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_failure_notes.sql"),
     include_str!("../migrations/0010_notices.sql"),
     include_str!("../migrations/0011_controller_stalls.sql"),
+    include_str!("../migrations/0012_perf_v2.sql"),
 ];
 
 /// Bring `component` up to `migrations.len()`. Must run inside a
@@ -144,6 +145,22 @@ pub(crate) fn begin_epoch(conn: &Connection, now: UnixMillis) -> Result<(u64, Fl
         "fleet.controller_started",
         &serde_json::json!({ "epoch": epoch }),
     )?;
+    // Backfill `inventory_hash` for machines enrolled before migration 0010.
+    let unhashed = all_rows(
+        conn,
+        "SELECT id, inventory FROM machines WHERE inventory_hash IS NULL",
+        params![],
+        |row| Ok((text(row, 0)?, text(row, 1)?)),
+    )?;
+    for (machine_id, inventory_json) in unhashed {
+        let hash = Digest::of_bytes(inventory_json.as_bytes());
+        exec(
+            conn,
+            "UPDATE machines SET inventory_hash = ?1 WHERE id = ?2",
+            params![hash.as_str(), machine_id],
+        )?;
+    }
+
     // No connection survives a controller restart. Reservations do.
     let connected = all_rows(
         conn,

@@ -241,13 +241,14 @@ pub(crate) async fn compatibility(
                 .collect();
             machines.sort_by(|a, b| a.id.cmp(&b.id));
 
-            let mut jobs = Vec::with_capacity(rows.len());
+            let mut meta = Vec::with_capacity(rows.len());
+            let mut queued_jobs = Vec::with_capacity(rows.len());
             for row in rows {
                 let mut spec = row.spec;
                 spec.compatibility.canonicalize();
                 let placement = spec.placement.clone();
                 let peak = spec.envelope.peak.clone();
-                let queued = bella_scheduler::QueuedJob {
+                queued_jobs.push(bella_scheduler::QueuedJob {
                     id: row.id.clone(),
                     project: row.project_id,
                     session: None,
@@ -262,33 +263,51 @@ pub(crate) async fn compatibility(
                     history: Default::default(),
                     has_unresolved_attempt: false,
                     recently_rejected_by: Vec::new(),
-                };
-                let cells = bella_scheduler::evaluate(&state, &queued)
-                    .into_iter()
-                    .map(|(machine_id, verdict)| match verdict {
-                        Ok(()) => CompatibilityCell {
-                            machine_id,
-                            eligible_now: true,
-                            blocker: None,
-                        },
-                        Err(blocker) => CompatibilityCell {
-                            machine_id,
-                            eligible_now: false,
-                            blocker: Some(blocker),
-                        },
-                    })
-                    .collect();
-                jobs.push(JobCompatibility {
-                    job_id: row.id,
-                    project: row.project_name,
-                    recipe: row.recipe,
-                    phase: row.phase,
-                    running_on: row.running_on,
+                });
+                meta.push((
+                    row.id,
+                    row.project_name,
+                    row.recipe,
+                    row.phase,
+                    row.running_on,
                     placement,
                     peak,
-                    cells,
-                });
+                ));
             }
+            let evaluations = bella_scheduler::evaluate_batch(&state, &queued_jobs);
+            let jobs = meta
+                .into_iter()
+                .zip(evaluations)
+                .map(
+                    |((job_id, project, recipe, phase, running_on, placement, peak), verdicts)| {
+                        let cells = verdicts
+                            .into_iter()
+                            .map(|(machine_id, verdict)| match verdict {
+                                Ok(()) => CompatibilityCell {
+                                    machine_id,
+                                    eligible_now: true,
+                                    blocker: None,
+                                },
+                                Err(blocker) => CompatibilityCell {
+                                    machine_id,
+                                    eligible_now: false,
+                                    blocker: Some(blocker),
+                                },
+                            })
+                            .collect();
+                        JobCompatibility {
+                            job_id,
+                            project,
+                            recipe,
+                            phase,
+                            running_on,
+                            placement,
+                            peak,
+                            cells,
+                        }
+                    },
+                )
+                .collect();
             Ok(FleetCompatibility { machines, jobs })
         })
         .await?;

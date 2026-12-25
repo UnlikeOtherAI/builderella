@@ -403,6 +403,30 @@ const CAPABILITY_ALIASES: &[Alias] = &[
     ("nextest", "cargo-nextest", None),
 ];
 
+/// Canonical probe capability name for `name` (lowercased and alias-resolved),
+/// borrowing when `name` is already canonical so hot scheduler checks do not
+/// allocate.
+pub fn canonical_capability_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let is_lower = !name.bytes().any(|b| b.is_ascii_uppercase());
+    if is_lower {
+        if let Some((_, canonical, _)) =
+            CAPABILITY_ALIASES.iter().find(|(alias, ..)| *alias == name)
+        {
+            return std::borrow::Cow::Borrowed(canonical);
+        }
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let lower = name.to_ascii_lowercase();
+    if let Some((_, canonical, _)) = CAPABILITY_ALIASES
+        .iter()
+        .find(|(alias, ..)| *alias == lower)
+    {
+        std::borrow::Cow::Borrowed(canonical)
+    } else {
+        std::borrow::Cow::Owned(lower)
+    }
+}
+
 impl CapabilityRequirement {
     /// Whether this requirement already uses the name the probe reports.
     pub fn is_canonical(&self) -> bool {

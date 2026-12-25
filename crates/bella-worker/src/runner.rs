@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 /// Most files collected as artifacts and test reports of one attempt.
 const MAX_COLLECTED_FILES: usize = 10_000;
 /// Source objects fetched from the controller at once while preparing.
-const PREFETCH_THREADS: usize = 16;
+const PREFETCH_THREADS: usize = 8;
+/// Artifact events batched per durable journal transaction during collection.
+const ARTIFACT_EVENT_BATCH: usize = 32;
 /// How long a stopped process may take to be reaped after its scope was
 /// killed, and how long output pipes are read after the scope is empty.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
@@ -720,7 +722,6 @@ impl<'a> Run<'a> {
             return Err(stop_outcome(self.handle));
         }
         self.handle.mark_started(self.core.clock.now());
-        self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
 
         if let Err(outcome) = self.materialize() {
             // A stop ends materialization early; the stop is the outcome.
@@ -755,6 +756,10 @@ impl<'a> Run<'a> {
             self.handle
                 .set_cache_state(acquired.warm, acquired.cold, acquired.mounted_paths);
         }
+        // Start the scratch-disk monitor only after workspace caches have been
+        // mounted and recorded on the handle so pre-warmed cache trees are
+        // never walked or counted against scratch disk.
+        self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
         if self.stopped() {
             return Err(stop_outcome(self.handle));
         }
@@ -835,9 +840,14 @@ impl<'a> Run<'a> {
 
         // Pin before the first object is fetched, so a collection that runs
         // meanwhile cannot take what this attempt is about to need.
-        let mut needed: Vec<Digest> = manifest.digests().into_iter().collect();
-        needed.push(digest.clone());
-        self.core.cache.pin(self.id(), needed);
+        let file_digests: Vec<Digest> = manifest.digests().into_iter().collect();
+        self.core.cache.pin(
+            self.id(),
+            file_digests
+                .iter()
+                .cloned()
+                .chain(std::iter::once(digest.clone())),
+        );
 
         let case_sensitive = bella_materialize::is_case_sensitive(&self.workspace).unwrap_or(true);
         if let Err(problems) =
@@ -846,8 +856,7 @@ impl<'a> Run<'a> {
             return Err(rejected(describe_incompatibilities(&problems)));
         }
 
-        let missing: Vec<Digest> = manifest
-            .digests()
+        let missing: Vec<Digest> = file_digests
             .into_iter()
             .filter(|digest| !cache.has_local(digest))
             .collect();
@@ -985,6 +994,7 @@ impl<'a> Run<'a> {
         }
         let logs = if capture { self.logs.clone() } else { None };
         let watcher = |found: &(&str, &Arc<AtomicBool>)| LogWatch::new(found.0, found.1.clone());
+        self.pumps.retain(|pump| !pump.is_finished());
         self.pumps.push(Pump::spawn(
             logs.clone(),
             &step.name,
@@ -1198,9 +1208,17 @@ impl<'a> Run<'a> {
                 last_activity = now;
             }
             let looks_idle = now >= last_activity + idle_limit;
-            if now >= next_sample || looks_idle {
+            let silent_long_enough = now >= last_activity + sample_every;
+            if (silent_long_enough && now >= next_sample) || looks_idle {
                 next_sample = now + sample_every;
-                if let Some(cpu_ms) = self.sample_scope_cpu_ms(looks_idle) {
+                let sampled_cpu = if looks_idle {
+                    self.sample_scope_cpu_ms(true)
+                } else {
+                    self.handle
+                        .recent_cpu_ms(sample_every)
+                        .or_else(|| self.sample_scope_cpu_ms(false))
+                };
+                if let Some(cpu_ms) = sampled_cpu {
                     if let Some((at, before)) = last_sample {
                         let elapsed_ms = now.saturating_duration_since(at).as_millis() as u64;
                         let used_ms = cpu_ms.saturating_sub(before);
@@ -1532,6 +1550,24 @@ impl<'a> Run<'a> {
             (ArtifactKind::Artifact, &outputs.artifacts),
             (ArtifactKind::TestReport, &outputs.test_reports),
         ];
+        let mut pending_events: Vec<AttemptEvent> = Vec::with_capacity(ARTIFACT_EVENT_BATCH);
+        let flush_artifacts = |core: &Core, attempt: &AttemptRef, batch: &mut Vec<AttemptEvent>| {
+            if batch.is_empty() {
+                return;
+            }
+            if core
+                .tx(|tx| {
+                    for event in batch.iter() {
+                        tx.append_event(attempt, event.clone())?;
+                    }
+                    Ok(())
+                })
+                .is_ok()
+            {
+                core.events_pending(&attempt.attempt_id);
+            }
+            batch.clear();
+        };
         for (kind, patterns) in kinds {
             let (found, errors) = collect::expand(&self.src, patterns, MAX_COLLECTED_FILES);
             for error in errors {
@@ -1551,6 +1587,7 @@ impl<'a> Run<'a> {
             }
             for file in found {
                 if self.stopped() {
+                    flush_artifacts(self.core, &self.attempt, &mut pending_events);
                     return;
                 }
                 let known = uploaded.get(&file.rel).cloned();
@@ -1584,16 +1621,17 @@ impl<'a> Run<'a> {
                     }
                 };
                 // Announced only now that the object is in the store.
-                let _ = self.core.emit(
-                    &self.attempt,
-                    AttemptEvent::ArtifactPublished {
-                        path: file.rel,
-                        kind,
-                        digest,
-                        size,
-                    },
-                );
+                pending_events.push(AttemptEvent::ArtifactPublished {
+                    path: file.rel,
+                    kind,
+                    digest,
+                    size,
+                });
+                if pending_events.len() >= ARTIFACT_EVENT_BATCH {
+                    flush_artifacts(self.core, &self.attempt, &mut pending_events);
+                }
             }
+            flush_artifacts(self.core, &self.attempt, &mut pending_events);
         }
     }
 
@@ -1822,9 +1860,18 @@ fn spawn_monitor(
             while !handle.is_done() {
                 let excluded = handle.mounted_cache_paths();
                 let started = Instant::now();
-                let used = collect::tree_bytes_excluding(&workspace, &excluded);
+                let Some(used) =
+                    collect::tree_bytes_excluding_bounded(&workspace, &excluded, u64::MAX, || {
+                        handle.is_done()
+                    })
+                else {
+                    break;
+                };
                 handle.disk_bytes.store(used, Ordering::SeqCst);
-                handle.sleep_until_done(interval.max(started.elapsed() * DISK_CHECK_REST));
+                let pause = interval
+                    .max(started.elapsed().saturating_mul(DISK_CHECK_REST))
+                    .min(Duration::from_secs(300));
+                handle.sleep_until_done(pause);
             }
         })
         .ok()

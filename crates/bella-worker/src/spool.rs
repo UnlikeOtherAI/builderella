@@ -26,7 +26,17 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// Bytes a pump reads from a pipe at a time.
-const PUMP_BUFFER_BYTES: usize = 16 * 1024;
+const PUMP_BUFFER_BYTES: usize = 32 * 1024;
+
+const ALL_STREAMS: [LogStream; 3] = [LogStream::Stdout, LogStream::Stderr, LogStream::System];
+
+fn stream_index(stream: LogStream) -> usize {
+    match stream {
+        LogStream::Stdout => 0,
+        LogStream::Stderr => 1,
+        LogStream::System => 2,
+    }
+}
 
 fn stream_name(stream: LogStream) -> &'static str {
     match stream {
@@ -95,7 +105,7 @@ impl Stream {
 }
 
 struct Inner {
-    streams: BTreeMap<StreamKey, Stream>,
+    streams: BTreeMap<String, [Option<Stream>; 3]>,
     /// Captured output still allowed for the whole attempt.
     remaining: u64,
     /// The truncation notice was written.
@@ -104,6 +114,61 @@ struct Inner {
     closed: bool,
     /// The stream that was served last, so streams take turns.
     turn: Option<StreamKey>,
+}
+
+impl Inner {
+    fn get_mut(&mut self, step: &str, stream: LogStream) -> Option<&mut Stream> {
+        self.streams.get_mut(step)?[stream_index(stream)].as_mut()
+    }
+
+    fn get_or_insert_mut(&mut self, step: &str, stream: LogStream) -> &mut Stream {
+        let idx = stream_index(stream);
+        let slots = if self.streams.contains_key(step) {
+            match self.streams.get_mut(step) {
+                Some(slots) => slots,
+                None => unreachable!("key was just found by contains_key"),
+            }
+        } else {
+            self.streams.entry(step.to_string()).or_default()
+        };
+        slots[idx].get_or_insert_with(Stream::default)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, LogStream, &Stream)> {
+        self.streams.iter().flat_map(|(step, slots)| {
+            ALL_STREAMS.into_iter().filter_map(move |kind| {
+                slots[stream_index(kind)]
+                    .as_ref()
+                    .map(|stream| (step.as_str(), kind, stream))
+            })
+        })
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&str, LogStream, &mut Stream)> {
+        self.streams.iter_mut().flat_map(|(step, slots)| {
+            let step = step.as_str();
+            let [stdout, stderr, system] = slots;
+            [
+                (LogStream::Stdout, stdout.as_mut()),
+                (LogStream::Stderr, stderr.as_mut()),
+                (LogStream::System, system.as_mut()),
+            ]
+            .into_iter()
+            .filter_map(move |(kind, opt)| opt.map(|stream| (step, kind, stream)))
+        })
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Stream> {
+        self.streams
+            .values()
+            .flat_map(|slots| slots.iter().flatten())
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Stream> {
+        self.streams
+            .values_mut()
+            .flat_map(|slots| slots.iter_mut().flatten())
+    }
 }
 
 /// The spool of one attempt.
@@ -153,7 +218,7 @@ impl AttemptLogs {
         segment_bytes: u64,
         wake: Arc<Notify>,
     ) -> Arc<Self> {
-        let mut streams: BTreeMap<StreamKey, Stream> = BTreeMap::new();
+        let mut streams: BTreeMap<String, [Option<Stream>; 3]> = BTreeMap::new();
         let mut files: Vec<(StreamKey, u64, PathBuf, u64)> = Vec::new();
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -183,8 +248,9 @@ impl AttemptLogs {
             files.push(((step.to_string(), stream), start, path, len));
         }
         files.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        for (key, start, path, len) in files {
-            let stream = streams.entry(key).or_default();
+        for ((step, kind), start, path, len) in files {
+            let slots = streams.entry(step).or_default();
+            let stream = slots[stream_index(kind)].get_or_insert_with(Stream::default);
             // Segments are contiguous by construction; a hole means files
             // were lost, and only what follows the hole can still be read.
             if stream.produced != start {
@@ -194,14 +260,17 @@ impl AttemptLogs {
             stream.produced = start + len;
         }
         for cursor in journal.log_cursors(&attempt.attempt_id).unwrap_or_default() {
-            let stream = streams.entry((cursor.step, cursor.stream)).or_default();
+            let slots = streams.entry(cursor.step).or_default();
+            let stream = slots[stream_index(cursor.stream)].get_or_insert_with(Stream::default);
             stream.acked = cursor.offsets.acked.min(stream.produced);
             stream.journal_produced = cursor.offsets.produced;
             stream.journal_truncated = cursor.offsets.truncated;
             stream.truncated = cursor.offsets.truncated;
         }
-        for stream in streams.values_mut() {
-            stream.sent = stream.acked;
+        for slots in streams.values_mut() {
+            for stream in slots.iter_mut().flatten() {
+                stream.sent = stream.acked;
+            }
         }
         Arc::new(Self {
             attempt,
@@ -223,20 +292,20 @@ impl AttemptLogs {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn segment_path(&self, key: &StreamKey, start: u64) -> PathBuf {
+    fn segment_path(&self, step: &str, stream: LogStream, start: u64) -> PathBuf {
         self.dir
-            .join(format!("{}.{}.{start:020}.log", key.0, stream_name(key.1)))
+            .join(format!("{step}.{}.{start:020}.log", stream_name(stream)))
     }
 
     /// Append to one stream's spool. Returns `false` when the write failed.
-    fn write(&self, key: &StreamKey, stream: &mut Stream, mut data: &[u8]) -> bool {
+    fn write(&self, step: &str, kind: LogStream, stream: &mut Stream, mut data: &[u8]) -> bool {
         while !data.is_empty() {
             let room = match stream.segments.back() {
                 Some(last) if stream.writer.is_some() && last.len < self.segment_bytes => {
                     self.segment_bytes - last.len
                 }
                 _ => {
-                    let path = self.segment_path(key, stream.produced);
+                    let path = self.segment_path(step, kind, stream.produced);
                     let file = OpenOptions::new().create(true).append(true).open(&path);
                     let Ok(file) = file else {
                         return false;
@@ -280,24 +349,27 @@ impl AttemptLogs {
         if inner.closed {
             return;
         }
-        let key = (step.to_string(), stream);
         let take = data
             .len()
             .min(usize::try_from(inner.remaining).unwrap_or(usize::MAX));
-        let mut entry = inner.streams.remove(&key).unwrap_or_default();
-        if stream != LogStream::System {
-            entry.received = entry.received.saturating_add(data.len() as u64);
-        }
         let mut failed = false;
-        if take > 0 && !entry.truncated {
-            failed = !self.write(&key, &mut entry, &data[..take]);
-            inner.remaining -= take as u64;
+        let mut consumed = 0u64;
+        {
+            let entry = inner.get_or_insert_mut(step, stream);
+            if stream != LogStream::System {
+                entry.received = entry.received.saturating_add(data.len() as u64);
+            }
+            if take > 0 && !entry.truncated {
+                failed = !self.write(step, stream, entry, &data[..take]);
+                consumed = take as u64;
+            }
+            let over = take < data.len() || failed;
+            if over {
+                entry.truncated = true;
+            }
         }
+        inner.remaining -= consumed;
         let over = take < data.len() || failed;
-        if over {
-            entry.truncated = true;
-        }
-        inner.streams.insert(key, entry);
         if over && !inner.noticed {
             inner.noticed = true;
             let notice = if failed {
@@ -316,10 +388,8 @@ impl AttemptLogs {
     }
 
     fn write_system(&self, inner: &mut Inner, step: &str, data: &[u8]) {
-        let key = (step.to_string(), LogStream::System);
-        let mut entry = inner.streams.remove(&key).unwrap_or_default();
-        let _ = self.write(&key, &mut entry, data);
-        inner.streams.insert(key, entry);
+        let entry = inner.get_or_insert_mut(step, LogStream::System);
+        let _ = self.write(step, LogStream::System, entry, data);
     }
 
     /// Append a line written by the worker itself. It does not count
@@ -339,20 +409,21 @@ impl AttemptLogs {
 
     /// Was captured output discarded because the allowance was reached?
     pub(crate) fn truncated(&self) -> bool {
-        self.lock().streams.values().any(|stream| stream.truncated)
+        self.lock().values().any(|stream| stream.truncated)
     }
 
     /// Total stdout and stderr bytes received from `step` so far (including any
     /// bytes discarded after log truncation, and excluding `[builderella]` system notes).
     pub(crate) fn step_output_bytes(&self, step: &str) -> u64 {
         let inner = self.lock();
-        let stdout = inner
-            .streams
-            .get(&(step.to_string(), LogStream::Stdout))
+        let Some(slots) = inner.streams.get(step) else {
+            return 0;
+        };
+        let stdout = slots[stream_index(LogStream::Stdout)]
+            .as_ref()
             .map_or(0, |stream| stream.received);
-        let stderr = inner
-            .streams
-            .get(&(step.to_string(), LogStream::Stderr))
+        let stderr = slots[stream_index(LogStream::Stderr)]
+            .as_ref()
             .map_or(0, |stream| stream.received);
         stdout.saturating_add(stderr)
     }
@@ -361,16 +432,26 @@ impl AttemptLogs {
     pub(crate) fn close(&self) {
         let mut inner = self.lock();
         inner.closed = true;
-        for stream in inner.streams.values_mut() {
+        for stream in inner.values_mut() {
             stream.writer = None;
             stream.reader = None;
         }
     }
 
+    /// Whether this attempt is closed and every produced stream has been
+    /// acknowledged (so no further spool delivery will ever be needed).
+    fn is_drained(&self) -> bool {
+        let inner = self.lock();
+        inner.closed
+            && inner
+                .values()
+                .all(|s| s.unavailable || (s.acked >= s.produced && !s.has_unsent()))
+    }
+
     /// Forget what was sent: the next connection resends from the
     /// acknowledged offsets.
     fn reset_sent(&self) {
-        for stream in self.lock().streams.values_mut() {
+        for stream in self.lock().values_mut() {
             stream.sent = stream.acked;
             stream.unavailable = false;
             stream.truncation_sent = false;
@@ -384,7 +465,7 @@ impl AttemptLogs {
     fn requeue_stalled(&self, now: UnixMillis, timeout: Duration) -> bool {
         let mut inner = self.lock();
         let mut requeued = false;
-        for ((step, stream_kind), stream) in &mut inner.streams {
+        for (step, stream_kind, stream) in inner.iter_mut() {
             if stream.unavailable || stream.acked >= stream.produced {
                 stream.in_flight_since = None;
                 continue;
@@ -420,14 +501,12 @@ impl AttemptLogs {
 
     pub(crate) fn awaiting_delivery(&self) -> bool {
         self.lock()
-            .streams
             .values()
             .any(|s| !s.unavailable && (s.acked < s.produced || s.has_unsent()))
     }
 
     fn outstanding(&self) -> u64 {
         self.lock()
-            .streams
             .values()
             .map(|stream| stream.sent.saturating_sub(stream.acked))
             .sum()
@@ -458,84 +537,85 @@ impl AttemptLogs {
         Some(data)
     }
 
-    /// The next chunk to send, at most `max` bytes, from the stream after
-    /// the one served last (in key order, wrapping) that has unsent bytes
-    /// or an unsent truncation mark. The journal learns of the bytes
-    /// first. Returns the chunk and the number of bytes it carries.
-    fn next_chunk(
-        &self,
-        journal: &Journal,
-        max: usize,
-        now: UnixMillis,
-    ) -> Option<(LogChunk, u64)> {
-        let id = &self.attempt.attempt_id;
-        // Phase 1: select the next stream and check whether the journal needs updating.
-        let (key, need_produced, need_truncated) = {
-            let mut inner = self.lock();
-            let key = {
-                let turn = inner.turn.as_ref();
-                let later = inner.streams.iter().filter(|(key, stream)| {
-                    turn.is_some_and(|turn| *key > turn) && stream.has_unsent()
-                });
-                let wrapped = inner
-                    .streams
-                    .iter()
-                    .filter(|(_, stream)| stream.has_unsent());
-                later.chain(wrapped).next().map(|(key, _)| key.clone())?
-            };
-            inner.turn = Some(key.clone());
-            let stream = inner.streams.get(&key)?;
+    /// Collect all streams of this attempt that have unsent data whose
+    /// `produced` offset or truncation flag has not yet been journaled.
+    fn collect_pending_journal(&self, out: &mut Vec<PendingJournalUpdate>) {
+        let inner = self.lock();
+        for (step, kind, stream) in inner.iter() {
+            if !stream.has_unsent() {
+                continue;
+            }
             let need_produced =
                 (stream.journal_produced < stream.produced).then_some(stream.produced);
             let need_truncated = stream.truncated && !stream.journal_truncated;
-            (key, need_produced, need_truncated)
-        };
-
-        // Phase 2: commit journal updates WITHOUT holding `self.inner` so child
-        // process pipe pumps (`append`) are never stalled by SQLite fsyncs.
-        if need_produced.is_some() || need_truncated {
-            let res = journal.with_transaction(|tx| {
-                if let Some(produced) = need_produced {
-                    tx.record_log_produced(id, &key.0, key.1, produced)?;
-                }
-                if need_truncated {
-                    tx.mark_log_truncated(id, &key.0, key.1)?;
-                }
-                Ok(())
-            });
-            match res {
-                Ok(()) => {
-                    let mut inner = self.lock();
-                    if let Some(stream) = inner.streams.get_mut(&key) {
-                        if let Some(produced) = need_produced {
-                            stream.journal_produced = stream.journal_produced.max(produced);
-                        }
-                        if need_truncated {
-                            stream.journal_truncated = true;
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(attempt = %id, %error, "could not journal a log offset");
-                    let mut inner = self.lock();
-                    if let Some(stream) = inner.streams.get_mut(&key) {
-                        stream.unavailable = true;
-                    }
-                    drop(inner);
-                    self.wake.notify_one();
-                    return None;
-                }
+            if need_produced.is_some() || need_truncated {
+                out.push(PendingJournalUpdate {
+                    attempt_id: self.attempt.attempt_id.clone(),
+                    step: step.to_string(),
+                    stream: kind,
+                    produced: need_produced,
+                    truncated: need_truncated,
+                });
             }
         }
+    }
 
-        // Phase 3: read chunk bytes under the lock (using the cached segment fd),
-        // then base64-encode outside the lock.
-        let (offset, data, last) = {
-            let mut inner = self.lock();
-            let stream = inner.streams.get_mut(&key)?;
-            if !stream.has_unsent() {
-                return None;
+    fn apply_journal_update(
+        &self,
+        step: &str,
+        kind: LogStream,
+        produced: Option<u64>,
+        truncated: bool,
+    ) {
+        let mut inner = self.lock();
+        if let Some(stream) = inner.get_mut(step, kind) {
+            if let Some(produced) = produced {
+                stream.journal_produced = stream.journal_produced.max(produced);
             }
+            if truncated {
+                stream.journal_truncated = true;
+            }
+        }
+    }
+
+    fn mark_unavailable(&self, step: &str, kind: LogStream) {
+        let mut inner = self.lock();
+        if let Some(stream) = inner.get_mut(step, kind) {
+            stream.unavailable = true;
+        }
+        drop(inner);
+        self.wake.notify_one();
+    }
+
+    /// The next chunk to send, at most `max` bytes, from the stream after
+    /// the one served last (in key order, wrapping) that has already-journaled
+    /// unsent bytes or an unsent truncation mark.
+    fn next_chunk_prepared(&self, max: usize, now: UnixMillis) -> Option<(LogChunk, u64)> {
+        let id = &self.attempt.attempt_id;
+        let (step, kind, offset, data, last) = {
+            let mut inner = self.lock();
+            let ready = |stream: &Stream| -> bool {
+                if stream.unavailable {
+                    return false;
+                }
+                let readable_end = stream.journal_produced.min(stream.produced);
+                stream.sent < readable_end
+                    || (stream.truncated && stream.journal_truncated && !stream.truncation_sent)
+            };
+            let selected = {
+                let turn = inner.turn.as_ref();
+                let later = inner.iter().filter(|&(step, kind, stream)| {
+                    turn.is_some_and(|(t_step, t_kind)| (step, kind) > (t_step.as_str(), *t_kind))
+                        && ready(stream)
+                });
+                let wrapped = inner.iter().filter(|&(_, _, stream)| ready(stream));
+                later
+                    .chain(wrapped)
+                    .next()
+                    .map(|(step, kind, _)| (step.to_string(), kind))?
+            };
+            inner.turn = Some(selected.clone());
+            let stream = inner.get_mut(&selected.0, selected.1)?;
             let readable_end = stream.journal_produced.min(stream.produced);
             let offset = stream.sent;
             let data = if offset < readable_end {
@@ -544,7 +624,7 @@ impl AttemptLogs {
                 match Self::read_at(stream, offset, want) {
                     Some(data) => data,
                     None => {
-                        tracing::warn!(attempt = %id, step = %key.0, offset, "log spool segment is unreadable");
+                        tracing::warn!(attempt = %id, step = %selected.0, offset, "log spool segment is unreadable");
                         stream.unavailable = true;
                         drop(inner);
                         self.wake.notify_one();
@@ -563,14 +643,14 @@ impl AttemptLogs {
             if stream.sent > stream.acked && stream.in_flight_since.is_none() {
                 stream.in_flight_since = Some(now);
             }
-            (offset, data, last)
+            (selected.0, selected.1, offset, data, last)
         };
 
         let len = data.len() as u64;
         let chunk = LogChunk {
             attempt: self.attempt.clone(),
-            step: key.0,
-            stream: key.1,
+            step,
+            stream: kind,
             offset,
             data_b64: b64::encode(&data),
             truncated: last,
@@ -578,73 +658,61 @@ impl AttemptLogs {
         Some((chunk, len))
     }
 
-    /// Record an acknowledgement and delete the segments it covers.
-    ///
-    /// When the controller replies with `through <= acked` while bytes are in
-    /// flight (`sent > acked`), the controller is reporting a log gap at
-    /// `through` (or a duplicate). Rewind `sent` to `acked` (coalesced per
-    /// `stall_timeout` so a burst of pipelined chunks triggers one rewind) so
-    /// the missing bytes are resent on the same connection.
-    fn ack(
+    /// Inspect an acknowledgement against current state. Handles gap rewinds
+    /// immediately; returns `Some((through, need_produced))` when the journal
+    /// needs to advance `acked`.
+    fn prepare_ack(
         &self,
-        journal: &Journal,
         step: &str,
         stream: LogStream,
         through: u64,
         now: UnixMillis,
         stall_timeout: Duration,
-    ) {
+    ) -> Option<(u64, Option<u64>)> {
         let id = &self.attempt.attempt_id;
-        let key = (step.to_string(), stream);
-        let (through, need_produced) = {
-            let mut inner = self.lock();
-            let Some(entry) = inner.streams.get_mut(&key) else {
-                return;
-            };
-            let through = through.min(entry.produced);
-            if through <= entry.acked {
-                if entry.sent > entry.acked {
-                    let recently_rewound = entry.last_rewind.is_some_and(|(at_acked, at_time)| {
-                        at_acked == entry.acked && now.since(at_time) < stall_timeout
-                    });
-                    if !recently_rewound {
-                        tracing::warn!(
-                            attempt = %id,
-                            step,
-                            ?stream,
-                            acked = entry.acked,
-                            sent = entry.sent,
-                            through,
-                            "rewinding log stream after gap acknowledgement"
-                        );
-                        entry.sent = entry.acked;
-                        entry.truncation_sent = false;
-                        entry.in_flight_since = None;
-                        entry.last_rewind = Some((entry.acked, now));
-                    }
+        let mut inner = self.lock();
+        let entry = inner.get_mut(step, stream)?;
+        let through = through.min(entry.produced);
+        if through <= entry.acked {
+            if entry.sent > entry.acked {
+                let recently_rewound = entry.last_rewind.is_some_and(|(at_acked, at_time)| {
+                    at_acked == entry.acked && now.since(at_time) < stall_timeout
+                });
+                if !recently_rewound {
+                    tracing::warn!(
+                        attempt = %id,
+                        step,
+                        ?stream,
+                        acked = entry.acked,
+                        sent = entry.sent,
+                        through,
+                        "rewinding log stream after gap acknowledgement"
+                    );
+                    entry.sent = entry.acked;
+                    entry.truncation_sent = false;
+                    entry.in_flight_since = None;
+                    entry.last_rewind = Some((entry.acked, now));
                 }
-                return;
             }
-            let need_produced = (entry.journal_produced < through).then_some(entry.produced);
-            (through, need_produced)
-        };
-
-        let res = journal.with_transaction(|tx| {
-            if let Some(produced) = need_produced {
-                tx.record_log_produced(id, step, stream, produced)?;
-            }
-            tx.ack_log(id, step, stream, through)?;
-            Ok(())
-        });
-        if let Err(error) = res {
-            tracing::warn!(attempt = %id, %error, "could not journal a log acknowledgement");
-            return;
+            return None;
         }
+        let need_produced = (entry.journal_produced < through).then_some(entry.produced);
+        Some((through, need_produced))
+    }
+
+    fn finish_ack(
+        &self,
+        step: &str,
+        stream: LogStream,
+        through: u64,
+        need_produced: Option<u64>,
+        now: UnixMillis,
+    ) {
         let mut to_remove = Vec::new();
         {
             let mut inner = self.lock();
             let closed = inner.closed;
-            let Some(entry) = inner.streams.get_mut(&key) else {
+            let Some(entry) = inner.get_mut(step, stream) else {
                 return;
             };
             if let Some(produced) = need_produced {
@@ -682,6 +750,14 @@ impl AttemptLogs {
         self.close();
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+struct PendingJournalUpdate {
+    attempt_id: AttemptId,
+    step: String,
+    stream: LogStream,
+    produced: Option<u64>,
+    truncated: bool,
 }
 
 /// Every attempt's spool, and the send window of the current connection.
@@ -755,6 +831,19 @@ impl LogHub {
         self.attempts().get(attempt).cloned()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.attempts().is_empty()
+    }
+
+    /// Drop a closed attempt from the active map once all of its streams are
+    /// acknowledged.
+    pub(crate) fn prune_if_drained(&self, attempt: &AttemptId) {
+        let mut attempts = self.attempts();
+        if attempts.get(attempt).is_some_and(|logs| logs.is_drained()) {
+            attempts.remove(attempt);
+        }
+    }
+
     /// The controller disowned this locally released attempt. Preserve its
     /// files and offsets without counting them in the transport window.
     pub(crate) fn retire(&self, attempt: &AttemptId) {
@@ -821,6 +910,76 @@ impl LogHub {
             return Vec::new();
         }
         let mut outstanding: u64 = attempts.iter().map(|logs| logs.outstanding()).sum();
+        if outstanding >= window {
+            return Vec::new();
+        }
+
+        // Batch all pending journal offset/truncation updates across all
+        // attempts into a single durable SQLite commit instead of up to `limit`
+        // separate fsyncs per outbound pass.
+        let mut updates = Vec::new();
+        for logs in &attempts {
+            logs.collect_pending_journal(&mut updates);
+        }
+        if !updates.is_empty() {
+            let batch_res = journal.with_transaction(|tx| {
+                for u in &updates {
+                    if let Some(produced) = u.produced {
+                        tx.record_log_produced(&u.attempt_id, &u.step, u.stream, produced)?;
+                    }
+                    if u.truncated {
+                        tx.mark_log_truncated(&u.attempt_id, &u.step, u.stream)?;
+                    }
+                }
+                Ok(())
+            });
+            match batch_res {
+                Ok(()) => {
+                    for u in &updates {
+                        if let Some(logs) = attempts
+                            .iter()
+                            .find(|logs| logs.attempt.attempt_id == u.attempt_id)
+                        {
+                            logs.apply_journal_update(&u.step, u.stream, u.produced, u.truncated);
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Isolate any failing attempt/stream so healthy streams
+                    // continue making progress.
+                    for u in &updates {
+                        let Some(logs) = attempts
+                            .iter()
+                            .find(|logs| logs.attempt.attempt_id == u.attempt_id)
+                        else {
+                            continue;
+                        };
+                        let res = journal.with_transaction(|tx| {
+                            if let Some(produced) = u.produced {
+                                tx.record_log_produced(&u.attempt_id, &u.step, u.stream, produced)?;
+                            }
+                            if u.truncated {
+                                tx.mark_log_truncated(&u.attempt_id, &u.step, u.stream)?;
+                            }
+                            Ok(())
+                        });
+                        match res {
+                            Ok(()) => logs.apply_journal_update(
+                                &u.step,
+                                u.stream,
+                                u.produced,
+                                u.truncated,
+                            ),
+                            Err(error) => {
+                                tracing::warn!(attempt = %u.attempt_id, %error, "could not journal a log offset");
+                                logs.mark_unavailable(&u.step, u.stream);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut chunks = Vec::new();
         let mut idle = 0usize;
@@ -829,7 +988,7 @@ impl LogHub {
             let max = LOG_CHUNK_BYTES.min(usize::try_from(room).unwrap_or(usize::MAX));
             let logs = &attempts[*turn % attempts.len()];
             *turn = (*turn % attempts.len()) + 1;
-            match logs.next_chunk(journal, max, now) {
+            match logs.next_chunk_prepared(max, now) {
                 Some((chunk, len)) => {
                     outstanding = outstanding.saturating_add(len);
                     chunks.push(chunk);
@@ -841,7 +1000,122 @@ impl LogHub {
         chunks
     }
 
+    /// Commit a batch of controller log acknowledgements in one durable
+    /// journal transaction, delete covered spool segments, and prune closed
+    /// attempts whose spools are fully drained.
+    pub(crate) fn ack_batch(
+        &self,
+        journal: &Journal,
+        acks: &[(AttemptId, String, LogStream, u64)],
+        now: UnixMillis,
+        stall_timeout: Duration,
+    ) {
+        if acks.is_empty() {
+            return;
+        }
+        // Collapse duplicate/out-of-order acks in the same burst to the highest
+        // acknowledged offset per (attempt, step, stream).
+        let mut collapsed: BTreeMap<(AttemptId, String, LogStream), u64> = BTreeMap::new();
+        for (attempt_id, step, stream, through) in acks {
+            collapsed
+                .entry((attempt_id.clone(), step.clone(), *stream))
+                .and_modify(|prev| *prev = (*prev).max(*through))
+                .or_insert(*through);
+        }
+
+        struct PendingAck {
+            logs: Arc<AttemptLogs>,
+            attempt_id: AttemptId,
+            step: String,
+            stream: LogStream,
+            through: u64,
+            need_produced: Option<u64>,
+        }
+
+        let mut pending = Vec::with_capacity(collapsed.len());
+        let mut touched: Vec<(AttemptId, Arc<AttemptLogs>)> = Vec::new();
+        for ((attempt_id, step, stream), through) in collapsed {
+            let Some(logs) = self.get(&attempt_id) else {
+                continue;
+            };
+            if let Some((clamped, need_produced)) =
+                logs.prepare_ack(&step, stream, through, now, stall_timeout)
+            {
+                pending.push(PendingAck {
+                    logs: logs.clone(),
+                    attempt_id: attempt_id.clone(),
+                    step,
+                    stream,
+                    through: clamped,
+                    need_produced,
+                });
+                if !touched.iter().any(|(id, _)| id == &attempt_id) {
+                    touched.push((attempt_id, logs));
+                }
+            }
+        }
+
+        if !pending.is_empty() {
+            let batch_res = journal.with_transaction(|tx| {
+                for p in &pending {
+                    if let Some(produced) = p.need_produced {
+                        tx.record_log_produced(&p.attempt_id, &p.step, p.stream, produced)?;
+                    }
+                    tx.ack_log(&p.attempt_id, &p.step, p.stream, p.through)?;
+                }
+                Ok(())
+            });
+            match batch_res {
+                Ok(()) => {
+                    for p in &pending {
+                        p.logs
+                            .finish_ack(&p.step, p.stream, p.through, p.need_produced, now);
+                    }
+                }
+                Err(_) => {
+                    for p in &pending {
+                        let res = journal.with_transaction(|tx| {
+                            if let Some(produced) = p.need_produced {
+                                tx.record_log_produced(&p.attempt_id, &p.step, p.stream, produced)?;
+                            }
+                            tx.ack_log(&p.attempt_id, &p.step, p.stream, p.through)?;
+                            Ok(())
+                        });
+                        match res {
+                            Ok(()) => p.logs.finish_ack(
+                                &p.step,
+                                p.stream,
+                                p.through,
+                                p.need_produced,
+                                now,
+                            ),
+                            Err(error) => {
+                                tracing::warn!(attempt = %p.attempt_id, %error, "could not journal a log acknowledgement");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Drop fully drained closed attempts from the active hub map so idle
+        // sweeps and send loops do not retain or scan completed attempts.
+        for (attempt_id, logs) in touched {
+            if logs.is_drained() {
+                let mut attempts = self.attempts();
+                if attempts
+                    .get(&attempt_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &logs))
+                {
+                    attempts.remove(&attempt_id);
+                }
+            }
+        }
+        self.wake.notify_one();
+    }
+
     /// The controller confirmed a stream up to `through`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ack(
         &self,
@@ -853,10 +1127,12 @@ impl LogHub {
         now: UnixMillis,
         stall_timeout: Duration,
     ) {
-        if let Some(logs) = self.get(attempt) {
-            logs.ack(journal, step, stream, through, now, stall_timeout);
-        }
-        self.wake.notify_one();
+        self.ack_batch(
+            journal,
+            &[(attempt.clone(), step.to_string(), stream, through)],
+            now,
+            stall_timeout,
+        );
     }
 }
 
@@ -952,6 +1228,12 @@ impl Pump {
             *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
         }
         Self { done }
+    }
+
+    /// Whether the pipe has already reached end-of-file.
+    pub(crate) fn is_finished(&self) -> bool {
+        let (flag, _) = &*self.done;
+        *flag.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Wait until the pipe reached end-of-file, at most until `deadline`.

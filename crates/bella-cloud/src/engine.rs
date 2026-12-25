@@ -47,6 +47,13 @@ use std::sync::{Mutex, PoisonError};
 /// implementations here cover a bare connection.
 pub trait Database {
     fn transact(&self, work: &mut dyn FnMut(&Transaction<'_>) -> Result<()>) -> Result<()>;
+
+    /// Run a read-only query snapshot without acquiring a write lock.
+    /// Defaults to [`Self::transact`] for implementations that only expose
+    /// write transactions.
+    fn read(&self, work: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
+        self.transact(&mut |tx| work(tx))
+    }
 }
 
 impl Database for Connection {
@@ -58,12 +65,22 @@ impl Database for Connection {
         tx.commit()?;
         Ok(())
     }
+
+    fn read(&self, work: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
+        let tx = Transaction::new_unchecked(self, TransactionBehavior::Deferred)?;
+        work(&tx)
+    }
 }
 
 impl Database for Mutex<Connection> {
     fn transact(&self, work: &mut dyn FnMut(&Transaction<'_>) -> Result<()>) -> Result<()> {
         let conn = self.lock().unwrap_or_else(PoisonError::into_inner);
         Database::transact(&*conn, work)
+    }
+
+    fn read(&self, work: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
+        let conn = self.lock().unwrap_or_else(PoisonError::into_inner);
+        Database::read(&*conn, work)
     }
 }
 
@@ -75,6 +92,16 @@ pub fn run<T>(db: &dyn Database, mut work: impl FnMut(&Transaction<'_>) -> Resul
         Ok(())
     })?;
     output.ok_or_else(|| CloudError::Invalid("the transaction body did not run".to_string()))
+}
+
+/// Runs a read-only query on `db` and returns its value.
+pub fn run_read<T>(db: &dyn Database, mut work: impl FnMut(&Connection) -> Result<T>) -> Result<T> {
+    let mut output = None;
+    db.read(&mut |conn: &Connection| {
+        output = Some(work(conn)?);
+        Ok(())
+    })?;
+    output.ok_or_else(|| CloudError::Invalid("the read query did not run".to_string()))
 }
 
 /// Who is acting. The role comes from the controller's token check.
@@ -532,6 +559,10 @@ impl<'a> Engine<'a> {
         run(self.db, work)
     }
 
+    fn read_tx<T>(&self, work: impl FnMut(&Connection) -> Result<T>) -> Result<T> {
+        run_read(self.db, work)
+    }
+
     fn carries_fleet_label(&self, resource: &OwnedResource) -> bool {
         resource.labels.get(LABEL_FLEET).map(String::as_str) == Some(self.fleet.as_str())
     }
@@ -556,18 +587,18 @@ impl<'a> Engine<'a> {
 
     /// The intention as stored.
     pub fn intent(&self, id: &CloudIntentId) -> Result<Intent> {
-        self.tx(|tx| intent::get_intent(tx, id))
+        self.read_tx(|conn| intent::get_intent(conn, id))
     }
 
     /// The intention's history, oldest first.
     pub fn events(&self, id: &CloudIntentId) -> Result<Vec<IntentEvent>> {
-        self.tx(|tx| intent::events(tx, id))
+        self.read_tx(|conn| intent::events(conn, id))
     }
 
     /// The hold, the accrued estimate and the reported actual of an intention.
     pub fn money(&self, id: &CloudIntentId) -> Result<Money> {
         let now = self.clock.now();
-        self.tx(|tx| money::money(tx, id, now))
+        self.read_tx(|conn| money::money(conn, id, now))
     }
 
     /// Sets an allowance. Administrators only; see [`money::set_allowance`].
@@ -579,10 +610,10 @@ impl<'a> Engine<'a> {
     /// How every allowance stands right now.
     pub fn budgets(&self) -> Result<Vec<Budget>> {
         let now = self.clock.now();
-        self.tx(|tx| {
+        self.read_tx(|conn| {
             let mut budgets = Vec::new();
-            for allowance in money::allowances(tx)? {
-                budgets.push(money::budget(tx, &allowance, now)?);
+            for allowance in money::allowances(conn)? {
+                budgets.push(money::budget(conn, &allowance, now)?);
             }
             Ok(budgets)
         })
@@ -1913,7 +1944,7 @@ impl<'a> Engine<'a> {
         let mut interruptions = Vec::new();
         let mut orphans = Vec::new();
         let mut problems = Vec::new();
-        let open = self.tx(|tx| intent::list_unsettled(tx, &self.provider_name))?;
+        let open = self.read_tx(|conn| intent::list_unsettled(conn, &self.provider_name))?;
         for seen in &open {
             if let Some(interruption) = self.sweep_one(seen, now, &mut problems)? {
                 interruptions.push(interruption);
@@ -1942,7 +1973,7 @@ impl<'a> Engine<'a> {
     /// intention with a hold or a resource, and every open orphan.
     pub fn exposure(&self) -> Result<Exposure> {
         let now = self.clock.now();
-        self.tx(|tx| exposure(tx, &self.provider_name, now))
+        self.read_tx(|conn| exposure(conn, &self.provider_name, now))
     }
 
     /// The overflow policy's view of this provider: capacity that is
@@ -1957,7 +1988,9 @@ impl<'a> Engine<'a> {
         history_since: UnixMillis,
     ) -> Result<(Vec<PendingOrActive>, LaunchHistory)> {
         let capabilities = self.provider.capabilities();
-        let intents = self.tx(|tx| intent::list_intents(tx, &self.provider_name))?;
+        let intents = self.read_tx(|conn| {
+            intent::list_overflow_intents(conn, &self.provider_name, history_since)
+        })?;
         let mut capacity = Vec::new();
         let mut launches = Vec::new();
         for current in &intents {

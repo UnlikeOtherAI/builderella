@@ -186,6 +186,9 @@ pub struct Tuning {
     pub disk_check_interval: Duration,
     /// How often cleanup of a quarantined attempt is retried.
     pub quarantine_retry_interval: Duration,
+    /// How often finished journal records and expired command receipts are
+    /// garbage collected.
+    pub journal_gc_interval: Duration,
     /// How often the object cache is collected, and how long an object
     /// that no held attempt needs is kept after it was fetched.
     pub cache_gc_interval: Duration,
@@ -212,14 +215,15 @@ impl Default for Tuning {
             reconnect_max: Duration::from_secs(30),
             handshake_timeout: Duration::from_secs(30),
             kill_wait: Duration::from_secs(10),
-            poll_interval: Duration::from_millis(25),
+            poll_interval: Duration::from_millis(50),
             log_drain_grace: Duration::from_secs(2),
             max_unacked_log_bytes: 16 * defaults::LOG_CHUNK_BYTES as u64,
             delivery_stall_timeout: Duration::from_secs(15),
             spool_segment_bytes: defaults::MIB,
             disk_check_interval: Duration::from_secs(5),
             quarantine_retry_interval: Duration::from_secs(10),
-            cache_gc_interval: Duration::from_secs(10 * 60),
+            journal_gc_interval: Duration::from_secs(5 * 60),
+            cache_gc_interval: Duration::from_secs(60 * 60),
             cache_retention: Duration::from_secs(7 * 24 * 60 * 60),
             released_retention: Duration::from_secs(60 * 60),
             command_retention: Duration::from_secs(24 * 60 * 60),

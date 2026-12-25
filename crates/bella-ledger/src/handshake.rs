@@ -342,9 +342,9 @@ fn create_offer(
         c.conn,
         "INSERT INTO attempts
              (id, job_id, generation, machine_id, phase, cleanup, reserved, held,
-              policy_revision, offer_epoch, offered_at, offer_expires_at, cache_inventory)
+              policy_revision, offer_epoch, offered_at, offer_expires_at, cache_inventory_hash)
          VALUES (?1, ?2, ?3, ?4, 'offered', 'not_started', ?5, 1, ?6, ?7, ?8, ?9,
-                 (SELECT inventory FROM machines WHERE id=?4))",
+                 (SELECT inventory_hash FROM machines WHERE id=?4))",
         params![
             attempt.attempt_id.as_str(),
             job_id.as_str(),

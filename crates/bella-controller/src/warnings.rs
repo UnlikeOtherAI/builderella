@@ -12,7 +12,6 @@ use bella_core::ids::JobId;
 use bella_core::job::{JobPhase, QueueReason, QueueReasonCode as Code};
 use bella_core::machine::{AvailabilityFlag, MachineLifecycle, MachineProfile};
 use bella_core::platform::CapabilityState;
-use bella_ledger::{Ledger, LedgerError};
 use std::time::Duration;
 
 /// When waiting turns into a warning.
@@ -207,23 +206,6 @@ pub(crate) fn for_job(
 /// Replace a job view's warnings with the current ones.
 pub(crate) fn annotate(job: &mut JobView, now: UnixMillis, thresholds: &WarningThresholds) {
     job.warnings = for_job(job, None, now, thresholds);
-}
-
-/// Fleet warnings from the ledger as it is now.
-pub(crate) fn fleet(
-    ledger: &Ledger,
-    skip: Option<&JobId>,
-    now: UnixMillis,
-    thresholds: &WarningThresholds,
-) -> Result<Vec<Warning>, LedgerError> {
-    let queued: Vec<JobView> = ledger
-        .queue_view()?
-        .entries
-        .into_iter()
-        .map(|entry| entry.job)
-        .collect();
-    let machines = ledger.machine_views()?;
-    Ok(for_fleet(&queued, &machines, skip, now, thresholds))
 }
 
 /// A machine that should be connected and has not been heard from for at

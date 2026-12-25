@@ -8,14 +8,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Whether names that differ only in letter case are different files in
-/// `dir`.
-///
-/// The answer comes from the volume itself: a uniquely named empty file is
-/// created in `dir`, looked up under the other letter case and removed
-/// again. `dir` must exist and be writable. Case sensitivity can be a
-/// per-directory setting, so probe the directory the tree will live in.
-pub fn is_case_sensitive(dir: &Path) -> io::Result<bool> {
+/// Volume properties probed on the destination directory.
+pub(crate) struct DirProbe {
+    pub(crate) case_sensitive: bool,
+    /// On Unix, whether the process umask strips any bits from `0o755` (and
+    /// thus potentially from `0o644`), requiring explicit `chmod`/`fchmod`
+    /// after creation. Always `false` on non-Unix platforms.
+    pub(crate) needs_chmod: bool,
+}
+
+/// Probe both case sensitivity and whether the current umask masks `0o755`
+/// in one temporary file creation inside `dir`.
+pub(crate) fn probe_dir(dir: &Path) -> io::Result<DirProbe> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.subsec_nanos())
@@ -28,10 +32,24 @@ pub fn is_case_sensitive(dir: &Path) -> io::Result<bool> {
     );
     let lower = dir.join(format!(".bella-case-probe-{unique}"));
     let upper = dir.join(format!(".BELLA-CASE-PROBE-{unique}"));
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lower)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o755);
+    }
+    let file = opts.open(&lower)?;
+    #[cfg(unix)]
+    let needs_chmod = {
+        use std::os::unix::fs::PermissionsExt;
+        file.metadata()
+            .map(|meta| meta.permissions().mode() & 0o777 != 0o755)
+            .unwrap_or(true)
+    };
+    #[cfg(not(unix))]
+    let needs_chmod = false;
+    drop(file);
     let folded = match fs::symlink_metadata(&upper) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -40,7 +58,21 @@ pub fn is_case_sensitive(dir: &Path) -> io::Result<bool> {
     let removed = fs::remove_file(&lower);
     let folded = folded?;
     removed?;
-    Ok(!folded)
+    Ok(DirProbe {
+        case_sensitive: !folded,
+        needs_chmod,
+    })
+}
+
+/// Whether names that differ only in letter case are different files in
+/// `dir`.
+///
+/// The answer comes from the volume itself: a uniquely named empty file is
+/// created in `dir`, looked up under the other letter case and removed
+/// again. `dir` must exist and be writable. Case sensitivity can be a
+/// per-directory setting, so probe the directory the tree will live in.
+pub fn is_case_sensitive(dir: &Path) -> io::Result<bool> {
+    probe_dir(dir).map(|probe| probe.case_sensitive)
 }
 
 #[cfg(test)]

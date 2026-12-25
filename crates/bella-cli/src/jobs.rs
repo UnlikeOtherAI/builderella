@@ -5,7 +5,7 @@ use crate::cli::{
     ArtifactsArgs, EnvCmd, JobIdArg, JobsArgs, LogsArgs, PlanArgs, PriorityArg, SubmitArgs,
     UnpinArgs, WaitArgs, WorkArgs,
 };
-use crate::ctx::{Ctx, interrupted, runtime};
+use crate::ctx::{Ctx, interrupted, single_thread_runtime};
 use crate::error::{CliError, CliResult, Exit, wire_name};
 use crate::output::{Out, job_detail, job_line, outcome_text, print_raw, utc};
 use crate::work::{self, WorkError, WorkRequest};
@@ -320,6 +320,8 @@ pub fn submit(ctx: &Ctx, args: &SubmitArgs) -> CliResult<Exit> {
 
     let job = submitted.job;
     let link = dashboard_link(&client, &job.id);
+    // Drop the blocking client (and its helper runtime) before entering wait.
+    drop(client);
     if !ctx.out.json {
         crate::output::print_line(&format!("job {}", job.id));
         crate::output::print_line(&format!("dashboard {link}"));
@@ -345,7 +347,7 @@ pub fn submit(ctx: &Ctx, args: &SubmitArgs) -> CliResult<Exit> {
     }
 
     let client = ctx.client()?;
-    let end = runtime()?.block_on(wait_with_tail(
+    let end = single_thread_runtime()?.block_on(wait_with_tail(
         ctx.out,
         &client,
         &job.id,
@@ -666,7 +668,8 @@ pub fn wait(ctx: &Ctx, args: &WaitArgs) -> CliResult<Exit> {
         .map(|text| parse_duration("timeout", text))
         .transpose()?;
     let client = ctx.client()?;
-    let end = runtime()?.block_on(wait_with_tail(ctx.out, &client, &id, timeout, false))?;
+    let end =
+        single_thread_runtime()?.block_on(wait_with_tail(ctx.out, &client, &id, timeout, false))?;
     finish_wait(ctx, end, None)
 }
 
@@ -680,7 +683,7 @@ pub fn logs(ctx: &Ctx, args: &LogsArgs) -> CliResult<Exit> {
     let client = ctx.client()?;
     let out = ctx.out;
     if args.errors {
-        let evidence = runtime()?.block_on(client.job_evidence(&id))?;
+        let evidence = single_thread_runtime()?.block_on(client.job_evidence(&id))?;
         if out.json {
             out.print_json(&json!(evidence));
             return Ok(Exit::Success);
@@ -707,7 +710,7 @@ pub fn logs(ctx: &Ctx, args: &LogsArgs) -> CliResult<Exit> {
         }
         return Ok(Exit::Success);
     }
-    runtime()?.block_on(async {
+    single_thread_runtime()?.block_on(async {
         let mut collected = Vec::new();
         let mut cursor = None;
         let mut last: Option<bella_core::api::LogPage>;

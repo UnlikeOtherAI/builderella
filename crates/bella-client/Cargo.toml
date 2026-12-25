@@ -22,10 +22,10 @@ bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # TLS comes only from the pinned rustls configuration of `bella-net`, with
 # the `ring` provider. No feature here may enable `aws-lc-rs`, a platform
-# verifier, bundled web roots or `native-tls`: the `-no-provider` feature of
-# reqwest adds rustls and nothing else, and every client is built with
-# `use_preconfigured_tls`.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "stream"] }
+# verifier, bundled web roots or `native-tls`: `rustls-no-provider` adds
+# rustls without a crypto provider or default roots, and every client is
+# built with `tls_backend_preconfigured`.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # Handshake and framing only; the TCP and TLS connection is made here, so

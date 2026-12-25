@@ -16,9 +16,10 @@ use bella_core::protocol::{
 use bella_core::resources::ResourceVector;
 use bella_core::{AttemptId, BootId, Clock, CommandId, UnixMillis};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -47,6 +48,7 @@ pub struct Journal {
     clock: Arc<dyn Clock>,
     path: Option<PathBuf>,
     reserve: Option<ReserveFile>,
+    local_control_epoch: AtomicU64,
 }
 
 impl fmt::Debug for Journal {
@@ -76,7 +78,8 @@ fn prepare(conn: &mut Connection, file_backed: bool, upgrade: Upgrade) -> Result
     conn.execute_batch(
         "PRAGMA synchronous = FULL; \
          PRAGMA foreign_keys = ON; \
-         PRAGMA cache_size = -8192; \
+         PRAGMA cache_size = -2000; \
+         PRAGMA journal_size_limit = 8388608; \
          PRAGMA temp_store = MEMORY;",
     )
     .map_err(JournalError::sqlite)?;
@@ -159,6 +162,7 @@ impl Journal {
             clock,
             path,
             reserve,
+            local_control_epoch: AtomicU64::new(1),
         }
     }
 
@@ -197,11 +201,13 @@ impl Journal {
             now: self.clock.now(),
             boot: RefCell::new(boot.clone()),
             failure: RefCell::new(None),
+            local_control_dirty: Cell::new(false),
         };
         let outcome = work(&tx);
         let JournalTx {
             boot: established,
             failure,
+            local_control_dirty,
             ..
         } = tx;
         let value = outcome?;
@@ -209,6 +215,9 @@ impl Journal {
             return Err(JournalError::Aborted(failure));
         }
         transaction.commit().map_err(JournalError::sqlite)?;
+        if local_control_dirty.get() {
+            self.local_control_epoch.fetch_add(1, Ordering::Release);
+        }
         *boot = established.into_inner();
         Ok(value)
     }
@@ -222,6 +231,7 @@ impl Journal {
             now: self.clock.now(),
             boot: RefCell::new(inner.boot.clone()),
             failure: RefCell::new(None),
+            local_control_dirty: Cell::new(false),
         };
         work(&tx)
     }
@@ -238,8 +248,34 @@ impl Journal {
             now: self.clock.now(),
             boot: RefCell::new(boot.clone()),
             failure: RefCell::new(None),
+            local_control_dirty: Cell::new(false),
         };
         work(&tx)
+    }
+
+    /// Reads [`JournalTx::local_control`] only when another connection or this
+    /// handle has committed a change since the last check. Updates `token`
+    /// when a fresh value is returned.
+    pub fn local_control_if_changed(&self, token: &mut (i64, u64)) -> Result<Option<LocalControl>> {
+        let inner = self.lock();
+        let data_version: i64 = inner
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(JournalError::sqlite)?;
+        let epoch = self.local_control_epoch.load(Ordering::Acquire);
+        if *token == (data_version, epoch) {
+            return Ok(None);
+        }
+        let tx = JournalTx {
+            conn: &inner.conn,
+            now: self.clock.now(),
+            boot: RefCell::new(inner.boot.clone()),
+            failure: RefCell::new(None),
+            local_control_dirty: Cell::new(false),
+        };
+        let control = tx.local_control()?;
+        *token = (data_version, epoch);
+        Ok(Some(control))
     }
 
     /// Runs [`JournalTx::expire`] without opening a write transaction when
@@ -249,6 +285,24 @@ impl Journal {
             return Ok(ExpireReport::default());
         }
         self.with_transaction(|tx| tx.expire(now))
+    }
+
+    /// Runs [`JournalTx::garbage_collect`] without opening a write transaction
+    /// when no finished attempt is eligible for removal.
+    pub fn garbage_collect(&self, now: UnixMillis, keep: Duration) -> Result<Vec<AttemptId>> {
+        if !self.with_read_single(|tx| tx.has_garbage(now, keep))? {
+            return Ok(Vec::new());
+        }
+        self.with_transaction(|tx| tx.garbage_collect(now, keep))
+    }
+
+    /// Runs [`JournalTx::prune`] without opening a write transaction when no
+    /// command record has expired.
+    pub fn prune(&self, now: UnixMillis, keep: Duration) -> Result<usize> {
+        if !self.with_read_single(|tx| tx.has_prunable_commands(now, keep))? {
+            return Ok(0);
+        }
+        self.with_transaction(|tx| tx.prune(now, keep))
     }
 
     /// Records multiple produced log offsets in one durable commit.
@@ -364,6 +418,7 @@ in_read_single! {
     fn held_resources() -> ResourceVector;
     fn reports() -> Vec<AttemptReport>;
     fn command_result(command: &CommandId) -> Option<CommandResult>;
+    fn event_seqs(attempt: &AttemptId) -> Option<(u64, u64)>;
 }
 
 in_read_tx! {
@@ -399,14 +454,12 @@ in_own_transaction! {
     fn append_event(attempt: &AttemptRef, event: AttemptEvent) -> AttemptEventMsg;
     fn ack_events(attempt: &AttemptId, through_seq: u64) -> ();
     fn record_command(command: &CommandId, result: &CommandResult) -> bool;
-    fn prune(now: UnixMillis, keep: Duration) -> usize;
 
     fn record_log_produced(attempt: &AttemptId, step: &str, stream: LogStream, produced: u64) -> LogOffsets;
     fn ack_log(attempt: &AttemptId, step: &str, stream: LogStream, through_offset: u64) -> LogOffsets;
     fn mark_log_truncated(attempt: &AttemptId, step: &str, stream: LogStream) -> LogOffsets;
 
     fn recover(current_boot: &BootId) -> Vec<RecoveredAttempt>;
-    fn garbage_collect(now: UnixMillis, keep: Duration) -> Vec<AttemptId>;
     fn forget_attempt(attempt: &AttemptId) -> ();
 }
 
@@ -456,7 +509,7 @@ mod tests {
         journal.set_local_control(control).unwrap();
         drop(journal);
         rusqlite::Connection::open(&path).unwrap().execute_batch(
-            "DROP INDEX attempts_active_state; DROP INDEX attempts_reportable; PRAGMA user_version=1;"
+            "DROP INDEX attempts_active_state; DROP INDEX attempts_reportable; DROP INDEX attempts_released_at; PRAGMA user_version=1;"
         ).unwrap();
         assert!(Journal::open_existing(&path, clock()).is_err());
         let owner = Journal::open_for_startup(&path, clock()).unwrap();

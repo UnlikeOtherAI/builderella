@@ -1,8 +1,7 @@
 //! Expand agent tasks into ordinary jobs. All steps of one recipe still run
 //! together. Only explicit artifacts cross between independent jobs.
-use crate::work::{Prepared, WorkError, WorkRequest, prepare};
+use crate::work::{Prepared, WorkError, WorkRequest};
 use bella_client::BlockingClient;
-use bella_core::api::ProjectPolicy;
 use bella_core::job::{CommandSpec, Priority};
 use bella_mcp::{BuildSelection, BuildTask, Import, ShardRunner};
 use bella_recipe::{Overrides, PolicyLimits};
@@ -270,14 +269,15 @@ pub(crate) fn units(
             "select either 1 to 32 named components or 1 to 128 tasks",
         ));
     }
+    let cache = crate::work::PrepareCache::load(client, workspace)?;
     let mut jobs = Vec::new();
     let mut seen = BTreeSet::new();
     for part in &build.components {
         if !seen.insert(&part.recipe) {
             return Err(invalid(format!("duplicate component {}", part.recipe)));
         }
-        let prepared = prepare(
-            client,
+        let prepared = crate::work::prepare_with_cache(
+            &cache,
             &WorkRequest {
                 workspace: workspace.into(),
                 recipe: Some(part.recipe.clone()),
@@ -300,8 +300,8 @@ pub(crate) fn units(
     }
     if !build.tasks.is_empty() {
         let tasks = expand(&build.tasks)?;
-        let base = prepare(
-            client,
+        let base = crate::work::prepare_with_cache(
+            &cache,
             &WorkRequest {
                 workspace: workspace.into(),
                 command: Some(CommandSpec::Argv {
@@ -316,12 +316,7 @@ pub(crate) fn units(
         {
             project = name.clone();
         }
-        let policy = client
-            .projects()?
-            .into_iter()
-            .find(|view| view.name == project)
-            .map(|v| v.policy)
-            .unwrap_or_else(ProjectPolicy::default);
+        let policy = cache.project_policy(&project);
         let limits = PolicyLimits::for_project(&policy);
         for task in tasks {
             let mut prepared = base.clone();

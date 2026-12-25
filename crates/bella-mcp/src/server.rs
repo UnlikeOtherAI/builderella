@@ -20,7 +20,7 @@ use crate::sanitize::inline;
 use crate::tools::{self, Call, Config, Finished, INSTRUCTIONS};
 use bella_core::api::SessionInfo;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -42,8 +42,11 @@ const LOG_BYTES_FLOOR: u64 = 256;
 /// How long clients may cache the tool list and the discovery result. Both
 /// are fixed for the life of the process.
 const CACHE_TTL_MS: u64 = 3_600_000;
-/// Open `subscriptions/listen` streams accepted at once.
-const MAX_SUBSCRIPTIONS: usize = 16;
+/// How long an idle tool worker thread waits for another call before exiting,
+/// so idle MCP servers drop back to zero worker threads.
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Line buffer capacity above which the stdio reader shrinks after a message.
+const LINE_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 /// How the server is confined and tuned. The `bella mcp` command fills this
 /// in from its flags.
@@ -125,6 +128,7 @@ pub fn serve(
         subscriptions: Mutex::new(HashMap::new()),
         active: Mutex::new(0),
         idle: Condvar::new(),
+        pool: WorkerPool::new(MAX_CONCURRENT_CALLS),
     });
 
     let mut line = Vec::new();
@@ -140,11 +144,15 @@ pub fn serve(
             Ok(LineRead::Line) => Server::handle_line(&server, &line),
             Err(error) => break Err(error),
         }
+        if line.capacity() > LINE_SHRINK_THRESHOLD {
+            line = Vec::new();
+        }
     };
 
     // The client is gone. Stop pending waits, let running calls finish
     // briefly, and close the output. Nothing here touches any job.
     server.shutdown.store(true, Ordering::SeqCst);
+    server.pool.close();
     {
         let active = lock(&server.active);
         let _ = server
@@ -219,6 +227,117 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Open `subscriptions/listen` streams accepted at once.
+const MAX_SUBSCRIPTIONS: usize = 16;
+
+type PoolJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolState {
+    queue: VecDeque<PoolJob>,
+    idle_workers: usize,
+    total_workers: usize,
+    closed: bool,
+}
+
+/// Small on-demand thread pool whose workers exit after [`WORKER_IDLE_TIMEOUT`]
+/// of inactivity so idle `bella mcp` servers hold zero worker threads while
+/// active sessions avoid per-call OS thread creation churn.
+struct WorkerPool {
+    max_workers: usize,
+    state: Arc<(Mutex<PoolState>, Condvar)>,
+}
+
+impl WorkerPool {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            max_workers,
+            state: Arc::new((
+                Mutex::new(PoolState {
+                    queue: VecDeque::new(),
+                    idle_workers: 0,
+                    total_workers: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn execute(&self, job: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let mut state = lock(&self.state.0);
+        state.queue.push_back(Box::new(job));
+        if state.idle_workers > 0 {
+            self.state.1.notify_one();
+            return Ok(());
+        }
+        if state.total_workers >= self.max_workers {
+            // A worker is busy and will pick up the queued job when done.
+            return Ok(());
+        }
+        state.total_workers += 1;
+        drop(state);
+
+        let shared = Arc::clone(&self.state);
+        match std::thread::Builder::new()
+            .name("bella-mcp-work".into())
+            .spawn(move || Self::worker_loop(shared))
+        {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let mut state = lock(&self.state.0);
+                state.total_workers = state.total_workers.saturating_sub(1);
+                // If no other worker exists to drain the queue, pop the job we just pushed.
+                if state.total_workers == 0 {
+                    let _ = state.queue.pop_back();
+                    return Err(err);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>) {
+        let (mutex, condvar) = &*shared;
+        loop {
+            let job = {
+                let mut state = lock(mutex);
+                loop {
+                    if let Some(job) = state.queue.pop_front() {
+                        break Some(job);
+                    }
+                    if state.closed {
+                        state.total_workers = state.total_workers.saturating_sub(1);
+                        break None;
+                    }
+                    state.idle_workers += 1;
+                    let (guard, timeout) = condvar
+                        .wait_timeout(state, WORKER_IDLE_TIMEOUT)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state = guard;
+                    state.idle_workers = state.idle_workers.saturating_sub(1);
+                    if let Some(job) = state.queue.pop_front() {
+                        break Some(job);
+                    }
+                    if timeout.timed_out() || state.closed {
+                        state.total_workers = state.total_workers.saturating_sub(1);
+                        break None;
+                    }
+                }
+            };
+            match job {
+                Some(job) => job(),
+                None => return,
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut state = lock(&self.state.0);
+        state.closed = true;
+        self.state.1.notify_all();
+    }
+}
+
 struct Server {
     /// `None` once the output failed or the server stopped.
     out: Mutex<Option<Box<dyn Write + Send>>>,
@@ -234,6 +353,7 @@ struct Server {
     subscriptions: Mutex<HashMap<String, Reply>>,
     active: Mutex<usize>,
     idle: Condvar,
+    pool: WorkerPool,
 }
 
 /// Where the answer to one request goes: straight to the output, or into
@@ -768,37 +888,35 @@ impl Server {
         let worker = server.clone();
         let worker_slot = slot.clone();
         let worker_key = key.clone();
-        let spawned = std::thread::Builder::new()
-            .name(format!("bella-mcp-{name}"))
-            .spawn(move || {
-                let finished = catch_unwind(AssertUnwindSafe(|| {
-                    tool.invoke(
-                        &Call {
-                            fleet: worker.fleet.as_ref(),
-                            config: &worker.config,
-                            cancelled: &cancelled,
-                            shutdown: &worker.shutdown,
-                        },
-                        &arguments,
-                    )
-                }));
-                // Free the id before answering, so the client may reuse it.
-                lock(&worker.calls).remove(&worker_key);
-                if let Some(reply) = lock(&worker_slot).take() {
-                    match finished {
-                        Ok(Finished::Abandoned) => reply.silent(),
-                        Ok(finished) => reply.result(tool_result(revision, finished)),
-                        Err(_) => {
-                            diag(format_args!("tool {} panicked", tool.name));
-                            reply.error(RpcError::new(
-                                rpc::INTERNAL_ERROR,
-                                format!("Internal error while running {}", tool.name),
-                            ));
-                        }
+        let spawned = server.pool.execute(move || {
+            let finished = catch_unwind(AssertUnwindSafe(|| {
+                tool.invoke(
+                    &Call {
+                        fleet: worker.fleet.as_ref(),
+                        config: &worker.config,
+                        cancelled: &cancelled,
+                        shutdown: &worker.shutdown,
+                    },
+                    &arguments,
+                )
+            }));
+            // Free the id before answering, so the client may reuse it.
+            lock(&worker.calls).remove(&worker_key);
+            if let Some(reply) = lock(&worker_slot).take() {
+                match finished {
+                    Ok(Finished::Abandoned) => reply.silent(),
+                    Ok(finished) => reply.result(tool_result(revision, finished)),
+                    Err(_) => {
+                        diag(format_args!("tool {} panicked", tool.name));
+                        reply.error(RpcError::new(
+                            rpc::INTERNAL_ERROR,
+                            format!("Internal error while running {}", tool.name),
+                        ));
                     }
                 }
-                worker.call_finished();
-            });
+            }
+            worker.call_finished();
+        });
         if let Err(error) = spawned {
             diag(format_args!("could not start a thread for {name}: {error}"));
             lock(&server.calls).remove(&key);

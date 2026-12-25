@@ -25,7 +25,7 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     // `is_dir` is false for every kind of link, so only real directories
     // are ever descended into.
     if !file_type.is_dir() {
-        return remove_leaf(path, &file_type);
+        return remove_leaf(path, &file_type, None);
     }
 
     let work = Work::default();
@@ -111,9 +111,16 @@ impl Work {
 /// Remove everything in `dir` but the directories, and return those.
 fn empty(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut inside = Vec::new();
-    make_accessible(dir);
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_accessible(dir);
+            match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if gone(&error, dir) => return Ok(inside),
+                Err(error) => return Err(error),
+            }
+        }
         Err(error) if gone(&error, dir) => return Ok(inside),
         Err(error) => return Err(error),
     };
@@ -133,7 +140,7 @@ fn empty(dir: &Path) -> io::Result<Vec<PathBuf>> {
         if file_type.is_dir() {
             inside.push(entry.path());
         } else {
-            remove_leaf(&entry.path(), &file_type)?;
+            remove_leaf(&entry.path(), &file_type, Some(dir))?;
         }
     }
     Ok(inside)
@@ -162,6 +169,9 @@ fn tolerate_missing(result: io::Result<()>, path: &Path) -> io::Result<()> {
 fn remove_dir(dir: &Path) -> io::Result<()> {
     match fs::remove_dir(dir) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if let Some(parent) = dir.parent() {
+                make_accessible(parent);
+            }
             clear_read_only(dir);
             tolerate_missing(fs::remove_dir(dir), dir)
         }
@@ -171,12 +181,15 @@ fn remove_dir(dir: &Path) -> io::Result<()> {
 
 /// Remove anything that is not a real directory: a file, a link of any kind
 /// or a special file.
-fn remove_leaf(path: &Path, file_type: &FileType) -> io::Result<()> {
+fn remove_leaf(path: &Path, file_type: &FileType, parent: Option<&Path>) -> io::Result<()> {
     if is_directory_link(file_type) {
         return remove_dir(path);
     }
     match fs::remove_file(path) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if let Some(parent) = parent.or_else(|| path.parent()) {
+                make_accessible(parent);
+            }
             if !file_type.is_symlink() {
                 clear_read_only(path);
             }

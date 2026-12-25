@@ -164,6 +164,13 @@ pub struct Tuning {
     /// (`no_compatible_machine`) remains queued before the controller
     /// automatically rejects it. `Duration::ZERO` disables auto-rejection.
     pub never_runnable_ttl: Duration,
+    /// How long finished attempt logs are retained in the ledger before
+    /// periodic garbage collection prunes them. `Duration::ZERO` keeps logs
+    /// indefinitely.
+    pub log_retention: Duration,
+    /// How long idempotency keys are kept before periodic garbage collection
+    /// prunes them. `Duration::ZERO` keeps them indefinitely.
+    pub idempotency_key_retention: Duration,
 }
 
 impl Default for Tuning {
@@ -207,6 +214,8 @@ impl Default for Tuning {
             thread_watch_interval: Duration::from_secs(30),
             thread_messages: true,
             never_runnable_ttl: defaults::NEVER_RUNNABLE_TTL,
+            log_retention: Duration::from_secs(30 * 24 * 60 * 60),
+            idempotency_key_retention: Duration::from_secs(7 * 24 * 60 * 60),
         }
     }
 }

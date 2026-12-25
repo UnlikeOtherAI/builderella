@@ -5,21 +5,41 @@ use crate::osparse::{self, CpuTimes, PowerSupply};
 use bella_core::machine::{DiskInfo, Hardware, PowerState, PressureLevel, ThermalState};
 use bella_core::platform::CapabilityState;
 use std::collections::BTreeSet;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-/// Linux needs no per-sampler state.
-pub(crate) struct SamplerState;
+const NO_BATTERY_RECHECK: Duration = Duration::from_secs(5 * 60);
+
+/// Reusable buffers and caches kept across telemetry samples on Linux.
+pub(crate) struct SamplerState {
+    meminfo_buf: Vec<u8>,
+    cached_disk_path: Option<CString>,
+    no_battery_until: Option<Instant>,
+}
 
 impl SamplerState {
     pub fn new() -> Self {
-        SamplerState
+        Self {
+            meminfo_buf: Vec::with_capacity(2048),
+            cached_disk_path: None,
+            no_battery_until: None,
+        }
     }
 }
 
 fn read(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+/// Read only the first `buf.len()` bytes of a procfs file so `/proc/stat` on
+/// high-core-count machines does not materialize per-core and IRQ tables.
+fn read_head<'a>(path: &str, buf: &'a mut [u8]) -> Option<&'a str> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = file.read(buf).ok()?;
+    std::str::from_utf8(&buf[..n]).ok()
 }
 
 /// First line of a small text file, trimmed. `None` when it cannot be read
@@ -31,7 +51,8 @@ fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
 }
 
 pub(crate) fn cpu_times(_state: &mut SamplerState) -> Option<CpuTimes> {
-    osparse::proc_stat_cpu(&read("/proc/stat")?)
+    let mut buf = [0u8; 256];
+    osparse::proc_stat_cpu(read_head("/proc/stat", &mut buf)?)
 }
 
 /// CPUs the kernel accounts in `/proc/stat`. Unlike
@@ -46,6 +67,22 @@ pub(crate) fn logical_cpus() -> u32 {
     } else {
         std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
     }
+}
+
+pub(crate) fn memory_cached(state: &mut SamplerState, _now: Instant) -> Option<MemoryReading> {
+    state.meminfo_buf.clear();
+    let mut file = std::fs::File::open("/proc/meminfo").ok()?;
+    file.read_to_end(&mut state.meminfo_buf).ok()?;
+    let text = std::str::from_utf8(&state.meminfo_buf).ok()?;
+    let info = osparse::meminfo(text)?;
+    let (available, available_exact) = info.available_bytes();
+    Some(MemoryReading {
+        total: info.total,
+        available,
+        available_exact,
+        swap_used: Some(info.swap_used()),
+        commit: None,
+    })
 }
 
 pub(crate) fn memory() -> Option<MemoryReading> {
@@ -66,7 +103,8 @@ pub(crate) fn pressure(
     _state: &SamplerState,
     memory: Option<&MemoryReading>,
 ) -> (PressureLevel, Origin) {
-    match read("/proc/pressure/memory").and_then(|text| osparse::psi_some_avg10(&text)) {
+    let mut buf = [0u8; 256];
+    match read_head("/proc/pressure/memory", &mut buf).and_then(osparse::psi_some_avg10) {
         Some(avg10) => {
             let level = match memory {
                 Some(m) => osparse::linux_pressure_from_psi(avg10, m.available, m.total),
@@ -78,10 +116,7 @@ pub(crate) fn pressure(
     }
 }
 
-/// Size of the volume holding `path` and the space an unprivileged process
-/// may still use on it.
-pub(crate) fn disk_usage(path: &Path) -> Option<(u64, u64)> {
-    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+fn statvfs_cstr(path: &CStr) -> Option<(u64, u64)> {
     // SAFETY: all-zero bytes are a valid `statvfs`, which is plain integers.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `path` is a NUL-terminated string and `stat` is a live,
@@ -100,9 +135,38 @@ pub(crate) fn disk_usage(path: &Path) -> Option<(u64, u64)> {
     Some((blocks.saturating_mul(unit), available.saturating_mul(unit)))
 }
 
+/// Size of the volume holding `path` and the space an unprivileged process
+/// may still use on it.
+pub(crate) fn disk_usage(path: &Path) -> Option<(u64, u64)> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    statvfs_cstr(&path)
+}
+
+pub(crate) fn disk_usage_for_dir(state: &mut SamplerState, work_dir: &Path) -> Option<(u64, u64)> {
+    if let Some(cached) = &state.cached_disk_path
+        && let Some(usage) = statvfs_cstr(cached)
+    {
+        return Some(usage);
+    }
+    state.cached_disk_path = None;
+    for ancestor in work_dir.ancestors() {
+        let Ok(cstr) = CString::new(ancestor.as_os_str().as_bytes()) else {
+            continue;
+        };
+        if let Some(usage) = statvfs_cstr(&cstr) {
+            state.cached_disk_path = Some(cstr);
+            return Some(usage);
+        }
+    }
+    None
+}
+
 /// `None` when `/sys/class/power_supply` cannot be listed, which also
 /// happens inside containers that do not mount it.
-pub(crate) fn power() -> Option<PowerState> {
+pub(crate) fn power(state: &mut SamplerState, now: Instant) -> Option<PowerState> {
+    if state.no_battery_until.is_some_and(|until| now < until) {
+        return Some(PowerState::default());
+    }
     let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
     let supplies: Vec<PowerSupply> = entries
         .flatten()
@@ -117,7 +181,13 @@ pub(crate) fn power() -> Option<PowerState> {
             })
         })
         .collect();
-    Some(osparse::power_from_supplies(&supplies))
+    let reading = osparse::power_from_supplies(&supplies);
+    if reading.on_ac.is_none() && reading.battery_percent.is_none() {
+        state.no_battery_until = Some(now + NO_BATTERY_RECHECK);
+    } else {
+        state.no_battery_until = None;
+    }
+    Some(reading)
 }
 
 /// Linux thermal zones report temperatures without a common meaning for

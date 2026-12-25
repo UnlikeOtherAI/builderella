@@ -2,7 +2,7 @@
 //! their explanations compare with what fixed the jobs.
 
 use crate::cli::{AdvisorCmd, AdvisorReportArgs, AdvisorRunArgs};
-use crate::ctx::{Ctx, runtime, shutdown_signal};
+use crate::ctx::{Ctx, shutdown_signal, single_thread_runtime};
 use crate::error::{CliError, CliResult, Exit, wire_name};
 use crate::output::utc;
 use bella_advisor::{Advisor, Config};
@@ -32,7 +32,7 @@ fn run(ctx: &Ctx, args: &AdvisorRunArgs) -> CliResult<Exit> {
     if !args.once {
         ctx.out
             .note("explaining failed jobs; `bella advisor report` shows the results");
-        runtime()?.block_on(async {
+        single_thread_runtime()?.block_on(async {
             tokio::select! {
                 () = advisor.run() => {}
                 () = shutdown_signal() => {}
@@ -40,7 +40,7 @@ fn run(ctx: &Ctx, args: &AdvisorRunArgs) -> CliResult<Exit> {
         });
         return Ok(Exit::Success);
     }
-    let passes = runtime()?.block_on(async {
+    let passes = single_thread_runtime()?.block_on(async {
         tokio::select! {
             passes = advisor.once() => Some(passes),
             () = shutdown_signal() => None,
@@ -86,7 +86,7 @@ fn run(ctx: &Ctx, args: &AdvisorRunArgs) -> CliResult<Exit> {
 
 fn check(ctx: &Ctx, path: &Path) -> CliResult<Exit> {
     let config = load(ctx, path)?;
-    let trials = runtime()?.block_on(config.try_out());
+    let trials = single_thread_runtime()?.block_on(config.try_out());
     let value: Vec<_> = trials
         .iter()
         .map(|trial| {

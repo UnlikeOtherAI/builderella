@@ -455,8 +455,12 @@ fn apply_exit(
         if job.outcome.is_none() && !jobs::will_retry(c, job, outcome)? {
             exec(
                 c.conn,
-                "UPDATE jobs SET outcome = ?1 WHERE id = ?2",
-                params![to_json(outcome)?, job.id.as_str()],
+                "UPDATE jobs SET outcome = ?1, outcome_kind = ?2 WHERE id = ?3",
+                params![
+                    to_json(outcome)?,
+                    jobs::outcome_kind(outcome),
+                    job.id.as_str()
+                ],
             )?;
         }
     }
@@ -721,7 +725,23 @@ impl Ledger {
     /// `Released` releases it exactly once, see
     /// [`Ledger::record_release`]. `Quarantined` keeps it held.
     pub fn record_attempt_event(&self, event: &AttemptEventMsg) -> Result<EventDisposition> {
-        self.write(|c| record_event(c, event))
+        let is_release = matches!(event.event, AttemptEvent::Released { .. });
+        let (disposition, finished_job) = self.write(|c| {
+            let disposition = record_event(c, event)?;
+            let finished_job = if is_release && disposition == EventDisposition::Applied {
+                find(c, &event.attempt.attempt_id)?.map(|a| a.job_id)
+            } else {
+                None
+            };
+            Ok((disposition, finished_job))
+        })?;
+        if is_release && disposition == EventDisposition::Applied {
+            self.close_log_file(event.attempt.attempt_id.as_str());
+            if let Some(job_id) = finished_job {
+                self.evict_spec_cache(&job_id);
+            }
+        }
+        Ok(disposition)
     }
 
     /// Release an attempt's reservation on the worker's proof that its
@@ -738,7 +758,7 @@ impl Ledger {
         attempt: &AttemptRef,
         proof: &ReleaseProof,
     ) -> Result<ReleaseOutcome> {
-        self.write(|c| {
+        let (outcome, job_id) = self.write(|c| {
             let found = load(c, &attempt.attempt_id)?;
             if attempt.generation != found.generation {
                 return Err(LedgerError::StaleGeneration {
@@ -747,8 +767,16 @@ impl Ledger {
                     current: found.generation,
                 });
             }
-            release_with_proof(c, &found, proof)
-        })
+            let outcome = release_with_proof(c, &found, proof)?;
+            Ok((outcome, found.job_id))
+        })?;
+        if matches!(outcome, ReleaseOutcome::Released(_)) {
+            self.close_log_file(attempt.attempt_id.as_str());
+            if matches!(outcome, ReleaseOutcome::Released(JobDisposition::Finished)) {
+                self.evict_spec_cache(&job_id);
+            }
+        }
+        Ok(outcome)
     }
 
     /// Release a held attempt on an administrator's word that its machine
@@ -762,10 +790,11 @@ impl Ledger {
         attempt: &AttemptId,
         detail: &str,
     ) -> Result<ReleaseOutcome> {
-        self.write(|c| {
+        let (outcome, job_id) = self.write(|c| {
             let actor = require_role(c, actor, Role::Admin)?;
             let detail = format!("released by {}: {detail}", actor.name);
-            let started = load(c, attempt)?.start_committed();
+            let found = load(c, attempt)?;
+            let started = found.start_committed();
             let released = release(
                 c,
                 attempt,
@@ -778,11 +807,19 @@ impl Ledger {
                     proves_isolation: true,
                 },
             )?;
-            Ok(match released {
+            let outcome = match released {
                 Some(disposition) => ReleaseOutcome::Released(disposition),
                 None => ReleaseOutcome::AlreadyReleased,
-            })
-        })
+            };
+            Ok((outcome, found.job_id))
+        })?;
+        if matches!(outcome, ReleaseOutcome::Released(_)) {
+            self.close_log_file(attempt.as_str());
+            if matches!(outcome, ReleaseOutcome::Released(JobDisposition::Finished)) {
+                self.evict_spec_cache(&job_id);
+            }
+        }
+        Ok(outcome)
     }
 
     /// Ask for a job to be cancelled. Repeating the call converges on the
@@ -840,7 +877,11 @@ impl Ledger {
     }
 
     pub fn request_cancel(&self, job: &JobId) -> Result<CancelOutcome> {
-        self.write(|c| request_cancel(c, job))
+        let outcome = self.write(|c| request_cancel(c, job))?;
+        if matches!(outcome, CancelOutcome::Cancelled { .. }) {
+            self.evict_spec_cache(job);
+        }
+        Ok(outcome)
     }
 
     /// Flag every unreleased attempt of a machine as uncertain because the
@@ -855,7 +896,7 @@ impl Ledger {
     }
 
     pub fn attempt(&self, attempt: &AttemptId) -> Result<AttemptRecord> {
-        self.read(|c| load(c, attempt))
+        self.read_single(|c| load(c, attempt))
     }
 
     /// The attempts whose reservations are held on a machine, oldest first.

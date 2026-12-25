@@ -32,6 +32,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{Instrument, debug, info, warn};
@@ -612,6 +613,7 @@ impl Session {
                 {
                     Ok(revision) => {
                         debug!(inventory_revision = revision, "inventory updated");
+                        self.app.clear_profile_cache();
                         self.app.changed();
                     }
                     Err(error) => warn!(%error, "could not record the inventory"),
@@ -705,7 +707,7 @@ impl Session {
                 }
                 if outcome.events_emitted || was_out_of_contact {
                     self.app.changed();
-                } else {
+                } else if self.app.has_queued_jobs.load(Ordering::Acquire) {
                     self.app.kick_dispatch();
                 }
                 Flow::Continue
@@ -754,6 +756,9 @@ impl Session {
                     attempt: attempt.clone(),
                     authority,
                 });
+                self.app
+                    .has_live_environments
+                    .store(true, Ordering::Release);
                 self.app.events.touch();
             }
             Err(error) => {
@@ -785,6 +790,7 @@ impl Session {
             attempt: attempt.clone(),
             reason: reason.to_string(),
         });
+        self.app.mark_work_queued();
         self.app.changed();
     }
 
@@ -839,6 +845,7 @@ impl Session {
                     generation = attempt.generation,
                     "offer rejected; job queued again"
                 );
+                self.app.mark_work_queued();
                 self.app.changed();
             }
             Ok((OfferReplyOutcome::AlreadyReleased, _)) => {}
@@ -950,6 +957,7 @@ impl Session {
         }
         let kind = event_name(&event.event);
         let released = matches!(event.event, AttemptEvent::Released { .. });
+        let env_ready = matches!(event.event, AttemptEvent::EnvironmentReady { .. });
         let published = match &event.event {
             AttemptEvent::ArtifactPublished { digest, .. } => Some(digest.clone()),
             _ => None,
@@ -1001,7 +1009,13 @@ impl Session {
                              listed until the object exists"
                         );
                     }
+                    if env_ready {
+                        self.app
+                            .has_live_environments
+                            .store(true, Ordering::Release);
+                    }
                     if released {
+                        self.owned.remove(&attempt.attempt_id);
                         lock(&self.app.pending_cancels).remove(&attempt.attempt_id);
                         lock(&self.app.finish_sent).remove(&attempt.attempt_id);
                         lock(&self.app.forced_reconciles).remove(&attempt.attempt_id);
@@ -1020,9 +1034,22 @@ impl Session {
                         if let Some(record) = updated {
                             self.app.save_adaptive(record).await;
                         }
-                        if outcome.is_some() {
-                            self.app.job_results.notify_one();
+                        if let Some(ref outcome) = outcome {
+                            self.app.clear_profile_cache();
+                            let needs_index = matches!(
+                                outcome,
+                                Outcome::Failed { .. }
+                                    | Outcome::TimedOut { .. }
+                                    | Outcome::ResourceExhausted { .. }
+                            ) || (matches!(outcome, Outcome::Succeeded)
+                                && self.app.has_failure_notes.load(Ordering::Acquire));
+                            if needs_index {
+                                self.app.job_results.notify_one();
+                            }
                         }
+                        // A released attempt may have requeued a retry or
+                        // satisfied a waiting build input.
+                        self.app.mark_work_queued();
                     }
                     self.app.changed();
                 }

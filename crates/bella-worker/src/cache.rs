@@ -25,6 +25,7 @@ pub(crate) struct ObjectCache {
     local: FsStore,
     remote: Arc<dyn ObjectStore>,
     pins: Mutex<BTreeMap<AttemptId, BTreeSet<Digest>>>,
+    pin_entries: AtomicUsize,
 }
 
 impl ObjectCache {
@@ -39,6 +40,7 @@ impl ObjectCache {
             )?,
             remote,
             pins: Mutex::new(BTreeMap::new()),
+            pin_entries: AtomicUsize::new(0),
         })
     }
 
@@ -58,17 +60,21 @@ impl ObjectCache {
 
     /// Protect `digests` from collection for as long as `attempt` is pinned.
     pub(crate) fn pin(&self, attempt: &AttemptId, digests: impl IntoIterator<Item = Digest>) {
-        self.pins()
-            .entry(attempt.clone())
-            .or_default()
-            .extend(digests);
+        let mut pins = self.pins();
+        pins.entry(attempt.clone()).or_default().extend(digests);
+        self.pin_entries.store(pins.len(), Ordering::Release);
     }
 
     pub(crate) fn unpin(&self, attempt: &AttemptId) {
-        self.pins().remove(attempt);
+        let mut pins = self.pins();
+        pins.remove(attempt);
+        self.pin_entries.store(pins.len(), Ordering::Release);
     }
 
     fn is_pinned(&self, digest: &Digest) -> bool {
+        if self.pin_entries.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.pins().values().any(|set| set.contains(digest))
     }
 
@@ -123,9 +129,45 @@ impl ObjectCache {
     }
 
     fn fetch(&self, digest: &Digest) -> Result<(), StoreError> {
-        let mut reader = self.remote.open(digest)?;
-        self.local.put(&mut reader, Some(digest))?;
-        Ok(())
+        let mut retries = 0u8;
+        loop {
+            match self.remote.open_compressed(digest) {
+                Ok(Some(mut compressed)) => {
+                    match self.local.put_compressed(&mut compressed, digest) {
+                        Ok(_) => return Ok(()),
+                        Err(err @ (StoreError::Io(_) | StoreError::Unavailable(_)))
+                            if retries < 2 =>
+                        {
+                            retries += 1;
+                            tracing::debug!(
+                                %digest,
+                                attempt = retries,
+                                %err,
+                                "retrying compressed object fetch"
+                            );
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(None) => {
+                    let mut reader = self.remote.open(digest)?;
+                    self.local.put(&mut reader, Some(digest))?;
+                    return Ok(());
+                }
+                Err(err @ (StoreError::Io(_) | StoreError::Unavailable(_))) if retries < 2 => {
+                    retries += 1;
+                    tracing::debug!(
+                        %digest,
+                        attempt = retries,
+                        %err,
+                        "retrying compressed object open"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 

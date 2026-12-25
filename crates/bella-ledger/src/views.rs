@@ -162,7 +162,7 @@ impl Ledger {
                 server_time: c.now,
                 reconciling,
                 machines: machines::views(c)?,
-                queued: jobs::counts(c)?.queued,
+                queued: jobs::queued_count(c)?,
                 running: u32::try_from(running).unwrap_or(u32::MAX),
                 environments: u32::try_from(environments::live_count(c)?).unwrap_or(u32::MAX),
                 warnings: Vec::new(),

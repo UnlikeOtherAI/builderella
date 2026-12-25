@@ -117,6 +117,26 @@ pub(crate) fn set_phase(c: &Ctx<'_>, job: &JobRow, to: JobPhase) -> Result<()> {
     Ok(())
 }
 
+/// The serde tag of an [`Outcome`], matching `json_extract(outcome, '$.type')`.
+pub(crate) fn outcome_kind(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Succeeded => "succeeded",
+        Outcome::Failed { .. } => "failed",
+        Outcome::Cancelled => "cancelled",
+        Outcome::TimedOut { .. } => "timed_out",
+        Outcome::ResourceExhausted { .. } => "resource_exhausted",
+        Outcome::InfraInterrupted { .. } => "infra_interrupted",
+        Outcome::Rejected { .. } => "rejected",
+    }
+}
+
+fn pinned_machine_of(spec: &JobSpec) -> Option<&str> {
+    match &spec.placement {
+        PlacementChoice::Machine { machine } => Some(machine.as_str()),
+        _ => None,
+    }
+}
+
 /// Finish a job. An outcome the job already carries is kept.
 pub(crate) fn finish(
     c: &Ctx<'_>,
@@ -128,9 +148,14 @@ pub(crate) fn finish(
     let outcome = job.outcome.as_ref().unwrap_or(outcome);
     exec(
         c.conn,
-        "UPDATE jobs SET phase = 'finished', outcome = ?1, cleanup = ?2, queue_reason = NULL
-         WHERE id = ?3",
-        params![to_json(outcome)?, enum_text(&cleanup)?, job.id.as_str()],
+        "UPDATE jobs SET phase = 'finished', outcome = ?1, outcome_kind = ?2, cleanup = ?3, queue_reason = NULL
+         WHERE id = ?4",
+        params![
+            to_json(outcome)?,
+            outcome_kind(outcome),
+            enum_text(&cleanup)?,
+            job.id.as_str()
+        ],
     )?;
     if job.phase == JobPhase::Queued {
         exec(
@@ -171,7 +196,7 @@ pub(crate) fn requeue(
     };
     exec(
         c.conn,
-        "UPDATE jobs SET phase = 'queued', outcome = NULL, cleanup = 'not_started',
+        "UPDATE jobs SET phase = 'queued', outcome = NULL, outcome_kind = NULL, cleanup = 'not_started',
                 queue_reason = ?1, environment_id = NULL, result_seen_at = NULL,
                 queued_at = CASE WHEN ?2 THEN ?3 ELSE queued_at END
          WHERE id = ?4",
@@ -195,8 +220,7 @@ const JOB_VIEW_NO_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_nam
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
-     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine \
+     j.has_caches, j.pinned_machine \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
@@ -204,8 +228,7 @@ const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_n
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
-     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine, \
+     j.has_caches, j.pinned_machine, \
      j.spec \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
@@ -214,8 +237,7 @@ const JOB_VIEW_QUEUED: &str = "SELECT j.id, j.project_id, p.name AS project_name
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
-     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine, \
+     j.has_caches, j.pinned_machine, \
      j.queued_at \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
@@ -466,6 +488,7 @@ fn submit(
     idempotency_key: Option<&str>,
     request: &SubmitJobRequest,
     warnings: &[bella_core::job::MachineBlocker],
+    initial_reason: Option<&QueueReason>,
 ) -> Result<JobView> {
     let submitter = load_principal(c, principal)?;
     if submitter.revoked_at.is_some() {
@@ -607,7 +630,9 @@ fn submit(
                 "SELECT j.id, j.outcome = ?4 AND j.cancel_requested = 0 AND j.cleanup = 'released'
                         AND EXISTS (SELECT 1 FROM attempts a JOIN machines m ON a.machine_id=m.id
                                     WHERE a.job_id=j.id AND a.generation=j.generation
-                                    AND a.cache_inventory=m.inventory AND m.connected=1
+                                    AND ((a.cache_inventory_hash IS NOT NULL AND a.cache_inventory_hash = m.inventory_hash)
+                                         OR (a.cache_inventory_hash IS NULL AND a.cache_inventory = m.inventory))
+                                    AND m.connected=1
                                     AND m.retired_at IS NULL)
                         AND NOT EXISTS (SELECT 1 FROM jobs later WHERE later.project_id=j.project_id
                             AND later.principal_id=j.principal_id AND later.snapshot_id=j.snapshot_id
@@ -650,14 +675,18 @@ fn submit(
     };
 
     let job = JobId::generate();
+    let initial_reason_json = initial_reason.map(to_json).transpose()?;
+    let has_caches = !spec.caches.is_empty();
+    let pinned = pinned_machine_of(spec);
     exec(
         c.conn,
         "INSERT INTO jobs
              (id, project_id, principal_id, session_id, session, snapshot_id, origin_platform,
               recipe, priority, spec, envelope, retry_class, max_attempts, max_log_bytes, phase,
-              cleanup, created_at, queued_at, updated_at, dependency_warnings, result_cache_key)
+              cleanup, queue_reason, created_at, queued_at, updated_at, dependency_warnings,
+              result_cache_key, has_caches, pinned_machine)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued',
-                 'not_started', ?15, ?15, ?15, ?16, ?17)",
+                 'not_started', ?15, ?16, ?16, ?16, ?17, ?18, ?19, ?20)",
         params![
             job.as_str(),
             project.id.as_str(),
@@ -676,9 +705,12 @@ fn submit(
             enum_text(&spec.retry_class)?,
             spec.max_attempts.max(1),
             clamp_int(spec.outputs.max_log_bytes),
+            initial_reason_json,
             ms(c.now),
             to_json(&warnings)?,
             cache_key.as_ref().map(Digest::as_str),
+            has_caches,
+            pinned,
         ],
     )?;
     bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
@@ -702,15 +734,9 @@ fn submit(
     }
     Ok(JobView {
         submission: Some(SubmissionKind::Created),
-        cache_status: Some(initial_cache_status(
-            cache_key.is_some(),
-            !spec.caches.is_empty(),
-        )),
+        cache_status: Some(initial_cache_status(cache_key.is_some(), has_caches)),
         optimization_hints: Vec::new(),
-        pinned_machine: match &spec.placement {
-            bella_core::platform::PlacementChoice::Machine { machine } => Some(machine.clone()),
-            _ => None,
-        },
+        pinned_machine: pinned.map(str::to_owned),
         id: job,
         project_id: project.id,
         project_name: project.name,
@@ -726,7 +752,7 @@ fn submit(
         failure_history: None,
         cleanup: CleanupState::NotStarted,
         cancel_requested: false,
-        queue_reason: None,
+        queue_reason: initial_reason.cloned(),
         dependency_warnings: warnings.to_vec(),
         warnings: Vec::new(),
         envelope: spec.envelope.clone(),
@@ -808,7 +834,7 @@ pub(crate) fn queued_snapshots_in_tx(
         return Ok(Vec::new());
     }
 
-    const MAX_CACHE: usize = 8192;
+    const MAX_CACHE: usize = 512;
     const CHUNK: usize = 500;
 
     // Resolve specs from cache; batch-load only misses.
@@ -974,7 +1000,29 @@ impl Ledger {
         request: &SubmitJobRequest,
         warnings: &[bella_core::job::MachineBlocker],
     ) -> Result<JobView> {
-        self.write(|c| submit(c, principal, idempotency_key, request, warnings))
+        self.submit_with_placement(principal, idempotency_key, request, warnings, None)
+    }
+
+    /// Save the placement assessment and initial queue reason with the receipt
+    /// in one transaction.
+    pub fn submit_with_placement(
+        &self,
+        principal: &PrincipalId,
+        idempotency_key: Option<&str>,
+        request: &SubmitJobRequest,
+        warnings: &[bella_core::job::MachineBlocker],
+        initial_reason: Option<&QueueReason>,
+    ) -> Result<JobView> {
+        self.write(|c| {
+            submit(
+                c,
+                principal,
+                idempotency_key,
+                request,
+                warnings,
+                initial_reason,
+            )
+        })
     }
 
     /// Publish newly observed dependency changes while the original job is still in the queue.
@@ -1317,10 +1365,11 @@ fn unpin_spec_in_tx(
     )?;
     exec(
         c.conn,
-        "UPDATE jobs SET spec = ?1, queue_reason = NULL, updated_at = ?2, last_event = ?3
-         WHERE id = ?4",
+        "UPDATE jobs SET spec = ?1, pinned_machine = ?2, queue_reason = NULL, updated_at = ?3, last_event = ?4
+         WHERE id = ?5",
         params![
             to_json(spec)?,
+            pinned_machine_of(spec),
             ms(c.now),
             i64::try_from(seq).unwrap_or(i64::MAX),
             job_id.as_str()
@@ -1351,8 +1400,31 @@ impl Ledger {
     /// can evaluate every job against every machine deterministically.
     pub fn job_evaluation_rows(&self, limit: u32) -> Result<Vec<JobEvaluationRow>> {
         self.read(|c| {
-            let cap = i64::from(limit.clamp(1, 100));
-            all_rows(
+            let cap = limit.clamp(1, 100) as usize;
+            let map_row = |row: &Row<'_>| -> Result<JobEvaluationRow> {
+                let phase: JobPhase = enumeration(row, 4)?;
+                let running_on = if phase == JobPhase::Queued || phase == JobPhase::Finished {
+                    None
+                } else {
+                    row.get::<_, Option<String>>(5)?
+                };
+                Ok(JobEvaluationRow {
+                    id: id(row, 0)?,
+                    project_id: id(row, 1)?,
+                    project_name: text(row, 2)?,
+                    recipe: text(row, 3)?,
+                    phase,
+                    running_on,
+                    snapshot_meta: json(row, 6)?,
+                    origin_platform: json(row, 7)?,
+                    spec: json(row, 8)?,
+                    queued_at: time(row, 9)?,
+                })
+            };
+            // Two indexed queries (active via `jobs_active_seq`, then finished
+            // via `jobs_finished_seq`) avoid a full-table scan and filesort on
+            // `CASE WHEN phase = 'finished' ...`.
+            let mut rows = all_rows(
                 c.conn,
                 "SELECT j.id, j.project_id, p.name AS project_name, j.recipe, j.phase,
                         (SELECT m.name FROM attempts a
@@ -1363,32 +1435,31 @@ impl Ledger {
                  FROM jobs j
                  JOIN projects p ON p.id = j.project_id
                  JOIN snapshots s ON s.id = j.snapshot_id
-                 WHERE j.cancel_requested = 0
-                 ORDER BY CASE WHEN j.phase = 'finished' THEN 1 ELSE 0 END,
-                          j.seq DESC
+                 WHERE j.phase != 'finished' AND j.cancel_requested = 0
+                 ORDER BY j.seq DESC
                  LIMIT ?1",
-                params![cap],
-                |row| {
-                    let phase: JobPhase = enumeration(row, 4)?;
-                    let running_on = if phase == JobPhase::Queued || phase == JobPhase::Finished {
-                        None
-                    } else {
-                        row.get::<_, Option<String>>(5)?
-                    };
-                    Ok(JobEvaluationRow {
-                        id: id(row, 0)?,
-                        project_id: id(row, 1)?,
-                        project_name: text(row, 2)?,
-                        recipe: text(row, 3)?,
-                        phase,
-                        running_on,
-                        snapshot_meta: json(row, 6)?,
-                        origin_platform: json(row, 7)?,
-                        spec: json(row, 8)?,
-                        queued_at: time(row, 9)?,
-                    })
-                },
-            )
+                params![cap as i64],
+                map_row,
+            )?;
+            let remaining = cap.saturating_sub(rows.len());
+            if remaining > 0 {
+                let finished = all_rows(
+                    c.conn,
+                    "SELECT j.id, j.project_id, p.name AS project_name, j.recipe, j.phase,
+                            NULL AS running_on,
+                            s.meta AS snapshot_meta, j.origin_platform, j.spec, j.queued_at
+                     FROM jobs j
+                     JOIN projects p ON p.id = j.project_id
+                     JOIN snapshots s ON s.id = j.snapshot_id
+                     WHERE j.phase = 'finished' AND j.cancel_requested = 0
+                     ORDER BY j.seq DESC
+                     LIMIT ?1",
+                    params![remaining as i64],
+                    map_row,
+                )?;
+                rows.extend(finished);
+            }
+            Ok(rows)
         })
     }
 }
@@ -1412,6 +1483,17 @@ pub(crate) fn set_queue_reason(c: &Ctx<'_>, job: &JobId, reason: &QueueReason) -
         params![to_json(reason)?, job.as_str()],
     )?;
     Ok(changed == 1)
+}
+
+/// Number of jobs currently waiting to be offered (`capturing` or `queued`),
+/// scanned strictly through the active-jobs partial index.
+pub(crate) fn queued_count(c: &Ctx<'_>) -> Result<u32> {
+    let n = count(
+        c.conn,
+        "SELECT COUNT(*) FROM jobs WHERE phase != 'finished' AND phase IN ('capturing', 'queued')",
+        params![],
+    )?;
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 pub(crate) fn counts(c: &Ctx<'_>) -> Result<JobCounts> {

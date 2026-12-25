@@ -47,26 +47,56 @@ pub(crate) async fn run(
     Ok(())
 }
 
+/// Capabilities whose availability can change without a toolchain install
+/// (daemon stopped/started, desktop GUI session logged in/out).
+const DYNAMIC_CAPABILITIES: &[&str] = &["docker", "gui-session"];
+const SUSPECT_CAPABILITY_REFRESH: Duration = Duration::from_secs(60);
+const DYNAMIC_CAPABILITY_REFRESH: Duration = Duration::from_secs(10 * 60);
+const FULL_CAPABILITY_REFRESH: Duration = Duration::from_secs(60 * 60);
+
 /// Probe away from the heartbeat, protection and connection loops. A slow
 /// probe can finish after shutdown starts, but it holds no core or directory
 /// lock and cannot publish anything on its own.
+///
+/// Only dynamic capabilities (`docker`, `gui-session`) are refreshed every
+/// 10 minutes and suspect capabilities every 60 seconds; the full toolchain
+/// sweep runs once per hour so an idle worker does not spawn ~30 subprocesses
+/// every 10 minutes.
 ///
 /// Applies capability hysteresis: when a previously healthy capability fails a
 /// probe (for example timing out under heavy CPU load), retries on a 60s
 /// confirmation cadence instead of flapping immediately to `Unhealthy`.
 async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
     let mut hysteresis = crate::inventory::CapabilityHysteresis::default();
-    let mut next_interval = Duration::from_secs(10 * 60);
+    let mut last_full = std::time::Instant::now();
+    let mut next_interval = DYNAMIC_CAPABILITY_REFRESH;
     loop {
         tokio::time::sleep(next_interval).await;
-        match blocking(|| bella_probe::detect_capabilities(&Default::default())).await {
+        let previous = core.inventory.borrow().capabilities.clone();
+        let full_due = last_full.elapsed() >= FULL_CAPABILITY_REFRESH;
+        let suspects = hysteresis.suspect_names();
+        let probed = if full_due {
+            last_full = std::time::Instant::now();
+            blocking(|| bella_probe::detect_capabilities(&Default::default())).await
+        } else {
+            let mut names: Vec<String> = suspects;
+            if names.is_empty() {
+                names.extend(DYNAMIC_CAPABILITIES.iter().map(|s| (*s).to_string()));
+            }
+            let prev_for_probe = previous.clone();
+            blocking(move || {
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                bella_probe::refresh_capabilities_named(&Default::default(), &prev_for_probe, &refs)
+            })
+            .await
+        };
+        match probed {
             Ok(observed) => {
-                let previous = core.inventory.borrow().capabilities.clone();
                 let (capabilities, any_suspect) = hysteresis.reconcile(&previous, observed);
                 next_interval = if any_suspect {
-                    Duration::from_secs(60)
+                    SUSPECT_CAPABILITY_REFRESH
                 } else {
-                    Duration::from_secs(10 * 60)
+                    DYNAMIC_CAPABILITY_REFRESH
                 };
                 let worker = core.clone();
                 let dir = data_dir.to_owned();
@@ -80,7 +110,7 @@ async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
             }
             Err(error) => {
                 tracing::warn!(%error, "could not refresh worker capabilities");
-                next_interval = Duration::from_secs(10 * 60);
+                next_interval = DYNAMIC_CAPABILITY_REFRESH;
             }
         }
     }
@@ -299,7 +329,8 @@ async fn serve_generation(
     Ok(ended)
 }
 
-/// Apply controller messages in the order they arrive.
+/// Apply controller messages in the order they arrive, coalescing consecutive
+/// `LogsAcked` frames into a single journal commit.
 async fn read(
     core: &Arc<Core>,
     generation: u64,
@@ -309,28 +340,64 @@ async fn read(
     // One at a time, and beside the messages that follow: T3 Code can take
     // seconds to answer.
     let threads = Arc::new(tokio::sync::Mutex::new(()));
-    while let Some(message) = rx.recv().await {
-        let message = match message {
-            ControllerMsg::ThreadMessage {
-                id,
-                thread_ref,
-                text,
-                marker,
-            } => {
-                let program = crate::threads::program(&core.inventory.borrow());
-                let (control, turn) = (control.clone(), threads.clone());
-                tokio::spawn(async move {
-                    let _turn = turn.lock().await;
-                    let result =
-                        crate::threads::deliver(program, &thread_ref, &text, &marker).await;
-                    // Without a connection the controller asks again, and
-                    // the message is found in the thread.
-                    let _ = control.send(WorkerMsg::ThreadMessageResult { id, result });
-                });
-                continue;
-            }
-            message => message,
+    let mut pending: Option<ControllerMsg> = None;
+    loop {
+        let message = match pending.take() {
+            Some(msg) => msg,
+            None => match rx.recv().await {
+                Some(msg) => msg,
+                None => break,
+            },
         };
+        if let ControllerMsg::ThreadMessage {
+            id,
+            thread_ref,
+            text,
+            marker,
+        } = message
+        {
+            let program = crate::threads::program(&core.inventory.borrow());
+            let (control, turn) = (control.clone(), threads.clone());
+            tokio::spawn(async move {
+                let _turn = turn.lock().await;
+                let result = crate::threads::deliver(program, &thread_ref, &text, &marker).await;
+                // Without a connection the controller asks again, and
+                // the message is found in the thread.
+                let _ = control.send(WorkerMsg::ThreadMessageResult { id, result });
+            });
+            continue;
+        }
+        if let ControllerMsg::LogsAcked {
+            attempt_id,
+            step,
+            stream,
+            through_offset,
+        } = message
+        {
+            let mut acks = vec![(attempt_id, step, stream, through_offset)];
+            while acks.len() < 64 {
+                match rx.try_recv() {
+                    Ok(ControllerMsg::LogsAcked {
+                        attempt_id,
+                        step,
+                        stream,
+                        through_offset,
+                    }) => acks.push((attempt_id, step, stream, through_offset)),
+                    Ok(other) => {
+                        pending = Some(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let handler = core.clone();
+            if let Err(error) =
+                blocking(move || handler.on_logs_acked_batch(generation, acks)).await
+            {
+                return error.to_string();
+            }
+            continue;
+        }
         let handler = core.clone();
         let replies = match blocking(move || handler.on_message(generation, message)).await {
             Ok(Ok(replies)) => replies,
