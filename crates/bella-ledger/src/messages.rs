@@ -31,6 +31,26 @@ struct Draft {
     text: String,
 }
 
+/// Failures of machine ?1 since ?2 whose exact source had outcome ?3 on other
+/// machines only. Runs after every failed job, so it has to stay on the
+/// indexes of migration 0011.
+const PASSED_ELSEWHERE: &str = "WITH failed AS (
+         SELECT f.job_id, f.project_id, f.work_key, f.snapshot_id, f.machine_id,
+                f.finished_seq, o.recipe,
+                CASE WHEN f.work_key = o.recipe THEN NULL
+                     ELSE json_extract(o.spec, '$.steps') END AS steps
+         FROM job_failures f JOIN jobs o ON o.id = f.job_id
+         WHERE f.machine_id = ?1 AND f.finished_at >= ?2),
+     passes AS (
+         SELECT f.job_id, a.machine_id = f.machine_id AS here
+         FROM failed f JOIN jobs j ON j.project_id = f.project_id AND j.recipe = f.recipe
+              AND j.phase = 'finished' AND j.snapshot_id = f.snapshot_id AND j.outcome = ?3
+              AND (f.steps IS NULL OR json_extract(j.spec, '$.steps') = f.steps)
+         JOIN attempts a ON a.job_id = j.id AND a.generation = j.generation)
+     SELECT job_id, work_key || ':' || snapshot_id FROM failed
+     WHERE job_id IN (SELECT job_id FROM passes GROUP BY job_id HAVING MAX(here) = 0)
+     ORDER BY finished_seq DESC";
+
 fn machine_suspect(c: &Ctx<'_>, job: &JobView) -> Result<Option<Draft>> {
     let Some(attempt) = job.current_attempt() else {
         return Ok(None);
@@ -40,22 +60,7 @@ fn machine_suspect(c: &Ctx<'_>, job: &JobView) -> Result<Option<Draft>> {
     // unreliable by itself.
     let jobs: Vec<(JobId, String)> = all_rows(
         c.conn,
-        "WITH failed AS (
-             SELECT f.job_id, f.project_id, f.work_key, f.snapshot_id, f.machine_id,
-                    f.finished_seq, o.recipe,
-                    CASE WHEN f.work_key = o.recipe THEN NULL
-                         ELSE json_extract(o.spec, '$.steps') END AS steps
-             FROM job_failures f JOIN jobs o ON o.id = f.job_id
-             WHERE f.machine_id = ?1 AND f.finished_at >= ?2),
-         passes AS (
-             SELECT f.job_id, a.machine_id = f.machine_id AS here
-             FROM failed f JOIN jobs j ON j.project_id = f.project_id AND j.recipe = f.recipe
-                  AND j.phase = 'finished' AND j.snapshot_id = f.snapshot_id AND j.outcome = ?3
-                  AND (f.steps IS NULL OR json_extract(j.spec, '$.steps') = f.steps)
-             JOIN attempts a ON a.job_id = j.id AND a.generation = j.generation)
-         SELECT job_id, work_key || ':' || snapshot_id FROM failed
-         WHERE job_id IN (SELECT job_id FROM passes GROUP BY job_id HAVING MAX(here) = 0)
-         ORDER BY finished_seq DESC",
+        PASSED_ELSEWHERE,
         params![
             attempt.machine_id.as_str(),
             since,
@@ -212,5 +217,42 @@ impl Ledger {
                 },
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PASSED_ELSEWHERE;
+    use crate::schema::{LEDGER, MIGRATIONS, migrate};
+    use rusqlite::{Connection, params};
+
+    /// It once read every finished job of the fleet and kept the ledger busy
+    /// for 20 seconds.
+    #[test]
+    fn looking_for_passes_elsewhere_starts_from_the_failures_of_the_machine() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn, LEDGER, MIGRATIONS).unwrap();
+        let mut plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {PASSED_ELSEWHERE}"))
+            .unwrap();
+        let steps: Vec<String> = plan
+            .query_map(params!["machine", 0, "\"succeeded\""], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let of = |alias: &str| {
+            let found: Vec<&String> = steps
+                .iter()
+                .filter(|s| s.split(' ').nth(1) == Some(alias))
+                .collect();
+            assert!(!found.is_empty(), "{alias} in {steps:?}");
+            found
+        };
+        for step in of("f") {
+            assert!(step.contains("job_failures_by_machine"), "{steps:?}");
+        }
+        for step in of("j") {
+            assert!(step.contains("jobs_finished_by_source"), "{steps:?}");
+        }
     }
 }
