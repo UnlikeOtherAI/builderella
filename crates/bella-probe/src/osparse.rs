@@ -178,6 +178,37 @@ pub fn pressure_from_psi(some_avg10: f64) -> PressureLevel {
     }
 }
 
+/// Host memory pressure on Linux from root `/proc/pressure/memory` (`some avg10`)
+/// combined with `/proc/meminfo` physical availability.
+///
+/// Linux's root `/proc/pressure/memory` aggregates stalls from every cgroup on
+/// the machine, including a single build hitting its own cgroup `memory.max`
+/// limit while the host still has abundant free RAM. Guarding PSI with host
+/// physical availability prevents cgroup-local OOM/reclaim in one job from
+/// stopping admission or evicting innocent sibling jobs:
+///
+/// * At >= 25 % host memory available: cgroup-local stall, host is `Normal`.
+/// * At 15–24 % host memory available: capped at `Warning` (no eviction).
+/// * Below 15 % host memory available (or unknown total): trust raw PSI.
+pub fn linux_pressure_from_psi(
+    some_avg10: f64,
+    available_bytes: u64,
+    total_bytes: u64,
+) -> PressureLevel {
+    let raw = pressure_from_psi(some_avg10);
+    if raw == PressureLevel::Normal || total_bytes == 0 {
+        return raw;
+    }
+    let available_percent = u128::from(available_bytes) * 100 / u128::from(total_bytes);
+    if available_percent >= 25 {
+        PressureLevel::Normal
+    } else if available_percent >= 15 {
+        PressureLevel::Warning
+    } else {
+        raw
+    }
+}
+
 /// macOS `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warning,
 /// 4 critical. Any other value is `Unknown`.
 pub fn pressure_from_macos_level(level: i64) -> PressureLevel {
@@ -651,6 +682,25 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=1234\n";
         assert_eq!(pressure_from_psi(10.0), PressureLevel::Warning);
         assert_eq!(pressure_from_psi(39.99), PressureLevel::Warning);
         assert_eq!(pressure_from_psi(40.0), PressureLevel::Critical);
+
+        const GIB: u64 = 1 << 30;
+        // Cgroup-local OOM/reclaim spike with abundant host RAM stays Normal.
+        assert_eq!(
+            linux_pressure_from_psi(85.0, 13 * GIB, 16 * GIB),
+            PressureLevel::Normal
+        );
+        // Moderate headroom (15-24 %) caps critical PSI at Warning.
+        assert_eq!(
+            linux_pressure_from_psi(85.0, 3 * GIB, 16 * GIB),
+            PressureLevel::Warning
+        );
+        // Tight host RAM (< 15 %) preserves Critical PSI.
+        assert_eq!(
+            linux_pressure_from_psi(85.0, 2 * GIB, 16 * GIB),
+            PressureLevel::Critical
+        );
+        // Unknown total falls back to raw PSI.
+        assert_eq!(linux_pressure_from_psi(45.0, 0, 0), PressureLevel::Critical);
     }
 
     #[test]

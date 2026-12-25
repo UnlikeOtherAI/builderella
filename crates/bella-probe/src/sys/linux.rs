@@ -64,10 +64,16 @@ pub(crate) fn memory() -> Option<MemoryReading> {
 /// `psi=0`, have no file to read and report `Unknown`.
 pub(crate) fn pressure(
     _state: &SamplerState,
-    _memory: Option<&MemoryReading>,
+    memory: Option<&MemoryReading>,
 ) -> (PressureLevel, Origin) {
     match read("/proc/pressure/memory").and_then(|text| osparse::psi_some_avg10(&text)) {
-        Some(avg10) => (osparse::pressure_from_psi(avg10), Origin::Measured),
+        Some(avg10) => {
+            let level = match memory {
+                Some(m) => osparse::linux_pressure_from_psi(avg10, m.available, m.total),
+                None => osparse::pressure_from_psi(avg10),
+            };
+            (level, Origin::Measured)
+        }
         None => (PressureLevel::Unknown, Origin::Unavailable),
     }
 }
