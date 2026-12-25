@@ -12,6 +12,7 @@ use crate::db::{
     uint, uint32,
 };
 use crate::events::emit;
+use crate::evidence::Line;
 use crate::{Ledger, LedgerError, LogAppend, LogAppendStatus, Result, jobs};
 use bella_core::api::{EntityKind, LogEntry, LogPage, LogQuery};
 use bella_core::ids::JobId;
@@ -488,36 +489,17 @@ fn has_more_chunks(c: &Ctx<'_>, job: &JobId, step: Option<&str>, from: u64) -> R
 }
 
 /// The cursor that leaves about `limit` bytes before the end of the log.
-fn tail_start(
-    c: &Ctx<'_>,
-    job: &JobId,
-    step: Option<&str>,
-    limit: u64,
-    attempt: Option<&str>,
-) -> Result<Cursor> {
-    let mut stmt = match (step, attempt) {
-        (Some(_), Some(_)) => c.conn.prepare_cached(
+fn tail_start(c: &Ctx<'_>, job: &JobId, step: Option<&str>, limit: u64) -> Result<Cursor> {
+    let mut stmt = c.conn.prepare_cached(match step {
+        Some(_) => {
             "SELECT id, len FROM log_chunks
-             WHERE job_id = ?1 AND step = ?2 AND attempt_id = ?3 ORDER BY id DESC",
-        )?,
-        (Some(_), None) => c.conn.prepare_cached(
-            "SELECT id, len FROM log_chunks
-             WHERE job_id = ?1 AND step = ?2 ORDER BY id DESC",
-        )?,
-        (None, Some(_)) => c.conn.prepare_cached(
-            "SELECT id, len FROM log_chunks
-             WHERE job_id = ?1 AND attempt_id = ?2 ORDER BY id DESC",
-        )?,
-        (None, None) => c.conn.prepare_cached(
-            "SELECT id, len FROM log_chunks
-             WHERE job_id = ?1 ORDER BY id DESC",
-        )?,
-    };
-    let mut rows = match (step, attempt) {
-        (Some(step), Some(attempt)) => stmt.query(params![job.as_str(), step, attempt])?,
-        (Some(step), None) => stmt.query(params![job.as_str(), step])?,
-        (None, Some(attempt)) => stmt.query(params![job.as_str(), attempt])?,
-        (None, None) => stmt.query(params![job.as_str()])?,
+             WHERE job_id = ?1 AND step = ?2 ORDER BY id DESC"
+        }
+        None => "SELECT id, len FROM log_chunks WHERE job_id = ?1 ORDER BY id DESC",
+    })?;
+    let mut rows = match step {
+        Some(step) => stmt.query(params![job.as_str(), step])?,
+        None => stmt.query(params![job.as_str()])?,
     };
     let mut start = Cursor::default();
     let mut total = 0u64;
@@ -574,7 +556,7 @@ fn read(c: &Ctx<'_>, job: &JobId, query: &LogQuery) -> Result<LogPage> {
     let step = query.step.as_deref();
     let mut cursor = match (&query.cursor, query.tail) {
         (Some(text), _) => Cursor::parse(text)?,
-        (None, Some(true)) => tail_start(c, job, step, limit, None)?,
+        (None, Some(true)) => tail_start(c, job, step, limit)?,
         (None, _) => Cursor::default(),
     };
 
@@ -763,64 +745,110 @@ impl Ledger {
     }
 }
 
-/// Inspect only the failed step on the canonical attempt. A diagnostic read
-/// error must never make the job itself unreadable.
-pub(crate) fn failure_help(
-    c: &Ctx<'_>,
-    job: &bella_core::api::JobView,
-) -> Option<bella_core::api::FailureHelp> {
-    use bella_core::job::{CommandSpec, Outcome};
-    let Outcome::Failed {
-        step: Some(step),
-        exit_code,
-    } = job.outcome.as_ref()?
-    else {
-        return None;
-    };
-    let attempt = job.current_attempt()?;
-    let cursor = tail_start(c, &job.id, Some(step), 8192, Some(attempt.id.as_str())).ok()?;
-    if cursor.chunk == 0 {
-        return None;
-    }
-    let page = read(
-        c,
-        &job.id,
-        &LogQuery {
-            step: Some(step.clone()),
-            cursor: Some(cursor.encode()),
-            limit_bytes: Some(8192),
-            tail: None,
-        },
+/// Bytes of one step's output that a search reads: this many from the
+/// start and as many from the end.
+const SEARCH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The last step one attempt printed anything in.
+pub(crate) fn last_step(c: &Ctx<'_>, job: &JobId, attempt: &str) -> Result<Option<String>> {
+    opt_row(
+        c.conn,
+        "SELECT step FROM log_chunks WHERE job_id = ?1 AND attempt_id = ?2
+         ORDER BY id DESC LIMIT 1",
+        params![job.as_str(), attempt],
+        |row| text(row, 0),
     )
-    .ok()?;
-    let mut system = String::new();
-    let mut child = String::new();
-    for line in page.entries {
-        match line.stream {
-            LogStream::System => system.push_str(&line.text),
-            LogStream::Stderr | LogStream::Stdout => child.push_str(&line.text),
+}
+
+/// One step's output of one attempt as cleaned lines, in the order the
+/// lines ended, and how many bytes in the middle were passed over.
+pub(crate) fn step_lines(
+    c: &Ctx<'_>,
+    job: &JobId,
+    attempt: &str,
+    step: &str,
+) -> Result<(Vec<Line>, u64)> {
+    let rows = all_rows(
+        c.conn,
+        "SELECT id, attempt_id, step, stream, len, file_offset, data FROM log_chunks
+         WHERE job_id = ?1 AND step = ?2 AND attempt_id = ?3 ORDER BY id",
+        params![job.as_str(), step, attempt],
+        |row| {
+            Ok(IndexRow {
+                id: uint(row, 0)?,
+                attempt_id: text(row, 1)?,
+                step: text(row, 2)?,
+                stream: enumeration(row, 3)?,
+                len: uint(row, 4)?,
+                file_offset: opt_uint(row, 5)?,
+                data: row.get::<_, Option<Vec<u8>>>(6)?,
+            })
+        },
+    )?;
+    let total: u64 = rows.iter().map(|row| row.len).sum();
+    let mut files = BTreeMap::new();
+    let mut lines = Vec::new();
+    // An unfinished line of each stream and where it starts.
+    let mut open: Vec<(LogStream, Cursor, Vec<u8>)> = Vec::new();
+    let (mut position, mut skipped) = (0u64, 0u64);
+    for row in &rows {
+        let middle =
+            position + row.len > SEARCH_BYTES && total.saturating_sub(position) > SEARCH_BYTES;
+        position += row.len;
+        if middle {
+            skipped += row.len;
+            // What follows the gap does not continue these lines.
+            for (stream, cursor, bytes) in open.drain(..) {
+                lines.push(line(stream, cursor, &bytes));
+            }
+            continue;
+        }
+        let bytes = read_slice(c, &mut files, row, 0, row.len)?;
+        let slot = match open.iter().position(|(stream, ..)| *stream == row.stream) {
+            Some(slot) => slot,
+            None => {
+                open.push((row.stream, Cursor::default(), Vec::new()));
+                open.len() - 1
+            }
+        };
+        let (stream, cursor, pending) = &mut open[slot];
+        let mut start = 0;
+        for (index, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b'\n') {
+            if pending.is_empty() {
+                *cursor = Cursor {
+                    chunk: row.id,
+                    skip: start as u64,
+                };
+            }
+            pending.extend_from_slice(&bytes[start..index]);
+            lines.push(line(*stream, *cursor, pending));
+            pending.clear();
+            start = index + 1;
+        }
+        if start < bytes.len() {
+            if pending.is_empty() {
+                *cursor = Cursor {
+                    chunk: row.id,
+                    skip: start as u64,
+                };
+            }
+            pending.extend_from_slice(&bytes[start..]);
         }
     }
-    let command = &job
-        .spec
-        .as_ref()?
-        .steps
-        .iter()
-        .find(|s| s.name == *step)?
-        .command;
-    let program = match command {
-        CommandSpec::Argv { argv } => argv.first().map(String::as_str),
-        _ => None,
-    };
-    let (kind, capability, message) =
-        crate::diagnosis::classify(program, *exit_code, &system, &child)?;
-    Some(bella_core::api::FailureHelp {
-        machine_id: attempt.machine_id.clone(),
-        machine: attempt.machine_name.clone(),
-        kind: kind.into(),
-        capability: capability.map(str::to_owned),
-        message,
-    })
+    for (stream, cursor, bytes) in open {
+        if !bytes.is_empty() {
+            lines.push(line(stream, cursor, &bytes));
+        }
+    }
+    Ok((lines, skipped))
+}
+
+fn line(stream: LogStream, cursor: Cursor, bytes: &[u8]) -> Line {
+    Line {
+        cursor: cursor.encode(),
+        stream,
+        text: crate::evidence::clean(&String::from_utf8_lossy(bytes)),
+    }
 }
 
 #[cfg(test)]

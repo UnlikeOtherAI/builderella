@@ -33,6 +33,7 @@ const BAND_ORDER: [Priority; BANDS] = [
 /// Ranking key for open candidate machines; lower is preferred.
 type MachineRankKey = (
     bool,
+    bool,
     Option<Reverse<(u64, u64)>>,
     u32,
     bool,
@@ -788,6 +789,7 @@ impl<'a> Pass<'a> {
         let saturated_load_bps = if over_spillover { current_load_bps } else { 0 };
         (
             misses_preference,
+            job.history.timed_out_on.contains_key(&machine.id),
             urgent.then_some(Reverse((free_cpu, free_mem))),
             depended_on,
             over_spillover,
@@ -815,8 +817,10 @@ impl<'a> Pass<'a> {
         // equivalent job shape already failed to place under the exact current
         // fleet loads and holds, neither can this job, and its `QueueReason` is
         // bit-for-bit identical.
-        let cacheable_shape =
-            (!starving && job.recently_rejected_by.is_empty()).then(|| job_shape_key(fleet, job));
+        let cacheable_shape = (!starving
+            && job.recently_rejected_by.is_empty()
+            && job.history.timed_out_on.is_empty())
+        .then(|| job_shape_key(fleet, job));
         if let Some(shape) = cacheable_shape
             && let Some(cached) = self.reason_cache.get(&shape)
         {

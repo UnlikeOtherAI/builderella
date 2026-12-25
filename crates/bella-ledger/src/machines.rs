@@ -966,7 +966,8 @@ impl Ledger {
             all_rows(
                 c.conn,
                 "SELECT machine_id, cpu_scale_bps, clean_runs, distress_events,
-                        last_distress_at, last_distress_reason, updated_at
+                        last_distress_at, last_distress_reason, updated_at,
+                        memory_scale_bps, evictions, last_eviction_at
                  FROM machine_adaptation",
                 params![],
                 |r| {
@@ -982,6 +983,9 @@ impl Ledger {
                         last_distress_at: opt_time(r, 4)?,
                         last_distress_reason,
                         updated_at: UnixMillis(uint(r, 6)?),
+                        memory_scale_bps: u16::try_from(uint(r, 7)?).unwrap_or(10_000),
+                        evictions: u32::try_from(uint(r, 8)?).unwrap_or(u32::MAX),
+                        last_eviction_at: opt_time(r, 9)?,
                     })
                 },
             )
@@ -995,15 +999,19 @@ impl Ledger {
                 c.conn,
                 "INSERT INTO machine_adaptation (
                      machine_id, cpu_scale_bps, clean_runs, distress_events,
-                     last_distress_at, last_distress_reason, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     last_distress_at, last_distress_reason, updated_at,
+                     memory_scale_bps, evictions, last_eviction_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT (machine_id) DO UPDATE SET
                      cpu_scale_bps = excluded.cpu_scale_bps,
                      clean_runs = excluded.clean_runs,
                      distress_events = excluded.distress_events,
                      last_distress_at = excluded.last_distress_at,
                      last_distress_reason = excluded.last_distress_reason,
-                     updated_at = excluded.updated_at",
+                     updated_at = excluded.updated_at,
+                     memory_scale_bps = excluded.memory_scale_bps,
+                     evictions = excluded.evictions,
+                     last_eviction_at = excluded.last_eviction_at",
                 params![
                     record.machine_id.as_str(),
                     i64::from(record.cpu_scale_bps),
@@ -1012,6 +1020,9 @@ impl Ledger {
                     record.last_distress_at.map(ms),
                     record.last_distress_reason.as_deref(),
                     ms(record.updated_at),
+                    i64::from(record.memory_scale_bps),
+                    i64::from(record.evictions),
+                    record.last_eviction_at.map(ms),
                 ],
             )?;
             Ok(())

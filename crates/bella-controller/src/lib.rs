@@ -399,6 +399,7 @@ impl Controller {
             tokio::spawn(dispatch::run(app.clone())),
             tokio::spawn(sweeps::run(app.clone())),
             tokio::spawn(sweeps::run_gc(app.clone())),
+            tokio::spawn(sweeps::run_failure_index(app.clone())),
             tokio::spawn(server::run(app.clone(), listener, tls, router)),
         ];
         if let Some((config, client)) = alerts {

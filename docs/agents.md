@@ -142,7 +142,9 @@ Arguments worth knowing:
 * `wait_job` takes `timeout_seconds` and `after_event`. Pass the `last_event`
   of an earlier result as `after_event` to wake at the next state change
   instead of only at the outcome.
-* `read_logs` takes `step`, `cursor` and `tail`.
+* `read_logs` takes `step`, `cursor` and `tail`, or `errors: true` for a
+  failed job: the lines that look like errors, wherever they are in the
+  failed step's output, numbered and with context.
 * `get_artifacts` downloads only with `download: true` and an explicit
   `dest`. `paths` limits the download to named artifacts.
 
@@ -157,8 +159,11 @@ Arguments worth knowing:
    were at that moment; later edits are not part of it.
 3. `wait_job` until `timed_out` is `false`. Long builds take several calls.
    `read_logs` in between shows progress.
-4. On failure, `get_job` names the failing step and exit code and `read_logs`
-   has the output. If the job stays queued, `explain_queue` says why.
+4. On failure, `read_logs` with `errors: true` shows what went wrong.
+   `get_job` names the failing step and exit code, and `failure_history`
+   says whether earlier runs failed with the same errors, whether another
+   T3 Code thread submitted one of them and whether the same source passed on
+   another machine. If the job stays queued, `explain_queue` says why.
    `submit_job`, `submit_build`, `get_job`, `wait_job`, `build_status` and
    `list_fleet` return a `warnings` array of lines, each with its fix, when
    a job cannot make progress: no machine can ever run it, every machine

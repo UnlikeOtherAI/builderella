@@ -2,15 +2,17 @@
 //! Provides per-machine service time forecasts and safe historical CPU and
 //! memory right-sizing (with exhaustion/timeout floors so an OOM or timeout
 //! never shrinks a reservation).
-use crate::db::{all_rows, id, opt_json, text, to_json, uint};
+use crate::db::{all_rows, id, ms, opt_json, text, to_json, uint};
 use crate::{Ledger, Result};
+use bella_core::UnixMillis;
 use bella_core::defaults::MIB;
 use bella_core::job::{JobSpec, Outcome};
 use bella_core::platform::Platform;
 use bella_core::protocol::UsageSummary;
 use bella_core::{MachineId, ProjectId};
 use rusqlite::params;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 /// Minimum clean samples before automatic right-sizing reduces an over-reserved
 /// CPU or memory envelope.
@@ -27,11 +29,8 @@ const RIGHTSIZE_QUANTUM_CPU_MILLI: u64 = 500;
 /// toward CPU right-sizing (very short jobs can have noisy CPU samples).
 const CPU_RIGHTSIZE_MIN_WALL_MS: u64 = 10_000;
 
-/// Returns `true` when `recipe` represents an ad-hoc command rather than a
-/// named recipe in `builderella.toml`.
-pub fn is_ad_hoc_recipe(recipe: &str) -> bool {
-    recipe.is_empty() || recipe == "(ad-hoc)"
-}
+/// A timeout older than this no longer counts against a machine.
+const TIMEOUT_MEMORY: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
 /// Stable signature of an ad-hoc job's commands (step names, kinds, commands,
 /// and working directories), ignoring volatile priority/placement/timeout/env
@@ -59,6 +58,12 @@ pub struct Profile {
     /// consistently averaged well below the declared CPU reservation with zero
     /// timeouts. `None` keeps the declared reservation.
     pub suggested_cpu_milli: Option<u64>,
+    /// Machines whose latest runs all hit the time limit, and how many did
+    /// in a row. A timeout says only that the run needed longer than the
+    /// limit, so it never counts as a service time.
+    pub timed_out_on: BTreeMap<MachineId, u32>,
+    /// Machines that completed the work and have not timed out on it since.
+    pub passed_on: BTreeSet<MachineId>,
 }
 
 #[derive(Clone)]
@@ -69,6 +74,9 @@ struct Sample {
     outcome: Outcome,
     usage: Option<UsageSummary>,
     current_inventory: bool,
+    /// Finished with a time limit at least as long as today's, recently
+    /// enough to still count. Only then does a timeout count.
+    comparable_timeout: bool,
 }
 
 fn percentile(data: &mut [u64], percent: usize) -> u64 {
@@ -85,7 +93,36 @@ fn round_up(value: u64, quantum: u64) -> u64 {
     value.div_ceil(quantum).saturating_mul(quantum)
 }
 
+/// Where the work completes and where it runs out of time. `samples` are
+/// newest first. An ordinary failure says nothing either way.
+fn reliability(samples: &[Sample]) -> (BTreeMap<MachineId, u32>, BTreeSet<MachineId>) {
+    let mut timed_out = BTreeMap::<MachineId, u32>::new();
+    let mut passed = BTreeSet::new();
+    let mut settled = BTreeSet::new();
+    for sample in samples {
+        if settled.contains(&sample.worker) {
+            continue;
+        }
+        if sample.outcome.is_success() {
+            settled.insert(sample.worker.clone());
+            if !timed_out.contains_key(&sample.worker) {
+                passed.insert(sample.worker.clone());
+            }
+        } else if matches!(sample.outcome, Outcome::TimedOut { .. }) && sample.comparable_timeout {
+            *timed_out.entry(sample.worker.clone()).or_default() += 1;
+        }
+    }
+    (timed_out, passed)
+}
+
+/// `samples` are newest first.
 fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -> Profile {
+    let (timed_out_on, passed_on) = reliability(&samples);
+    // Evidence that a run needed more than it was given, whichever way the
+    // worker found out. Such work is never right-sized downwards.
+    let ran_out_of_memory = samples
+        .iter()
+        .any(|s| matches!(s.outcome, Outcome::ResourceExhausted { .. }));
     let mut workers = BTreeMap::<MachineId, Vec<u64>>::new();
     let mut workers_all = BTreeMap::<MachineId, Vec<u64>>::new();
     let (mut peaks, mut queue, mut duration, mut cpu, mut avg_cpus, mut disk) =
@@ -133,7 +170,11 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
             }
         }
     }
-    let mut report = Profile::default();
+    let mut report = Profile {
+        timed_out_on,
+        passed_on,
+        ..Profile::default()
+    };
     if !duration.is_empty() {
         report.advice.push(format!("{} comparable released successes. Median queue {} ms, median offer to release {} ms, P95 {} ms. Median reported CPU time {} ms, maximum observed scratch {} bytes (zero means unavailable).",
             duration.len(),percentile(&mut queue,50),percentile(&mut duration,50),percentile(&mut duration,95),percentile(&mut cpu,50),percentile(&mut disk,100)));
@@ -154,7 +195,9 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
     } else {
         report.advice.push(format!("Only {} measured peaks. Keep the declared memory reservation until at least 8 samples are available.",peaks.len()));
     }
-    if peaks.len() >= RIGHTSIZE_MIN_SAMPLES && exhausted == 0 && reserved_mem > RIGHTSIZE_MIN_BYTES
+    if peaks.len() >= RIGHTSIZE_MIN_SAMPLES
+        && !ran_out_of_memory
+        && reserved_mem > RIGHTSIZE_MIN_BYTES
     {
         let level = if peaks.len() < 20 { 100 } else { 95 };
         let peak = percentile(&mut peaks, level);
@@ -206,70 +249,68 @@ impl Ledger {
     /// Bound the search even for heterogeneous ad-hoc jobs. Named recipes match
     /// recent runs of the same `(project, recipe, origin)` so small input/env
     /// tweaks preserve historical speed and memory profiles; ad-hoc jobs match
-    /// exact resolved specifications.
+    /// runs of the same commands.
     pub fn execution_profile(
         &self,
         project: &ProjectId,
         spec: &JobSpec,
         origin: Platform,
     ) -> Result<Profile> {
-        const RECENT_RECIPE: &str = "WITH recent AS (
-                SELECT id, generation, outcome, queued_at, spec, origin_platform, cleanup, cancel_requested
+        // `?4` asks for the specification, which only an ad-hoc job needs.
+        const RECENT: &str = "WITH recent AS (
+                SELECT id, generation, outcome, queued_at, spec, origin_platform, cleanup,
+                       cancel_requested, finished_seq
                 FROM jobs WHERE project_id=?1 AND recipe=?2 AND phase='finished'
                 ORDER BY finished_seq DESC LIMIT 128)
                 SELECT a.machine_id, max(0,a.offered_at-j.queued_at),max(0,a.released_at-a.offered_at),
-                       j.outcome,a.usage,coalesce(a.cache_inventory=m.inventory,0)
+                       j.outcome,a.usage,coalesce(a.cache_inventory=m.inventory,0),
+                       coalesce(json_extract(j.spec,'$.timeout_secs')>=?5,0) AND a.released_at>=?6,
+                       CASE WHEN ?4 THEN j.spec END
                 FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
                 JOIN machines m ON m.id=a.machine_id
                 WHERE j.origin_platform=?3 AND j.cleanup='released' AND j.cancel_requested=0
-                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL";
-        const RECENT_ADHOC: &str = "WITH recent AS (
-                SELECT id, generation, outcome, queued_at, spec, origin_platform, cleanup, cancel_requested
-                FROM jobs WHERE project_id=?1 AND (recipe='' OR recipe='(ad-hoc)') AND phase='finished'
-                ORDER BY finished_seq DESC LIMIT 96)
-                SELECT a.machine_id, max(0,a.offered_at-j.queued_at),max(0,a.released_at-a.offered_at),
-                       j.outcome,a.usage,coalesce(a.cache_inventory=m.inventory,0),j.spec
-                FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
-                JOIN machines m ON m.id=a.machine_id
-                WHERE j.origin_platform=?2 AND j.cleanup='released' AND j.cancel_requested=0
-                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL";
+                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
+                ORDER BY j.finished_seq DESC";
         self.read(|c| {
-            let map_row = |r: &rusqlite::Row<'_>| -> Result<Sample> {
-                Ok(Sample {
-                    worker: id(r, 0)?,
-                    queue: uint(r, 1)?,
-                    duration: uint(r, 2)?,
-                    outcome: crate::db::from_json(&text(r, 3)?)?,
-                    usage: opt_json(r, 4)?,
-                    current_inventory: crate::db::flag(r, 5)?,
-                })
-            };
-            let samples = if !is_ad_hoc_recipe(&spec.recipe) {
-                all_rows(
-                    c.conn,
-                    RECENT_RECIPE,
-                    params![project.as_str(), &spec.recipe, to_json(&origin)?],
-                    map_row,
-                )?
-            } else {
-                let target_sig = ad_hoc_command_signature(spec);
-                let rows = all_rows(
-                    c.conn,
-                    RECENT_ADHOC,
-                    params![project.as_str(), to_json(&origin)?],
-                    |r| {
-                        let sample = map_row(r)?;
-                        let row_spec: JobSpec = crate::db::from_json(&text(r, 6)?)?;
-                        Ok((sample, row_spec))
-                    },
-                )?;
-                rows.into_iter()
-                    .filter(|(_, row_spec)| ad_hoc_command_signature(row_spec) == target_sig)
-                    .map(|(sample, _)| sample)
-                    .collect()
-            };
+            // Every bare command carries the same recipe name, so its steps
+            // tell it apart.
+            let commands = spec.is_ad_hoc().then(|| ad_hoc_command_signature(spec));
+            let since = UnixMillis(
+                c.now
+                    .0
+                    .saturating_sub(u64::try_from(TIMEOUT_MEMORY.as_millis()).unwrap_or(u64::MAX)),
+            );
+            let samples = all_rows(
+                c.conn,
+                RECENT,
+                params![
+                    project.as_str(),
+                    &spec.recipe,
+                    to_json(&origin)?,
+                    commands.is_some(),
+                    crate::db::clamp_int(spec.timeout_secs),
+                    ms(since),
+                ],
+                |r| {
+                    if let Some(commands) = &commands {
+                        let earlier: JobSpec = crate::db::from_json(&text(r, 7)?)?;
+                        if ad_hoc_command_signature(&earlier) != *commands {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Some(Sample {
+                        worker: id(r, 0)?,
+                        queue: uint(r, 1)?,
+                        duration: uint(r, 2)?,
+                        outcome: crate::db::from_json(&text(r, 3)?)?,
+                        usage: opt_json(r, 4)?,
+                        current_inventory: crate::db::flag(r, 5)?,
+                        comparable_timeout: crate::db::flag(r, 6)?,
+                    }))
+                },
+            )?;
             Ok(summarize(
-                samples,
+                samples.into_iter().flatten().collect(),
                 spec.envelope.peak.memory_bytes,
                 spec.envelope.peak.cpu_milli,
             ))
@@ -291,7 +332,52 @@ mod tests {
                 ..Default::default()
             }),
             current_inventory: true,
+            comparable_timeout: true,
         }
+    }
+
+    #[test]
+    fn timeouts_count_against_a_machine_until_it_completes_the_work() {
+        let on = |machine: &str, outcome: Outcome| Sample {
+            worker: MachineId::derive(machine.as_bytes()),
+            outcome,
+            ..sample(1 << 20)
+        };
+        let timeout = || Outcome::TimedOut { step: None };
+        let failed = || Outcome::Failed {
+            step: None,
+            exit_code: Some(1),
+        };
+        let mut raised = on("raised", timeout());
+        raised.comparable_timeout = false;
+        // Newest first.
+        let profile = summarize(
+            vec![
+                on("slow", timeout()),
+                on("fast", Outcome::Succeeded),
+                on("slow", failed()),
+                on("slow", timeout()),
+                on("mixed", timeout()),
+                on("recovered", Outcome::Succeeded),
+                on("recovered", timeout()),
+                on("mixed", Outcome::Succeeded),
+                on("mixed", timeout()),
+                raised,
+            ],
+            1 << 30,
+            0,
+        );
+        let id = |machine: &str| MachineId::derive(machine.as_bytes());
+        assert_eq!(
+            profile.timed_out_on,
+            BTreeMap::from([(id("slow"), 2), (id("mixed"), 1)])
+        );
+        assert_eq!(
+            profile.passed_on,
+            BTreeSet::from([id("fast"), id("recovered")])
+        );
+        // A run that was stopped at its limit is not a service time.
+        assert!(!profile.service_ms.contains_key(&id("slow")));
     }
     #[test]
     fn estimates_require_evidence_and_exhaustion_is_a_floor() {
@@ -345,6 +431,18 @@ mod tests {
             detail: "the attempt hit its memory limit 1 time(s): peak 0 bytes against a limit of 2147483648 bytes (2147483648 bytes reserved)".into(),
         };
         samples.push(failed);
+        assert_eq!(
+            summarize(samples, 10 * GIB, 4000).suggested_memory_bytes,
+            None
+        );
+
+        // So does being stopped for using more than the reservation.
+        let mut samples = vec![sample(2 * GIB); 6];
+        let mut evicted = sample(2 * GIB);
+        evicted.outcome = Outcome::ResourceExhausted {
+            detail: "evicted for exceeding its memory reservation: used 3 bytes".into(),
+        };
+        samples.push(evicted);
         assert_eq!(
             summarize(samples, 10 * GIB, 4000).suggested_memory_bytes,
             None

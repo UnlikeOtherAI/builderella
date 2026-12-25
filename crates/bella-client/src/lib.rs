@@ -45,6 +45,7 @@
 //! | `POST /jobs` | carries the idempotency key, the same one on every try |
 //! | `POST /jobs/{id}/cancel` | idempotent on the controller |
 //! | `POST /environments/{id}/renew`, `/finish` | idempotent on the controller |
+//! | `POST /jobs/{id}/notes` | the first note of a model is kept |
 //!
 //! Everything else (`POST /tokens`, `/enroll/pairing-codes`, `/enroll`,
 //! `/snapshots`, `/plan`, `PUT /projects/{name}`, `PATCH /machines/{id}`)

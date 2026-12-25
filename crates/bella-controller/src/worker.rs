@@ -17,6 +17,7 @@ use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use bella_core::ids::{AttemptId, BootId, CommandId, MachineId};
+use bella_core::job::Outcome;
 use bella_core::machine::{AvailabilityFlag, Inventory};
 use bella_core::protocol::{
     AttemptEvent, AttemptEventMsg, AttemptRef, AttemptReport, CommandResult, ControllerCommand,
@@ -946,10 +947,16 @@ impl Session {
                     Some(digest) => !app.store.contains(digest).unwrap_or(false),
                     None => false,
                 };
-                Ok((job_id, missing_object, ledger.record_attempt_event(&event)))
+                let disposition = ledger.record_attempt_event(&event);
+                let outcome = if released {
+                    ledger.attempt(&event.attempt.attempt_id)?.outcome
+                } else {
+                    None
+                };
+                Ok((job_id, missing_object, outcome, disposition))
             })
             .await;
-        let (job_id, missing_object, disposition) = match applied {
+        let (job_id, missing_object, outcome, disposition) = match applied {
             Ok(applied) => applied,
             Err(error) => {
                 warn!(%error, attempt_id = %attempt.attempt_id, seq, "event not applied");
@@ -983,10 +990,22 @@ impl Session {
                         lock(&self.app.finish_sent).remove(&attempt.attempt_id);
                         lock(&self.app.forced_reconciles).remove(&attempt.attempt_id);
                         let now = self.app.now();
-                        let updated =
-                            lock(&self.app.adaptive).record_clean_run(self.machine(), now);
+                        // Only a run the machine carried to its own end says
+                        // that it copes with its load.
+                        let updated = match &outcome {
+                            Some(outcome) if outcome.is_protective_eviction() => {
+                                Some(lock(&self.app.adaptive).record_eviction(self.machine(), now))
+                            }
+                            Some(Outcome::Succeeded | Outcome::Failed { .. }) => {
+                                lock(&self.app.adaptive).record_clean_run(self.machine(), now)
+                            }
+                            _ => None,
+                        };
                         if let Some(record) = updated {
                             self.app.save_adaptive(record).await;
+                        }
+                        if outcome.is_some() {
+                            self.app.job_results.notify_one();
                         }
                     }
                     self.app.changed();

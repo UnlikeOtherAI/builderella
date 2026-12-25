@@ -259,6 +259,7 @@ pub(crate) async fn compatibility(
                     queued_at: row.queued_at,
                     attempts_made: 0,
                     service_ms: Default::default(),
+                    history: Default::default(),
                     has_unresolved_attempt: false,
                     recently_rejected_by: Vec::new(),
                 };

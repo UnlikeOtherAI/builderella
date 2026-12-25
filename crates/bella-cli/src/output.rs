@@ -178,6 +178,15 @@ pub fn job_detail(job: &JobView) -> String {
         if let Some(help) = &job.failure_help {
             lines.push(format!("help      {} — {}", help.machine, help.message));
         }
+        if let Some(errors) = &job.failure_errors {
+            lines.push(format!(
+                "errors    {} different in step {}, the first on line {} (`bella logs {} --errors`)",
+                errors.errors, errors.step, errors.first_line, job.id
+            ));
+        }
+        if let Some(history) = &job.failure_history {
+            lines.push(format!("history   {}", history.message));
+        }
     }
     lines.push(format!("cleanup   {}", wire_name(&job.cleanup)));
     if job.phase.is_terminal() {

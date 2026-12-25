@@ -22,6 +22,7 @@ bella-journal.workspace = true
 bella-net.workspace = true
 bella-mcp.workspace = true
 bella-client.workspace = true
+bella-advisor.workspace = true
 bella-controller.workspace = true
 bella-worker.workspace = true
 bella-service.workspace = true

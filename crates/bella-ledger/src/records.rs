@@ -66,6 +66,13 @@ pub struct AdaptiveRecord {
     pub distress_events: u32,
     pub last_distress_at: Option<UnixMillis>,
     pub last_distress_reason: Option<String>,
+    /// Learned share of memory that attempts may reserve side by side, in
+    /// basis points (`5000..=10000`).
+    pub memory_scale_bps: u16,
+    /// Attempts this machine gave up although they were within their
+    /// reservation.
+    pub evictions: u32,
+    pub last_eviction_at: Option<UnixMillis>,
     pub updated_at: UnixMillis,
 }
 
@@ -375,6 +382,9 @@ pub struct LiveDigests {
     pub snapshot_manifests: BTreeSet<Digest>,
     /// Retained artifacts and test reports.
     pub artifacts: BTreeSet<Digest>,
+    /// Manifest objects that are kept without the files they list, to be
+    /// compared with a later source.
+    pub compared_manifests: BTreeSet<Digest>,
 }
 
 /// An environment whose lease has ended and that should be finished.

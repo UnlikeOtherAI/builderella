@@ -5,8 +5,8 @@
 //! things; tests supply a fake.
 
 use bella_core::api::{
-    ArtifactView, EnvironmentView, ExplainResponse, FleetOverview, JobView, LogPage, LogQuery,
-    PlanResponse, SessionInfo, WaitQuery, WaitResponse,
+    ArtifactView, EnvironmentView, ExplainResponse, FailureEvidence, FleetOverview, JobView,
+    LogPage, LogQuery, PlanResponse, SessionInfo, WaitQuery, WaitResponse,
 };
 use bella_core::job::{CommandSpec, Priority};
 use bella_core::platform::PlacementChoice;
@@ -110,6 +110,9 @@ pub trait FleetOps: Send + Sync {
 
     /// One bounded page of log output, at most `query.limit_bytes` of text.
     fn logs(&self, id: &JobId, query: LogQuery) -> Result<LogPage, ApiError>;
+
+    /// The lines of a failed job's output that look like errors.
+    fn evidence(&self, id: &JobId) -> Result<FailureEvidence, ApiError>;
 
     /// Request cancellation. The returned view shows how far cleanup got.
     fn cancel(

@@ -10,6 +10,7 @@ cpu = 12
 memory = "24GiB"
 disk = "30GiB"
 timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 steps = [
   { name = "fmt", run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo fmt --all --check; exit $LASTEXITCODE" },
   { name = "clippy", needs = ["fmt"], run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo clippy --workspace --all-targets -- -D warnings; exit $LASTEXITCODE" },
@@ -24,6 +25,7 @@ cpu = 1
 memory = "1GiB"
 disk = "10GiB"
 timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 steps = [
   { name = "fmt", run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo fmt --all --check" },
   { name = "clippy", needs = ["fmt"], run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy -j 1 -p bella-probe -p bella-worker -p bella-contain --all-targets -- -D warnings" },
@@ -38,6 +40,7 @@ cpu = 4
 memory = "6GiB"
 disk = "15GiB"
 timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 steps = [
   { name = "format", run = ["cargo", "fmt", "--all", "--check"] },
   { name = "scheduler", needs = ["format"], run = ["cargo", "test", "--locked", "-j", "4", "-p", "bella-scheduler"] },
@@ -52,6 +55,7 @@ cpu = 4
 memory = "6GiB"
 disk = "15GiB"
 timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 run = ["cargo", "clippy", "--locked", "-j", "4", "-p", "bella-scheduler", "-p", "bella-cli", "-p", "bella-mcp", "--all-targets", "--", "-D", "warnings"]
 
 [recipes.check-controller]
@@ -62,6 +66,7 @@ cpu = 2
 memory = "4GiB"
 disk = "10GiB"
 timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 steps = [
   { name = "fmt", run = ["cargo", "fmt", "--all", "--check"] },
   { name = "test", needs = ["fmt"], run = ["cargo", "test", "--locked", "-j", "2", "-p", "bella-ledger", "-p", "bella-controller"] },
@@ -76,6 +81,7 @@ cpu = 1
 memory = "1GiB"
 disk = "10GiB"
 timeout = "90m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/release/bella"]
 run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build -j 1 --release --locked -p bella-cli"
 
@@ -86,6 +92,7 @@ cpu = 6
 memory = "8GiB"
 disk = "20GiB"
 timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/release/bella.exe"]
 run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 6 --release --locked -p bella-cli; exit $LASTEXITCODE"
 
@@ -113,6 +120,7 @@ cpu = 2
 memory = "4GiB"
 disk = "10GiB"
 timeout = "90m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/release/bella"]
 run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nice -n 10 cargo build --release --locked -j 2 -p bella-cli"
 
@@ -123,6 +131,7 @@ cpu = 2
 memory = "4GiB"
 disk = "10GiB"
 timeout = "90m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/release/bella"]
 steps = [
   { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-x64.tar.gz; curl -fsSLO --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/$f; curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-x64 .node" },
@@ -137,6 +146,7 @@ cpu = 2
 memory = "4GiB"
 disk = "12GiB"
 timeout = "45m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/x86_64-apple-darwin/release/bella"]
 steps = [
   { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-arm64.tar.gz; curl -fsSLO --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/$f; curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-arm64 .node" },
@@ -152,6 +162,7 @@ cpu = 2
 memory = "3GiB"
 disk = "8GiB"
 timeout = "30m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 env = { BELLA_REQUIRE_CGROUP = "1" }
 steps = [
   { name = "format", run = ["cargo", "fmt", "--all", "--check"] },
@@ -167,6 +178,7 @@ cpu = 4
 memory = "6GiB"
 disk = "16GiB"
 timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 steps = [
   { name = "tests", run = ["cargo", "test", "--locked", "-j", "4", "--workspace", "--no-fail-fast"] },
   { name = "format", needs = ["tests"], run = ["cargo", "fmt", "--all", "--check"] },
@@ -181,6 +193,7 @@ cpu = 4
 memory = "6GiB"
 disk = "14GiB"
 timeout = "30m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 run = ["cargo", "test", "--locked", "-j", "4", "-p", "bella-cli", "--test", "e2e", "mcp::", "--", "--nocapture"]
 
 [recipes.preview-macos-arm64]
@@ -191,5 +204,6 @@ cpu = 4
 memory = "6GiB"
 disk = "14GiB"
 timeout = "30m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/debug/bella"]
 run = ["cargo", "build", "--locked", "-j", "4", "-p", "bella-cli"]

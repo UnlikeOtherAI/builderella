@@ -363,4 +363,20 @@ fn a21_native_compile_link_and_missing_dependency_through_mcp() {
             .starts_with("worker-")
     );
     assert!(!failed["failure_help"].to_string().contains("/nonexistent"));
+    assert_eq!(failed["failure_errors"]["errors"], 1, "{failed}");
+    let errors = session.call(
+        "read_logs",
+        json!({"job_id":jobs[0]["job_id"],"errors":true}),
+    );
+    assert!(
+        errors["entries"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pnpm: "),
+        "{errors}"
+    );
+    let printed = fleet
+        .bella(&["logs", jobs[0]["job_id"].as_str().unwrap(), "--errors"])
+        .ok();
+    assert!(printed.stdout.contains("not found"), "{}", printed.stdout);
 }
