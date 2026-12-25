@@ -55,6 +55,8 @@ mod diagnosis;
 mod environments;
 mod error;
 mod events;
+mod evidence;
+mod failures;
 mod handshake;
 mod identity;
 mod jobs;

@@ -290,6 +290,15 @@ longer reports is released as `InfraInterrupted` when the boot id changed
 (processes cannot have survived) or when no start permit was delivered;
 otherwise it stays held and uncertain.
 
+Failed jobs: `index_failure` searches the failed step's whole output (the
+first and last 8 MiB of a longer one) for error lines and keeps their
+count, the position of the first, a hash of each distinct one and a fixed
+dependency hint, never the text. `job` adds from that where the errors are
+and which earlier runs of the same work had them all; `repeated_failure`
+warns the next submitter; `failure_evidence` quotes the lines and is
+computed on request. The controller indexes after each release and, at
+start, what it missed.
+
 `with_transaction` and component-scoped migrations
 (`apply_component_migrations`) let `bella-cloud` keep its tables in the
 same database.
@@ -330,6 +339,18 @@ input.
   controller backs down its learned adaptive CPU scale (AIMD) and recovers
   it additively across subsequent clean runs. Offers within one call never
   double-book.
+* A machine that evicts a job which was within its reservation gets a
+  learned memory cap in the same way: 15 % less memory to reserve side by
+  side per incident, never below 50 %, regained by clean runs and quiet
+  time. An idle machine still takes any single job its ceiling allows.
+  Only runs that reached their own end are clean; an evicted, timed-out or
+  interrupted one is not.
+* History (`QueuedJob::history`, from the ledger's profile of the same
+  recipe, or of the same command for an ad-hoc job): a machine where the
+  last run of the work hit the time limit is the second choice. After two
+  in a row it does not take the work while a machine that has completed it
+  is in contact, for at most 30 minutes of waiting. A job pinned to the
+  machine is exempt.
 * Covers: A01, A02, A09, A10, A19, A38, A39, A40, A55.
 
 ### 6.7 bella-probe

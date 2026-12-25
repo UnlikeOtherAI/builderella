@@ -9,8 +9,8 @@ use crate::jobs::{download_artifact, newest_artifacts};
 use crate::work::{self, WorkRequest};
 use bella_client::BlockingClient;
 use bella_core::api::{
-    ArtifactView, EnvironmentView, ExplainResponse, FleetOverview, JobView, LogPage, LogQuery,
-    PlanResponse, SessionInfo, WaitQuery, WaitResponse,
+    ArtifactView, EnvironmentView, ExplainResponse, FailureEvidence, FleetOverview, JobView,
+    LogPage, LogQuery, PlanResponse, SessionInfo, WaitQuery, WaitResponse,
 };
 use bella_core::{ApiError, EnvironmentId, ErrorCode, JobId, SessionId};
 use bella_mcp::{FleetOps, PlanArgs, ServerOptions, SubmitArgs, SubmitOutcome};
@@ -142,6 +142,10 @@ impl FleetOps for Fleet {
         self.client
             .job_logs(id, &query)
             .map_err(|e| e.into_api_error())
+    }
+
+    fn evidence(&self, id: &JobId) -> Result<FailureEvidence, ApiError> {
+        self.client.job_evidence(id).map_err(|e| e.into_api_error())
     }
 
     fn cancel(

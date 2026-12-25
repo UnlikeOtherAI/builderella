@@ -7,10 +7,11 @@ use crate::support::{
 use axum::http::Method;
 use bella_client::{Client, ClientError, RetryPolicy};
 use bella_core::api::{
-    CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse, ExplainResponse,
-    ListJobsQuery, LogQuery, MissingObjectsRequest, MissingObjectsResponse, PlacementOption,
-    PlanRequest, PlanResponse, ProjectPolicy, RegisterSnapshotRequest, Role, SnapshotView,
-    SubmitJobRequest, UpdateMachineRequest, WaitQuery, WaitResponse,
+    CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse, EvidenceLine,
+    ExplainResponse, FailureEvidence, ListJobsQuery, LogQuery, MissingObjectsRequest,
+    MissingObjectsResponse, PlacementOption, PlanRequest, PlanResponse, ProjectPolicy,
+    RegisterSnapshotRequest, Role, SnapshotView, SubmitJobRequest, UpdateMachineRequest, WaitQuery,
+    WaitResponse,
 };
 use bella_core::job::{QueueReason, QueueReasonCode};
 use bella_core::machine::MachineProfile;
@@ -371,6 +372,29 @@ async fn every_route_round_trips(tls: bool) {
             .unwrap(),
         fx.log_pages[0]
     );
+    assert_plain(&take(&mock));
+
+    // GET /jobs/{id}/evidence
+    let evidence = FailureEvidence {
+        job_id: job.id.clone(),
+        step: "build".into(),
+        machine: "mini".into(),
+        total_lines: 9,
+        unsearched_bytes: 0,
+        summary: None,
+        cursor: "4.0".into(),
+        lines: vec![EvidenceLine {
+            number: 9,
+            error: true,
+            text: "error: x".into(),
+        }],
+    };
+    mock.on(
+        Method::GET,
+        &format!("{job_path}/evidence"),
+        Reply::json(&evidence),
+    );
+    assert_eq!(client.job_evidence(&job.id).await.unwrap(), evidence);
     assert_plain(&take(&mock));
 
     // GET /jobs/{id}/artifacts

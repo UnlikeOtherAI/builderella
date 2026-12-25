@@ -183,6 +183,7 @@ pub(crate) fn router(app: App) -> Router {
         .route("/jobs/{id}/cancel", post(jobs::cancel))
         .route("/jobs/{id}/unpin", post(jobs::unpin))
         .route("/jobs/{id}/logs", get(jobs::logs))
+        .route("/jobs/{id}/evidence", get(jobs::evidence))
         .route("/jobs/{id}/artifacts", get(jobs::artifacts))
         .route("/jobs/{id}/explain", get(jobs::explain))
         .route("/environments", get(environments::list))

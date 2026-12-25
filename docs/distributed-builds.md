@@ -168,8 +168,9 @@ assuming capacity is available.
 ## When a job fails
 
 Check `failure_help` on `get_job`, `wait_job` or `build_status`, or run
-`bella job <id>`. Bella looks for specific signatures in the last 8 KiB
-of the failed step on the current attempt. Advice identifies the worker.
+`bella job <id>`. Bella looks for specific signatures in the first errors
+and the last 8 KiB of the failed step on the current attempt. Advice
+identifies the worker.
 
 | Finding | What to check |
 | --- | --- |
@@ -177,10 +178,25 @@ of the failed step on the current attempt. Advice identifies the worker.
 | `workspace_dependency` | Check source paths and install locked packages in each isolated workspace. |
 | `native_dependency` | Check captured headers, generated code, library paths and the target SDK before changing the worker. |
 | `dependency_access` | Check approved read-only access to the pinned dependency on that worker. |
+| `source_snapshot` | A command needs Git history, which a snapshot does not contain. Pass the commit in the job's env. |
+| `memory`, `disk_space` | Raise the recipe's `memory` or `disk`, or the tool's own limit. |
 
 The original outcome and exit code remain available. A hint is evidence
 to investigate. Bella never executes suggested commands from build output,
 changes machine packages or retries a build because of a hint.
+
+`failure_errors` says how many different errors the step printed and on
+which line the first one is. `bella logs <id> --errors` or `read_logs`
+with `errors: true` shows them.
+
+`failure_history` compares the failure with other runs of the same recipe
+(or of the same command, for a job without a recipe) in the last two
+weeks. An earlier run counts when it had every error this one has;
+numbers, identifiers and temporary paths are ignored. Its `message` names
+the earlier jobs and says whether the source has changed since, whether
+the failure followed the work to other machines, and whether the same
+source passed on another one. The controller keeps hashes of the errors
+for this, not their text.
 
 ## Rollout and placement
 

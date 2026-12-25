@@ -57,6 +57,33 @@ async fn run_sweeps(app: &App) {
     }
 }
 
+/// Search the output of failed jobs, so that the next failure can be
+/// compared with them. Starts with those an earlier process left behind.
+pub(crate) async fn run_failure_index(app: App) {
+    loop {
+        // Taken before the query: a job that fails during it is seen next.
+        let more = app.failures.notified();
+        match app.db(|ledger| ledger.unindexed_failures(500)).await {
+            Ok(jobs) => {
+                for job in jobs {
+                    if app.shutdown.is_cancelled() {
+                        return;
+                    }
+                    let id = job.clone();
+                    if let Err(error) = app.db(move |ledger| ledger.index_failure(&id)).await {
+                        warn!(%error, job_id = %job, "failed job not indexed");
+                    }
+                }
+            }
+            Err(error) => warn!(%error, "failed jobs not listed"),
+        }
+        tokio::select! {
+            () = app.shutdown.cancelled() => return,
+            () = more => {}
+        }
+    }
+}
+
 /// Garbage collection, on its own task because a pass over a large store
 /// takes a while.
 pub(crate) async fn run_gc(app: App) {

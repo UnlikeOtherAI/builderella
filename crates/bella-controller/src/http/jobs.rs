@@ -15,9 +15,9 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use bella_core::ErrorCode;
 use bella_core::api::{
-    ArtifactView, ExplainResponse, IDEMPOTENCY_HEADER, JobView, ListJobsQuery, LogPage, LogQuery,
-    PlacementOption, PlanRequest, PlanResponse, ProjectPolicy, SubmitJobRequest, WaitQuery,
-    WaitResponse,
+    ArtifactView, ExplainResponse, FailureEvidence, IDEMPOTENCY_HEADER, JobView, ListJobsQuery,
+    LogPage, LogQuery, PlacementOption, PlanRequest, PlanResponse, ProjectPolicy, SubmissionKind,
+    SubmitJobRequest, WaitQuery, WaitResponse,
 };
 use bella_core::ids::JobId;
 use bella_core::job::{
@@ -235,6 +235,9 @@ pub(crate) async fn submit(
             )?;
             let now = app.now();
             view.warnings = warnings::for_job(&view, reason.as_ref(), now, &thresholds);
+            if view.submission == Some(SubmissionKind::Created) {
+                view.warnings.extend(app.ledger.repeated_failure(&view.id)?);
+            }
             view.warnings.extend(warnings::fleet(
                 &app.ledger,
                 Some(&view.id),
@@ -259,8 +262,8 @@ pub(crate) async fn submit(
         })
         .await?;
     match view.submission {
-        Some(bella_core::api::SubmissionKind::ReplayedRequest) => {}
-        Some(bella_core::api::SubmissionKind::ReusedSuccess) => app.events.touch(),
+        Some(SubmissionKind::ReplayedRequest) => {}
+        Some(SubmissionKind::ReusedSuccess) => app.events.touch(),
         _ => app.changed(),
     }
     info!(
@@ -471,6 +474,19 @@ pub(crate) async fn logs(
     let id: JobId = parse_id(&id)?;
     Ok(Json(
         app.db(move |ledger| ledger.read_logs(&id, &query)).await?,
+    ))
+}
+
+/// `GET /jobs/{id}/evidence`: the lines of a failed job's output that look
+/// like errors. Build output too, and passed through as data.
+pub(crate) async fn evidence(
+    State(app): State<App>,
+    _viewer: Viewer,
+    ApiPath(id): ApiPath,
+) -> ApiResult<Json<FailureEvidence>> {
+    let id: JobId = parse_id(&id)?;
+    Ok(Json(
+        app.db(move |ledger| ledger.failure_evidence(&id)).await?,
     ))
 }
 

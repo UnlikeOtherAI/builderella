@@ -543,6 +543,10 @@ pub struct LogsArgs {
     /// Only the last part of the output, about this many bytes.
     #[arg(long, value_name = "SIZE")]
     pub tail: Option<String>,
+    /// Search the failed step's whole output and print the lines that look
+    /// like errors, numbered, with some context and the end.
+    #[arg(long, conflicts_with_all = ["follow", "step", "tail"])]
+    pub errors: bool,
 }
 
 #[derive(Debug, Args)]

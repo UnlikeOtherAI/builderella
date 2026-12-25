@@ -4,8 +4,8 @@ use crate::client::{Call, Client};
 use crate::error::ClientError;
 use bella_core::api::{
     ArtifactView, CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse,
-    EnvironmentView, ExplainResponse, FleetOverview, IDEMPOTENCY_HEADER, JobView, ListJobsQuery,
-    LogPage, LogQuery, MachineView, MissingObjectsRequest, MissingObjectsResponse,
+    EnvironmentView, ExplainResponse, FailureEvidence, FleetOverview, IDEMPOTENCY_HEADER, JobView,
+    ListJobsQuery, LogPage, LogQuery, MachineView, MissingObjectsRequest, MissingObjectsResponse,
     PairingCodeResponse, PlanRequest, PlanResponse, ProjectPolicy, ProjectView, QueueView,
     RegisterSnapshotRequest, SnapshotView, SubmitJobRequest, TokenResponse, UpdateMachineRequest,
     WaitQuery, WaitResponse, WhoAmI,
@@ -267,6 +267,13 @@ impl Client {
     pub async fn job_logs(&self, id: &JobId, query: &LogQuery) -> Result<LogPage, ClientError> {
         let url = self.endpoint(&["jobs", id.as_str(), "logs"])?;
         self.json(&Call::new(Method::GET, url).query(query)?).await
+    }
+
+    /// `GET /jobs/{id}/evidence`: the lines of a failed job's output that
+    /// look like errors. The text is untrusted output of the build.
+    pub async fn job_evidence(&self, id: &JobId) -> Result<FailureEvidence, ClientError> {
+        let url = self.endpoint(&["jobs", id.as_str(), "evidence"])?;
+        self.json(&Call::new(Method::GET, url)).await
     }
 
     /// `GET /jobs/{id}/artifacts`.

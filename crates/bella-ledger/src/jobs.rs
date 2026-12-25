@@ -232,6 +232,8 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let has_caches = flag(row, 20)?;
     Ok(JobView {
         failure_help: None,
+        failure_errors: None,
+        failure_history: None,
         submission: None,
         cache_status: Some(initial_cache_status(result_cacheable, has_caches)),
         optimization_hints: Vec::new(),
@@ -714,6 +716,8 @@ fn submit(
         phase: JobPhase::Queued,
         outcome: None,
         failure_help: None,
+        failure_errors: None,
+        failure_history: None,
         cleanup: CleanupState::NotStarted,
         cancel_requested: false,
         queue_reason: None,
@@ -1001,7 +1005,7 @@ impl Ledger {
     pub fn job(&self, job: &JobId) -> Result<JobView> {
         self.read(|c| {
             let mut result = view(c, job, true)?;
-            result.failure_help = crate::logs::failure_help(c, &result);
+            crate::failures::annotate(c, &mut result);
             Ok(result)
         })
     }

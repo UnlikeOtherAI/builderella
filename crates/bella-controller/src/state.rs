@@ -121,6 +121,8 @@ pub(crate) struct Shared {
     pub hub: Hub,
     dispatch_wake: Notify,
     pub events: EventBus,
+    /// A job failed and its output has not been searched yet.
+    pub failures: Notify,
     pub enroll_limiter: Mutex<EnrollLimiter>,
     /// Machines that recently did not take a job's offer, each with the time
     /// until which the job is not offered there again, and why.
@@ -182,6 +184,7 @@ impl Shared {
             hub: Hub::new(),
             dispatch_wake: Notify::new(),
             events: EventBus::new(),
+            failures: Notify::new(),
             enroll_limiter: Mutex::new(limiter),
             rejections: Mutex::new(HashMap::new()),
             pending_cancels: Mutex::new(HashMap::new()),

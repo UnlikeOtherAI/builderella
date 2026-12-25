@@ -4,6 +4,7 @@
 mod artifacts;
 mod common;
 mod environments;
+mod failures;
 mod handshake;
 mod identity;
 mod jobs;

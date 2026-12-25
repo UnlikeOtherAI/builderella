@@ -285,6 +285,7 @@ could not, without capturing or uploading anything.
 | `bella job <id>` | Phase, outcome, cleanup, attempts and steps, and the dashboard link. |
 | `bella wait <id> [--timeout D]` | Wait until the job is finished and released; exit with its status, or 3 on timeout. |
 | `bella logs <id> [--follow] [--step S] [--tail SIZE]` | Print the log. `--follow` keeps printing until the output is complete. Log text is untrusted build output. With `--json`, followed text goes to standard error. |
+| `bella logs <id> --errors` | Search the failed step's whole output and print the lines that look like errors, with line numbers, some context and the last 20 lines. |
 | `bella cancel <id>` | Request cancellation. The job ends, and its resources are released, once the worker has stopped and cleaned up. |
 | `bella unpin <id> [--platform P]` / `bella unpin --all` | Clear `--machine` pins on a queued job (submitter or admin) or on every pinned queued job (`--all`, administrators) so the scheduler can place them on any compatible worker. Ad-hoc commands preserve the pinned machine's OS unless `--platform` overrides it. |
 | `bella artifacts <id> [--download DIR]` | List artifacts, or download them below `DIR`, the newest attempt's copy of each path. Each file is verified against its digest and created new: an existing file is never overwritten (exit 2). |
@@ -304,6 +305,7 @@ the job is queued and something is wrong; `bella fleet` carries the fleet's.
 | `no_machine_online` | job | Every machine that could run the job is out of contact. |
 | `queued_too_long` | job | The job has waited longer than `--warn-queued-after`. |
 | `machine_offline` | fleet | An enrolled machine has been out of contact longer than `--warn-offline-after`. |
+| `repeated_failure` | job | On a new job's receipt only: this exact source already failed the same recipe, or the last two or more runs of it all failed with the same errors. The job runs anyway. |
 
 Each warning has a `message`, a `fix` (what to change, and whether the job
 then starts by itself or must be resubmitted), the `since` time and, for
