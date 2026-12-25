@@ -1029,10 +1029,7 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
                         cpu_time_ms: 15_000,
                         memory_current_bytes: 512 * (1 << 20),
                         memory_peak_bytes: GIB,
-                        processes: 0,
-                        disk_bytes: 0,
-                        warm_caches: Vec::new(),
-                        cold_caches: Vec::new(),
+                        ..UsageSummary::default()
                     },
                 },
                 released(),
