@@ -190,6 +190,31 @@ impl Default for LeaseSpec {
     }
 }
 
+/// Scope of a persistent workspace cache pool on a worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheScope {
+    /// Shared across recipes within the same project (for example `target` or `node_modules`).
+    #[default]
+    Project,
+    /// Isolated to this recipe within the project (for example Xcode DerivedData).
+    Recipe,
+}
+
+/// A persistent directory mounted into the materialized workspace for the
+/// duration of an attempt and returned to a worker-local slot pool afterwards.
+/// Each concurrent attempt receives its own exclusive slot, preventing
+/// cross-build corruption while avoiding cold rebuilds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheMount {
+    /// Logical cache key; `[a-z0-9_-]{1..64}`.
+    pub name: String,
+    /// Relative `/`-separated directory path inside the source root.
+    pub path: String,
+    #[serde(default)]
+    pub scope: CacheScope,
+}
+
 /// The fully resolved, frozen specification of a job. Changing a default
 /// later never mutates a job that already carries one of these.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +255,9 @@ pub struct JobSpec {
     pub environment: Option<LeaseSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Persistent workspace cache directories mounted exclusively per attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caches: Vec<CacheMount>,
     /// How long the attempt may continue without controller contact. Capped
     /// by the machine's own `max_disconnected_secs`.
     #[serde(default)]

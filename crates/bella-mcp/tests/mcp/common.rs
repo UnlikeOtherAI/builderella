@@ -59,6 +59,8 @@ pub fn job_view(id: &JobId, phase: JobPhase) -> JobView {
         cancel_requested: false,
         dependency_warnings: Vec::new(),
         warnings: Vec::new(),
+        cache_status: None,
+        optimization_hints: Vec::new(),
         queue_reason: (phase == JobPhase::Queued).then(|| {
             QueueReason::new(
                 QueueReasonCode::WaitingForCapacity,
@@ -170,6 +172,7 @@ pub fn fleet_overview(machines: Vec<MachineView>) -> FleetOverview {
         running: 1,
         environments: 1,
         warnings: Vec::new(),
+        optimization_hints: Vec::new(),
     }
 }
 

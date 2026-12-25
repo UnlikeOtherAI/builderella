@@ -286,6 +286,11 @@ fn cleanup_pass(
     let reported_stopped = record.state == LocalAttemptState::Cleaning
         && report_processes_stopped(core, handle, &method);
 
+    // Return mounted persistent workspace caches to their slot pool after the
+    // scope is proven empty and before the attempt workspace is removed.
+    let preserve_caches = !matches!(handle.stop_reason(), Some(StopReason::DiskExhausted { .. }));
+    core.workspace_caches.release(handle.id(), preserve_caches);
+
     if let Some(workspace) = &record.workspace {
         let path = Path::new(workspace);
         match bella_materialize::remove_tree(path) {
@@ -455,12 +460,15 @@ struct Run<'a> {
     /// When the job's own timeout ends.
     job_deadline: Instant,
     monitor: Option<JoinHandle<()>>,
+    /// Shared persistent `(tool_cache_dir, project_cache_dir)` for steps.
+    shared_caches: Option<(PathBuf, PathBuf)>,
 }
 
 impl<'a> Run<'a> {
     fn new(core: &'a Arc<Core>, handle: &'a Arc<AttemptHandle>) -> Self {
         let offer = handle.offer.clone();
         let workspace = core.work_root.join(short_id(handle.id()));
+        let shared_caches = core.workspace_caches.ensure_shared_dirs(&offer.project_id);
         Self {
             core,
             handle,
@@ -478,6 +486,7 @@ impl<'a> Run<'a> {
             started: false,
             job_deadline: Instant::now() + Duration::from_secs(offer.spec.timeout_secs),
             monitor: None,
+            shared_caches,
             offer,
         }
     }
@@ -681,6 +690,30 @@ impl<'a> Run<'a> {
             });
         }
         self.materialized = true;
+        if !self.offer.spec.caches.is_empty() {
+            let acquired = self.core.workspace_caches.acquire(
+                self.id(),
+                &self.offer.project_id,
+                &self.offer.spec.recipe,
+                &self.src,
+                &self.offer.spec.caches,
+            );
+            for note in &acquired.notes {
+                self.note(SYSTEM_STEP, note);
+            }
+            if !acquired.warm.is_empty() || !acquired.cold.is_empty() {
+                self.note(
+                    SYSTEM_STEP,
+                    &format!(
+                        "workspace caches: warm=[{}], cold=[{}]",
+                        acquired.warm.join(", "),
+                        acquired.cold.join(", ")
+                    ),
+                );
+            }
+            self.handle
+                .set_cache_state(acquired.warm, acquired.cold, acquired.mounted_paths);
+        }
         if self.stopped() {
             return Err(stop_outcome(self.handle));
         }
@@ -857,6 +890,10 @@ impl<'a> Run<'a> {
                 step.cwd.as_deref().unwrap_or(".")
             ));
         }
+        let shared_caches = self
+            .shared_caches
+            .as_ref()
+            .map(|(tool, project)| (tool.as_path(), project.as_path()));
         let spec = ProcessSpec {
             argv,
             cwd,
@@ -867,6 +904,7 @@ impl<'a> Run<'a> {
                 &self.src,
                 &self.tmp,
                 &step.env,
+                shared_caches,
             ),
         };
         let (spawned, identity) = {
@@ -1721,7 +1759,8 @@ fn spawn_monitor(
         .name(format!("bella-disk-{}", short_id(handle.id())))
         .spawn(move || {
             while !handle.is_done() {
-                let used = collect::tree_bytes(&workspace);
+                let excluded = handle.mounted_cache_paths();
+                let used = collect::tree_bytes_excluding(&workspace, &excluded);
                 handle.disk_bytes.store(used, Ordering::SeqCst);
                 if limit > 0 && used > limit {
                     let reason = StopReason::DiskExhausted { used, limit };

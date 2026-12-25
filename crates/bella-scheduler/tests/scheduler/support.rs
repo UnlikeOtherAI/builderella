@@ -103,6 +103,7 @@ pub fn spec(cpus: u64, memory_gib: u64) -> JobSpec {
         outputs: Default::default(),
         environment: None,
         env: BTreeMap::new(),
+        caches: Vec::new(),
         disconnected_continuation_secs: 0,
         parallelism: None,
     }

@@ -181,4 +181,27 @@ describe('Overview', () => {
     await loaded();
     expect(new Set(calls.map((c) => c.method))).toEqual(new Set(['GET']));
   });
+
+  it('surfaces cache coverage and optimization backlog hints', async () => {
+    const fixtures = rawFixtures();
+    fixtures.jobs[0].cache_status = 'uncached';
+    fixtures.jobs[1].cache_status = 'warm_cache';
+    fixtures.fleet.optimization_hints = [
+      {
+        code: 'project_queue_backlog',
+        severity: 'warning',
+        title: '4 queued builds for atlas / ci',
+        message: 'Older queued runs may be superseded.',
+        action: 'Inspect older queued jobs and cancel superseded ones.',
+        related_jobs: [fixtures.jobs[0].id],
+      },
+    ];
+    show({ fixtures });
+    await loaded();
+    const cacheTile = tile('Cache coverage');
+    expect(cacheTile.textContent).toContain('50%');
+    expect(cacheTile.textContent).toContain('1 uncached');
+    expect(cacheTile.getAttribute('href')).toBe('/jobs?show=optimize');
+    expect(cacheTile.className).toContain('tile-warn');
+  });
 });

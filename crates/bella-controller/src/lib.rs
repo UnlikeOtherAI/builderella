@@ -71,6 +71,7 @@ mod error;
 mod fleet;
 mod http;
 mod hub;
+mod optimize;
 mod ratelimit;
 mod server;
 mod state;

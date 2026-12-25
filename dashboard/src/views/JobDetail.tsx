@@ -6,6 +6,7 @@ import { Link, useParams, useSearchParams } from 'react-router';
 import { useArtifacts, useCancelJob, useJob, useNow, useWhoAmI } from '../api/hooks';
 import type { ArtifactView, AttemptView, JobView, StepView } from '../api/schemas';
 import { JobStatus } from '../components/bits';
+import { CacheBadge, CacheMountSummary, OptimizationCallout } from '../components/OptimizationBits';
 import { Icon } from '../components/icons';
 import { JobResult } from '../components/JobResult';
 import { LogViewer } from '../components/LogViewer';
@@ -107,6 +108,12 @@ function JobBody({ job }: { job: JobView }) {
         actions={<CancelAction job={job} />}
       >
         <JobStatus job={job} />
+        {job.cache_status ? (
+          <>
+            <span className="meta-sep" aria-hidden="true" />
+            <CacheBadge status={job.cache_status} compact />
+          </>
+        ) : null}
         <span className="meta-sep" aria-hidden="true" />
         <span>{job.project_name}</span>
         <span className="meta-sep" aria-hidden="true" />
@@ -250,6 +257,7 @@ function OverviewTab({ job, now }: { job: JobView; now: number }) {
           confirmed. Cleanup now: {cleanup.label.toLowerCase()}.
         </Callout>
       ) : null}
+      <OptimizationCallout hints={job.optimization_hints} />
       <JobResult job={job} />
       {job.queue_reason ? (
         <Card title="Why it is waiting">
@@ -306,6 +314,7 @@ function AttemptSummary({ attempt, now, attempts }: { attempt: AttemptView; now:
           )}
         </Fact>
       </Facts>
+      <CacheMountSummary usage={attempt.usage} />
       <Resources attempt={attempt} until={until} />
     </Card>
   );
@@ -325,6 +334,13 @@ function Resources({ attempt, until }: { attempt: AttemptView; until: number }) 
   const averageCpu = wallMs > 0 ? (usage.cpu_time_ms / wallMs) * 1000 : null;
   const peakShare = reserved.memory_bytes > 0 ? usage.memory_peak_bytes / reserved.memory_bytes : null;
   const over = Math.max(usage.memory_peak_bytes - reserved.memory_bytes, 0);
+  const memOverreserved =
+    over === 0 && reserved.memory_bytes >= 2 * 1024 ** 3 && peakShare !== null && peakShare < 0.4;
+  const cpuOverreserved =
+    reserved.cpu_milli >= 2000 &&
+    averageCpu !== null &&
+    wallMs >= 15_000 &&
+    averageCpu / reserved.cpu_milli < 0.35;
   return (
     <div className="table-wrap">
       <table className="table table-compact table-stack">
@@ -350,6 +366,13 @@ function Resources({ attempt, until }: { attempt: AttemptView; until: number }) 
                   {' '}
                   <Chip tone="bad">peak {formatBytes(over)} over</Chip>
                 </>
+              ) : memOverreserved ? (
+                <>
+                  {' '}
+                  <Chip tone="warn" title="Peak memory was under 40% of the reservation">
+                    Over-reserved
+                  </Chip>
+                </>
               ) : null}
             </td>
           </tr>
@@ -361,6 +384,14 @@ function Resources({ attempt, until }: { attempt: AttemptView; until: number }) 
             <td data-label="Used">
               {formatDuration(usage.cpu_time_ms)} of CPU time
               {averageCpu === null ? '' : `, ${formatCpu(averageCpu)} on average`}
+              {cpuOverreserved ? (
+                <>
+                  {' '}
+                  <Chip tone="warn" title="Average CPU was under 35% of the reservation">
+                    Over-reserved
+                  </Chip>
+                </>
+              ) : null}
             </td>
           </tr>
           <tr>
@@ -576,6 +607,17 @@ function DetailsTab({ job, now }: { job: JobView; now: number }) {
           {job.spec ? (
             <Fact label="Attempts allowed">
               {job.spec.max_attempts} ({job.attempts.length} used)
+            </Fact>
+          ) : null}
+          {job.spec && job.spec.caches.length > 0 ? (
+            <Fact label="Declared caches">
+              <span className="chips">
+                {job.spec.caches.map((cache) => (
+                  <Chip key={cache.name} tone="info" title={`Mounted at ${cache.path} (${cache.scope} scope)`}>
+                    {cache.name}: {cache.path} ({cache.scope})
+                  </Chip>
+                ))}
+              </span>
             </Fact>
           ) : null}
           {job.environment_id ? (

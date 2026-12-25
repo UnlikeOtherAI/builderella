@@ -268,6 +268,12 @@ pub struct UsageSummary {
     pub memory_peak_bytes: u64,
     pub processes: u32,
     pub disk_bytes: u64,
+    /// Declared workspace cache mounts whose slot already had warm contents before steps ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warm_caches: Vec<String>,
+    /// Declared workspace cache mounts whose slot started empty (priming run).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold_caches: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

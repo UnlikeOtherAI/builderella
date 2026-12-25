@@ -362,6 +362,8 @@ pub(crate) fn for_fleet(
             since: offline.iter().filter_map(|(m, _)| m.last_seen_at).min(),
         });
     }
+    let (_, backlog_warnings) = crate::optimize::queue_backlog(queued, now);
+    warnings.extend(backlog_warnings);
     warnings
 }
 

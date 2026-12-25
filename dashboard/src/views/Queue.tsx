@@ -8,6 +8,7 @@ import { useFleet, useJobSpec, useJobs, useNow, useQueue } from '../api/hooks';
 import { useActivity } from '../api/live';
 import type { FleetOverview, JobView, ProjectShare, QueueEntry, QueueView as Queue } from '../api/schemas';
 import { JobLink, MachineLink } from '../components/bits';
+import { CacheBadge, OptimizationCallout } from '../components/OptimizationBits';
 import { Icon } from '../components/icons';
 import { QueueReasonView } from '../components/QueueReasonView';
 import {
@@ -61,6 +62,10 @@ export function QueueView() {
           const filtered = project !== '' || priority !== '';
           return (
             <>
+              <OptimizationCallout
+                hints={data.optimization_hints}
+                title="Queue optimization and pruning suggestions"
+              />
               <Card
                 flush
                 title={`Waiting (${filtered ? `${entries.length} of ${data.entries.length}` : data.entries.length})`}
@@ -182,7 +187,10 @@ function WaitingTable({ entries, readAt }: { entries: QueueEntry[]; readAt: numb
                     {entry.position}
                   </td>
                   <td data-label="Job">
-                    <JobLink id={job.id} recipe={job.recipe} />
+                    <span className="chips">
+                      <JobLink id={job.id} recipe={job.recipe} />
+                      {job.cache_status === 'uncached' ? <CacheBadge status={job.cache_status} compact /> : null}
+                    </span>
                   </td>
                   <td data-label="Project">{job.project_name}</td>
                   <td data-label="Priority">
@@ -248,6 +256,11 @@ function WaitingDetail({ job }: { job: JobView }) {
       </div>
       <Facts>
         <Fact label="Submitted by">{sessionLabel(job)}</Fact>
+        {job.cache_status ? (
+          <Fact label="Cache">
+            <CacheBadge status={job.cache_status} hints={job.optimization_hints} />
+          </Fact>
+        ) : null}
         <Fact label="Asks for (peak)">{formatResources(job.envelope.peak)}</Fact>
         <Fact label="Where it may run">
           <Constraints job={job} />

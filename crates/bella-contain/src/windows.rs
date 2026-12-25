@@ -1755,6 +1755,8 @@ impl Scope for JobScope {
             memory_peak_bytes: limits.PeakJobMemoryUsed as u64,
             processes: accounting.ActiveProcesses,
             disk_bytes: 0,
+            warm_caches: Vec::new(),
+            cold_caches: Vec::new(),
         })
     }
 

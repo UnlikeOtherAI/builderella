@@ -183,6 +183,7 @@ fn code_name(code: WarningCode) -> &'static str {
         WarningCode::NoMachineOnline => "no_machine_online",
         WarningCode::QueuedTooLong => "queued_too_long",
         WarningCode::MachineOffline => "machine_offline",
+        WarningCode::ProjectQueueBacklog => "project_queue_backlog",
         WarningCode::Other => "other",
     }
 }

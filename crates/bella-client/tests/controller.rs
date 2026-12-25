@@ -124,6 +124,7 @@ fn spec() -> JobSpec {
         outputs: Default::default(),
         environment: None,
         env: Default::default(),
+        caches: Vec::new(),
         disconnected_continuation_secs: 120,
         parallelism: None,
     }

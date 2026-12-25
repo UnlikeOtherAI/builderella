@@ -1,7 +1,7 @@
 //! Historical execution profiles from comparable, completed attempts.
-//! Provides per-machine service time forecasts and safe historical memory
-//! right-sizing (with exhaustion floors so an OOM/limit hit never shrinks a
-//! reservation).
+//! Provides per-machine service time forecasts and safe historical CPU and
+//! memory right-sizing (with exhaustion/timeout floors so an OOM or timeout
+//! never shrinks a reservation).
 use crate::db::{all_rows, id, opt_json, text, to_json, uint};
 use crate::{Ledger, Result};
 use bella_core::defaults::MIB;
@@ -12,13 +12,39 @@ use bella_core::{MachineId, ProjectId};
 use rusqlite::params;
 use std::collections::BTreeMap;
 
-/// Minimum clean samples with nonzero peak memory before automatic right-sizing
-/// reduces an over-reserved memory envelope.
+/// Minimum clean samples before automatic right-sizing reduces an over-reserved
+/// CPU or memory envelope.
 const RIGHTSIZE_MIN_SAMPLES: usize = 4;
 /// Minimum right-sized memory reservation (512 MiB).
 const RIGHTSIZE_MIN_BYTES: u64 = 512 * MIB;
 /// Rounding quantum for right-sized memory reservations (256 MiB).
 const RIGHTSIZE_QUANTUM_BYTES: u64 = 256 * MIB;
+/// Minimum right-sized CPU reservation (1.0 CPU).
+const RIGHTSIZE_MIN_CPU_MILLI: u64 = 1000;
+/// Rounding quantum for right-sized CPU reservations (0.5 CPU).
+const RIGHTSIZE_QUANTUM_CPU_MILLI: u64 = 500;
+/// Minimum run wall-clock duration (10 seconds) for CPU averaging to count
+/// toward CPU right-sizing (very short jobs can have noisy CPU samples).
+const CPU_RIGHTSIZE_MIN_WALL_MS: u64 = 10_000;
+
+/// Returns `true` when `recipe` represents an ad-hoc command rather than a
+/// named recipe in `builderella.toml`.
+pub fn is_ad_hoc_recipe(recipe: &str) -> bool {
+    recipe.is_empty() || recipe == "(ad-hoc)"
+}
+
+/// Stable signature of an ad-hoc job's commands (step names, kinds, commands,
+/// and working directories), ignoring volatile priority/placement/timeout/env
+/// tweaks so repeated ad-hoc runs share historical speed and sizing profiles.
+pub fn ad_hoc_command_signature(spec: &JobSpec) -> bella_core::Digest {
+    let items: Vec<_> = spec
+        .steps
+        .iter()
+        .map(|s| (&s.name, s.kind, &s.command, &s.cwd))
+        .collect();
+    let bytes = serde_json::to_vec(&items).unwrap_or_default();
+    bella_core::Digest::of_bytes(&bytes)
+}
 
 #[derive(Clone, Default)]
 pub struct Profile {
@@ -29,6 +55,10 @@ pub struct Profile {
     /// consistently peaked well below the declared reservation with zero
     /// memory limit exhaustions. `None` keeps the declared reservation.
     pub suggested_memory_bytes: Option<u64>,
+    /// Safe right-sized CPU reservation in milli-CPUs when recent clean runs
+    /// consistently averaged well below the declared CPU reservation with zero
+    /// timeouts. `None` keeps the declared reservation.
+    pub suggested_cpu_milli: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -55,13 +85,17 @@ fn round_up(value: u64, quantum: u64) -> u64 {
     value.div_ceil(quantum).saturating_mul(quantum)
 }
 
-fn summarize(samples: Vec<Sample>, reserved: u64) -> Profile {
+fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -> Profile {
     let mut workers = BTreeMap::<MachineId, Vec<u64>>::new();
     let mut workers_all = BTreeMap::<MachineId, Vec<u64>>::new();
-    let (mut peaks, mut queue, mut duration, mut cpu, mut disk) =
-        (vec![], vec![], vec![], vec![], vec![]);
+    let (mut peaks, mut queue, mut duration, mut cpu, mut avg_cpus, mut disk) =
+        (vec![], vec![], vec![], vec![], vec![], vec![]);
     let mut exhausted = 0;
+    let mut any_timed_out = false;
     for s in samples {
+        if matches!(s.outcome, Outcome::TimedOut { .. }) {
+            any_timed_out = true;
+        }
         if let Outcome::ResourceExhausted { detail } = &s.outcome
             && detail.starts_with("the attempt hit its memory limit ")
             && let Some(limit) = detail
@@ -92,6 +126,10 @@ fn summarize(samples: Vec<Sample>, reserved: u64) -> Profile {
             }
             if u.cpu_time_ms > 0 {
                 cpu.push(u.cpu_time_ms);
+                if s.duration >= CPU_RIGHTSIZE_MIN_WALL_MS {
+                    let avg_milli = u.cpu_time_ms.saturating_mul(1000).div_ceil(s.duration);
+                    avg_cpus.push(avg_milli);
+                }
             }
         }
     }
@@ -108,7 +146,7 @@ fn summarize(samples: Vec<Sample>, reserved: u64) -> Profile {
         let peak = percentile(&mut peaks, level).max(exhausted);
         let suggested = peak.saturating_add(peak.div_ceil(4));
         let suggested = if peaks.len() < 8 || exhausted > 0 {
-            suggested.max(reserved)
+            suggested.max(reserved_mem)
         } else {
             suggested
         };
@@ -116,16 +154,33 @@ fn summarize(samples: Vec<Sample>, reserved: u64) -> Profile {
     } else {
         report.advice.push(format!("Only {} measured peaks. Keep the declared memory reservation until at least 8 samples are available.",peaks.len()));
     }
-    if peaks.len() >= RIGHTSIZE_MIN_SAMPLES && exhausted == 0 && reserved > RIGHTSIZE_MIN_BYTES {
+    if peaks.len() >= RIGHTSIZE_MIN_SAMPLES && exhausted == 0 && reserved_mem > RIGHTSIZE_MIN_BYTES
+    {
         let level = if peaks.len() < 20 { 100 } else { 95 };
         let peak = percentile(&mut peaks, level);
         // Add 30% safety headroom on top of observed P95/P100 peak, round to
         // 256 MiB, and never shrink below 25% of declared or 512 MiB.
         let with_margin = peak.saturating_add(peak.saturating_mul(30).div_ceil(100));
-        let floor = RIGHTSIZE_MIN_BYTES.max(reserved / 4);
+        let floor = RIGHTSIZE_MIN_BYTES.max(reserved_mem / 4);
         let sized = round_up(with_margin.max(floor), RIGHTSIZE_QUANTUM_BYTES);
-        if sized < reserved {
+        if sized < reserved_mem {
             report.suggested_memory_bytes = Some(sized);
+        }
+    }
+    if avg_cpus.len() >= RIGHTSIZE_MIN_SAMPLES
+        && !any_timed_out
+        && reserved_cpu_milli > RIGHTSIZE_MIN_CPU_MILLI
+    {
+        let level = if avg_cpus.len() < 20 { 100 } else { 95 };
+        let p = percentile(&mut avg_cpus, level);
+        // Builds have bursty compile phases above run-average CPU: add 50%
+        // headroom, round to 0.5 CPU, and never shrink below 1/3 of declared
+        // or 1.0 CPU. Retries always get the full declared reservation.
+        let with_margin = p.saturating_add(p.div_ceil(2));
+        let floor = RIGHTSIZE_MIN_CPU_MILLI.max(reserved_cpu_milli / 3);
+        let sized = round_up(with_margin.max(floor), RIGHTSIZE_QUANTUM_CPU_MILLI);
+        if sized < reserved_cpu_milli {
+            report.suggested_cpu_milli = Some(sized);
         }
     }
     // Prefer samples matching the exact current inventory when enough exist;
@@ -170,13 +225,13 @@ impl Ledger {
                   AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL";
         const RECENT_ADHOC: &str = "WITH recent AS (
                 SELECT id, generation, outcome, queued_at, spec, origin_platform, cleanup, cancel_requested
-                FROM jobs WHERE project_id=?1 AND recipe='' AND phase='finished'
-                ORDER BY finished_seq DESC LIMIT 128)
+                FROM jobs WHERE project_id=?1 AND (recipe='' OR recipe='(ad-hoc)') AND phase='finished'
+                ORDER BY finished_seq DESC LIMIT 96)
                 SELECT a.machine_id, max(0,a.offered_at-j.queued_at),max(0,a.released_at-a.offered_at),
-                       j.outcome,a.usage,coalesce(a.cache_inventory=m.inventory,0)
+                       j.outcome,a.usage,coalesce(a.cache_inventory=m.inventory,0),j.spec
                 FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
                 JOIN machines m ON m.id=a.machine_id
-                WHERE j.spec=?2 AND j.origin_platform=?3 AND j.cleanup='released' AND j.cancel_requested=0
+                WHERE j.origin_platform=?2 AND j.cleanup='released' AND j.cancel_requested=0
                   AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL";
         self.read(|c| {
             let map_row = |r: &rusqlite::Row<'_>| -> Result<Sample> {
@@ -189,7 +244,7 @@ impl Ledger {
                     current_inventory: crate::db::flag(r, 5)?,
                 })
             };
-            let samples = if !spec.recipe.is_empty() {
+            let samples = if !is_ad_hoc_recipe(&spec.recipe) {
                 all_rows(
                     c.conn,
                     RECENT_RECIPE,
@@ -197,14 +252,27 @@ impl Ledger {
                     map_row,
                 )?
             } else {
-                all_rows(
+                let target_sig = ad_hoc_command_signature(spec);
+                let rows = all_rows(
                     c.conn,
                     RECENT_ADHOC,
-                    params![project.as_str(), to_json(spec)?, to_json(&origin)?],
-                    map_row,
-                )?
+                    params![project.as_str(), to_json(&origin)?],
+                    |r| {
+                        let sample = map_row(r)?;
+                        let row_spec: JobSpec = crate::db::from_json(&text(r, 6)?)?;
+                        Ok((sample, row_spec))
+                    },
+                )?;
+                rows.into_iter()
+                    .filter(|(_, row_spec)| ad_hoc_command_signature(row_spec) == target_sig)
+                    .map(|(sample, _)| sample)
+                    .collect()
             };
-            Ok(summarize(samples, spec.envelope.peak.memory_bytes))
+            Ok(summarize(
+                samples,
+                spec.envelope.peak.memory_bytes,
+                spec.envelope.peak.cpu_milli,
+            ))
         })
     }
 }
@@ -227,37 +295,64 @@ mod tests {
     }
     #[test]
     fn estimates_require_evidence_and_exhaustion_is_a_floor() {
-        assert!(summarize(vec![sample(0)], 0).service_ms.is_empty());
-        let profile = summarize((1..=8).map(|n| sample(n << 20)).collect(), 50 << 20);
+        assert!(summarize(vec![sample(0)], 0, 0).service_ms.is_empty());
+        let profile = summarize((1..=8).map(|n| sample(n << 20)).collect(), 50 << 20, 4000);
         assert_eq!(profile.service_ms.values().next(), Some(&100));
         assert!(profile.advice.iter().any(|s| s.contains("10 MiB")));
         let mut failed = sample(0);
         failed.outcome=Outcome::ResourceExhausted{detail:"the attempt hit its memory limit 1 time(s): peak 0 bytes against a limit of 16777216 bytes (1 bytes reserved)".into()};
-        let profile = summarize(vec![failed], 0);
+        let profile = summarize(vec![failed], 0, 0);
         assert!(profile.advice.iter().any(|s| s.contains("20 MiB")));
         assert!(profile.service_ms.is_empty());
     }
 
     #[test]
-    fn historical_memory_rightsizing_shrinks_overreserved_clean_recipes_only() {
+    fn historical_memory_and_cpu_rightsizing_shrink_overreserved_clean_runs_only() {
         const GIB: u64 = 1 << 30;
         // 4 clean runs peaking at 2 GiB against a 10 GiB reservation ->
         // 2 GiB * 1.30 = 2.6 GiB -> rounded up to 2.75 GiB (< 10 GiB).
-        let profile = summarize(vec![sample(2 * GIB); 4], 10 * GIB);
+        let profile = summarize(vec![sample(2 * GIB); 4], 10 * GIB, 4000);
         assert_eq!(profile.suggested_memory_bytes, Some(2 * GIB + 768 * MIB));
 
-        // Any memory limit exhaustion disables automatic shrinking.
+        // 4 clean runs averaging 1.0 CPU over 30s against an 8.0 CPU reservation ->
+        // max(1.0 * 1.5 = 1.5, floor 8/3 = 2.667) -> rounded up to 3.0 CPUs.
+        let mut cpu_sample = sample(2 * GIB);
+        cpu_sample.duration = 30_000;
+        cpu_sample.usage = Some(UsageSummary {
+            memory_peak_bytes: 2 * GIB,
+            cpu_time_ms: 30_000,
+            ..Default::default()
+        });
+        let cpu_profile = summarize(vec![cpu_sample.clone(); 4], 10 * GIB, 8000);
+        assert_eq!(cpu_profile.suggested_cpu_milli, Some(3000));
+
+        // Any timeout disables CPU right-sizing.
+        let mut with_timeout = vec![cpu_sample; 5];
+        let mut timed_out = sample(2 * GIB);
+        timed_out.outcome = Outcome::TimedOut {
+            step: Some("build".into()),
+        };
+        with_timeout.push(timed_out);
+        assert_eq!(
+            summarize(with_timeout, 10 * GIB, 8000).suggested_cpu_milli,
+            None
+        );
+
+        // Any memory limit exhaustion disables automatic memory shrinking.
         let mut samples = vec![sample(2 * GIB); 6];
         let mut failed = sample(2 * GIB);
         failed.outcome = Outcome::ResourceExhausted {
             detail: "the attempt hit its memory limit 1 time(s): peak 0 bytes against a limit of 2147483648 bytes (2147483648 bytes reserved)".into(),
         };
         samples.push(failed);
-        assert_eq!(summarize(samples, 10 * GIB).suggested_memory_bytes, None);
+        assert_eq!(
+            summarize(samples, 10 * GIB, 4000).suggested_memory_bytes,
+            None
+        );
 
         // Fewer than 4 samples never shrink.
         assert_eq!(
-            summarize(vec![sample(2 * GIB); 3], 10 * GIB).suggested_memory_bytes,
+            summarize(vec![sample(2 * GIB); 3], 10 * GIB, 4000).suggested_memory_bytes,
             None
         );
     }

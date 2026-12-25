@@ -247,6 +247,27 @@ pub(crate) fn job_summary(job: &JobView, config: &Config) -> (Map<String, Value>
         lines.extend(warnings.iter().map(|w| format!("warning: {w}")));
         fields.insert("warnings".into(), json!(warnings));
     }
+    if let Some(cache_status) = job.cache_status {
+        let status_tag = tag(&cache_status);
+        fields.insert("cache_status".into(), json!(status_tag));
+        lines.push(format!("cache: {status_tag}"));
+    }
+    if !job.optimization_hints.is_empty() {
+        let hints: Vec<Value> = job
+            .optimization_hints
+            .iter()
+            .take(super::jobs::MAX_WARNINGS)
+            .map(optimization_hint_value)
+            .collect();
+        for hint in job
+            .optimization_hints
+            .iter()
+            .take(super::jobs::MAX_WARNINGS)
+        {
+            lines.push(format!("optimization: {}", message(&hint.line())));
+        }
+        fields.insert("optimization_hints".into(), Value::Array(hints));
+    }
     let mut notes: Vec<&str> = Vec::new();
     if let Some(help) = &job.failure_help {
         fields.insert("failure_help".into(), json!(help));
@@ -352,6 +373,47 @@ pub(crate) fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
+/// Serialize one [`OptimizationHint`] into bounded MCP structured fields.
+pub(crate) fn optimization_hint_value(hint: &bella_core::api::OptimizationHint) -> Value {
+    let mut obj = Map::new();
+    obj.insert("code".into(), json!(tag(&hint.code)));
+    obj.insert("severity".into(), json!(tag(&hint.severity)));
+    obj.insert("title".into(), json!(name(&hint.title)));
+    obj.insert("message".into(), json!(message(&hint.message)));
+    if let Some(action) = &hint.action {
+        obj.insert("action".into(), json!(message(action)));
+    }
+    if !hint.related_jobs.is_empty() {
+        let jobs: Vec<&str> = hint
+            .related_jobs
+            .iter()
+            .take(20)
+            .map(bella_core::JobId::as_str)
+            .collect();
+        obj.insert("related_jobs".into(), json!(jobs));
+    }
+    Value::Object(obj)
+}
+
+pub(crate) fn optimization_hints_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "Deterministic caching, resource-sizing, placement, and queue-backlog advisories for the agent to act on (for example adding caches, lowering bloated reservations, or reviewing older queued jobs to prune).",
+        "items": {
+            "type": "object",
+            "required": ["code", "severity", "title", "message"],
+            "properties": {
+                "code": {"type": "string"},
+                "severity": {"type": "string"},
+                "title": {"type": "string"},
+                "message": {"type": "string"},
+                "action": {"type": "string"},
+                "related_jobs": {"type": "array", "items": {"type": "string"}}
+            }
+        }
+    })
+}
+
 /// JSON Schema properties of [`job_summary`], for output schemas.
 pub(crate) fn job_summary_properties() -> Map<String, Value> {
     let properties = json!({
@@ -363,6 +425,8 @@ pub(crate) fn job_summary_properties() -> Map<String, Value> {
         "settled": {"type": "boolean", "description": "Finished, with its resources released."},
         "machine": {"type": "string", "description": "Machine of the current attempt."},
         "attempts": {"type": "integer"},
+        "cache_status": {"type": "string", "description": "result_hit, shared_running, warm_cache, cold_cache, result_cacheable or uncached."},
+        "optimization_hints": optimization_hints_schema(),
         "dependency_warnings": {"type":"array","items":{"type":"string"}},
         "dependency_warnings_omitted": {"type":"integer"},
         "warnings": {"type":"array","items":{"type":"string"},"description":"What stops this job from making progress, each with its fix: no machine can ever run it, every machine that could is offline, or it has waited too long."},

@@ -100,15 +100,23 @@ async fn pass(
             let mut profiles = HashMap::new();
             for job in &mut state.queue {
                 // Bound speculative reads. Lack of history cannot block dispatch.
-                let Ok(bytes) = (if !job.spec.recipe.is_empty() {
+                let Ok(bytes) = (if !bella_ledger::profile::is_ad_hoc_recipe(&job.spec.recipe) {
                     serde_json::to_vec(&(
                         &job.project,
                         &job.spec.recipe,
                         job.origin_platform,
                         job.spec.envelope.peak.memory_bytes,
+                        job.spec.envelope.peak.cpu_milli,
                     ))
                 } else {
-                    serde_json::to_vec(&(&job.project, job.spec.as_ref(), job.origin_platform))
+                    let sig = bella_ledger::profile::ad_hoc_command_signature(&job.spec);
+                    serde_json::to_vec(&(
+                        &job.project,
+                        sig,
+                        job.origin_platform,
+                        job.spec.envelope.peak.memory_bytes,
+                        job.spec.envelope.peak.cpu_milli,
+                    ))
                 }) else {
                     continue;
                 };
@@ -120,17 +128,26 @@ async fn pass(
                             .unwrap_or_default()
                     });
                     job.service_ms = profile.service_ms.clone();
-                    // Apply historical memory right-sizing only on first attempts;
-                    // retries after a failure or eviction always receive the full
-                    // declared reservation.
-                    if job.attempts_made == 0
-                        && let Some(sized_mem) = profile.suggested_memory_bytes
-                        && sized_mem < job.spec.envelope.peak.memory_bytes
-                    {
-                        let spec = std::sync::Arc::make_mut(&mut job.spec);
-                        spec.envelope.peak.memory_bytes = sized_mem;
-                        spec.envelope.initial.memory_bytes =
-                            spec.envelope.initial.memory_bytes.min(sized_mem);
+                    // Apply historical memory and CPU right-sizing only on first
+                    // attempts; retries after a failure, timeout, or eviction
+                    // always receive the full declared reservation.
+                    if job.attempts_made == 0 {
+                        if let Some(sized_mem) = profile.suggested_memory_bytes
+                            && sized_mem < job.spec.envelope.peak.memory_bytes
+                        {
+                            let spec = std::sync::Arc::make_mut(&mut job.spec);
+                            spec.envelope.peak.memory_bytes = sized_mem;
+                            spec.envelope.initial.memory_bytes =
+                                spec.envelope.initial.memory_bytes.min(sized_mem);
+                        }
+                        if let Some(sized_cpu) = profile.suggested_cpu_milli
+                            && sized_cpu < job.spec.envelope.peak.cpu_milli
+                        {
+                            let spec = std::sync::Arc::make_mut(&mut job.spec);
+                            spec.envelope.peak.cpu_milli = sized_cpu;
+                            spec.envelope.initial.cpu_milli =
+                                spec.envelope.initial.cpu_milli.min(sized_cpu);
+                        }
                     }
                 }
             }

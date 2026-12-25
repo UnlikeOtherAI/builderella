@@ -3,13 +3,83 @@
 
 use bella_contain::Containment;
 use bella_core::machine::{ExecutorInfo, Inventory, OsInfo};
-use bella_core::platform::{Capability, IsolationLevel};
+use bella_core::platform::{Capability, CapabilityState, IsolationLevel};
 use bella_core::resources::EnforcementReport;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 const COMMISSIONING_FILE: &str = "commissioning.json";
 const INVENTORY_FILE: &str = "inventory.json";
+/// Consecutive failed periodic probes required before an already-`Installed`
+/// capability is demoted to `Unhealthy` or removed. Prevents transient probe
+/// timeouts under heavy build load (for example Xcode or Docker probes) from
+/// flapping and stalling the queue.
+pub(crate) const CAPABILITY_DEMOTE_THRESHOLD: u32 = 3;
+
+/// Hysteresis filter for periodic capability refreshes: recovery to `Installed`
+/// publishes immediately, while demotion from `Installed` requires
+/// [`CAPABILITY_DEMOTE_THRESHOLD`] consecutive non-installed observations.
+#[derive(Default)]
+pub(crate) struct CapabilityHysteresis {
+    failure_streaks: BTreeMap<String, u32>,
+}
+
+impl CapabilityHysteresis {
+    /// Reconcile freshly probed `observed` capabilities against `previous`.
+    /// Returns `(effective_capabilities, any_suspect)` where `any_suspect` is
+    /// true when at least one previously healthy capability failed a probe and
+    /// is awaiting confirmation on a faster retry cadence.
+    pub(crate) fn reconcile(
+        &mut self,
+        previous: &[Capability],
+        observed: Vec<Capability>,
+    ) -> (Vec<Capability>, bool) {
+        let mut by_name: BTreeMap<String, Capability> = observed
+            .into_iter()
+            .map(|cap| (cap.name.clone(), cap))
+            .collect();
+        let mut any_suspect = false;
+
+        for prev in previous {
+            if prev.state != CapabilityState::Installed {
+                continue;
+            }
+            let healthy_now = by_name
+                .get(&prev.name)
+                .is_some_and(|cap| cap.state == CapabilityState::Installed);
+            if healthy_now {
+                self.failure_streaks.remove(&prev.name);
+            } else {
+                let streak = self.failure_streaks.entry(prev.name.clone()).or_insert(0);
+                *streak = streak.saturating_add(1);
+                if *streak < CAPABILITY_DEMOTE_THRESHOLD {
+                    tracing::warn!(
+                        capability = %prev.name,
+                        streak = *streak,
+                        threshold = CAPABILITY_DEMOTE_THRESHOLD,
+                        "transient capability probe failure; preserving Installed state pending confirmation"
+                    );
+                    by_name.insert(prev.name.clone(), prev.clone());
+                    any_suspect = true;
+                } else {
+                    self.failure_streaks.remove(&prev.name);
+                }
+            }
+        }
+        // Any newly healthy capability clears any prior failure counter.
+        for (name, cap) in &by_name {
+            if cap.state == CapabilityState::Installed
+                && !previous
+                    .iter()
+                    .any(|p| p.name == *name && p.state == CapabilityState::Installed)
+            {
+                self.failure_streaks.remove(name);
+            }
+        }
+        (by_name.into_values().collect(), any_suspect)
+    }
+}
 
 /// The verified enforcement report of one adapter on one OS build.
 #[derive(Serialize, Deserialize)]
@@ -243,6 +313,45 @@ mod tests {
         // An OS update runs it again.
         executor_info(dir.path(), &adapter, &os("2"));
         assert_eq!(adapter.self_tests.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn capability_hysteresis_dampens_transient_timeouts_and_recovers_immediately() {
+        let xcode_ok = Capability {
+            name: "xcode".into(),
+            version: Some("16.4".into()),
+            state: CapabilityState::Installed,
+            attributes: Default::default(),
+        };
+        let xcode_bad = Capability {
+            name: "xcode".into(),
+            version: None,
+            state: CapabilityState::Unhealthy,
+            attributes: Default::default(),
+        };
+        let mut h = CapabilityHysteresis::default();
+        // Failure 1 and 2 preserve Installed and request fast retry.
+        let (eff1, suspect1) =
+            h.reconcile(std::slice::from_ref(&xcode_ok), vec![xcode_bad.clone()]);
+        assert_eq!(eff1, vec![xcode_ok.clone()]);
+        assert!(suspect1);
+        let (eff2, suspect2) = h.reconcile(&eff1, vec![xcode_bad.clone()]);
+        assert_eq!(eff2, vec![xcode_ok.clone()]);
+        assert!(suspect2);
+        // Recovery before threshold resets the streak immediately.
+        let (eff_rec, suspect_rec) = h.reconcile(&eff2, vec![xcode_ok.clone()]);
+        assert_eq!(eff_rec, vec![xcode_ok.clone()]);
+        assert!(!suspect_rec);
+        // Three consecutive failures demote cleanly.
+        let (e1, _) = h.reconcile(&eff_rec, vec![xcode_bad.clone()]);
+        let (e2, _) = h.reconcile(&e1, vec![xcode_bad.clone()]);
+        let (e3, s3) = h.reconcile(&e2, vec![xcode_bad.clone()]);
+        assert_eq!(e3, vec![xcode_bad.clone()]);
+        assert!(!s3);
+        // Recovery from Unhealthy -> Installed publishes on the very first probe.
+        let (e4, s4) = h.reconcile(&e3, vec![xcode_ok.clone()]);
+        assert_eq!(e4, vec![xcode_ok]);
+        assert!(!s4);
     }
 
     #[test]

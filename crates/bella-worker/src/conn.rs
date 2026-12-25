@@ -50,11 +50,24 @@ pub(crate) async fn run(
 /// Probe away from the heartbeat, protection and connection loops. A slow
 /// probe can finish after shutdown starts, but it holds no core or directory
 /// lock and cannot publish anything on its own.
+///
+/// Applies capability hysteresis: when a previously healthy capability fails a
+/// probe (for example timing out under heavy CPU load), retries on a 60s
+/// confirmation cadence instead of flapping immediately to `Unhealthy`.
 async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
+    let mut hysteresis = crate::inventory::CapabilityHysteresis::default();
+    let mut next_interval = Duration::from_secs(10 * 60);
     loop {
-        tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        tokio::time::sleep(next_interval).await;
         match blocking(|| bella_probe::detect_capabilities(&Default::default())).await {
-            Ok(capabilities) => {
+            Ok(observed) => {
+                let previous = core.inventory.borrow().capabilities.clone();
+                let (capabilities, any_suspect) = hysteresis.reconcile(&previous, observed);
+                next_interval = if any_suspect {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::from_secs(10 * 60)
+                };
                 let worker = core.clone();
                 let dir = data_dir.to_owned();
                 if let Err(error) = blocking(move || {
@@ -65,7 +78,10 @@ async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
                     tracing::warn!(%error, "could not publish worker capabilities");
                 }
             }
-            Err(error) => tracing::warn!(%error, "could not refresh worker capabilities"),
+            Err(error) => {
+                tracing::warn!(%error, "could not refresh worker capabilities");
+                next_interval = Duration::from_secs(10 * 60);
+            }
         }
     }
 }

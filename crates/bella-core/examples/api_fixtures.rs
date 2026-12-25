@@ -552,6 +552,7 @@ fn spec(recipe: &str, priority: Priority, peak: ResourceVector, steps: Vec<StepS
         outputs: OutputSpec::default(),
         environment: None,
         env: BTreeMap::new(),
+        caches: Vec::new(),
         disconnected_continuation_secs: 300,
         parallelism: None,
     }
@@ -759,6 +760,8 @@ fn job(key: &str, project: &Project, spec: JobSpec, phase: JobPhase, age_secs: u
         cancel_requested: false,
         dependency_warnings: Vec::new(),
         warnings: Vec::new(),
+        cache_status: None,
+        optimization_hints: Vec::new(),
         queue_reason: None,
         envelope: spec.envelope.clone(),
         created_at: ago(age_secs),
@@ -831,6 +834,8 @@ fn usage(cpu_time_secs: u64, current: u64, peak: u64, processes: u32) -> UsageSu
         memory_peak_bytes: peak,
         processes,
         disk_bytes: 6 * GIB,
+        warm_caches: Vec::new(),
+        cold_caches: Vec::new(),
     }
 }
 
@@ -2233,6 +2238,7 @@ fn fixtures() -> Fixtures {
             })
             .collect(),
         shares,
+        optimization_hints: Vec::new(),
     };
 
     let environments = environments(&placed);
@@ -2250,6 +2256,7 @@ fn fixtures() -> Fixtures {
             .count() as u32,
         machines,
         warnings: Vec::new(),
+        optimization_hints: Vec::new(),
     };
 
     let events = events(&placed);

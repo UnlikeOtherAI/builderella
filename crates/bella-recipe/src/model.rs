@@ -1,7 +1,7 @@
 //! A parsed and validated `builderella.toml`.
 
 use crate::issue::{Issue, Pos};
-use bella_core::job::{CloudMode, LeaseSpec, Priority, RetryClass, StepSpec};
+use bella_core::job::{CacheMount, CloudMode, LeaseSpec, Priority, RetryClass, StepSpec};
 use bella_core::platform::Compatibility;
 use bella_core::resources::ResourceEnvelope;
 use std::collections::BTreeMap;
@@ -94,6 +94,8 @@ pub struct Recipe {
     pub test_reports: Vec<String>,
     /// Environment for every step.
     pub env: BTreeMap<String, String>,
+    /// Persistent workspace cache mounts managed by the worker.
+    pub caches: Vec<CacheMount>,
     /// `Some` keeps the services alive after the other steps finish. Only
     /// present when the recipe has at least one service.
     pub environment: Option<LeaseSpec>,

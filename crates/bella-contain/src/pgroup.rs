@@ -1040,6 +1040,8 @@ impl Scope for PgScope {
             memory_peak_bytes: state.peak_memory_bytes,
             processes: census.count(),
             disk_bytes: 0,
+            warm_caches: Vec::new(),
+            cold_caches: Vec::new(),
         })
     }
 

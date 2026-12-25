@@ -8,6 +8,7 @@ import { useEnvironments, useFleet, useJobs, useNow, useQueue } from '../api/hoo
 import { useActivity, useLive } from '../api/live';
 import type { EventRecord, FleetOverview, JobView, QueueView } from '../api/schemas';
 import { JobLink, MachineLink, Platform } from '../components/bits';
+import { CacheBadge } from '../components/OptimizationBits';
 import { Icon, type IconName } from '../components/icons';
 import { MiniLoad } from '../components/LoadBar';
 import {
@@ -137,7 +138,7 @@ function RunningCardBody({
           context="The job list could not be read, so times may be missing."
         />
       ) : null}
-      <NowList rows={[...rows.launching, ...rows.running]} />
+      <NowList rows={[...rows.launching, ...rows.running]} jobs={active.data} />
     </>
   );
 }
@@ -244,6 +245,13 @@ function Headlines({
   const longest = queue.data ? longestWait(queue.data) : undefined;
   const age = Math.max(Date.now() - queue.dataUpdatedAt, 0);
   const failures = recent.data ? failuresSince(recent.data, now - HOUR, RECENT_LIMIT) : undefined;
+  const cacheStats = useMemo(() => {
+    const tracked = (recent.data ?? []).filter((job) => job.cache_status !== null && job.cache_status !== undefined);
+    const uncached = tracked.filter((job) => job.cache_status === 'uncached').length;
+    const cached = tracked.length - uncached;
+    const percent = tracked.length > 0 ? Math.round((cached / tracked.length) * 100) : null;
+    return { total: tracked.length, cached, uncached, percent };
+  }, [recent.data]);
 
   return (
     <dl className="tiles" aria-label="Fleet in numbers">
@@ -319,6 +327,26 @@ function Headlines({
           />
         </dd>
       </div>
+      <div>
+        <dt className="sr-only">Cache coverage</dt>
+        <dd>
+          <Tile
+            label="Cache coverage"
+            icon="box"
+            to="/jobs?show=optimize"
+            query={recent}
+            value={cacheStats.percent !== null ? `${cacheStats.percent}%` : '—'}
+            detail={
+              cacheStats.total === 0
+                ? 'no cache data'
+                : cacheStats.uncached > 0
+                  ? `${cacheStats.uncached} uncached`
+                  : `all ${cacheStats.total} cached`
+            }
+            tone={cacheStats.uncached > 0 ? 'warn' : undefined}
+          />
+        </dd>
+      </div>
     </dl>
   );
 }
@@ -386,8 +414,9 @@ function Elapsed({ since, now }: { since: Since | null; now: number }) {
 /** Running jobs listed here; the rest are on the Jobs page. */
 export const NOW_SHOWN = 6;
 
-function NowList({ rows }: { rows: AttemptRow[] }) {
+function NowList({ rows, jobs }: { rows: AttemptRow[]; jobs: JobView[] | undefined }) {
   const now = useNow(1000);
+  const jobById = useMemo(() => new Map((jobs ?? []).map((job) => [job.id, job])), [jobs]);
   if (rows.length === 0) {
     return (
       <Empty title="Nothing is running" icon="activity">
@@ -402,13 +431,17 @@ function NowList({ rows }: { rows: AttemptRow[] }) {
         const status = phaseStatus(row.attempt.phase);
         const shown = row.accepted ? { ...status, precise: 'Accepted by the machine, starting' } : status;
         const launching = status.key === 'launching';
+        const job = jobById.get(row.attempt.job_id);
         return (
           <li key={row.attempt.attempt_id} className="row now-row">
             <span className="row-status">
               <StatusBadge status={shown} live />
             </span>
             <span className="row-main">
-              <JobLink id={row.attempt.job_id} recipe={row.attempt.recipe} />
+              <span className="chips">
+                <JobLink id={row.attempt.job_id} recipe={row.attempt.recipe} />
+                {job?.cache_status === 'uncached' ? <CacheBadge status={job.cache_status} compact /> : null}
+              </span>
               <span className="row-sub">
                 {row.attempt.project_name} on <MachineLink id={row.machineId} name={row.machineName} />
                 {row.attempt.uncertain ? <span className="text-warn"> · out of contact</span> : null}

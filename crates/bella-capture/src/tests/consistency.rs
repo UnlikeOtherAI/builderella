@@ -254,6 +254,7 @@ fn a31_concurrent_captures_do_not_collide() {
                         let tuning = Tuning {
                             spool_memory: 4096,
                             hooks: None,
+                            stat_cache_path: None,
                         };
                         engine::run(roots, policy, store, None, &SystemClock, &tuning)
                     } else {

@@ -3,6 +3,7 @@
 use super::{ApiJson, ApiPath, CONTROLLER_VERSION, parse_id};
 use crate::auth::{Admin, Viewer};
 use crate::error::{ApiResult, Failure};
+use crate::optimize;
 use crate::state::App;
 use crate::warnings;
 use axum::Json;
@@ -35,7 +36,16 @@ pub(crate) async fn overview(
     let mut overview = app
         .db(move |ledger| {
             let mut overview = ledger.fleet_overview(CONTROLLER_VERSION, reconciling)?;
-            overview.warnings = warnings::fleet(ledger, None, now, &thresholds)?;
+            let queued_views: Vec<bella_core::api::JobView> = ledger
+                .queue_view()?
+                .entries
+                .into_iter()
+                .map(|entry| entry.job)
+                .collect();
+            overview.warnings =
+                warnings::for_fleet(&queued_views, &overview.machines, None, now, &thresholds);
+            let (backlog_hints, _) = optimize::queue_backlog(&queued_views, now);
+            overview.optimization_hints = backlog_hints;
             Ok(overview)
         })
         .await?;
@@ -196,7 +206,12 @@ pub(crate) async fn queue(State(app): State<App>, _viewer: Viewer) -> ApiResult<
     let now = app.now();
     for entry in &mut view.entries {
         warnings::annotate(&mut entry.job, now, &app.tuning.warnings);
+        optimize::annotate_job(&mut entry.job, now);
     }
+    let queued_jobs: Vec<bella_core::api::JobView> =
+        view.entries.iter().map(|e| e.job.clone()).collect();
+    let (backlog_hints, _) = optimize::queue_backlog(&queued_jobs, now);
+    view.optimization_hints = backlog_hints;
     Ok(Json(view))
 }
 

@@ -61,7 +61,7 @@ mod jobs;
 mod logs;
 mod machines;
 mod phase;
-mod profile;
+pub mod profile;
 mod projects;
 pub use profile::Profile;
 mod reconcile;

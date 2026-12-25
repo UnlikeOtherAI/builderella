@@ -351,8 +351,17 @@ pub(super) fn status(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
             .map(|warning| message(&warning.line()))
             .collect();
         lines.extend(warnings.iter().map(|warning| format!("warning: {warning}")));
+        let hints: Vec<Value> = job
+            .optimization_hints
+            .iter()
+            .take(MAX_WARNINGS)
+            .map(render::optimization_hint_value)
+            .collect();
+        for hint in job.optimization_hints.iter().take(MAX_WARNINGS) {
+            lines.push(format!("optimization: {}", message(&hint.line())));
+        }
         jobs.push(json!({"job_id":id,"task":name(&job.recipe),"phase":job.phase,"outcome":job.outcome,
-            "machine":job.current_attempt().map(|a|name(&a.machine_name)),"cleanup":job.cleanup,"failure_help":job.failure_help,"snapshot_id":job.snapshot_id,"warnings":warnings}));
+            "machine":job.current_attempt().map(|a|name(&a.machine_name)),"cleanup":job.cleanup,"failure_help":job.failure_help,"snapshot_id":job.snapshot_id,"warnings":warnings,"cache_status":job.cache_status,"optimization_hints":hints}));
     }
     Ok(Output::new(
         lines,
@@ -454,6 +463,8 @@ pub(super) fn submit_output() -> Value {
         "excluded_secrets": {"type": "array", "items": {"type": "string"}, "description": "Paths left out of the snapshot because they match a secret pattern."},
         "excluded_secrets_omitted": {"type": "integer"},
         "warnings": {"type": "array", "items": {"type": "string"}},
+        "cache_status": {"type": "string", "description": "result_hit, shared_running, warm_cache, cold_cache, result_cacheable or uncached."},
+        "optimization_hints": render::optimization_hints_schema(),
         "idempotency_key": {"type": "string"},
         "last_event": {"type": "integer"},
         "dashboard_url": {"type": "string"},
@@ -595,6 +606,23 @@ pub(super) fn submit(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
         lines.push(format!("warning: {warning}"));
     }
     fields.insert("warnings".into(), json!(warnings));
+    if let Some(cache_status) = job.cache_status {
+        let status_tag = tag(&cache_status);
+        fields.insert("cache_status".into(), json!(status_tag));
+        lines.push(format!("cache: {status_tag}"));
+    }
+    if !job.optimization_hints.is_empty() {
+        let hints: Vec<Value> = job
+            .optimization_hints
+            .iter()
+            .take(MAX_WARNINGS)
+            .map(render::optimization_hint_value)
+            .collect();
+        for hint in job.optimization_hints.iter().take(MAX_WARNINGS) {
+            lines.push(format!("optimization: {}", message(&hint.line())));
+        }
+        fields.insert("optimization_hints".into(), Value::Array(hints));
+    }
 
     fields.insert("idempotency_key".into(), json!(idempotency_key));
     lines.push(format!("idempotency_key: {idempotency_key}"));

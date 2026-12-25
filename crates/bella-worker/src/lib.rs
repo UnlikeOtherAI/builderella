@@ -74,6 +74,7 @@ mod reclaim;
 mod runner;
 mod selftest;
 mod spool;
+mod workspace_cache;
 
 pub use crate::core::{TelemetrySource, WorkerError};
 pub use enroll::{

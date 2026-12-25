@@ -4,6 +4,7 @@ use crate::enumerate::{Candidate, Class, Listing, Rules, enumerate, first_differ
 use crate::error::CaptureError;
 use crate::git;
 use crate::read::{DirCache, Observed, Sig, SpoolError, Spooled, observe};
+use crate::stat_cache::{RACY_MTIME_WINDOW, StatCache, StatEntry};
 use crate::{CaptureBarrier, CapturePolicy, CaptureResult, CaptureStats, RootSpec};
 use bella_core::snapshot::{
     Consistency, Entry, Manifest, ManifestError, RootManifest, RootProvenance, SnapshotMeta,
@@ -16,6 +17,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 /// Reads of one file before giving up: the first and three retries.
 pub(crate) const READ_ATTEMPTS: u32 = 4;
@@ -36,6 +38,8 @@ pub(crate) struct Tuning<'a> {
     /// Bytes of one file kept in memory before spooling to a temporary file.
     pub spool_memory: usize,
     pub hooks: Option<&'a dyn Hooks>,
+    /// Optional path to a persistent local stat-to-digest cache.
+    pub stat_cache_path: Option<&'a Path>,
 }
 
 impl Default for Tuning<'_> {
@@ -43,6 +47,7 @@ impl Default for Tuning<'_> {
         Self {
             spool_memory: 4 * 1024 * 1024,
             hooks: None,
+            stat_cache_path: None,
         }
     }
 }
@@ -133,10 +138,24 @@ pub(crate) fn run(
         }
     }
 
+    let mut stat_cache = tuning.stat_cache_path.map(StatCache::load);
+    let racy_cutoff = SystemTime::now()
+        .checked_sub(RACY_MTIME_WINDOW)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+
     let mut carried = Carried::default();
     let mut last_change = String::new();
     for pass in 1..=MAX_PASSES {
-        let done = capture_pass(roots, policy, &rules, store, tuning, &mut carried)?;
+        let done = capture_pass(
+            roots,
+            policy,
+            &rules,
+            store,
+            tuning,
+            stat_cache.as_mut(),
+            racy_cutoff,
+            &mut carried,
+        )?;
         if let Some(hooks) = tuning.hooks {
             hooks.before_verify(pass);
         }
@@ -147,6 +166,9 @@ pub(crate) fn run(
             }
             None => {
                 let result = describe(done, consistency, clock, &carried, pass, warnings)?;
+                if let (Some(path), Some(cache)) = (tuning.stat_cache_path, stat_cache.as_ref()) {
+                    cache.save(path);
+                }
                 // The barrier is released only now, after verification.
                 drop(guard);
                 return Ok(result);
@@ -159,12 +181,15 @@ pub(crate) fn run(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_pass(
     roots: &[RootSpec],
     policy: &CapturePolicy,
     rules: &Rules,
     store: &dyn ObjectStore,
     tuning: &Tuning<'_>,
+    mut stat_cache: Option<&mut StatCache>,
+    racy_cutoff: SystemTime,
     carried: &mut Carried,
 ) -> Result<Vec<RootPass>, CaptureError> {
     let mut listings = Vec::with_capacity(roots.len());
@@ -185,7 +210,7 @@ fn capture_pass(
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        let (observed, entries, warnings) =
+        let (observed, entries, warnings, stat_updates) =
             if tuning.hooks.is_none() && listing.candidates.len() >= 32 {
                 capture_root_parallel(
                     &root.path,
@@ -194,6 +219,8 @@ fn capture_pass(
                     policy,
                     store,
                     tuning,
+                    stat_cache.as_deref(),
+                    racy_cutoff,
                     carried,
                     &mut total_bytes,
                 )?
@@ -205,6 +232,9 @@ fn capture_pass(
                     policy,
                     store,
                     tuning,
+                    stat_cache: stat_cache.as_deref(),
+                    racy_cutoff,
+                    stat_updates: Vec::new(),
                     carried: &mut *carried,
                     total_bytes: &mut total_bytes,
                     dirs: DirCache::default(),
@@ -218,8 +248,11 @@ fn capture_pass(
                     entries.extend(entry);
                     observed.push(seen);
                 }
-                (observed, entries, reader.warnings)
+                (observed, entries, reader.warnings, reader.stat_updates)
             };
+        if let Some(cache) = stat_cache.as_deref_mut() {
+            cache.merge(stat_updates);
+        }
         done.push(RootPass {
             listing,
             observed,
@@ -235,7 +268,12 @@ fn capture_pass(
     Ok(done)
 }
 
-type RootCapture = (Vec<Observed>, Vec<Entry>, Vec<String>);
+type RootCapture = (
+    Vec<Observed>,
+    Vec<Entry>,
+    Vec<String>,
+    Vec<(String, StatEntry)>,
+);
 
 #[allow(clippy::too_many_arguments)]
 fn capture_root_parallel(
@@ -245,6 +283,8 @@ fn capture_root_parallel(
     policy: &CapturePolicy,
     store: &dyn ObjectStore,
     tuning: &Tuning<'_>,
+    stat_cache: Option<&StatCache>,
+    racy_cutoff: SystemTime,
     carried: &mut Carried,
     total_bytes: &mut u64,
 ) -> Result<RootCapture, CaptureError> {
@@ -288,10 +328,12 @@ fn capture_root_parallel(
     let running_bytes = AtomicU64::new(*total_bytes);
     const CHUNK: usize = 16;
 
-    let run_worker = || -> (Vec<(usize, SlotOutcome)>, Carried) {
+    type WorkerBatch = (Vec<(usize, SlotOutcome)>, Carried, Vec<(String, StatEntry)>);
+    let run_worker = || -> WorkerBatch {
         let mut local_carried = Carried::default();
         let mut dirs = DirCache::default();
         let mut out = Vec::new();
+        let mut local_stat_updates = Vec::new();
         loop {
             let start = next.fetch_add(CHUNK, Ordering::Relaxed);
             if start >= n || start > first_failed.load(Ordering::Relaxed) {
@@ -311,6 +353,9 @@ fn capture_root_parallel(
                     policy,
                     store,
                     tuning,
+                    stat_cache,
+                    racy_cutoff,
+                    stat_updates: Vec::new(),
                     carried: &mut local_carried,
                     total_bytes: &mut single_bytes,
                     dirs: std::mem::take(&mut dirs),
@@ -326,6 +371,7 @@ fn capture_root_parallel(
                     policy.max_total_bytes,
                 );
                 dirs = reader.dirs;
+                local_stat_updates.extend(reader.stat_updates);
                 match outcome {
                     Ok(Some((entry, observed, file_bytes))) => {
                         let warning = reader.warnings.into_iter().next();
@@ -357,10 +403,10 @@ fn capture_root_parallel(
                 }
             }
         }
-        (out, local_carried)
+        (out, local_carried, local_stat_updates)
     };
 
-    let worker_results: Vec<(Vec<(usize, SlotOutcome)>, Carried)> = if workers <= 1 {
+    let worker_results: Vec<WorkerBatch> = if workers <= 1 {
         vec![run_worker()]
     } else {
         std::thread::scope(|scope| {
@@ -380,11 +426,13 @@ fn capture_root_parallel(
     };
 
     let mut slots: Vec<Option<SlotOutcome>> = (0..n).map(|_| None).collect();
-    for (batch, local_carried) in worker_results {
+    let mut stat_updates = Vec::new();
+    for (batch, local_carried, updates) in worker_results {
         carried.objects_stored += local_carried.objects_stored;
         carried.bytes_stored += local_carried.bytes_stored;
         carried.objects_reused += local_carried.objects_reused;
         carried.read_retries += local_carried.read_retries;
+        stat_updates.extend(updates);
         for (idx, outcome) in batch {
             slots[idx] = Some(outcome);
         }
@@ -437,7 +485,7 @@ fn capture_root_parallel(
             }
         }
     }
-    Ok((observed, entries, warnings))
+    Ok((observed, entries, warnings, stat_updates))
 }
 
 fn capture_one_parallel(
@@ -490,6 +538,25 @@ fn capture_one_parallel(
         };
         if sig.len > limit {
             return Err(too_large(sig.len));
+        }
+        // Fast path: unchanged file whose signature matches the local stat cache
+        // and whose bytes are already present in the local store skips reading & hashing.
+        if let Some(digest) = reader.try_stat_cache(candidate, &sig) {
+            let prev = running_bytes.fetch_add(sig.len, Ordering::Relaxed);
+            if prev.saturating_add(sig.len) > max_total_bytes {
+                *reader.total_bytes = sig.len;
+                return Ok(None);
+            }
+            reader.carried.objects_reused += 1;
+            let entry = Entry::File {
+                path: candidate.rel.clone(),
+                digest,
+                size: sig.len,
+                executable: sig
+                    .executable()
+                    .unwrap_or(candidate.index_mode == Some(git::MODE_EXECUTABLE)),
+            };
+            return Ok(Some((Some(entry), before, sig.len)));
         }
         let read = Spooled::read(&candidate.abs, limit, reader.tuning.spool_memory, || {});
         let mut spooled = match read {
@@ -569,6 +636,7 @@ fn capture_one_parallel(
             reader.carried.bytes_stored += len;
         }
         let file_bytes = spooled.len;
+        reader.remember_stat_cache(candidate, &sig, &spooled.digest);
         let entry = Entry::File {
             path: candidate.rel.clone(),
             digest: spooled.digest.clone(),
@@ -620,6 +688,9 @@ struct Reader<'a> {
     policy: &'a CapturePolicy,
     store: &'a dyn ObjectStore,
     tuning: &'a Tuning<'a>,
+    stat_cache: Option<&'a StatCache>,
+    racy_cutoff: SystemTime,
+    stat_updates: Vec<(String, StatEntry)>,
     carried: &'a mut Carried,
     total_bytes: &'a mut u64,
     dirs: DirCache,
@@ -629,6 +700,49 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    fn try_stat_cache(&self, candidate: &Candidate, sig: &Sig) -> Option<bella_core::ids::Digest> {
+        if self.tuning.hooks.is_some() || candidate.index_mode == Some(git::MODE_SYMLINK) {
+            return None;
+        }
+        let cache = self.stat_cache?;
+        let key = sig.stat_key(self.racy_cutoff)?;
+        let entry = cache.get(&candidate.abs)?;
+        if entry.key != key {
+            return None;
+        }
+        if sig.len <= git::LFS_POINTER_MAX_BYTES && !entry.not_lfs {
+            return None;
+        }
+        if !self.store.contains(&entry.digest).unwrap_or(false) {
+            return None;
+        }
+        Some(entry.digest.clone())
+    }
+
+    fn remember_stat_cache(
+        &mut self,
+        candidate: &Candidate,
+        sig: &Sig,
+        digest: &bella_core::ids::Digest,
+    ) {
+        if self.stat_cache.is_none() || candidate.index_mode == Some(git::MODE_SYMLINK) {
+            return;
+        }
+        let Some(key) = sig.stat_key(self.racy_cutoff) else {
+            return;
+        };
+        let Some(path_str) = candidate.abs.to_str() else {
+            return;
+        };
+        self.stat_updates.push((
+            path_str.to_string(),
+            StatEntry {
+                key,
+                digest: digest.clone(),
+                not_lfs: true,
+            },
+        ));
+    }
     /// Capture one candidate: the manifest entry, if the path holds
     /// something to record, and what was observed there.
     fn capture(
@@ -680,6 +794,25 @@ impl Reader<'_> {
             };
             if sig.len > limit {
                 return Err(too_large(sig.len));
+            }
+            if let Some(digest) = self.try_stat_cache(candidate, &sig) {
+                *self.total_bytes += sig.len;
+                if *self.total_bytes > self.policy.max_total_bytes {
+                    return Err(CaptureError::TotalTooLarge {
+                        path: shown,
+                        limit: self.policy.max_total_bytes,
+                    });
+                }
+                self.carried.objects_reused += 1;
+                let entry = Entry::File {
+                    path: candidate.rel.clone(),
+                    digest,
+                    size: sig.len,
+                    executable: sig
+                        .executable()
+                        .unwrap_or(candidate.index_mode == Some(git::MODE_EXECUTABLE)),
+                };
+                return Ok((Some(entry), before));
             }
             let hooks = self.tuning.hooks;
             let opened = || {
@@ -820,6 +953,7 @@ impl Reader<'_> {
             self.carried.bytes_stored += len;
         }
 
+        self.remember_stat_cache(candidate, sig, &spooled.digest);
         Ok(Entry::File {
             path: candidate.rel.clone(),
             digest: spooled.digest.clone(),

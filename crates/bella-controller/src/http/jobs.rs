@@ -6,6 +6,7 @@ use crate::auth::{Developer, Viewer};
 use crate::checks::resolve_machine_pin;
 use crate::error::{ApiResult, Failure};
 use crate::fleet::{fleet_state, fleet_state_for_planning, machine_names, unborn_project};
+use crate::optimize;
 use crate::state::App;
 use crate::sweeps::send_cancel;
 use crate::warnings;
@@ -240,6 +241,20 @@ pub(crate) async fn submit(
                 now,
                 &thresholds,
             )?);
+            optimize::annotate_job(&mut view, now);
+            let queued_views: Vec<JobView> = app
+                .ledger
+                .queue_view()?
+                .entries
+                .into_iter()
+                .map(|entry| entry.job)
+                .collect();
+            let (backlog_hints, _) = optimize::queue_backlog(&queued_views, now);
+            for hint in backlog_hints {
+                if hint.title.contains(&view.project_name) {
+                    view.optimization_hints.push(hint);
+                }
+            }
             Ok(view)
         })
         .await?;
@@ -268,6 +283,7 @@ pub(crate) async fn list(
     let now = app.now();
     for job in &mut jobs {
         warnings::annotate(job, now, &app.tuning.warnings);
+        optimize::annotate_job(job, now);
     }
     Ok(Json(jobs))
 }
@@ -280,7 +296,9 @@ pub(crate) async fn show(
 ) -> ApiResult<Json<JobView>> {
     let id: JobId = parse_id(&id)?;
     let mut job = app.db(move |ledger| ledger.job(&id)).await?;
-    warnings::annotate(&mut job, app.now(), &app.tuning.warnings);
+    let now = app.now();
+    warnings::annotate(&mut job, now, &app.tuning.warnings);
+    optimize::annotate_job(&mut job, now);
     Ok(Json(job))
 }
 
@@ -304,7 +322,9 @@ pub(crate) async fn wait(
     loop {
         let wanted = id.clone();
         let mut job = app.db(move |ledger| ledger.job(&wanted)).await?;
-        warnings::annotate(&mut job, app.now(), &app.tuning.warnings);
+        let now = app.now();
+        warnings::annotate(&mut job, now, &app.tuning.warnings);
+        optimize::annotate_job(&mut job, now);
         let done = match query.after_event {
             Some(after) => job.last_event > after,
             None => job.outcome.is_some() || job.phase.is_terminal(),
@@ -593,8 +613,22 @@ pub(crate) async fn explain(
                         "the job is queued behind more jobs than one scheduling pass considers",
                     )
                 });
+            let mut sug = suggestions(reason.code);
+            let queued_views: Vec<JobView> = app
+                .ledger
+                .queue_view()?
+                .entries
+                .into_iter()
+                .map(|entry| entry.job)
+                .collect();
+            let (backlog_hints, _) = optimize::queue_backlog(&queued_views, app.now());
+            for hint in backlog_hints {
+                if hint.title.contains(&job.project_name) {
+                    sug.push(hint.line());
+                }
+            }
             Ok(ExplainResponse {
-                suggestions: suggestions(reason.code),
+                suggestions: sug,
                 reason,
                 job_id: job.id,
                 phase: job.phase,
@@ -760,6 +794,7 @@ mod tests {
             outputs: Default::default(),
             environment: None,
             env: Default::default(),
+            caches: Vec::new(),
             disconnected_continuation_secs: 0,
             parallelism: None,
         }

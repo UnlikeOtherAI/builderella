@@ -126,8 +126,22 @@ timeout = "90m"
 artifacts = ["target/release/bella"]
 steps = [
   { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-x64.tar.gz; curl -fsSLO --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/$f; curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-x64 .node" },
-  { name = "dashboard", needs = ["node"], cwd = "dashboard", run = "set -eu; PATH=\"$PWD/../.node/bin:$PATH\"; npm ci; npm run build" },
+  { name = "dashboard", needs = ["node"], cwd = "dashboard", run = "set -eu; PATH=\"$PWD/../.node/bin:$PATH\" npm_config_cache=\"$PWD/../.npm-cache\" npm ci; PATH=\"$PWD/../.node/bin:$PATH\" npm run build" },
   { name = "bella", needs = ["dashboard"], run = "PATH=\"$HOME/.cargo/bin:/usr/local/bin:$PATH\" nice -n 10 cargo build --release --locked -j 2 -p bella-cli" },
+]
+
+[recipes.release-macos-x86-cross]
+description = "Cross-compile release bella for Intel macOS (12.0+) with embedded dashboard on Apple Silicon"
+hosts = ["macos-aarch64"]
+cpu = 2
+memory = "4GiB"
+disk = "12GiB"
+timeout = "45m"
+artifacts = ["target/x86_64-apple-darwin/release/bella"]
+steps = [
+  { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-arm64.tar.gz; curl -fsSLO --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/$f; curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-arm64 .node" },
+  { name = "dashboard", needs = ["node"], cwd = "dashboard", run = "set -eu; PATH=\"$PWD/../.node/bin:$PATH\" npm_config_cache=\"$PWD/../.npm-cache\" npm ci; PATH=\"$PWD/../.node/bin:$PATH\" npm run build" },
+  { name = "bella", needs = ["dashboard"], run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" MACOSX_DEPLOYMENT_TARGET=12.0 nice -n 10 cargo build --release --locked --target x86_64-apple-darwin -j 2 -p bella-cli" },
 ]
 
 [recipes.check-linux-containment]

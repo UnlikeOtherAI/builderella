@@ -153,6 +153,7 @@ fn make_spec(
         outputs: Default::default(),
         environment: None,
         env,
+        caches: Vec::new(),
         disconnected_continuation_secs: 0,
         parallelism: None,
     }

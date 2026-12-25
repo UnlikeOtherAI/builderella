@@ -393,12 +393,27 @@ fn a_step_sees_only_the_constructed_environment() {
     } else {
         &["PATH", "HOME", "USER", "LANG", "TMPDIR", "CI"]
     };
+    let auto_caches: &[&str] = &[
+        "PNPM_STORE_DIR",
+        "npm_config_cache",
+        "YARN_CACHE_FOLDER",
+        "BUN_INSTALL_CACHE_DIR",
+        "GRADLE_USER_HOME",
+        "UV_CACHE_DIR",
+        "PIP_CACHE_DIR",
+        "GOCACHE",
+        "GOMODCACHE",
+        "TURBO_CACHE_DIR",
+        "CCACHE_DIR",
+        "SCCACHE_DIR",
+        "CP_HOME_DIR",
+    ];
     for name in env.keys() {
         let known = name.starts_with("BELLA_")
             || name.starts_with("FROM_")
             || name == "SHARED"
             || name.to_ascii_lowercase().starts_with("programfiles")
-            || allowed.iter().any(|allowed| {
+            || allowed.iter().chain(auto_caches.iter()).any(|allowed| {
                 if cfg!(windows) {
                     allowed.eq_ignore_ascii_case(name)
                 } else {

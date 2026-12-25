@@ -109,6 +109,7 @@ pub(crate) fn step_env(
     src: &Path,
     tmp_dir: &Path,
     step: &BTreeMap<String, String>,
+    shared_caches: Option<(&Path, &Path)>,
 ) -> BTreeMap<String, String> {
     let mut env = system.clone();
     let tmp = tmp_dir.to_string_lossy();
@@ -162,8 +163,60 @@ pub(crate) fn step_env(
     for (name, value) in step {
         set(&mut env, name, value);
     }
+    if let Some((tool_root, project_dir)) = shared_caches {
+        add_auto_caches(&mut env, tool_root, project_dir);
+    }
     add_android_home(&mut env, &offer.spec.compatibility.requires, capabilities);
     env
+}
+
+fn env_has(env: &BTreeMap<String, String>, name: &str) -> bool {
+    env.keys().any(|key| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case(name)
+        } else {
+            key == name
+        }
+    })
+}
+
+fn set_if_absent(env: &mut BTreeMap<String, String>, name: &str, value: &Path) {
+    if !env_has(env, name) {
+        set(env, name, &value.to_string_lossy());
+    }
+}
+
+/// Automatically inject concurrency-safe persistent worker tool caches and
+/// per-project cache paths unless explicitly overridden by the recipe/step or
+/// disabled with `BELLA_DISABLE_AUTO_CACHE=1`.
+fn add_auto_caches(env: &mut BTreeMap<String, String>, tool_root: &Path, project_dir: &Path) {
+    let disabled = env.iter().any(|(k, v)| {
+        let matched = if cfg!(windows) {
+            k.eq_ignore_ascii_case("BELLA_DISABLE_AUTO_CACHE")
+        } else {
+            k == "BELLA_DISABLE_AUTO_CACHE"
+        };
+        matched && (v == "1" || v.eq_ignore_ascii_case("true"))
+    });
+    if disabled {
+        return;
+    }
+    set_if_absent(env, "BELLA_CACHE_DIR", tool_root);
+    set_if_absent(env, "BELLA_PROJECT_CACHE_DIR", project_dir);
+    set_if_absent(env, "PNPM_STORE_DIR", &tool_root.join("pnpm-store"));
+    set_if_absent(env, "npm_config_cache", &tool_root.join("npm-cache"));
+    set_if_absent(env, "YARN_CACHE_FOLDER", &tool_root.join("yarn-cache"));
+    set_if_absent(env, "BUN_INSTALL_CACHE_DIR", &tool_root.join("bun-cache"));
+    set_if_absent(env, "GRADLE_USER_HOME", &tool_root.join("gradle"));
+    set_if_absent(env, "UV_CACHE_DIR", &tool_root.join("uv"));
+    set_if_absent(env, "PIP_CACHE_DIR", &tool_root.join("pip"));
+    set_if_absent(env, "GOCACHE", &tool_root.join("go-build"));
+    set_if_absent(env, "GOMODCACHE", &tool_root.join("go-mod"));
+    set_if_absent(env, "TURBO_CACHE_DIR", &tool_root.join("turbo"));
+    set_if_absent(env, "CCACHE_DIR", &tool_root.join("ccache"));
+    set_if_absent(env, "SCCACHE_DIR", &tool_root.join("sccache"));
+    #[cfg(target_os = "macos")]
+    set_if_absent(env, "CP_HOME_DIR", &tool_root.join("cocoapods"));
 }
 
 /// Gradle discovers the SDK through ANDROID_HOME. Use the installed SDK that
@@ -357,5 +410,36 @@ mod tests {
         assert!(!valid_step_name("Build"));
         assert!(!valid_step_name("a/b"));
         assert!(!valid_step_name(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn auto_caches_inject_defaults_respect_overrides_and_opt_out() {
+        let tool = Path::new("/caches/tools");
+        let proj = Path::new("/caches/projects/demo");
+
+        let mut env = BTreeMap::new();
+        add_auto_caches(&mut env, tool, proj);
+        assert_eq!(env["BELLA_CACHE_DIR"], tool.to_string_lossy());
+        assert_eq!(env["BELLA_PROJECT_CACHE_DIR"], proj.to_string_lossy());
+        assert_eq!(
+            env["PNPM_STORE_DIR"],
+            tool.join("pnpm-store").to_string_lossy()
+        );
+        assert_eq!(
+            env["GRADLE_USER_HOME"],
+            tool.join("gradle").to_string_lossy()
+        );
+
+        // Recipe override is preserved.
+        let mut overridden = BTreeMap::from([("PNPM_STORE_DIR".into(), "/custom/pnpm".into())]);
+        add_auto_caches(&mut overridden, tool, proj);
+        assert_eq!(overridden["PNPM_STORE_DIR"], "/custom/pnpm");
+        assert!(overridden.contains_key("npm_config_cache"));
+
+        // Opt-out disables all automatic cache injections.
+        let mut opted_out = BTreeMap::from([("BELLA_DISABLE_AUTO_CACHE".into(), "1".into())]);
+        add_auto_caches(&mut opted_out, tool, proj);
+        assert!(!opted_out.contains_key("BELLA_CACHE_DIR"));
+        assert!(!opted_out.contains_key("PNPM_STORE_DIR"));
     }
 }
