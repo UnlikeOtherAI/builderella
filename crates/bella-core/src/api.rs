@@ -521,6 +521,8 @@ pub enum WarningCode {
     MachineOffline,
     /// A project has multiple queued jobs (often same recipe) whose older runs may be superseded.
     ProjectQueueBacklog,
+    /// One or more connected workers run an older or different build than the controller.
+    WorkerVersionDrift,
     /// Recent runs of the same work failed the same way, or this exact
     /// source has already failed. Only on a submission receipt.
     RepeatedFailure,

@@ -156,9 +156,11 @@ fn backoff(min: Duration, max: Duration, failures: u32, jitter: &mut Jitter) -> 
 async fn connection_loop(core: Arc<Core>, connector: Arc<dyn Connector>) {
     let mut jitter = Jitter::new();
     let mut failures = 0u32;
+    let mut last_error: Option<String> = None;
     loop {
         match connector.connect().await {
             Ok(connection) => {
+                last_error = None;
                 let served = serve(&core, connection).await;
                 match served {
                     Ok(reason) => {
@@ -172,7 +174,28 @@ async fn connection_loop(core: Arc<Core>, connector: Arc<dyn Connector>) {
                 }
             }
             Err(error) => {
-                tracing::debug!(%error, "could not connect to the controller");
+                let text = error.to_string();
+                let changed = last_error.as_deref() != Some(text.as_str());
+                if failures == 0 || changed || failures.is_multiple_of(10) {
+                    let hint = connect_failure_hint(&text);
+                    if let Some(hint) = hint {
+                        tracing::warn!(
+                            %error,
+                            attempt = failures + 1,
+                            hint,
+                            "could not connect to the controller"
+                        );
+                    } else {
+                        tracing::warn!(
+                            %error,
+                            attempt = failures + 1,
+                            "could not connect to the controller"
+                        );
+                    }
+                } else {
+                    tracing::debug!(%error, attempt = failures + 1, "could not connect to the controller");
+                }
+                last_error = Some(text);
                 failures = failures.saturating_add(1);
             }
         }
@@ -184,6 +207,19 @@ async fn connection_loop(core: Arc<Core>, connector: Arc<dyn Connector>) {
         );
         tokio::time::sleep(delay).await;
     }
+}
+
+fn connect_failure_hint(error: &str) -> Option<&'static str> {
+    if cfg!(target_os = "macos")
+        && (error.contains("os error 65") || error.contains("No route to host"))
+    {
+        return Some(
+            "macOS Local Network privacy blocks unsigned or newly replaced LaunchAgent binaries \
+             from reaching LAN hosts; sign `bella` with a stable Developer ID identifier or allow \
+             it in System Settings -> Privacy & Security -> Local Network",
+        );
+    }
+    None
 }
 
 /// Serve one connection. `Ok` when it was established and later ended,

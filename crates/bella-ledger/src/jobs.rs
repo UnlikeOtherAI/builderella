@@ -1116,6 +1116,64 @@ impl Ledger {
         })
     }
 
+    /// Queued jobs already recorded as `no_compatible_machine` in the ledger,
+    /// mapped to their `queued_at` timestamp so auto-rejection survives restarts.
+    pub fn queued_never_runnable_timestamps(&self) -> Result<HashMap<JobId, UnixMillis>> {
+        self.read(|c| {
+            let rows = all_rows(
+                c.conn,
+                "SELECT id, queued_at FROM jobs
+                 WHERE phase = 'queued'
+                   AND cancel_requested = 0
+                   AND json_extract(queue_reason, '$.code') = 'no_compatible_machine'",
+                params![],
+                |row| Ok((id::<JobId, _>(row, 0)?, time(row, 1)?)),
+            )?;
+            Ok(rows.into_iter().collect())
+        })
+    }
+
+    /// Automatically reject queued jobs that no enrolled machine can ever run.
+    /// Jobs that already left `queued` or have a cancellation in progress are skipped.
+    pub fn reject_never_runnable_jobs(&self, rejections: &[(JobId, String)]) -> Result<Vec<JobId>> {
+        if rejections.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rejected = self.write(|c| {
+            let mut done = Vec::new();
+            for (job_id, detail) in rejections {
+                let job = match load_row(c, job_id) {
+                    Ok(row) => row,
+                    Err(LedgerError::NotFound(_)) => continue,
+                    Err(error) => return Err(error),
+                };
+                if job.phase != JobPhase::Queued || job.cancel_requested {
+                    continue;
+                }
+                finish(
+                    c,
+                    &job,
+                    &Outcome::Rejected {
+                        detail: detail.clone(),
+                    },
+                    job.cleanup,
+                )?;
+                done.push(job_id.clone());
+            }
+            Ok(done)
+        })?;
+        if !rejected.is_empty() {
+            let mut cache = self
+                .spec_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for job_id in &rejected {
+                cache.remove(job_id);
+            }
+        }
+        Ok(rejected)
+    }
+
     /// Clear a queued job's `--machine` pin so the scheduler can place it on
     /// any compatible worker. Allowed for the submitting principal or a fleet
     /// administrator.

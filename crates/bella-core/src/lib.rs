@@ -22,3 +22,7 @@ pub mod version;
 pub use error::{ApiError, ErrorCode};
 pub use ids::*;
 pub use time::{Clock, ManualClock, SystemClock, UnixMillis};
+
+/// Binary version including git commit SHA on release builds (or when
+/// `BELLA_BUILD_SHA` is supplied at compile time), e.g. `0.1.0+5686adc`.
+pub const BUILD_VERSION: &str = env!("BELLA_BUILD_VERSION");

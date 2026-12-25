@@ -381,6 +381,11 @@ pub struct MachinePolicy {
     /// regardless of what its recipe asks for.
     pub max_disconnected_secs: u64,
     pub cleanup_grace_secs: u64,
+    /// Machine is intentionally powered off or on standby (for example to save
+    /// energy). Suppresses `machine_offline` warnings while keeping full
+    /// builder policy whenever the machine connects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standby: bool,
 }
 
 impl MachinePolicy {
@@ -409,6 +414,7 @@ impl MachinePolicy {
             dedicated_to: Vec::new(),
             max_disconnected_secs: 15 * 60,
             cleanup_grace_secs: 10,
+            standby: false,
         };
         match profile {
             MachineProfile::ProtectedWorkstation => Self {

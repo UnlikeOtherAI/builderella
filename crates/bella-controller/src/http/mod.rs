@@ -32,7 +32,7 @@ use serde::de::DeserializeOwned;
 use std::str::FromStr;
 
 /// The version this controller reports in `GET /version` and `GET /fleet`.
-pub(crate) const CONTROLLER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const CONTROLLER_VERSION: &str = bella_core::BUILD_VERSION;
 
 /// A JSON request body. A malformed or oversized body is answered with the
 /// API's own error shape.
