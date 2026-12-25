@@ -254,6 +254,8 @@ struct State {
     explain: Option<ExplainResponse>,
     plan: Option<PlanResponse>,
     fleet: Option<FleetOverview>,
+    build_receipt: Option<bella_mcp::BuildReceipt>,
+    submit_hints: Vec<bella_core::api::OptimizationHint>,
     excluded: Vec<String>,
     warnings: Vec<String>,
 }
@@ -413,6 +415,14 @@ impl FakeFleet {
         self.state().fleet = Some(overview);
     }
 
+    pub fn set_build_receipt(&self, receipt: bella_mcp::BuildReceipt) {
+        self.state().build_receipt = Some(receipt);
+    }
+
+    pub fn set_submit_hints(&self, hints: Vec<bella_core::api::OptimizationHint>) {
+        self.state().submit_hints = hints;
+    }
+
     pub fn set_submit_extras(&self, excluded: Vec<String>, warnings: Vec<String>) {
         let mut state = self.state();
         state.excluded = excluded;
@@ -452,6 +462,7 @@ impl FleetOps for FakeFleet {
                 let mut job = job_view(&id, JobPhase::Queued);
                 job.recipe = req.recipe.clone().unwrap_or_else(|| "command".into());
                 job.session = Some(req.session.clone());
+                job.optimization_hints = state.submit_hints.clone();
                 state.keys.insert(req.idempotency_key.clone(), id.clone());
                 state.jobs.insert(id.clone(), job);
                 id
@@ -474,10 +485,11 @@ impl FleetOps for FakeFleet {
         _: bella_mcp::BuildSelection,
         _: SessionInfo,
     ) -> Result<bella_mcp::BuildReceipt, ApiError> {
-        Err(ApiError::new(
-            bella_core::ErrorCode::BadRequest,
-            "no build configured",
-        ))
+        let state = self.enter("submit_build")?;
+        state
+            .build_receipt
+            .clone()
+            .ok_or_else(|| ApiError::new(bella_core::ErrorCode::BadRequest, "no build configured"))
     }
 
     fn job(&self, id: &JobId) -> Result<JobView, ApiError> {

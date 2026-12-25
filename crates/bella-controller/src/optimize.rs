@@ -17,6 +17,8 @@ use bella_core::defaults::{GIB, MIB};
 use bella_core::ids::JobId;
 use bella_core::job::{JobPhase, Outcome};
 use bella_core::platform::PlacementChoice;
+use bella_core::resources::ResourceVector;
+use bella_ledger::UtilizationHistory;
 use std::collections::BTreeMap;
 
 /// Minimum memory reservation (2 GiB) before flagging under-utilization.
@@ -247,6 +249,158 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
     job.optimization_hints = hints;
 }
 
+/// Compute historical over-reservation hints comparing a requested resource
+/// envelope against observed utilization from recent completed runs of the
+/// same recipe (or ad-hoc command signature).
+pub(crate) fn submit_history_hints(
+    recipe: &str,
+    requested: &ResourceVector,
+    history: &UtilizationHistory,
+) -> Vec<OptimizationHint> {
+    let mut hints = Vec::new();
+    let label = if recipe.is_empty() || recipe == "(ad-hoc)" {
+        "this command".to_string()
+    } else {
+        format!("recipe `{recipe}`")
+    };
+
+    let res_mem = requested.memory_bytes;
+    if res_mem >= OVERRESERVED_MEM_MIN_BYTES
+        && history.memory_samples >= 1
+        && history.exhausted_memory_limit_bytes == 0
+        && history.high_memory_peak_bytes > 0
+        && u128::from(history.high_memory_peak_bytes) * 100
+            < u128::from(res_mem) * u128::from(OVERRESERVED_MEM_MAX_PCT)
+    {
+        let pct = (u128::from(history.high_memory_peak_bytes) * 100 / u128::from(res_mem)) as u64;
+        let rec_raw = history
+            .high_memory_peak_bytes
+            .saturating_mul(135)
+            .div_ceil(100)
+            .max(512 * MIB);
+        let rec = rec_raw.div_ceil(256 * MIB).saturating_mul(256 * MIB);
+        if rec < res_mem {
+            let message = if history.memory_samples == 1 {
+                format!(
+                    "Last run of {label} peaked at {} against {} requested ({pct}%).",
+                    format_gib(history.high_memory_peak_bytes),
+                    format_gib(res_mem)
+                )
+            } else {
+                let stat = if history.memory_samples < 20 {
+                    "max"
+                } else {
+                    "P95"
+                };
+                let last = history
+                    .last_memory_peak_bytes
+                    .unwrap_or(history.high_memory_peak_bytes);
+                format!(
+                    "Last {} runs of {label} peaked at {} ({stat}, median {}, last {}) against {} requested ({pct}%).",
+                    history.memory_samples,
+                    format_gib(history.high_memory_peak_bytes),
+                    format_gib(history.median_memory_peak_bytes),
+                    format_gib(last),
+                    format_gib(res_mem)
+                )
+            };
+            hints.push(OptimizationHint {
+                code: OptimizationCode::OverreservedMemory,
+                severity: OptimizationSeverity::Warning,
+                title: "Over-reserved memory (past runs)".into(),
+                message,
+                action: Some(format!(
+                    "For the next run, consider lowering `memory` in builderella.toml (or `--memory` / `memory`) to ~{} so more jobs fit concurrently.",
+                    format_gib(rec)
+                )),
+                related_jobs: Vec::new(),
+            });
+        }
+    }
+
+    let res_cpu = requested.cpu_milli;
+    if res_cpu >= OVERRESERVED_CPU_MIN_MILLI
+        && history.cpu_samples >= 1
+        && !history.any_timed_out
+        && history.high_avg_cpu_milli > 0
+        && history.high_avg_cpu_milli * 100 < res_cpu * OVERRESERVED_CPU_MAX_PCT
+    {
+        let pct = history.high_avg_cpu_milli * 100 / res_cpu;
+        let rec_raw = history
+            .high_avg_cpu_milli
+            .saturating_mul(150)
+            .div_ceil(100)
+            .max(1000);
+        let rec = rec_raw.div_ceil(500).saturating_mul(500);
+        if rec < res_cpu {
+            let message = if history.cpu_samples == 1 {
+                format!(
+                    "Last run of {label} averaged {} of {} requested CPUs ({pct}%).",
+                    format_cpus(history.high_avg_cpu_milli),
+                    format_cpus(res_cpu)
+                )
+            } else {
+                let stat = if history.cpu_samples < 20 {
+                    "max"
+                } else {
+                    "P95"
+                };
+                let last = history
+                    .last_avg_cpu_milli
+                    .unwrap_or(history.high_avg_cpu_milli);
+                format!(
+                    "Last {} runs of {label} averaged {} ({stat}, median {}, last {}) of {} requested CPUs ({pct}%).",
+                    history.cpu_samples,
+                    format_cpus(history.high_avg_cpu_milli),
+                    format_cpus(history.median_avg_cpu_milli),
+                    format_cpus(last),
+                    format_cpus(res_cpu)
+                )
+            };
+            hints.push(OptimizationHint {
+                code: OptimizationCode::OverreservedCpu,
+                severity: OptimizationSeverity::Warning,
+                title: "Under-utilized CPU (past runs)".into(),
+                message,
+                action: Some(format!(
+                    "For the next run, consider lowering `cpu` in builderella.toml (or `--cpu` / `cpu`) to ~{} (or raising build tool concurrency) so idle CPU capacity is freed for other builds.",
+                    format_cpus(rec)
+                )),
+                related_jobs: Vec::new(),
+            });
+        }
+    }
+
+    hints
+}
+
+/// Attach historical over-reservation hints to a newly submitted job before it
+/// has its own measured attempt usage.
+pub(crate) fn annotate_submit_history(job: &mut JobView, history: &UtilizationHistory) {
+    let is_cancelled_or_rejected = job.cancel_requested
+        || matches!(
+            job.outcome,
+            Some(Outcome::Cancelled | Outcome::Rejected { .. })
+        );
+    let is_service_env =
+        job.environment_id.is_some() || job.spec.as_ref().is_some_and(|s| s.environment.is_some());
+    if job.current_attempt().is_some()
+        || is_cancelled_or_rejected
+        || is_service_env
+        || matches!(
+            job.submission,
+            Some(SubmissionKind::ReusedSuccess | SubmissionKind::JoinedRunning)
+        )
+    {
+        return;
+    }
+    for hint in submit_history_hints(&job.recipe, &job.envelope.peak, history) {
+        if !job.optimization_hints.iter().any(|h| h.code == hint.code) {
+            job.optimization_hints.push(hint);
+        }
+    }
+}
+
 /// Detect project/recipe queue backlogs where multiple queued jobs from the
 /// same project (especially the same recipe) are waiting and older ones may be
 /// superseded by newer commits.
@@ -475,5 +629,70 @@ mod tests {
         assert_eq!(warns.len(), 1);
         assert_eq!(warns[0].code, WarningCode::ProjectQueueBacklog);
         assert_eq!(warns[0].jobs, vec![older1.id, older2.id]);
+    }
+
+    #[test]
+    fn submit_history_hints_advise_from_past_utilization_and_respect_safety_guards() {
+        let mut job = make_job("sub1", "Nessie", "admin-build", "queued", 1_000);
+        let history = UtilizationHistory {
+            completed_runs: 3,
+            memory_samples: 3,
+            last_memory_peak_bytes: Some(GIB),
+            median_memory_peak_bytes: GIB + 512 * MIB,
+            high_memory_peak_bytes: 2 * GIB,
+            exhausted_memory_limit_bytes: 0,
+            cpu_samples: 3,
+            last_avg_cpu_milli: Some(600),
+            median_avg_cpu_milli: 800,
+            high_avg_cpu_milli: 1000,
+            any_timed_out: false,
+        };
+        annotate_submit_history(&mut job, &history);
+        let mem = job
+            .optimization_hints
+            .iter()
+            .find(|h| h.code == OptimizationCode::OverreservedMemory)
+            .expect("expected memory advice");
+        assert!(
+            mem.message.contains("Last 3 runs of recipe `admin-build`"),
+            "{}",
+            mem.message
+        );
+        assert!(mem.message.contains("25%"), "{}", mem.message);
+        assert!(
+            mem.action
+                .as_deref()
+                .unwrap_or("")
+                .contains("For the next run"),
+            "{:?}",
+            mem.action
+        );
+        let cpu = job
+            .optimization_hints
+            .iter()
+            .find(|h| h.code == OptimizationCode::OverreservedCpu)
+            .expect("expected cpu advice");
+        assert!(
+            cpu.message.contains("Last 3 runs of recipe `admin-build`"),
+            "{}",
+            cpu.message
+        );
+        assert!(cpu.message.contains("12%"), "{}", cpu.message);
+
+        // Exhaustion suppresses memory shrink advice; timeout suppresses CPU shrink advice.
+        let mut guarded = make_job("sub2", "Nessie", "admin-build", "queued", 1_000);
+        let guarded_history = UtilizationHistory {
+            exhausted_memory_limit_bytes: 4 * GIB,
+            any_timed_out: true,
+            ..history
+        };
+        annotate_submit_history(&mut guarded, &guarded_history);
+        assert!(guarded.optimization_hints.is_empty());
+
+        // Right-sized reservation produces no over-reservation hints.
+        let mut sized = make_job("sub3", "Nessie", "admin-build", "queued", 1_000);
+        sized.envelope = ResourceEnvelope::fixed(ResourceVector::new(2000, 3 * GIB, 0));
+        annotate_submit_history(&mut sized, &history);
+        assert!(sized.optimization_hints.is_empty());
     }
 }

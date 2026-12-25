@@ -61,6 +61,102 @@ pub struct Profile {
     pub suggested_cpu_milli: Option<u64>,
 }
 
+/// Recent completed-run resource utilization summary for a recipe (or matching
+/// ad-hoc command), used to advise submitters at reservation time when past
+/// runs used much less CPU or memory than requested.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UtilizationHistory {
+    /// Comparable released successful runs with nonzero duration.
+    pub completed_runs: usize,
+    /// Number of clean runs with a measured nonzero memory peak.
+    pub memory_samples: usize,
+    /// Peak memory of the most recent measured run, in bytes.
+    pub last_memory_peak_bytes: Option<u64>,
+    /// Median peak memory across measured runs, in bytes.
+    pub median_memory_peak_bytes: u64,
+    /// P95 peak memory (>= 20 samples) or maximum peak memory (< 20 samples), in bytes.
+    pub high_memory_peak_bytes: u64,
+    /// Highest memory limit exhausted across recent runs (`0` if none).
+    pub exhausted_memory_limit_bytes: u64,
+    /// Number of clean runs (>= 10 s wall time) with measured nonzero CPU time.
+    pub cpu_samples: usize,
+    /// Average CPU use (milli-CPUs) of the most recent measured run.
+    pub last_avg_cpu_milli: Option<u64>,
+    /// Median average CPU use (milli-CPUs) across measured runs.
+    pub median_avg_cpu_milli: u64,
+    /// P95 average CPU (>= 20 samples) or maximum average CPU (< 20 samples), in milli-CPUs.
+    pub high_avg_cpu_milli: u64,
+    /// True when any recent comparable run timed out (suppresses CPU shrink advice).
+    pub any_timed_out: bool,
+}
+
+#[derive(Clone)]
+struct UtilizationSample {
+    exec_ms: u64,
+    outcome: Outcome,
+    usage: Option<UsageSummary>,
+}
+
+fn memory_limit_hit(outcome: &Outcome) -> Option<u64> {
+    if let Outcome::ResourceExhausted { detail } = outcome
+        && detail.starts_with("the attempt hit its memory limit ")
+    {
+        return detail
+            .split_once("against a limit of ")
+            .and_then(|(_, s)| s.split_once(" bytes"))
+            .and_then(|(s, _)| s.parse::<u64>().ok());
+    }
+    None
+}
+
+/// Summarize newest-first comparable runs into [`UtilizationHistory`].
+fn summarize_utilization(samples: Vec<UtilizationSample>) -> UtilizationHistory {
+    let mut history = UtilizationHistory::default();
+    let mut peaks = Vec::new();
+    let mut avg_cpus = Vec::new();
+    for s in samples {
+        if matches!(s.outcome, Outcome::TimedOut { .. }) {
+            history.any_timed_out = true;
+        }
+        if let Some(limit) = memory_limit_hit(&s.outcome) {
+            history.exhausted_memory_limit_bytes = history.exhausted_memory_limit_bytes.max(limit);
+        }
+        if !s.outcome.is_success() || s.exec_ms == 0 {
+            continue;
+        }
+        history.completed_runs += 1;
+        let Some(u) = s.usage else {
+            continue;
+        };
+        if u.memory_peak_bytes > 0 {
+            if history.last_memory_peak_bytes.is_none() {
+                history.last_memory_peak_bytes = Some(u.memory_peak_bytes);
+            }
+            peaks.push(u.memory_peak_bytes);
+        }
+        if u.cpu_time_ms > 0 && s.exec_ms >= CPU_RIGHTSIZE_MIN_WALL_MS {
+            let avg_milli = u.cpu_time_ms.saturating_mul(1000).div_ceil(s.exec_ms);
+            if history.last_avg_cpu_milli.is_none() {
+                history.last_avg_cpu_milli = Some(avg_milli);
+            }
+            avg_cpus.push(avg_milli);
+        }
+    }
+    if !peaks.is_empty() {
+        history.memory_samples = peaks.len();
+        let high_pct = if peaks.len() < 20 { 100 } else { 95 };
+        history.median_memory_peak_bytes = percentile(&mut peaks, 50);
+        history.high_memory_peak_bytes = percentile(&mut peaks, high_pct);
+    }
+    if !avg_cpus.is_empty() {
+        history.cpu_samples = avg_cpus.len();
+        let high_pct = if avg_cpus.len() < 20 { 100 } else { 95 };
+        history.median_avg_cpu_milli = percentile(&mut avg_cpus, 50);
+        history.high_avg_cpu_milli = percentile(&mut avg_cpus, high_pct);
+    }
+    history
+}
+
 #[derive(Clone)]
 struct Sample {
     worker: MachineId,
@@ -275,6 +371,70 @@ impl Ledger {
             ))
         })
     }
+
+    /// Cross-origin recent utilization statistics for `(project, recipe)` (or
+    /// matching ad-hoc command signature), ordered newest first. Used at job
+    /// submission and planning time to warn when requested resources exceed
+    /// observed usage from previous runs.
+    pub fn utilization_history(
+        &self,
+        project: &ProjectId,
+        spec: &JobSpec,
+    ) -> Result<UtilizationHistory> {
+        const RECENT_RECIPE: &str = "WITH recent AS (
+                SELECT id, generation, outcome, finished_seq, cleanup, cancel_requested
+                FROM jobs WHERE project_id=?1 AND recipe=?2 AND phase='finished'
+                ORDER BY finished_seq DESC LIMIT 32)
+                SELECT CASE WHEN a.started_at IS NOT NULL AND a.exited_at IS NOT NULL AND a.exited_at > a.started_at
+                            THEN a.exited_at - a.started_at
+                            ELSE max(0, a.released_at - a.offered_at) END,
+                       j.outcome, a.usage
+                FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
+                WHERE j.cleanup='released' AND j.cancel_requested=0
+                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
+                ORDER BY j.finished_seq DESC";
+        const RECENT_ADHOC: &str = "WITH recent AS (
+                SELECT id, generation, outcome, finished_seq, spec, cleanup, cancel_requested
+                FROM jobs WHERE project_id=?1 AND (recipe='' OR recipe='(ad-hoc)') AND phase='finished'
+                ORDER BY finished_seq DESC LIMIT 64)
+                SELECT CASE WHEN a.started_at IS NOT NULL AND a.exited_at IS NOT NULL AND a.exited_at > a.started_at
+                            THEN a.exited_at - a.started_at
+                            ELSE max(0, a.released_at - a.offered_at) END,
+                       j.outcome, a.usage, j.spec
+                FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
+                WHERE j.cleanup='released' AND j.cancel_requested=0
+                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
+                ORDER BY j.finished_seq DESC";
+        self.read(|c| {
+            let map_row = |r: &rusqlite::Row<'_>| -> Result<UtilizationSample> {
+                Ok(UtilizationSample {
+                    exec_ms: uint(r, 0)?,
+                    outcome: crate::db::from_json(&text(r, 1)?)?,
+                    usage: opt_json(r, 2)?,
+                })
+            };
+            let samples = if !is_ad_hoc_recipe(&spec.recipe) {
+                all_rows(
+                    c.conn,
+                    RECENT_RECIPE,
+                    params![project.as_str(), &spec.recipe],
+                    map_row,
+                )?
+            } else {
+                let target_sig = ad_hoc_command_signature(spec);
+                let rows = all_rows(c.conn, RECENT_ADHOC, params![project.as_str()], |r| {
+                    let sample = map_row(r)?;
+                    let row_spec: JobSpec = crate::db::from_json(&text(r, 3)?)?;
+                    Ok((sample, row_spec))
+                })?;
+                rows.into_iter()
+                    .filter(|(_, row_spec)| ad_hoc_command_signature(row_spec) == target_sig)
+                    .map(|(sample, _)| sample)
+                    .collect()
+            };
+            Ok(summarize_utilization(samples))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -355,5 +515,61 @@ mod tests {
             summarize(vec![sample(2 * GIB); 3], 10 * GIB, 4000).suggested_memory_bytes,
             None
         );
+    }
+
+    #[test]
+    fn utilization_history_tracks_last_median_high_and_safety_flags() {
+        const GIB: u64 = 1 << 30;
+        let run = |exec_ms, peak, cpu_ms| UtilizationSample {
+            exec_ms,
+            outcome: Outcome::Succeeded,
+            usage: Some(UsageSummary {
+                memory_peak_bytes: peak,
+                cpu_time_ms: cpu_ms,
+                ..Default::default()
+            }),
+        };
+        // Ordered newest-first: last run used 1 GiB and 0.5 CPU over 30s.
+        let history = summarize_utilization(vec![
+            run(30_000, GIB, 15_000),
+            run(30_000, 2 * GIB, 30_000),
+            run(30_000, 3 * GIB, 45_000),
+        ]);
+        assert_eq!(history.completed_runs, 3);
+        assert_eq!(history.memory_samples, 3);
+        assert_eq!(history.last_memory_peak_bytes, Some(GIB));
+        assert_eq!(history.median_memory_peak_bytes, 2 * GIB);
+        assert_eq!(history.high_memory_peak_bytes, 3 * GIB);
+        assert_eq!(history.cpu_samples, 3);
+        assert_eq!(history.last_avg_cpu_milli, Some(500));
+        assert_eq!(history.median_avg_cpu_milli, 1000);
+        assert_eq!(history.high_avg_cpu_milli, 1500);
+        assert!(!history.any_timed_out);
+        assert_eq!(history.exhausted_memory_limit_bytes, 0);
+
+        // Short runs (< 10s) count toward memory but not noisy CPU averages.
+        let short = summarize_utilization(vec![run(4_000, GIB, 2_000)]);
+        assert_eq!(short.memory_samples, 1);
+        assert_eq!(short.cpu_samples, 0);
+        assert_eq!(short.last_avg_cpu_milli, None);
+
+        // Timeouts and memory exhaustions set safety guard flags.
+        let guarded = summarize_utilization(vec![
+            UtilizationSample {
+                exec_ms: 30_000,
+                outcome: Outcome::TimedOut { step: None },
+                usage: None,
+            },
+            UtilizationSample {
+                exec_ms: 30_000,
+                outcome: Outcome::ResourceExhausted {
+                    detail: "the attempt hit its memory limit 1 time(s): peak 0 bytes against a limit of 4294967296 bytes (4294967296 bytes reserved)".into(),
+                },
+                usage: None,
+            },
+            run(30_000, GIB, 15_000),
+        ]);
+        assert!(guarded.any_timed_out);
+        assert_eq!(guarded.exhausted_memory_limit_bytes, 4 * GIB);
     }
 }

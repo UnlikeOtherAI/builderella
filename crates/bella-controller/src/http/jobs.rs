@@ -255,6 +255,20 @@ pub(crate) async fn submit(
                 &thresholds,
             )?);
             optimize::annotate_job(&mut view, now);
+            if view.current_attempt().is_none()
+                && !matches!(
+                    view.submission,
+                    Some(
+                        bella_core::api::SubmissionKind::ReusedSuccess
+                            | bella_core::api::SubmissionKind::JoinedRunning
+                    )
+                )
+                && let Ok(history) = app
+                    .ledger
+                    .utilization_history(&view.project_id, &request.spec)
+            {
+                optimize::annotate_submit_history(&mut view, &history);
+            }
             let queued_views: Vec<JobView> = app
                 .ledger
                 .queue_view()?
@@ -747,6 +761,13 @@ pub(crate) async fn plan(
             }
             let profile=app.ledger.execution_profile(&job.project,&job.spec,origin_platform).unwrap_or_default();
             let mut advice=profile.advice;
+            if let Ok(history) = app.ledger.utilization_history(&job.project, &job.spec) {
+                for hint in
+                    optimize::submit_history_hints(&job.spec.recipe, &job.spec.envelope.peak, &history)
+                {
+                    advice.push(hint.line());
+                }
+            }
             for option in placements.iter().filter(|p|p.eligible_now) {
                 if let Some(ms)=profile.service_ms.get(&option.machine_id){
                     advice.push(format!("{} estimated {} ms from offer through cleanup, including setup and transfer.",option.machine_name,ms));

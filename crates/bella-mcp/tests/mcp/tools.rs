@@ -1334,3 +1334,64 @@ fn get_job_and_list_fleet_surface_cache_status_and_optimization_hints() {
     );
     assert!(fleet_text.contains(id.as_str()), "{fleet_text}");
 }
+
+#[test]
+fn submit_job_and_submit_build_surface_past_utilization_optimization_advice() {
+    use bella_core::api::{
+        OptimizationCode, OptimizationHint, OptimizationSeverity, SubmissionKind,
+    };
+
+    let f = fixture();
+    f.fleet.set_submit_hints(vec![OptimizationHint {
+        code: OptimizationCode::OverreservedMemory,
+        severity: OptimizationSeverity::Warning,
+        title: "Over-reserved memory (past runs)".into(),
+        message: "Last 3 runs of recipe `build` peaked at 1.0 GiB (max, median 0.8 GiB, last 0.8 GiB) against 8.0 GiB requested (12%).".into(),
+        action: Some("For the next run, consider lowering `memory` in builderella.toml to ~1.5 GiB.".into()),
+        related_jobs: Vec::new(),
+    }]);
+
+    let sub = f
+        .client
+        .call_ok("submit_job", json!({"recipe": "build", "cacheable": false}));
+    let sub_data = structured(&sub);
+    assert_eq!(
+        sub_data["optimization_hints"][0]["code"],
+        "overreserved_memory"
+    );
+    let sub_text = text(&sub);
+    assert!(
+        sub_text.contains("optimization: [Over-reserved memory (past runs)]"),
+        "{sub_text}"
+    );
+    assert!(sub_text.contains("For the next run"), "{sub_text}");
+
+    let id = JobId::generate();
+    f.fleet.set_build_receipt(bella_mcp::BuildReceipt {
+        source_snapshot_id: snapshot_id(),
+        components: vec![bella_mcp::ComponentReceipt {
+            recipe: "api-typecheck".into(),
+            job_id: id,
+            snapshot_id: snapshot_id(),
+            submission: Some(SubmissionKind::Created),
+            advice: vec![
+                "optimize: [Under-utilized CPU (past runs)] Last 4 runs of recipe `api-typecheck` averaged 0.6 of 4 requested CPUs (15%). Action: For the next run, consider lowering `cpu` to ~1.".into(),
+            ],
+        }],
+        stopped_at: None,
+        error: None,
+        warnings: Vec::new(),
+    });
+    let build = f.client.call_ok(
+        "submit_build",
+        json!({
+            "build_key": "build-key-0001",
+            "components": [{"recipe": "api-typecheck", "cacheable": false}]
+        }),
+    );
+    let build_text = text(&build);
+    assert!(
+        build_text.contains("optimization (api-typecheck): [Under-utilized CPU (past runs)]"),
+        "{build_text}"
+    );
+}
