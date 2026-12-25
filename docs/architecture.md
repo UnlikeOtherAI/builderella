@@ -371,6 +371,9 @@ input.
   third of the hosts a job could use are kept free this way at a time (at
   least one), except that the longest waiting job may always claim one.
   Urgent jobs may use a machine that is kept free for a job that is not.
+  No machine is kept free if attempts that already run for 45 minutes take
+  the room: 19 in 20 end sooner, and the rest may be servers for tests that
+  stay for hours.
 * Placement honors an explicit platform preference among eligible workers.
   In the urgent band, rank those workers by available CPU, then RAM, after
   protection budgets and reservations. Break ties using ordinary placement:

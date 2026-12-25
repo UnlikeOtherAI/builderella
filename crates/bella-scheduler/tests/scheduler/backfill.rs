@@ -478,15 +478,15 @@ fn a_machine_is_only_kept_free_for_a_job_that_is_waiting_for_room_on_it() {
     assert_eq!(offered_machine(&plan, &small), box_.id);
 }
 
-/// Waiting frees every reservation but a quarantined one, so a machine is
-/// never kept free for a job that only fits once quarantined capacity is
-/// released: the smaller job behind it runs instead.
+/// Quarantined attempts and test servers do not end soon, so a machine is
+/// never kept free for a job that only fits without them: the smaller job
+/// behind it runs instead.
 #[test]
-fn no_machine_is_kept_free_for_a_job_that_needs_quarantined_capacity() {
+fn no_machine_is_kept_free_for_a_job_that_needs_the_room_of_attempts_that_stay() {
     let p = project("app");
     let mut box_ = machine("box", 4, 8);
     box_.reserved = vector(2, 7);
-    box_.quarantined = vector(2, 7);
+    box_.staying = vector(2, 7);
     box_.held_attempts = 1;
     let starving = job("starving", &p, 3_600_000, spec(1, 4));
     let fix = job("fix", &p, 1_000, spec(1, 1));

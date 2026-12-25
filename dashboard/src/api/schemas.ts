@@ -706,6 +706,7 @@ export const ActiveAttemptView = z.object({
   phase: JobPhase,
   reserved: ResourceVector,
   uncertain: z.boolean(),
+  started_at: opt(millis),
 });
 export type ActiveAttemptView = z.infer<typeof ActiveAttemptView>;
 

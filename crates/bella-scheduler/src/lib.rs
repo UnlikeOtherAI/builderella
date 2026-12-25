@@ -91,18 +91,20 @@
 //! among those whose current capacity could hold it, the one where the
 //! smallest part of its request is still missing. For the rest of the call
 //! no other job is placed there (`ReservedForOlderJob`), except urgent
-//! ones if the claiming job is not urgent. The claim is
-//! recomputed from scratch each call, and since nothing new lands on the
-//! claimed machine, its reservations only drain until the job fits. Each
+//! ones if the claiming job is not urgent. The claim is recomputed from
+//! scratch each call, and since nothing new lands on the claimed machine,
+//! its reservations only drain until the job fits. Each
 //! machine is claimed by at most one job, and a machine whose protection
-//! budget is currently below the request is never claimed.
+//! budget is currently below the request is never claimed. Neither is one
+//! that lacks the room because of attempts that will not end soon.
 //!
 //! A claimed machine runs less than it could, so claims are rationed: a job
 //! claims one only while fewer than a third of the hosts it could use (but
 //! at least one) are claimed. The job that has waited longest is exempt,
 //! which keeps every wait bounded while there is no endless urgent work:
-//! each job is the longest waiting one in the end. Without the ration a queue that is ten minutes behind would
-//! stop every machine at once and fall further behind.
+//! each job is the longest waiting one in the end. Without the ration a
+//! queue that is ten minutes behind would stop every machine at once and
+//! fall further behind.
 //!
 //! # Placement
 //!

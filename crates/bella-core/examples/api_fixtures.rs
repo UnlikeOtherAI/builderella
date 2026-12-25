@@ -2203,6 +2203,7 @@ fn fixtures() -> Fixtures {
             phase: attempt.phase,
             reserved: attempt.reserved.clone(),
             uncertain: attempt.uncertain,
+            started_at: attempt.started_at,
         });
     }
 

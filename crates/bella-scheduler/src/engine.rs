@@ -1047,33 +1047,31 @@ impl<'a> Pass<'a> {
     ///
     /// A machine whose current budget is below the request is not a
     /// candidate: draining it would not let the job start, so it goes on
-    /// serving work that does fit until the budget recovers.
+    /// serving work that does fit until the budget recovers. The same holds
+    /// for one that lacks the room because of attempts that stay
+    /// ([`MachineState::staying`]).
     fn machine_to_hold(&self, job: &QueuedJob, holdable: &[usize]) -> Option<usize> {
         let peak = &job.spec.envelope.peak;
         holdable
             .iter()
             .copied()
-            // Waiting frees every reservation but a quarantined one.
             .filter(|&mi| {
-                peak.fits_within_sub(
-                    &self.loads[mi].capacity,
-                    &self.fleet.machines[mi].quarantined,
-                ) && self.loads[mi].physical.as_ref().is_none_or(|p| {
-                    let shared_peak = if p.cross_os_guest {
-                        ResourceVector {
-                            cpu_milli: peak.cpu_milli,
-                            memory_bytes: 0,
-                            disk_bytes: 0,
-                            tokens: peak.tokens.clone(),
-                        }
-                    } else {
-                        peak.clone()
-                    };
-                    shared_peak.fits_within_sub(&p.capacity, &p.quarantined)
-                        && peak.memory_bytes
-                            <= p.host_memory_ceiling
-                                .saturating_sub(p.all_memory_quarantined)
-                })
+                peak.fits_within_sub(&self.loads[mi].capacity, &self.fleet.machines[mi].staying)
+                    && self.loads[mi].physical.as_ref().is_none_or(|p| {
+                        let shared_peak = if p.cross_os_guest {
+                            ResourceVector {
+                                cpu_milli: peak.cpu_milli,
+                                memory_bytes: 0,
+                                disk_bytes: 0,
+                                tokens: peak.tokens.clone(),
+                            }
+                        } else {
+                            peak.clone()
+                        };
+                        shared_peak.fits_within_sub(&p.capacity, &p.staying)
+                            && peak.memory_bytes
+                                <= p.host_memory_ceiling.saturating_sub(p.all_memory_staying)
+                    })
             })
             .min_by_key(|&mi| {
                 let load = &self.loads[mi];

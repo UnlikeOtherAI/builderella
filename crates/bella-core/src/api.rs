@@ -1144,6 +1144,8 @@ pub struct ActiveAttemptView {
     pub phase: JobPhase,
     pub reserved: ResourceVector,
     pub uncertain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<UnixMillis>,
 }
 
 /// Learned load-adaptation state for a machine: rolling average live CPU

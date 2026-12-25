@@ -1,7 +1,8 @@
 //! Building the scheduler's input from the ledger and the hub.
 
 use crate::state::{Shared, lock};
-use bella_core::api::ProjectPolicy;
+use bella_core::UnixMillis;
+use bella_core::api::{ActiveAttemptView, ProjectPolicy};
 use bella_core::ids::{JobId, MachineId, ProjectId};
 use bella_core::job::{JobPhase, JobSpec};
 use bella_core::machine::{Inventory, MachineProfile};
@@ -11,6 +12,7 @@ use bella_ledger::{Ledger, LedgerError, MachineStatus};
 use bella_scheduler::{FleetState, HeldAttempt, MachineState, ProjectState, QueuedJob};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A capability a worker reports when its work volume tells names apart
 /// that differ only by case. Without it the operating system's usual
@@ -41,6 +43,21 @@ pub(crate) fn supports_symlinks(inventory: &Inventory) -> bool {
     declared(inventory, CAP_SYMLINKS).unwrap_or(inventory.os.platform.os != Os::Windows)
 }
 
+/// Of the attempts on a live fleet, 19 in 20 ended before this. What still
+/// runs then may be a test server that is kept up for hours.
+const LONG_RUNNING: Duration = Duration::from_secs(45 * 60);
+
+/// Whether an attempt is likely to hold its reservation for much longer.
+fn stays(attempt: &ActiveAttemptView, now: UnixMillis) -> bool {
+    match attempt.phase {
+        JobPhase::Quarantined => true,
+        JobPhase::Executing => attempt
+            .started_at
+            .is_some_and(|started| now.since(started) >= LONG_RUNNING),
+        _ => false,
+    }
+}
+
 /// The scheduler's view of one machine. A machine counts as connected and
 /// reconciled only while the hub holds a connection for it that is past
 /// `Welcome` and `Reconcile`.
@@ -69,10 +86,10 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
         managed_ceiling: view.managed_ceiling,
         effective_budget: view.effective_budget,
         reserved: view.reserved,
-        quarantined: view
+        staying: view
             .attempts
             .iter()
-            .filter(|attempt| attempt.phase == JobPhase::Quarantined)
+            .filter(|attempt| stays(attempt, now))
             .fold(ResourceVector::ZERO, |sum, attempt| {
                 sum.saturating_add(&attempt.reserved)
             }),
@@ -263,6 +280,7 @@ pub(crate) fn unborn_project(name: &str) -> ProjectState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bella_core::ids::AttemptId;
     use bella_core::machine::{Hardware, OsInfo};
     use bella_core::platform::{Arch, Capability, Platform};
 
@@ -299,6 +317,29 @@ mod tests {
             state,
             attributes: Default::default(),
         }
+    }
+
+    #[test]
+    fn long_running_and_quarantined_attempts_stay() {
+        let attempt = |phase, started_at| ActiveAttemptView {
+            attempt_id: AttemptId::generate(),
+            job_id: JobId::generate(),
+            project_name: "app".into(),
+            recipe: "serve".into(),
+            phase,
+            reserved: ResourceVector::ZERO,
+            uncertain: false,
+            started_at,
+        };
+        let started = Some(UnixMillis(1_000));
+        let early = UnixMillis(1_000 + 44 * 60_000);
+        let late = UnixMillis(1_000 + 45 * 60_000);
+        assert!(!stays(&attempt(JobPhase::Executing, started), early));
+        assert!(stays(&attempt(JobPhase::Executing, started), late));
+        assert!(!stays(&attempt(JobPhase::Offered, None), late));
+        // It ended and only its workspace is left to remove.
+        assert!(!stays(&attempt(JobPhase::Cleaning, started), late));
+        assert!(stays(&attempt(JobPhase::Quarantined, started), early));
     }
 
     #[test]

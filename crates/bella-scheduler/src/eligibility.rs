@@ -109,7 +109,7 @@ pub(crate) struct MachineLoad {
 pub(crate) struct PhysicalLoad {
     pub capacity: ResourceVector,
     pub reserved: ResourceVector,
-    pub quarantined: ResourceVector,
+    pub staying: ResourceVector,
     pub attempts: u32,
     pub limit: Option<u32>,
     pub live_cpu_used_milli: u64,
@@ -121,8 +121,8 @@ pub(crate) struct PhysicalLoad {
     pub cross_os_guest: bool,
     /// Combined memory reserved across the physical host and all its guests.
     pub all_memory_reserved: u64,
-    /// Combined quarantined memory across the physical host and all its guests.
-    pub all_memory_quarantined: u64,
+    /// Combined `staying` memory across the physical host and all its guests.
+    pub all_memory_staying: u64,
     /// Static physical host memory ceiling (hardware minus host foreground).
     pub host_memory_ceiling: u64,
 }
@@ -585,7 +585,7 @@ impl<'a> Fleet<'a> {
         let mut group = PhysicalLoad {
             capacity,
             reserved: ResourceVector::ZERO,
-            quarantined: ResourceVector::ZERO,
+            staying: ResourceVector::ZERO,
             attempts: 0,
             limit: host.policy.max_concurrent_attempts,
             live_cpu_used_milli: host.live_cpu_used_milli,
@@ -594,7 +594,7 @@ impl<'a> Fleet<'a> {
             adaptive_memory_scale_bps: normalized_scale_bps(host.adaptive_memory_scale_bps),
             cross_os_guest,
             all_memory_reserved: 0,
-            all_memory_quarantined: 0,
+            all_memory_staying: 0,
             host_memory_ceiling: host.managed_ceiling.memory_bytes,
         };
         let mut shared = false;
@@ -608,15 +608,15 @@ impl<'a> Fleet<'a> {
                 .reserved
                 .cpu_milli
                 .saturating_add(member.reserved.cpu_milli);
-            group.quarantined.cpu_milli = group
-                .quarantined
+            group.staying.cpu_milli = group
+                .staying
                 .cpu_milli
-                .saturating_add(member.quarantined.cpu_milli);
+                .saturating_add(member.staying.cpu_milli);
             for (name, count) in &member.reserved.tokens {
                 *group.reserved.tokens.entry(name.clone()).or_insert(0) += *count;
             }
-            for (name, count) in &member.quarantined.tokens {
-                *group.quarantined.tokens.entry(name.clone()).or_insert(0) += *count;
+            for (name, count) in &member.staying.tokens {
+                *group.staying.tokens.entry(name.clone()).or_insert(0) += *count;
             }
             if !cross_os_guest && member.platform.os == machine_os {
                 group.reserved.memory_bytes = group
@@ -627,21 +627,21 @@ impl<'a> Fleet<'a> {
                     .reserved
                     .disk_bytes
                     .saturating_add(member.reserved.disk_bytes);
-                group.quarantined.memory_bytes = group
-                    .quarantined
+                group.staying.memory_bytes = group
+                    .staying
                     .memory_bytes
-                    .saturating_add(member.quarantined.memory_bytes);
-                group.quarantined.disk_bytes = group
-                    .quarantined
+                    .saturating_add(member.staying.memory_bytes);
+                group.staying.disk_bytes = group
+                    .staying
                     .disk_bytes
-                    .saturating_add(member.quarantined.disk_bytes);
+                    .saturating_add(member.staying.disk_bytes);
             }
             group.all_memory_reserved = group
                 .all_memory_reserved
                 .saturating_add(member.reserved.memory_bytes);
-            group.all_memory_quarantined = group
-                .all_memory_quarantined
-                .saturating_add(member.quarantined.memory_bytes);
+            group.all_memory_staying = group
+                .all_memory_staying
+                .saturating_add(member.staying.memory_bytes);
             group.attempts = group.attempts.saturating_add(member.held_attempts);
         }
         group.live_cpu_used_milli = group.live_cpu_used_milli.max(guest_live_cpu);
