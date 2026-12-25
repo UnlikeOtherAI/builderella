@@ -29,6 +29,11 @@
 //! GET    /jobs/{id}/wait                       WaitQuery -> WaitResponse (long poll)
 //! POST   /jobs/{id}/cancel                     JobView
 //! GET    /jobs/{id}/logs                       LogQuery -> LogPage
+//! GET    /jobs/{id}/evidence                   -> FailureEvidence
+//! GET    /messages (admin)                     ListMessagesQuery -> [PlannedMessage]
+//! GET    /notes/wanted (developer)             WantedNotesQuery -> [WantedNote]
+//! POST   /jobs/{id}/notes (developer)          NoteRequest -> 204
+//! GET    /notes (admin)                        ListNotesQuery -> [FailureNote]
 //! GET    /jobs/{id}/artifacts                  Vec<ArtifactView>
 //! GET    /jobs/{id}/explain                    ExplainResponse
 //! GET    /environments                         Vec<EnvironmentView>
@@ -224,7 +229,9 @@ pub struct SessionInfo {
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_machine: Option<String>,
-    /// Opaque reference to the originating conversation, if any.
+    /// Opaque reference to the originating conversation, if any. The CLI
+    /// sets `t3:<thread id>` when it runs in a T3 Code thread, and derives
+    /// `id` from it and `origin_machine`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_ref: Option<String>,
 }
@@ -403,6 +410,13 @@ pub struct JobView {
     /// Advisory only. A log hint never changes admission, inventory or outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_help: Option<FailureHelp>,
+    /// Where the failed step's output first states an error. Only on
+    /// `GET /jobs/{id}` and its waits, like `failure_history`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_errors: Option<ErrorSummary>,
+    /// Earlier runs of the same work that failed the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_history: Option<FailureHistory>,
     /// Only a submission receipt carries a disposition. Earlier controllers omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<SubmissionKind>,
@@ -413,6 +427,10 @@ pub struct JobView {
     /// Deterministic caching, sizing, placement, and backlog hints for humans and LLMs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optimization_hints: Vec<OptimizationHint>,
+    /// Machine name when the job was explicitly pinned via `placement = machine`,
+    /// populated even on list views that omit `spec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_machine: Option<String>,
     pub id: JobId,
     pub project_id: ProjectId,
     pub project_name: String,
@@ -509,6 +527,11 @@ pub enum WarningCode {
     ProjectQueueBacklog,
     /// One or more connected workers run an older or different build than the controller.
     WorkerVersionDrift,
+    /// One or more connected workers report unhealthy probed capabilities.
+    UnhealthyCapabilities,
+    /// Recent runs of the same work failed the same way, or this exact
+    /// source has already failed. Only on a submission receipt.
+    RepeatedFailure,
     /// A code this client does not know yet.
     #[serde(other)]
     Other,
@@ -522,6 +545,284 @@ pub struct FailureHelp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability: Option<String>,
     pub message: String,
+}
+
+/// A location in a failed step's output, without any of its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorSummary {
+    pub step: String,
+    /// Different errors in the output, counting repeats once.
+    pub errors: u32,
+    /// Line of the step's output with the first error, from 1.
+    pub first_line: u64,
+    /// Passed as [`LogQuery::cursor`], reads the log from that line on.
+    pub first_cursor: String,
+}
+
+/// How a failure compares with other runs of the same recipe, or of the
+/// same command for a job without one. Two runs match when every error of
+/// this one also occurred in the other. Numbers, identifiers and temporary
+/// paths are ignored in that comparison.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureHistory {
+    /// Matching runs, this one included.
+    pub occurrences: u32,
+    /// The newest earlier run that matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<JobId>,
+    /// The oldest one the controller compared with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<JobId>,
+    /// The machines of all matching runs, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<String>,
+    /// The previous run had exactly the same source.
+    #[serde(default)]
+    pub same_source: bool,
+    /// The work succeeded between the previous run and this one.
+    #[serde(default)]
+    pub passed_between: bool,
+    /// A run of exactly this source that succeeded on another machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_elsewhere: Option<PassedElsewhere>,
+    /// The newest matching run that another session submitted. Absent when
+    /// either job names no session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_session: Option<JobId>,
+    /// The same in words. Written by the controller; quotes no output.
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassedElsewhere {
+    pub job_id: JobId,
+    pub machine: String,
+}
+
+/// `GET /messages`: a message the controller would send if sending were
+/// built. It is only recorded, so that people can judge whether such
+/// messages would help before anything interrupts a thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedMessage {
+    pub id: u64,
+    pub at: UnixMillis,
+    pub rule: MessageRule,
+    pub audience: Audience,
+    pub project_name: String,
+    /// The failure that led to it.
+    pub job_id: JobId,
+    /// Written by the controller; quotes no build output.
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRule {
+    /// The same work failed with the same errors three times in one thread.
+    RepeatedInThread,
+    /// Another thread hit the errors this one is still failing with.
+    SharedFailure,
+    /// A machine fails work whose exact source passes on other machines.
+    MachineSuspect,
+    /// A recipe has failed every time it ran.
+    NeverPassed,
+    /// A rule this client does not know yet.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Audience {
+    /// The conversation a job came from.
+    Thread {
+        thread_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_machine: Option<String>,
+    },
+    /// Whoever looks after the fleet.
+    Owner,
+}
+
+/// Query of `GET /messages`, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListMessagesQuery {
+    /// Defaults to 100, at most 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Longest `cause` of a [`NoteRequest`], in characters.
+pub const MAX_CAUSE_CHARS: usize = 500;
+/// Most output lines a [`NoteRequest`] may cite.
+pub const MAX_NOTE_LINES: usize = 6;
+
+/// `POST /jobs/{id}/notes`: a model's explanation of a failed job. The
+/// controller checks it against the job's own output and refuses one that
+/// cites other lines or names a file the output does not. Accepted notes are
+/// kept for comparison with what fixed the job. No job view shows them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteRequest {
+    /// The name its operator gave the model. One note per job and model.
+    pub model: String,
+    pub class: FailureClass,
+    /// One or two sentences: what is wrong, and where.
+    pub cause: String,
+    /// The output lines that show it, as [`FailureEvidence`] numbers them.
+    #[serde(default)]
+    pub lines: Vec<u64>,
+    /// Further separate failures the cause leaves out.
+    #[serde(default)]
+    pub others: u32,
+    /// How long the model took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    NeedsGit,
+    MissingTool,
+    MissingDependency,
+    MissingFile,
+    MissingConfig,
+    Resources,
+    Compile,
+    Lint,
+    Test,
+    Script,
+    /// The output does not show the cause.
+    Unclear,
+    /// The model gave no answer that could be accepted.
+    NoAnswer,
+    /// A class this version does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// Query of `GET /notes/wanted`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WantedNotesQuery {
+    pub model: String,
+}
+
+/// A recent failure the model has not explained yet. Of failures with the
+/// same errors only the first is listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WantedNote {
+    pub job_id: JobId,
+    pub project_name: String,
+    /// The job's source must stay on the local network, and so must its
+    /// output.
+    pub lan_only: bool,
+}
+
+/// Query of `GET /notes`, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListNotesQuery {
+    /// Defaults to 100, at most 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// `GET /notes`: a recorded explanation and what happened to the work next.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureNote {
+    pub job_id: JobId,
+    pub project_name: String,
+    pub recipe: String,
+    pub at: UnixMillis,
+    pub model: String,
+    pub class: FailureClass,
+    /// Written by a model that read untrusted output.
+    pub cause: String,
+    pub lines: Vec<u64>,
+    pub others: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// Absent until the same work passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<NoteFix>,
+}
+
+/// The later run of the same work that passed with the fewest changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteFix {
+    pub job_id: JobId,
+    pub verdict: NoteVerdict,
+    /// Files that differ between the failed source and the one that passed.
+    pub changed: u32,
+    /// Those of them the note names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<String>,
+}
+
+/// How a note compares with the fix. It is a hint, not a grade: a note can
+/// be right about a test whose fix was made in another file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteVerdict {
+    /// The fix changed a file the note names.
+    NamedTheFix,
+    /// The note names files, and the fix changed none of them.
+    NamedOtherFiles,
+    /// The note names no file of the source.
+    NamedNoFile,
+    /// The same source passed later, so nothing in it was wrong.
+    PassedUnchanged,
+    /// A verdict this client does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// `GET /jobs/{id}/evidence`: the parts of a failed step's output that look
+/// like errors, with some context, and its end. The whole output is
+/// searched, up to 16 MiB. The text is untrusted build output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureEvidence {
+    pub job_id: JobId,
+    pub step: String,
+    pub machine: String,
+    /// Lines the step printed, as far as they were searched.
+    pub total_lines: u64,
+    /// Bytes in the middle of a very long output that were not searched.
+    #[serde(default)]
+    pub unsearched_bytes: u64,
+    /// Absent when no line looks like an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ErrorSummary>,
+    /// Passed as [`LogQuery::cursor`], reads the log from the first error
+    /// on, or from the first of `lines` when none was found.
+    pub cursor: String,
+    /// Ascending by number; a jump in the numbers is an omission.
+    pub lines: Vec<EvidenceLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceLine {
+    /// From 1.
+    pub number: u64,
+    /// This line states an error, as opposed to context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub error: bool,
+    pub text: String,
+}
+
+impl FailureEvidence {
+    /// `12: text`, with `...` where lines are left out.
+    pub fn numbered(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.lines.len() + 8);
+        let mut last = 0;
+        for line in &self.lines {
+            if line.number != last + 1 {
+                out.push("...".to_string());
+            }
+            out.push(format!("{}: {}", line.number, line.text));
+            last = line.number;
+        }
+        out
+    }
 }
 
 impl JobView {
@@ -822,12 +1123,24 @@ pub struct AdaptiveLoadView {
     pub avg_cpu_percent: u8,
     /// Clean attempt completions counted toward the next scale recovery step.
     pub clean_runs: u32,
+    /// Share of the machine's memory that work may reserve side by side, in
+    /// basis points. Lowered when the machine had to evict an attempt that
+    /// was within its own reservation. Earlier controllers omit it.
+    #[serde(default = "full_scale")]
+    pub memory_scale_bps: u16,
+    /// Such evictions so far.
+    #[serde(default)]
+    pub evictions: u32,
     /// Cumulative unresponsiveness or overload distress events observed.
     pub distress_events: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_distress_at: Option<UnixMillis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_distress_reason: Option<String>,
+}
+
+fn full_scale() -> u16 {
+    10_000
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

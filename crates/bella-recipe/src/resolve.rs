@@ -18,9 +18,8 @@ use bella_core::resources::{ResourceEnvelope, ResourceVector};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// The `recipe` name of a job built by [`ad_hoc`]. It contains characters a
-/// recipe name cannot, so it never collides with one.
-pub const AD_HOC_RECIPE: &str = "(ad-hoc)";
+/// The `recipe` name of a job built by [`ad_hoc`].
+pub use bella_core::job::AD_HOC_RECIPE;
 
 /// Attempts a job gets when neither the recipe nor policy says otherwise:
 /// one, so nothing runs twice unless the author allowed it.

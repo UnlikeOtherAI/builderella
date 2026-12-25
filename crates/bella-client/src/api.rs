@@ -4,11 +4,12 @@ use crate::client::{Call, Client};
 use crate::error::ClientError;
 use bella_core::api::{
     ArtifactView, CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse,
-    EnvironmentView, ExplainResponse, FleetOverview, IDEMPOTENCY_HEADER, JobView, ListJobsQuery,
-    LogPage, LogQuery, MachineView, MissingObjectsRequest, MissingObjectsResponse,
-    PairingCodeResponse, PlanRequest, PlanResponse, ProjectPolicy, ProjectView, QueueView,
-    RegisterSnapshotRequest, SnapshotView, SubmitJobRequest, TokenResponse, UpdateMachineRequest,
-    WaitQuery, WaitResponse, WhoAmI,
+    EnvironmentView, ExplainResponse, FailureEvidence, FailureNote, FleetOverview,
+    IDEMPOTENCY_HEADER, JobView, ListJobsQuery, ListMessagesQuery, ListNotesQuery, LogPage,
+    LogQuery, MachineView, MissingObjectsRequest, MissingObjectsResponse, NoteRequest,
+    PairingCodeResponse, PlanRequest, PlanResponse, PlannedMessage, ProjectPolicy, ProjectView,
+    QueueView, RegisterSnapshotRequest, SnapshotView, SubmitJobRequest, TokenResponse,
+    UpdateMachineRequest, WaitQuery, WaitResponse, WantedNote, WantedNotesQuery, WhoAmI,
 };
 use bella_core::{EnvironmentId, JobId, MachineId, SnapshotId};
 use reqwest::Method;
@@ -266,6 +267,48 @@ impl Client {
     /// untrusted output of the build.
     pub async fn job_logs(&self, id: &JobId, query: &LogQuery) -> Result<LogPage, ClientError> {
         let url = self.endpoint(&["jobs", id.as_str(), "logs"])?;
+        self.json(&Call::new(Method::GET, url).query(query)?).await
+    }
+
+    /// `GET /jobs/{id}/evidence`: the lines of a failed job's output that
+    /// look like errors. The text is untrusted output of the build.
+    pub async fn job_evidence(&self, id: &JobId) -> Result<FailureEvidence, ClientError> {
+        let url = self.endpoint(&["jobs", id.as_str(), "evidence"])?;
+        self.json(&Call::new(Method::GET, url)).await
+    }
+
+    /// `GET /messages`: what the controller would have told threads and
+    /// the owner (admin).
+    pub async fn planned_messages(
+        &self,
+        query: &ListMessagesQuery,
+    ) -> Result<Vec<PlannedMessage>, ClientError> {
+        let url = self.endpoint(&["messages"])?;
+        self.json(&Call::new(Method::GET, url).query(query)?).await
+    }
+
+    /// `GET /notes/wanted` (developer): recent failures `model` has not
+    /// explained.
+    pub async fn wanted_notes(&self, model: &str) -> Result<Vec<WantedNote>, ClientError> {
+        let query = WantedNotesQuery {
+            model: model.into(),
+        };
+        let url = self.endpoint(&["notes", "wanted"])?;
+        self.json(&Call::new(Method::GET, url).query(&query)?).await
+    }
+
+    /// `POST /jobs/{id}/notes` (developer). The controller keeps the first
+    /// note of each model, so this is retried.
+    pub async fn add_note(&self, id: &JobId, request: &NoteRequest) -> Result<(), ClientError> {
+        let url = self.endpoint(&["jobs", id.as_str(), "notes"])?;
+        let call = Call::new(Method::POST, url).retry().json(request)?;
+        self.fetch(&call).await.map(drop)
+    }
+
+    /// `GET /notes` (admin): recorded explanations and what became of the
+    /// work.
+    pub async fn notes(&self, query: &ListNotesQuery) -> Result<Vec<FailureNote>, ClientError> {
+        let url = self.endpoint(&["notes"])?;
         self.json(&Call::new(Method::GET, url).query(query)?).await
     }
 

@@ -6,6 +6,7 @@ mod events;
 mod fleet;
 mod identity;
 mod jobs;
+mod notes;
 mod objects;
 mod projects;
 pub(crate) mod snapshots;
@@ -183,6 +184,11 @@ pub(crate) fn router(app: App) -> Router {
         .route("/jobs/{id}/cancel", post(jobs::cancel))
         .route("/jobs/{id}/unpin", post(jobs::unpin))
         .route("/jobs/{id}/logs", get(jobs::logs))
+        .route("/jobs/{id}/evidence", get(jobs::evidence))
+        .route("/messages", get(jobs::messages))
+        .route("/notes", get(notes::list))
+        .route("/notes/wanted", get(notes::wanted))
+        .route("/jobs/{id}/notes", post(notes::add))
         .route("/jobs/{id}/artifacts", get(jobs::artifacts))
         .route("/jobs/{id}/explain", get(jobs::explain))
         .route("/environments", get(environments::list))

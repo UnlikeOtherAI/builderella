@@ -219,7 +219,8 @@ pub struct CacheMount {
 /// later never mutates a job that already carries one of these.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSpec {
-    /// Recipe name, for display and history.
+    /// Recipe name, for display and history. [`AD_HOC_RECIPE`] for a bare
+    /// command.
     pub recipe: String,
     /// Digest of the resolved recipe, part of cache and result identity.
     pub recipe_digest: Digest,
@@ -355,9 +356,31 @@ pub enum Outcome {
     },
 }
 
+/// The recipe name of a job that runs a bare command. It contains characters
+/// a recipe name cannot, so it never collides with one.
+pub const AD_HOC_RECIPE: &str = "(ad-hoc)";
+
+impl JobSpec {
+    /// A bare command rather than a named recipe. Two of these share a name
+    /// but not their work, so history must compare the whole specification.
+    pub fn is_ad_hoc(&self) -> bool {
+        self.recipe.is_empty() || self.recipe == AD_HOC_RECIPE
+    }
+}
+
+/// How a worker's report starts when it stopped an attempt that was within
+/// its own reservation, because the machine ran short of memory.
+pub const PROTECTIVE_EVICTION: &str = "evicted to protect the machine";
+
 impl Outcome {
     pub fn is_success(&self) -> bool {
         matches!(self, Outcome::Succeeded)
+    }
+
+    /// The machine ran short of memory and gave this attempt up, although it
+    /// was within its reservation.
+    pub fn is_protective_eviction(&self) -> bool {
+        matches!(self, Outcome::InfraInterrupted { detail } if detail.starts_with(PROTECTIVE_EVICTION))
     }
 
     /// May a fresh attempt be created automatically for this outcome?

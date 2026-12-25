@@ -814,6 +814,7 @@ bella worker boost --data-dir <dir> --for 30m   # let fleet work use more for a 
 | [docs/agents.md](docs/agents.md) | Connecting Claude Code, Codex and other MCP clients; every tool. |
 | [docs/components.md](docs/components.md) | Submitting several components from one capture, result reuse, replacing jobs, Mergify. |
 | [docs/distributed-builds.md](docs/distributed-builds.md) | Agent-defined compile, link and test-shard tasks, sharing and failure hints. |
+| [docs/advisor.md](docs/advisor.md) | Optional language models that explain failed jobs, and how to compare them. |
 | [docs/architecture.md](docs/architecture.md) | Design decisions and the contract each crate is built against. |
 | [docs/acceptance.md](docs/acceptance.md) | Every acceptance scenario and the tests that cover it. |
 | [docs/cloud.md](docs/cloud.md) | The cloud capacity model (not wired into v0.1). |

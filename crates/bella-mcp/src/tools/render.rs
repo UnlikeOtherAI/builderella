@@ -277,6 +277,8 @@ pub(crate) fn job_summary(job: &JobView, config: &Config) -> (Map<String, Value>
             message(&help.message)
         ));
     }
+    lines.extend(failure_lines(job));
+    fields.extend(failure_fields(job));
     match &job.outcome {
         Some(result) => {
             let (object, phrase) = outcome(result);
@@ -431,6 +433,8 @@ pub(crate) fn job_summary_properties() -> Map<String, Value> {
         "dependency_warnings_omitted": {"type":"integer"},
         "warnings": {"type":"array","items":{"type":"string"},"description":"What stops this job from making progress, each with its fix: no machine can ever run it, every machine that could is offline, or it has waited too long."},
         "failure_help":{"type":"object"},
+        "failure_errors":{"type":"object","description":"Where the failed step's output first states an error, and how many different errors it has. read_logs with errors: true shows them."},
+        "failure_history":{"type":"object","description":"Earlier runs of the same work that failed with the same errors, and whether the same source passed on another machine. `message` says it in words."},
         "outcome": {
             "type": "object",
             "description": "Present once the result is known.",
@@ -484,6 +488,46 @@ pub(crate) const JOB_SUMMARY_REQUIRED: [&str; 14] = [
     "workspace_compared",
     "last_event",
 ];
+
+/// `failure_errors` and `failure_history`, where the job has them.
+pub(super) fn failure_fields(job: &JobView) -> Map<String, Value> {
+    let mut fields = Map::new();
+    if let Some(errors) = &job.failure_errors {
+        let mut errors = errors.clone();
+        errors.step = name(&errors.step);
+        fields.insert("failure_errors".into(), json!(errors));
+    }
+    if let Some(history) = &job.failure_history {
+        let mut history = history.clone();
+        history.message = message(&history.message);
+        for machine in &mut history.machines {
+            *machine = name(machine);
+        }
+        if let Some(passed) = &mut history.passed_elsewhere {
+            passed.machine = name(&passed.machine);
+        }
+        fields.insert("failure_history".into(), json!(history));
+    }
+    fields
+}
+
+/// The same in words.
+pub(super) fn failure_lines(job: &JobView) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(errors) = &job.failure_errors {
+        lines.push(format!(
+            "errors: {} different in step `{}`, the first on line {} of its output. read_logs \
+             with errors: true shows them.",
+            errors.errors,
+            name(&errors.step),
+            errors.first_line
+        ));
+    }
+    if let Some(history) = &job.failure_history {
+        lines.push(format!("history: {}", message(&history.message)));
+    }
+    lines
+}
 
 #[cfg(test)]
 mod tests {

@@ -68,6 +68,7 @@ automatic worker updates are out of scope and listed in §9.
 | `bella-cloud` | Cloud intentions, budget holds, overflow policy. |
 | `bella-controller` | HTTP API, worker hub, dispatch loop, embedded dashboard. |
 | `bella-worker` | Worker daemon: admission, runner, logs, cleanup. |
+| `bella-advisor` | Asks language models to explain failed jobs. A client; the fleet works without it. |
 | `bella-client` | REST client, event stream, HTTP object store and worker socket. |
 | `bella-service` | Installs and runs the controller and worker as OS services. |
 | `bella-cli` | The `bella` binary. |
@@ -290,6 +291,31 @@ longer reports is released as `InfraInterrupted` when the boot id changed
 (processes cannot have survived) or when no start permit was delivered;
 otherwise it stays held and uncertain.
 
+Failed jobs: `index_failure` searches the failed step's whole output (the
+first and last 8 MiB of a longer one) for error lines and keeps their
+count, the position of the first, a hash of each distinct one and a fixed
+dependency hint, never the text. `job` adds from that where the errors are
+and which earlier runs of the same work had them all; `repeated_failure`
+warns the next submitter; `failure_evidence` quotes the lines and is
+computed on request. The controller indexes after each release and, at
+start, what it missed.
+
+`plan_messages` then records what threads and the owner would be told about
+the failure: this thread has failed alike three times, another thread hits
+the errors you are still failing with, this machine fails sources that pass
+elsewhere, this recipe has never passed. Each is recorded once
+(`planned_messages`, the newest 1000), and nothing sends them: a message
+interrupts a thread, and one that waits for a person's answer would take it
+for the answer. `GET /messages` lets administrators judge them first.
+
+Notes: `add_note` keeps a model's explanation of a failed job if the job's own
+output supports it (cited lines were quoted, named files occur in them or in
+the commands; one note per job and model). `wanted_notes` lists the failures
+that lack one, `notes_to_compare` the later passes of the same work, and
+`compare` tells whether the fix changed a file the note names. The object store
+keeps the failed source's manifest, not its files, for that (three days). No
+job view contains a note.
+
 `with_transaction` and component-scoped migrations
 (`apply_component_migrations`) let `bella-cloud` keep its tables in the
 same database.
@@ -330,6 +356,18 @@ input.
   controller backs down its learned adaptive CPU scale (AIMD) and recovers
   it additively across subsequent clean runs. Offers within one call never
   double-book.
+* A machine that evicts a job which was within its reservation gets a
+  learned memory cap in the same way: 15 % less memory to reserve side by
+  side per incident, never below 50 %, regained by clean runs and quiet
+  time. An idle machine still takes any single job its ceiling allows.
+  Only runs that reached their own end are clean; an evicted, timed-out or
+  interrupted one is not.
+* History (`QueuedJob::history`, from the ledger's profile of the same
+  recipe, or of the same command for an ad-hoc job): a machine where the
+  last run of the work hit the time limit is the second choice. After two
+  in a row it does not take the work while a machine that has completed it
+  is in contact, for at most 30 minutes of waiting. A job pinned to the
+  machine is exempt.
 * Covers: A01, A02, A09, A10, A19, A38, A39, A40, A55.
 
 ### 6.7 bella-probe
@@ -569,6 +607,23 @@ manager. `ShutdownSignal` is the stop request, and on Windows
   needs an explicit replacement. Only definitions this crate wrote are
   replaced or removed.
 * Environment keys that look like secrets are refused.
+
+### 6.20 bella-advisor
+
+`Config::load(path)`, `Advisor::new(client, config)` with `run()` and
+`once()`, `Config::try_out()`.
+
+* Runs as its own process with a developer token. Models have no part in
+  placement, admission or outcomes, and get text only: no tools, no source.
+* Backends: a service with the OpenAI chat completions API, or a program that
+  turns a prompt into an answer. A program runs in an empty directory without
+  `BELLA_*` and `T3CODE_*` variables. HTTP redirects are not followed.
+* Output of a LAN-only job goes to models marked `local` only, unless
+  `cloud_projects` names the project. `local` is refused for a service whose
+  address is not on the local network.
+* A model that cannot be asked is left alone for a while and nothing is
+  recorded. Only an answer that is refused twice, or two timeouts, counts as
+  unanswered.
 
 ## 7. Timing defaults
 

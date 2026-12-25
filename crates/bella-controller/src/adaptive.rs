@@ -7,6 +7,10 @@
 //! (AIMD) so new work spills onto healthier machines instead of piling onto an
 //! overloaded box. As the machine completes clean runs without further distress,
 //! its scale steps back up additively so hardware is never left underutilised.
+//!
+//! Memory has its own scale. It drops only when the machine evicted an attempt
+//! that was within its reservation, which means that everything on the machine
+//! together needed more than there was.
 
 use bella_core::UnixMillis;
 use bella_core::api::AdaptiveLoadView;
@@ -40,6 +44,15 @@ const PRESSURE_COOLDOWN: Duration = Duration::from_secs(120);
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(2 * 60);
 /// Gentle recovery step when a connected machine stays healthy and quiet.
 const QUIET_RECOVERY_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Multiplicative step on a protective eviction (-15%).
+const EVICTION_MULTIPLIER_BPS: u32 = 8_500;
+/// Floor of the memory scale (50%).
+const MIN_MEMORY_SCALE_BPS: u16 = 5_000;
+/// Evictions this close together belong to one incident and count once.
+const EVICTION_COOLDOWN: Duration = Duration::from_secs(60);
+/// An eviction throws a whole run away, so memory comes back more slowly
+/// than CPU: not before this long after the latest one.
+const MEMORY_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 /// Rolling window of recent heartbeat CPU samples (~30-60 s at 2-5 s cadence).
 const CPU_SAMPLE_WINDOW: usize = 12;
 
@@ -54,6 +67,12 @@ struct MachineAdaptive {
     last_heartbeat_at: Option<UnixMillis>,
     last_pressure_flags: bool,
     cpu_samples: VecDeque<u64>,
+    memory_scale_bps: u16,
+    evictions: u32,
+    last_eviction_at: Option<UnixMillis>,
+    /// When the memory scale last changed in either direction.
+    memory_step_at: Option<UnixMillis>,
+    memory_clean_runs: u32,
 }
 
 impl Default for MachineAdaptive {
@@ -68,6 +87,11 @@ impl Default for MachineAdaptive {
             last_heartbeat_at: None,
             last_pressure_flags: false,
             cpu_samples: VecDeque::with_capacity(CPU_SAMPLE_WINDOW),
+            memory_scale_bps: MAX_SCALE_BPS,
+            evictions: 0,
+            last_eviction_at: None,
+            memory_step_at: None,
+            memory_clean_runs: 0,
         }
     }
 }
@@ -81,8 +105,26 @@ impl MachineAdaptive {
             distress_events: self.distress_events,
             last_distress_at: self.last_distress_at,
             last_distress_reason: self.last_distress_reason.clone(),
+            memory_scale_bps: self.memory_scale_bps,
+            evictions: self.evictions,
+            last_eviction_at: self.last_eviction_at,
             updated_at: now,
         }
+    }
+
+    fn raise_memory(&mut self, now: UnixMillis) {
+        self.memory_scale_bps = self
+            .memory_scale_bps
+            .saturating_add(RECOVERY_STEP_BPS)
+            .min(MAX_SCALE_BPS);
+        self.memory_clean_runs = 0;
+        self.memory_step_at = Some(now);
+    }
+
+    /// Whether the last eviction is long enough ago to hand memory back.
+    fn memory_cooled_down(&self, now: UnixMillis) -> bool {
+        self.last_eviction_at
+            .is_none_or(|at| now.since(at) >= MEMORY_RECOVERY_COOLDOWN)
     }
 
     fn avg_cpu(&self, fallback: Option<u64>) -> u64 {
@@ -154,6 +196,12 @@ impl AdaptiveTracker {
             entry.last_distress_at = rec.last_distress_at;
             entry.last_distress_reason = rec.last_distress_reason;
             entry.last_recovery_at = Some(rec.updated_at);
+            entry.memory_scale_bps = rec
+                .memory_scale_bps
+                .clamp(MIN_MEMORY_SCALE_BPS, MAX_SCALE_BPS);
+            entry.evictions = rec.evictions;
+            entry.last_eviction_at = rec.last_eviction_at;
+            entry.memory_step_at = Some(rec.updated_at);
         }
     }
 
@@ -242,6 +290,16 @@ impl AdaptiveTracker {
                 changed = true;
             }
         }
+        if !has_pressure
+            && entry.memory_scale_bps < MAX_SCALE_BPS
+            && entry.memory_cooled_down(now)
+            && entry
+                .memory_step_at
+                .is_none_or(|at| now.since(at) >= MEMORY_RECOVERY_COOLDOWN)
+        {
+            entry.raise_memory(now);
+            changed = true;
+        }
 
         changed.then(|| entry.to_record(machine, now))
     }
@@ -265,6 +323,31 @@ impl AdaptiveTracker {
         changed.then(|| entry.to_record(machine, now))
     }
 
+    /// Record that `machine` evicted an attempt which was within its own
+    /// reservation, and let less memory be reserved there side by side.
+    pub(crate) fn record_eviction(
+        &mut self,
+        machine: &MachineId,
+        now: UnixMillis,
+    ) -> AdaptiveRecord {
+        let entry = self.machines.entry(machine.clone()).or_default();
+        let same_incident = entry
+            .last_eviction_at
+            .is_some_and(|at| now.since(at) < EVICTION_COOLDOWN);
+        entry.evictions = entry.evictions.saturating_add(1);
+        entry.last_eviction_at = Some(now);
+        entry.memory_clean_runs = 0;
+        if !same_incident {
+            let scaled = u32::from(entry.memory_scale_bps) * EVICTION_MULTIPLIER_BPS
+                / u32::from(MAX_SCALE_BPS);
+            entry.memory_scale_bps = u16::try_from(scaled)
+                .unwrap_or(MAX_SCALE_BPS)
+                .max(MIN_MEMORY_SCALE_BPS);
+            entry.memory_step_at = Some(now);
+        }
+        entry.to_record(machine, now)
+    }
+
     /// Record a clean attempt release on `machine`. After `CLEAN_RUNS_PER_STEP`
     /// clean runs beyond the post-distress cooldown, step capacity back up.
     pub(crate) fn record_clean_run(
@@ -273,8 +356,16 @@ impl AdaptiveTracker {
         now: UnixMillis,
     ) -> Option<AdaptiveRecord> {
         let entry = self.machines.get_mut(machine)?;
+        let mut memory_changed = false;
+        if entry.memory_scale_bps < MAX_SCALE_BPS {
+            entry.memory_clean_runs = entry.memory_clean_runs.saturating_add(1);
+            if entry.memory_clean_runs >= CLEAN_RUNS_PER_STEP && entry.memory_cooled_down(now) {
+                entry.raise_memory(now);
+                memory_changed = true;
+            }
+        }
         if entry.cpu_scale_bps >= MAX_SCALE_BPS {
-            return None;
+            return memory_changed.then(|| entry.to_record(machine, now));
         }
         entry.clean_runs = entry.clean_runs.saturating_add(1);
         let cooled_down = entry
@@ -305,6 +396,14 @@ impl AdaptiveTracker {
             .map_or(MAX_SCALE_BPS, |entry| entry.cpu_scale_bps)
     }
 
+    /// Learned share of memory that attempts may reserve side by side
+    /// (`5000..=10000`).
+    pub(crate) fn memory_scale_bps(&self, machine: &MachineId) -> u16 {
+        self.machines
+            .get(machine)
+            .map_or(MAX_SCALE_BPS, |entry| entry.memory_scale_bps)
+    }
+
     /// Structured API view for `MachineView::adaptive`.
     pub(crate) fn view(
         &self,
@@ -327,6 +426,8 @@ impl AdaptiveTracker {
                 distress_events: entry.distress_events,
                 last_distress_at: entry.last_distress_at,
                 last_distress_reason: entry.last_distress_reason.clone(),
+                memory_scale_bps: entry.memory_scale_bps,
+                evictions: entry.evictions,
             },
             None => AdaptiveLoadView {
                 cpu_scale_bps: MAX_SCALE_BPS,
@@ -336,6 +437,8 @@ impl AdaptiveTracker {
                 distress_events: 0,
                 last_distress_at: None,
                 last_distress_reason: None,
+                memory_scale_bps: MAX_SCALE_BPS,
+                evictions: 0,
             },
         }
     }
@@ -362,6 +465,53 @@ mod tests {
             thermal: ThermalState::Nominal,
             quality: MeasurementQuality::Good,
         }
+    }
+
+    #[test]
+    fn evictions_lower_the_memory_cap_and_it_recovers_slowly() {
+        let mut tracker = AdaptiveTracker::default();
+        let id = MachineId::derive(b"box");
+        let t0 = UnixMillis(1_000_000);
+        let secs = |s: u64| t0.plus(Duration::from_secs(s));
+        let minutes = |m: u64| secs(m * 60);
+
+        assert_eq!(tracker.record_eviction(&id, t0).memory_scale_bps, 8500);
+        // A second victim of the same incident counts but does not cut again.
+        let same = tracker.record_eviction(&id, secs(3));
+        assert_eq!((same.memory_scale_bps, same.evictions), (8500, 2));
+        let next = tracker.record_eviction(&id, minutes(5));
+        assert_eq!((next.memory_scale_bps, next.evictions), (7225, 3));
+        assert_eq!(tracker.cpu_scale_bps(&id), MAX_SCALE_BPS);
+
+        // Clean runs soon after an eviction do not hand memory back.
+        for m in 6..12 {
+            assert!(tracker.record_clean_run(&id, minutes(m)).is_none());
+        }
+        let raised = tracker
+            .record_clean_run(&id, minutes(36))
+            .expect("the cooldown is over");
+        assert_eq!(raised.memory_scale_bps, 7725);
+
+        // An idle machine recovers too, one step per quiet half hour.
+        let stale = Duration::from_secs(15);
+        let mut beat = |m: u64| {
+            tracker.observe_heartbeat(
+                &id,
+                &telemetry(1000, minutes(m)),
+                &[],
+                false,
+                stale,
+                minutes(m),
+            )
+        };
+        assert!(beat(40).is_none());
+        assert_eq!(beat(66).map(|r| r.memory_scale_bps), Some(8225));
+
+        // The floor holds however often it happens.
+        for n in 0..10 {
+            tracker.record_eviction(&id, minutes(100 + n * 2));
+        }
+        assert_eq!(tracker.memory_scale_bps(&id), MIN_MEMORY_SCALE_BPS);
     }
 
     #[test]

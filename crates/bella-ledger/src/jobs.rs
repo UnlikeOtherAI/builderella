@@ -195,7 +195,8 @@ const JOB_VIEW_NO_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_nam
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches \
+     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
+     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
@@ -204,6 +205,7 @@ const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_n
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
      (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
+     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine, \
      j.spec \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
@@ -213,6 +215,7 @@ const JOB_VIEW_QUEUED: &str = "SELECT j.id, j.project_id, p.name AS project_name
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
      (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
+     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine, \
      j.queued_at \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
@@ -230,11 +233,15 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let phase: JobPhase = enumeration(row, 8)?;
     let result_cacheable = flag(row, 19)?;
     let has_caches = flag(row, 20)?;
+    let pinned_machine: Option<String> = row.get(21)?;
     Ok(JobView {
         failure_help: None,
+        failure_errors: None,
+        failure_history: None,
         submission: None,
         cache_status: Some(initial_cache_status(result_cacheable, has_caches)),
         optimization_hints: Vec::new(),
+        pinned_machine,
         id: id(row, 0)?,
         project_id: id(row, 1)?,
         project_name: text(row, 2)?,
@@ -261,7 +268,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         dependency_warnings: json(row, 18)?,
         warnings: Vec::new(),
         spec: if with_spec {
-            Some(json(row, 21)?)
+            Some(json(row, 22)?)
         } else {
             None
         },
@@ -417,7 +424,7 @@ pub(crate) fn queued_views(c: &Ctx<'_>) -> Result<Vec<(bella_core::UnixMillis, J
         c.conn,
         &format!("{JOB_VIEW_QUEUED} WHERE j.phase = 'queued' ORDER BY j.seq"),
         params![],
-        |row| Ok((time(row, 21)?, view_from(row, false)?)),
+        |row| Ok((time(row, 22)?, view_from(row, false)?)),
     )?;
     let mut queued_at = Vec::with_capacity(rows.len());
     let mut views = Vec::with_capacity(rows.len());
@@ -473,17 +480,11 @@ fn submit(
     };
     // Reconnecting an MCP client changes its session label, not its build intent.
     // The original job retains the session that actually submitted it.
-    let digest_request;
-    let identity = if request.build.is_some() {
-        digest_request = SubmitJobRequest {
-            session: None,
-            ..request.clone()
-        };
-        &digest_request
-    } else {
-        request
+    let identity = SubmitJobRequest {
+        session: None,
+        ..request.clone()
     };
-    let request_digest = Digest::of_bytes(to_json(identity)?.as_bytes());
+    let request_digest = Digest::of_bytes(to_json(&identity)?.as_bytes());
     if let Some(key) = idempotency_key {
         if key.is_empty() || key.len() > 255 {
             return Err(LedgerError::Invalid(
@@ -498,7 +499,10 @@ fn submit(
             |row| Ok((text(row, 0)?, id::<JobId, _>(row, 1)?)),
         )?;
         if let Some((digest, job)) = previous {
-            if digest != request_digest.as_str() {
+            // Keys bound by an earlier version may cover the session too.
+            if digest != request_digest.as_str()
+                && digest != Digest::of_bytes(to_json(request)?.as_bytes()).as_str()
+            {
                 return Err(LedgerError::IdempotencyMismatch {
                     key: key.to_string(),
                 });
@@ -703,6 +707,10 @@ fn submit(
             !spec.caches.is_empty(),
         )),
         optimization_hints: Vec::new(),
+        pinned_machine: match &spec.placement {
+            bella_core::platform::PlacementChoice::Machine { machine } => Some(machine.clone()),
+            _ => None,
+        },
         id: job,
         project_id: project.id,
         project_name: project.name,
@@ -714,6 +722,8 @@ fn submit(
         phase: JobPhase::Queued,
         outcome: None,
         failure_help: None,
+        failure_errors: None,
+        failure_history: None,
         cleanup: CleanupState::NotStarted,
         cancel_requested: false,
         queue_reason: None,
@@ -1001,7 +1011,7 @@ impl Ledger {
     pub fn job(&self, job: &JobId) -> Result<JobView> {
         self.read(|c| {
             let mut result = view(c, job, true)?;
-            result.failure_help = crate::logs::failure_help(c, &result);
+            crate::failures::annotate(c, &mut result);
             Ok(result)
         })
     }

@@ -1,9 +1,9 @@
 //! A fake fleet and a client that drives `serve` over in-memory pipes.
 
 use bella_core::api::{
-    ArtifactView, AttemptView, EnvironmentState, EnvironmentView, ExplainResponse, FleetOverview,
-    JobView, LogPage, LogQuery, MachineView, PlanResponse, SessionInfo, StepView, WaitQuery,
-    WaitResponse,
+    ArtifactView, AttemptView, EnvironmentState, EnvironmentView, ExplainResponse, FailureEvidence,
+    FleetOverview, JobView, LogPage, LogQuery, MachineView, PlanResponse, SessionInfo, StepView,
+    WaitQuery, WaitResponse,
 };
 use bella_core::job::{
     CleanupState, JobPhase, LeaseSpec, Outcome, Priority, QueueReason, QueueReasonCode, StepKind,
@@ -44,6 +44,8 @@ pub fn snapshot_id() -> SnapshotId {
 pub fn job_view(id: &JobId, phase: JobPhase) -> JobView {
     JobView {
         failure_help: None,
+        failure_errors: None,
+        failure_history: None,
         submission: None,
         id: id.clone(),
         project_id: ProjectId::derive(b"project"),
@@ -61,6 +63,7 @@ pub fn job_view(id: &JobId, phase: JobPhase) -> JobView {
         warnings: Vec::new(),
         cache_status: None,
         optimization_hints: Vec::new(),
+        pinned_machine: None,
         queue_reason: (phase == JobPhase::Queued).then(|| {
             QueueReason::new(
                 QueueReasonCode::WaitingForCapacity,
@@ -247,6 +250,7 @@ struct State {
     inside: HashMap<&'static str, usize>,
     waiting: usize,
     log_page: Option<LogPage>,
+    evidence: Option<FailureEvidence>,
     artifacts: Vec<ArtifactView>,
     contents: BTreeMap<String, Vec<u8>>,
     fetch_outside: Option<PathBuf>,
@@ -380,6 +384,10 @@ impl FakeFleet {
 
     pub fn wait_queries(&self) -> Vec<WaitQuery> {
         self.state().wait_queries.clone()
+    }
+
+    pub fn set_evidence(&self, evidence: FailureEvidence) {
+        self.state().evidence = Some(evidence);
     }
 
     pub fn set_log_page(&self, page: LogPage) {
@@ -533,6 +541,13 @@ impl FleetOps for FakeFleet {
             truncated: false,
             complete: true,
         }))
+    }
+
+    fn evidence(&self, _id: &JobId) -> Result<FailureEvidence, ApiError> {
+        self.enter("evidence")?
+            .evidence
+            .clone()
+            .ok_or_else(|| ApiError::new(ErrorCode::InvalidState, "the job has not failed"))
     }
 
     fn cancel(

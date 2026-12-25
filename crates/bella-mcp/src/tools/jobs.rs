@@ -2,7 +2,8 @@
 //! `explain_queue`.
 
 use super::render::{
-    self, JOB_SUMMARY_REQUIRED, add_note, job_summary, job_summary_properties, message, name, tag,
+    self, JOB_SUMMARY_REQUIRED, add_note, failure_fields, failure_lines, job_summary,
+    job_summary_properties, message, name, tag,
 };
 use super::work::{self, Work};
 use super::{
@@ -355,6 +356,7 @@ pub(super) fn status(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
                 message(&help.message)
             ));
         }
+        lines.extend(failure_lines(&job));
         let warnings: Vec<String> = job
             .warnings
             .iter()
@@ -371,8 +373,12 @@ pub(super) fn status(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolRes
         for hint in job.optimization_hints.iter().take(MAX_WARNINGS) {
             lines.push(format!("optimization: {}", message(&hint.line())));
         }
-        jobs.push(json!({"job_id":id,"task":name(&job.recipe),"phase":job.phase,"outcome":job.outcome,
-            "machine":job.current_attempt().map(|a|name(&a.machine_name)),"cleanup":job.cleanup,"failure_help":job.failure_help,"snapshot_id":job.snapshot_id,"warnings":warnings,"cache_status":job.cache_status,"optimization_hints":hints}));
+        let mut entry = as_map(
+            json!({"job_id":id,"task":name(&job.recipe),"phase":job.phase,"outcome":job.outcome,
+            "machine":job.current_attempt().map(|a|name(&a.machine_name)),"cleanup":job.cleanup,"failure_help":job.failure_help,"snapshot_id":job.snapshot_id,"warnings":warnings,"cache_status":job.cache_status,"optimization_hints":hints}),
+        );
+        entry.extend(failure_fields(&job));
+        jobs.push(Value::Object(entry));
     }
     Ok(Output::new(
         lines,

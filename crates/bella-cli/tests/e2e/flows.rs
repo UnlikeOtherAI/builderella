@@ -254,15 +254,17 @@ fn warnings_name_a_job_no_machine_can_run_and_a_silent_machine() {
         "{receipt}"
     );
 
-    let jobs = fleet
-        .bella_in(&repo, &["--json", "jobs", "--state", "queued"], None)
-        .ok()
-        .json();
-    let listed = jobs
-        .as_array()
-        .and_then(|jobs| jobs.iter().find(|job| job["id"] == id.as_str()))
-        .expect("the job is listed");
-    assert_eq!(listed["warnings"][0]["code"], "never_runnable", "{listed}");
+    // The list tells what the last scheduling pass found, so the warning is
+    // there once the job has been through one.
+    eventually("the listed job to carry the warning", PATIENCE, || {
+        let jobs = fleet.bella_json(&["jobs", "--state", "queued"]);
+        let listed = jobs
+            .as_array()?
+            .iter()
+            .find(|job| job["id"] == id.as_str())
+            .expect("the job is listed");
+        (listed["warnings"][0]["code"] == "never_runnable").then_some(())
+    });
 
     fleet.stop_worker(0);
     let warnings = eventually("the stopped worker to be reported", PATIENCE, || {

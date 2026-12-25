@@ -263,6 +263,8 @@ export const WarningCode = openEnum([
   'queued_too_long',
   'machine_offline',
   'project_queue_backlog',
+  'worker_version_drift',
+  'unhealthy_capabilities',
   'other',
 ]);
 export type WarningCode = z.infer<typeof WarningCode>;

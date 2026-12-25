@@ -745,6 +745,8 @@ fn session(label: &str, agent: &str, origin: &str) -> SessionInfo {
 fn job(key: &str, project: &Project, spec: JobSpec, phase: JobPhase, age_secs: u64) -> JobView {
     JobView {
         failure_help: None,
+        failure_errors: None,
+        failure_history: None,
         submission: None,
         id: JobId::derive(key.as_bytes()),
         project_id: project.id.clone(),
@@ -762,6 +764,10 @@ fn job(key: &str, project: &Project, spec: JobSpec, phase: JobPhase, age_secs: u
         warnings: Vec::new(),
         cache_status: None,
         optimization_hints: Vec::new(),
+        pinned_machine: match &spec.placement {
+            PlacementChoice::Machine { machine } => Some(machine.clone()),
+            _ => None,
+        },
         queue_reason: None,
         envelope: spec.envelope.clone(),
         created_at: ago(age_secs),

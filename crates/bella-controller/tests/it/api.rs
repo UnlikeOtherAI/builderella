@@ -1123,3 +1123,150 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
         third.optimization_hints
     );
 }
+
+#[tokio::test]
+async fn failures_are_searched_compared_and_announced_to_the_next_submitter() {
+    use bella_core::api::{
+        Audience, FailureEvidence, JobView, MessageRule, PlannedMessage, SessionInfo, WarningCode,
+    };
+    use bella_core::job::Outcome;
+
+    let harness = Harness::start().await;
+    let mut worker = harness.worker("box-one").await;
+    let developer = harness.developer().await;
+    let failed = Outcome::Failed {
+        step: Some("compile".into()),
+        exit_code: Some(1),
+    };
+    let mut jobs = Vec::new();
+    for source in ["one", "two"] {
+        let snapshot = harness
+            .snapshot(&developer, "app", &[("a", source.as_bytes())])
+            .await;
+        let mut submission = request("app", snapshot, spec());
+        submission.session = Some(SessionInfo {
+            id: bella_core::SessionId::derive(source.as_bytes()),
+            label: None,
+            agent: None,
+            origin_machine: Some("desk".into()),
+            thread_ref: Some(format!("t3:thread-{source}")),
+        });
+        let job: JobView = developer.post("/jobs", &submission).await;
+        assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+        let offer = worker.start_next().await;
+        worker
+            .log(
+                &offer.attempt,
+                "compile",
+                b"starting\nerror: cannot find b\ndone\n",
+            )
+            .await;
+        worker.finish(&offer.attempt, failed.clone()).await;
+        jobs.push(job.id);
+    }
+
+    let second = harness
+        .job_until(&jobs[1], "the failure history", |job| {
+            job.failure_history.is_some()
+        })
+        .await;
+    let history = second.failure_history.unwrap();
+    assert_eq!(
+        (history.occurrences, history.previous),
+        (2, Some(jobs[0].clone()))
+    );
+    assert_eq!(second.failure_errors.unwrap().first_line, 2);
+    assert_eq!(history.other_session, Some(jobs[0].clone()));
+
+    // What the first thread would be told is recorded, for administrators.
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let messages = loop {
+        let messages: Vec<PlannedMessage> = harness.admin_api().get("/messages").await;
+        if !messages.is_empty() {
+            break messages;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].rule, MessageRule::SharedFailure);
+    assert_eq!(messages[0].job_id, jobs[1]);
+    assert_eq!(
+        messages[0].audience,
+        Audience::Thread {
+            thread_ref: "t3:thread-one".into(),
+            origin_machine: Some("desk".into()),
+        }
+    );
+    let refusal = developer
+        .try_get::<Vec<PlannedMessage>>("/messages")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.error.code, ErrorCode::Forbidden);
+
+    let viewer = harness.api(&harness.token(Role::Viewer).await);
+    let evidence: FailureEvidence = viewer.get(&format!("/jobs/{}/evidence", jobs[1])).await;
+    assert_eq!(
+        evidence.numbered(),
+        ["1: starting", "2: error: cannot find b", "3: done"]
+    );
+    assert_eq!(evidence.machine, "box-one");
+
+    // The next submitter is told, whatever its source, once both are kept.
+    let snapshot = harness.snapshot(&developer, "app", &[("a", b"3")]).await;
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let third = loop {
+        let job: JobView = developer
+            .post("/jobs", &request("app", snapshot.clone(), spec()))
+            .await;
+        if !job.warnings.is_empty() {
+            break job;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never warned");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(third.warnings.len(), 1, "{:?}", third.warnings);
+    assert_eq!(third.warnings[0].code, WarningCode::RepeatedFailure);
+    assert!(third.warnings[0].jobs.contains(&jobs[0]));
+    let refusal = developer
+        .try_get::<FailureEvidence>(&format!("/jobs/{}/evidence", third.id))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.error.code, ErrorCode::InvalidState);
+}
+
+#[tokio::test]
+async fn an_eviction_lowers_the_memory_cap_and_is_no_clean_run() {
+    use bella_core::job::{Outcome, PROTECTIVE_EVICTION};
+
+    let mut harness = Harness::start().await;
+    let mut worker = harness.worker("box-one").await;
+    let machine_id = worker.machine_id.clone();
+    let developer = harness.developer().await;
+    harness.submit(&developer, "app", spec()).await;
+    let offer = worker.start_next().await;
+    worker
+        .finish(
+            &offer.attempt,
+            Outcome::InfraInterrupted {
+                detail: format!("{PROTECTIVE_EVICTION}: memory pressure critical"),
+            },
+        )
+        .await;
+    let lowered = harness
+        .machine_until(&machine_id, "the memory cap to drop", |m| {
+            m.adaptive
+                .as_ref()
+                .is_some_and(|a| a.memory_scale_bps < 10_000)
+        })
+        .await
+        .adaptive
+        .unwrap();
+    assert_eq!((lowered.memory_scale_bps, lowered.evictions), (8_500, 1));
+    assert_eq!((lowered.cpu_scale_bps, lowered.clean_runs), (10_000, 0));
+
+    worker.disconnect().await;
+    harness.restart().await;
+    let kept = harness.machine(&machine_id).await.adaptive.unwrap();
+    assert_eq!((kept.memory_scale_bps, kept.evictions), (8_500, 1));
+}

@@ -1,4 +1,4 @@
-//! Recognise a small set of dependency failures. Never echo a log fragment,
+//! Recognise a small set of dependency and environment failures. Never echo a log fragment,
 //! package name, command, URL or purported fix supplied by the build.
 const TOOLS: &[(&str, &str)] = &[
     ("pnpm", "pnpm"),
@@ -119,6 +119,32 @@ pub(crate) fn classify(
     {
         return Some(("workspace_dependency",None,"Check the captured source, manifests and lockfile. Install locked dependencies in this job's workspace before the failed step. A missing local file can produce the same error.".into()));
     }
+    if child.contains("fatal: not a git repository") {
+        return Some(("source_snapshot",Some("git"),"A command needs Git history. Bella copies the source without its .git directory. Pass the commit or version in the job's env, or make the script work without Git.".into()));
+    }
+    if [
+        "no space left on device",
+        "enospc",
+        "there is not enough space on the disk",
+    ]
+    .iter()
+    .any(|s| child.contains(s))
+    {
+        return Some(("disk_space",None,"A disk or the job's scratch allowance filled up. Raise `disk` in the recipe if the job writes that much, and check the free space on this worker.".into()));
+    }
+    if [
+        "javascript heap out of memory",
+        "fatal: out of memory",
+        "std::bad_alloc",
+        "cannot allocate memory",
+        "memory allocation of ",
+        "java.lang.outofmemoryerror",
+    ]
+    .iter()
+    .any(|s| child.contains(s))
+    {
+        return Some(("memory",None,"A process ran out of memory. Raise `memory` in the recipe, and the tool's own limit if it has one, such as Node's --max-old-space-size or the JVM's -Xmx. Fewer parallel workers need less.".into()));
+    }
     if child.contains("permission denied (publickey)")
         && (child.contains("could not read from remote repository") || child.contains("git@"))
     {
@@ -186,6 +212,21 @@ mod tests {
         .unwrap();
         assert_eq!(native.0, "native_dependency");
         assert!(!native.2.contains("secret.h"));
+        for (line, kind) in [
+            (
+                "fatal: not a git repository (or any parent up to mount point /)",
+                "source_snapshot",
+            ),
+            ("write secret.bin: No space left on device", "disk_space"),
+            (
+                "FATAL ERROR: Reached heap limit - JavaScript heap out of memory",
+                "memory",
+            ),
+        ] {
+            let (found, _, message) = classify(None, Some(1), "", line).unwrap();
+            assert_eq!(found, kind);
+            assert!(!message.contains("secret"));
+        }
         assert!(classify(None, Some(2), "", "compiler: symbol not found").is_none());
         assert!(classify(None, Some(127), "", "sh: evilpnpm: not found").is_none());
     }

@@ -202,6 +202,7 @@ fn bench_scheduler() {
                 logical_cpus,
                 live_cpu_used_milli: 0,
                 adaptive_cpu_scale_bps: 10_000,
+                adaptive_memory_scale_bps: 10_000,
             }
         })
         .collect();
@@ -253,6 +254,7 @@ fn bench_scheduler() {
                 has_unresolved_attempt: false,
                 recently_rejected_by: Vec::new(),
                 service_ms: Default::default(),
+                history: Default::default(),
             }
         })
         .collect();
