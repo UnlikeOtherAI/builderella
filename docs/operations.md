@@ -230,7 +230,7 @@ so the agent can fix it:
 | `job_failed` | A job failed, hit a limit, was cut off or was rejected, nobody in the thread has read the result for 30 s, and the thread has not submitted the same work again. |
 | `stuck` | No machine can ever run a queued job (after 2 min), those that could are out of contact (10 min), or it has waited longer than `--warn-queued-after`. |
 | `piling_up` | Three or more runs of the same work on the same machines are unfinished, the oldest for 5 min. |
-| `not_clearing` | A job was cancelled 10 min ago and still runs, its cleanup could not be verified, its machine has been out of contact for 10 min, it has neither printed anything nor used CPU for 10 min, it has printed nothing for 30 min, or its environment has been up for an hour. |
+| `not_clearing` | A job was cancelled 10 min ago and still runs, its cleanup could not be verified, its machine has been out of contact for 10 min, it has neither printed anything nor used CPU for 10 min, it has printed nothing for 30 min, its environment has been up for an hour, or it has kept two or more CPUs or 4 GiB for an hour and used less than a tenth of its CPUs. |
 | `over_limit` | A running job uses 10% more memory or disk than it asked for, or is past its time limit. It goes on. Once a day for the same work. |
 
 One message carries everything that waits for the thread. It names jobs, steps

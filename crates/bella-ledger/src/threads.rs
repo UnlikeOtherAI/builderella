@@ -37,6 +37,11 @@ const IDLE: Duration = Duration::from_secs(10 * 60);
 /// One that prints nothing for this long may be busy with something useless.
 const SILENT: Duration = Duration::from_secs(30 * 60);
 const ENVIRONMENT: Duration = Duration::from_secs(60 * 60);
+/// A job that keeps at least this much for this long and uses less than a
+/// tenth of its CPUs on average is in the way of others.
+const IN_THE_WAY: Duration = Duration::from_secs(60 * 60);
+const MANY_CPUS: u64 = 2_000;
+const MUCH_MEMORY: u64 = 4 << 30;
 /// Unfinished runs of one piece of work, and the age of the oldest, that
 /// make a pile.
 const PILE: usize = 3;
@@ -608,6 +613,8 @@ fn not_clearing(c: &Ctx<'_>, own: &Own) -> Result<Option<Draft>> {
                 ),
             )
         })
+    } else if let Some(found) = in_the_way(c, view, on) {
+        Some(found)
     } else {
         unresponsive(c, view, on)?
     };
@@ -755,6 +762,36 @@ fn unresponsive(c: &Ctx<'_>, view: &JobView, on: &str) -> Result<Option<(&'stati
             ),
         )),
         _ => None,
+    })
+}
+
+/// A job that works, but keeps far more than it uses, such as a server that
+/// waits for somebody to try things against it.
+fn in_the_way(c: &Ctx<'_>, view: &JobView, on: &str) -> Option<(&'static str, String)> {
+    let attempt = view
+        .current_attempt()
+        .filter(|attempt| view.phase == JobPhase::Executing && !attempt.uncertain)?;
+    let ran = c.now.since(attempt.started_at?);
+    let kept = &attempt.reserved;
+    let large = kept.cpu_milli >= MANY_CPUS || kept.memory_bytes >= MUCH_MEMORY;
+    if ran < IN_THE_WAY || !large || kept.cpu_milli == 0 {
+        return None;
+    }
+    let used_milli = attempt.usage.as_ref()?.cpu_time_ms.saturating_mul(1000) / millis(ran).max(1);
+    let percent = used_milli.saturating_mul(100) / kept.cpu_milli;
+    (percent < 10).then(|| {
+        (
+            "in-the-way",
+            format!(
+                " has kept {} CPUs and {} of memory on {on} for {} and used {percent}% of those \
+                 CPUs. No other job can have them meanwhile. If it is a server that you try things \
+                 against, end it (cancel_job or `bella cancel`) once you are done, and start it \
+                 again when you need it. If it has to stay, reserve less for the next run.",
+                kept.cpu_milli as f64 / 1000.0,
+                gib(kept.memory_bytes),
+                minutes(ran)
+            ),
+        )
     })
 }
 
