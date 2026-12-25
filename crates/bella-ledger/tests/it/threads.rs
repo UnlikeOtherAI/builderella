@@ -486,6 +486,62 @@ fn a_running_job_that_takes_more_than_it_asked_for_is_reported() {
 }
 
 #[test]
+fn a_job_that_keeps_far_more_than_it_uses_is_reported() {
+    let f = fixture();
+    let one = f.machine("one");
+    let run = |who: &str| {
+        let job = submit(&f, who, "1", spec());
+        let kept = vector(4000, 11);
+        let attempt = f.try_offer(&job, &one, &kept).unwrap().attempt;
+        f.accept(&attempt);
+        f.ledger.commit_start(&attempt, f.ledger.epoch()).unwrap();
+        f.events(&attempt, 1, vec![AttemptEvent::Started { scope: scope() }]);
+        (job, attempt)
+    };
+    let mut seq = 0;
+    let mut beat = |job: &JobId, attempt: &AttemptRef, cpu_minutes: u64| {
+        seq += 1;
+        let mut hb = heartbeat(&one, &boot(1), 1, seq);
+        hb.sent_at = f.now();
+        hb.attempts.push(AttemptReport {
+            attempt: attempt.clone(),
+            job_id: job.clone(),
+            state: LocalAttemptState::Running,
+            last_event_seq: 1,
+            reserved: vector(4000, 11),
+            usage: Some(UsageSummary {
+                cpu_time_ms: cpu_minutes * 60_000,
+                ..Default::default()
+            }),
+            usage_sampled_at: Some(f.now()),
+        });
+        f.ledger.record_heartbeat(&hb).unwrap();
+    };
+    let about = |text: &str| text.contains("has kept 4 CPUs and 11.0 GiB of memory on one");
+    let reported = |f: &Fixture| mail(f).iter().any(|mail| about(&mail.text));
+
+    // 24 CPU minutes are a tenth of what it kept for an hour.
+    let (busy, attempt) = run("busy");
+    f.advance_secs(60 * 60);
+    beat(&busy, &attempt, 24);
+    assert!(!reported(&f));
+    f.events(&attempt, 2, vec![exited(Outcome::Succeeded), released()]);
+
+    let (server, attempt) = run("server");
+    f.advance_secs(59 * 60);
+    beat(&server, &attempt, 5);
+    assert!(!reported(&f));
+    f.advance_secs(60);
+    beat(&server, &attempt, 5);
+    let mail = mail(&f);
+    let text = &mail.iter().find(|m| about(&m.text)).unwrap().text;
+    assert!(
+        text.contains("for 60 min and used 2% of those CPUs"),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_environment_nobody_finishes_is_reported() {
     let f = fixture();
     let one = f.machine("one");
