@@ -67,7 +67,7 @@ pub mod notes;
 mod phase;
 pub mod profile;
 mod projects;
-pub use profile::Profile;
+pub use profile::{Profile, UtilizationHistory};
 mod reconcile;
 mod records;
 mod reports;

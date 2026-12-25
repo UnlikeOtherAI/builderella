@@ -293,6 +293,17 @@ pub(super) fn plan_build(call: &Call<'_>, arguments: &Map<String, Value>) -> Too
                 ));
             }
         }
+        for advice in &item.plan.advice {
+            if (advice.starts_with("[Over-reserved") || advice.starts_with("[Under-utilized"))
+                && lines.len() < 60
+            {
+                lines.push(format!(
+                    "optimization ({}): {}",
+                    name(&item.name),
+                    message(advice)
+                ));
+            }
+        }
     }
     Ok(Output::new(
         lines,
@@ -415,6 +426,21 @@ pub(super) fn build(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResu
             part.job_id,
             part.submission
         ));
+    }
+    let mut shown_hints = 0usize;
+    for part in &receipt.components {
+        for item in &part.advice {
+            if let Some(hint) = item.strip_prefix("optimize: ")
+                && shown_hints < MAX_WARNINGS
+            {
+                lines.push(format!(
+                    "optimization ({}): {}",
+                    inline(&part.recipe, 128),
+                    message(hint)
+                ));
+                shown_hints += 1;
+            }
+        }
     }
     if let Some(recipe) = &receipt.stopped_at {
         lines.push(format!(

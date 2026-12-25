@@ -977,6 +977,154 @@ async fn adaptive_load_backs_off_on_expired_offer_and_persists_across_restart() 
 }
 
 #[tokio::test]
+async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
+    use bella_core::api::{OptimizationCode, PlanRequest, PlanResponse};
+    use bella_core::job::{CleanupState, JobPhase, Outcome};
+    use bella_core::platform::{Arch, Os, Platform};
+    use bella_core::protocol::{AttemptEvent, ScopeIdentity, ScopeKind, UsageSummary};
+    use bella_core::resources::{ResourceEnvelope, ResourceVector};
+
+    let harness = Harness::start().await;
+    let mut worker = harness.worker("builder-one").await;
+    let developer = harness.developer().await;
+
+    let mut oversized = spec_with_memory(8);
+    oversized.recipe = "slow-build".into();
+    oversized.envelope = ResourceEnvelope::fixed(ResourceVector::new(4000, 8 * GIB, 0));
+
+    // Run 1: reserves 4 CPUs / 8 GiB, actually uses 0.5 CPU avg and 1 GiB peak.
+    let first = harness.submit(&developer, "app", oversized.clone()).await;
+    assert!(
+        !first.optimization_hints.iter().any(|h| matches!(
+            h.code,
+            OptimizationCode::OverreservedMemory | OptimizationCode::OverreservedCpu
+        )),
+        "no historical hints before any run finishes: {:?}",
+        first.optimization_hints
+    );
+    let offer = worker.start_next().await;
+    worker
+        .events(
+            &offer.attempt,
+            vec![
+                AttemptEvent::Preparing,
+                AttemptEvent::Started {
+                    scope: ScopeIdentity {
+                        kind: ScopeKind::UnixProcessGroup,
+                        name: "attempt-1".into(),
+                        detail: String::new(),
+                    },
+                },
+            ],
+        )
+        .await;
+    harness.clock.advance(Duration::from_secs(30));
+    worker
+        .events(
+            &offer.attempt,
+            vec![
+                AttemptEvent::Exited {
+                    outcome: Outcome::Succeeded,
+                    usage: UsageSummary {
+                        cpu_time_ms: 15_000,
+                        memory_current_bytes: 512 * (1 << 20),
+                        memory_peak_bytes: GIB,
+                        processes: 0,
+                        disk_bytes: 0,
+                        warm_caches: Vec::new(),
+                        cold_caches: Vec::new(),
+                    },
+                },
+                released(),
+            ],
+        )
+        .await;
+    harness
+        .job_until(&first.id, "first job finishes and releases", |j| {
+            j.phase == JobPhase::Finished && j.cleanup == CleanupState::Released
+        })
+        .await;
+
+    // Run 2: submitting the same over-reserved recipe immediately returns past
+    // utilization statistics and next-run sizing advice.
+    let second = harness.submit(&developer, "app", oversized.clone()).await;
+    let mem_hint = second
+        .optimization_hints
+        .iter()
+        .find(|h| h.code == OptimizationCode::OverreservedMemory)
+        .expect("submit response should include historical memory advice");
+    assert!(
+        mem_hint.message.contains("Last run of recipe `slow-build`"),
+        "{}",
+        mem_hint.message
+    );
+    assert!(mem_hint.message.contains("12%"), "{}", mem_hint.message);
+    assert!(
+        mem_hint
+            .action
+            .as_deref()
+            .unwrap_or("")
+            .contains("For the next run"),
+        "{:?}",
+        mem_hint.action
+    );
+    let cpu_hint = second
+        .optimization_hints
+        .iter()
+        .find(|h| h.code == OptimizationCode::OverreservedCpu)
+        .expect("submit response should include historical CPU advice");
+    assert!(
+        cpu_hint.message.contains("Last run of recipe `slow-build`"),
+        "{}",
+        cpu_hint.message
+    );
+    assert!(cpu_hint.message.contains("12%"), "{}", cpu_hint.message);
+
+    // Planning the same recipe surfaces the same past-utilization advice too.
+    let plan: PlanResponse = developer
+        .post(
+            "/plan",
+            &PlanRequest {
+                project: "app".into(),
+                spec: oversized.clone(),
+                origin_platform: Platform {
+                    os: Os::Macos,
+                    arch: Arch::Aarch64,
+                },
+            },
+        )
+        .await;
+    assert!(
+        plan.advice
+            .iter()
+            .any(|line| line.contains("Over-reserved memory (past runs)")),
+        "{:?}",
+        plan.advice
+    );
+    assert!(
+        plan.advice
+            .iter()
+            .any(|line| line.contains("Under-utilized CPU (past runs)")),
+        "{:?}",
+        plan.advice
+    );
+
+    // Run 3: when the caller follows the advice and lowers cpu/memory, neither
+    // over-reservation hint fires.
+    let mut right_sized = oversized;
+    right_sized.envelope = ResourceEnvelope::fixed(ResourceVector::new(1000, 2 * GIB, 0));
+    let third = harness.submit(&developer, "app", right_sized).await;
+    assert!(
+        !third.optimization_hints.iter().any(|h| matches!(
+            h.code,
+            OptimizationCode::OverreservedMemory | OptimizationCode::OverreservedCpu
+        )),
+        "right-sized submission should not warn: {:?}",
+        third.optimization_hints
+    );
+}
+
+#[tokio::test]
 async fn failures_are_searched_compared_and_announced_to_the_next_submitter() {
     use bella_core::api::{
         Audience, FailureEvidence, JobView, MessageRule, PlannedMessage, SessionInfo, WarningCode,
