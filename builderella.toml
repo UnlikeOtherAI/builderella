@@ -141,7 +141,7 @@ artifacts = ["target/x86_64-apple-darwin/release/bella"]
 steps = [
   { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-arm64.tar.gz; curl -fsSLO --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/$f; curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-arm64 .node" },
   { name = "dashboard", needs = ["node"], cwd = "dashboard", run = "set -eu; PATH=\"$PWD/../.node/bin:$PATH\" npm_config_cache=\"$PWD/../.npm-cache\" npm ci; PATH=\"$PWD/../.node/bin:$PATH\" npm run build" },
-  { name = "bella", needs = ["dashboard"], run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" MACOSX_DEPLOYMENT_TARGET=12.0 nice -n 10 cargo build --release --locked --target x86_64-apple-darwin -j 2 -p bella-cli" },
+  { name = "bella", needs = ["dashboard"], run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" CFLAGS_x86_64_apple_darwin=\"-mmacosx-version-min=12.0\" CXXFLAGS_x86_64_apple_darwin=\"-mmacosx-version-min=12.0\" CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=\"-C link-arg=-mmacosx-version-min=12.0\" nice -n 10 cargo build --release --locked --target x86_64-apple-darwin -j 2 -p bella-cli" },
 ]
 
 [recipes.check-linux-containment]
