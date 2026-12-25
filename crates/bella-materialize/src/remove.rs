@@ -3,6 +3,7 @@
 use std::fs::{self, FileType};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// Delete `path` and everything below it.
 ///
@@ -27,41 +28,113 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
         return remove_leaf(path, &file_type);
     }
 
-    // (directory, whether its contents have already been dealt with)
-    let mut stack: Vec<(PathBuf, bool)> = vec![(path.to_path_buf(), false)];
-    while let Some((dir, emptied)) = stack.pop() {
-        if emptied {
-            remove_dir(&dir)?;
-            continue;
+    let work = Work::default();
+    work.lock().open.push(path.to_path_buf());
+    std::thread::scope(|scope| {
+        for _ in 1..THREADS {
+            // This thread works too, so fewer helpers only take longer.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, || work.run());
         }
-        make_accessible(&dir);
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if gone(&error, &dir) => continue,
-            Err(error) => return Err(error),
-        };
-        stack.push((dir.clone(), true));
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                // The directory itself went away mid-listing; there is
-                // nothing left to list.
-                Err(error) if gone(&error, &dir) => break,
-                Err(error) => return Err(error),
-            };
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(error) if gone(&error, &entry.path()) => continue,
-                Err(error) => return Err(error),
-            };
-            if file_type.is_dir() {
-                stack.push((entry.path(), false));
-            } else {
-                remove_leaf(&entry.path(), &file_type)?;
-            }
-        }
+        work.run();
+    });
+    let done = work.0.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some(error) = done.error {
+        return Err(error);
+    }
+    // Every directory comes after the one it is in.
+    for dir in done.emptied.iter().rev() {
+        remove_dir(dir)?;
     }
     Ok(())
+}
+
+/// Threads that empty directories side by side. Windows opens every file to
+/// delete it and virus scanners look at each one, so one thread alone takes
+/// many minutes for a large `node_modules`.
+const THREADS: usize = if cfg!(windows) { 8 } else { 1 };
+
+/// The directories of a tree that is being removed.
+#[derive(Default)]
+struct Work(Mutex<Progress>, Condvar);
+
+#[derive(Default)]
+struct Progress {
+    /// Still to be emptied.
+    open: Vec<PathBuf>,
+    /// Directories that a thread is emptying now.
+    busy: usize,
+    emptied: Vec<PathBuf>,
+    /// The first failure. It ends the work.
+    error: Option<io::Error>,
+}
+
+impl Work {
+    fn lock(&self) -> MutexGuard<'_, Progress> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Empty directories until none is left.
+    fn run(&self) {
+        let mut progress = self.lock();
+        while progress.error.is_none() {
+            let Some(dir) = progress.open.pop() else {
+                if progress.busy == 0 {
+                    break;
+                }
+                progress = self
+                    .1
+                    .wait(progress)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            progress.busy += 1;
+            drop(progress);
+            let result = empty(&dir);
+            progress = self.lock();
+            progress.busy -= 1;
+            match result {
+                Ok(inside) => {
+                    progress.open.extend(inside);
+                    progress.emptied.push(dir);
+                }
+                Err(error) => {
+                    progress.error.get_or_insert(error);
+                }
+            }
+            self.1.notify_all();
+        }
+    }
+}
+
+/// Remove everything in `dir` but the directories, and return those.
+fn empty(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut inside = Vec::new();
+    make_accessible(dir);
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if gone(&error, dir) => return Ok(inside),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // The directory itself went away mid-listing; there is nothing
+            // left to list.
+            Err(error) if gone(&error, dir) => break,
+            Err(error) => return Err(error),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if gone(&error, &entry.path()) => continue,
+            Err(error) => return Err(error),
+        };
+        if file_type.is_dir() {
+            inside.push(entry.path());
+        } else {
+            remove_leaf(&entry.path(), &file_type)?;
+        }
+    }
+    Ok(inside)
 }
 
 /// Whether `error` only says that `path` is no longer there. Not every

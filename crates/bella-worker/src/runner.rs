@@ -47,6 +47,11 @@ const NO_OUTPUT_ACTIVE_CPU_MILLI: u64 = 20;
 const NO_OUTPUT_CPU_SAMPLE_MIN: Duration = Duration::from_millis(250);
 const NO_OUTPUT_CPU_SAMPLE_MAX: Duration = Duration::from_secs(2);
 
+/// After measuring a workspace, rest this many times as long as it took.
+/// Listing some 100 000 files again and again takes more from the disk than
+/// a build does.
+const DISK_CHECK_REST: u32 = 50;
+
 /// A step that did nothing for less than this is not reported as idle.
 const IDLE_REPORTED: Duration = Duration::from_secs(60);
 
@@ -1816,9 +1821,10 @@ fn spawn_monitor(
         .spawn(move || {
             while !handle.is_done() {
                 let excluded = handle.mounted_cache_paths();
+                let started = Instant::now();
                 let used = collect::tree_bytes_excluding(&workspace, &excluded);
                 handle.disk_bytes.store(used, Ordering::SeqCst);
-                handle.sleep_until_done(interval);
+                handle.sleep_until_done(interval.max(started.elapsed() * DISK_CHECK_REST));
             }
         })
         .ok()
