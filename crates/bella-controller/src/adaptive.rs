@@ -8,16 +8,17 @@
 //! overloaded box. As the machine completes clean runs without further distress,
 //! its scale steps back up additively so hardware is never left underutilised.
 //!
-//! Memory has its own scale. It drops only when the machine evicted an attempt
-//! that was within its reservation, which means that everything on the machine
-//! together needed more than there was.
+//! Memory has its own scale. It drops only when the machine had to pause an
+//! attempt that was within its reservation, which means that everything on the
+//! machine together needed more than there was.
 
 use bella_core::UnixMillis;
 use bella_core::api::AdaptiveLoadView;
-use bella_core::ids::MachineId;
+use bella_core::ids::{AttemptId, MachineId};
 use bella_core::machine::{AvailabilityFlag, Telemetry};
+use bella_core::protocol::AttemptReport;
 use bella_ledger::AdaptiveRecord;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 /// Full capacity in basis points (100%).
@@ -44,14 +45,14 @@ const PRESSURE_COOLDOWN: Duration = Duration::from_secs(120);
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(2 * 60);
 /// Gentle recovery step when a connected machine stays healthy and quiet.
 const QUIET_RECOVERY_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// Multiplicative step on a protective eviction (-15%).
+/// Multiplicative step when the machine ran out of memory (-15%).
 const EVICTION_MULTIPLIER_BPS: u32 = 8_500;
 /// Floor of the memory scale (50%).
 const MIN_MEMORY_SCALE_BPS: u16 = 5_000;
-/// Evictions this close together belong to one incident and count once.
+/// Pauses this close together belong to one incident and count once.
 const EVICTION_COOLDOWN: Duration = Duration::from_secs(60);
-/// An eviction throws a whole run away, so memory comes back more slowly
-/// than CPU: not before this long after the latest one.
+/// A machine that ran out of memory slows everything on it down, so memory
+/// comes back more slowly than CPU: not before this long after the latest one.
 const MEMORY_RECOVERY_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 /// Rolling window of recent heartbeat CPU samples (~30-60 s at 2-5 s cadence).
 const CPU_SAMPLE_WINDOW: usize = 12;
@@ -73,6 +74,8 @@ struct MachineAdaptive {
     /// When the memory scale last changed in either direction.
     memory_step_at: Option<UnixMillis>,
     memory_clean_runs: u32,
+    /// Attempts that were paused at the last heartbeat.
+    paused: HashSet<AttemptId>,
 }
 
 impl Default for MachineAdaptive {
@@ -92,6 +95,7 @@ impl Default for MachineAdaptive {
             last_eviction_at: None,
             memory_step_at: None,
             memory_clean_runs: 0,
+            paused: HashSet::new(),
         }
     }
 }
@@ -121,7 +125,7 @@ impl MachineAdaptive {
         self.memory_step_at = Some(now);
     }
 
-    /// Whether the last eviction is long enough ago to hand memory back.
+    /// Whether memory last ran out long enough ago to hand some back.
     fn memory_cooled_down(&self, now: UnixMillis) -> bool {
         self.last_eviction_at
             .is_none_or(|at| now.since(at) >= MEMORY_RECOVERY_COOLDOWN)
@@ -323,9 +327,37 @@ impl AdaptiveTracker {
         changed.then(|| entry.to_record(machine, now))
     }
 
-    /// Record that `machine` evicted an attempt which was within its own
-    /// reservation, and let less memory be reserved there side by side.
-    pub(crate) fn record_eviction(
+    /// Notice attempts that `machine` paused since its last heartbeat. One
+    /// that keeps within its reservation is paused only because everything
+    /// on the machine together needs more memory than there is.
+    pub(crate) fn observe_pauses(
+        &mut self,
+        machine: &MachineId,
+        flags: &[AvailabilityFlag],
+        attempts: &[AttemptReport],
+        now: UnixMillis,
+    ) -> Option<AdaptiveRecord> {
+        let entry = self.machines.entry(machine.clone()).or_default();
+        let mut paused = HashSet::new();
+        let mut crowded = false;
+        for report in attempts {
+            let Some(usage) = report.usage.as_ref().filter(|usage| usage.paused) else {
+                continue;
+            };
+            let id = report.attempt.attempt_id.clone();
+            crowded |= !entry.paused.contains(&id)
+                && usage.memory_current_bytes <= report.reserved.memory_bytes;
+            paused.insert(id);
+        }
+        entry.paused = paused;
+        // Without that flag it was the disk that ran short.
+        (crowded && flags.contains(&AvailabilityFlag::PressureLimited))
+            .then(|| self.record_shortage(machine, now))
+    }
+
+    /// Record that `machine` ran out of memory although everything on it kept
+    /// to its reservation, and let less be reserved there side by side.
+    pub(crate) fn record_shortage(
         &mut self,
         machine: &MachineId,
         now: UnixMillis,
@@ -468,22 +500,64 @@ mod tests {
     }
 
     #[test]
-    fn evictions_lower_the_memory_cap_and_it_recovers_slowly() {
+    fn only_a_new_pause_within_the_reservation_lowers_the_memory_cap() {
+        use bella_core::protocol::{AttemptRef, LocalAttemptState, UsageSummary};
+        use bella_core::resources::ResourceVector;
+        let mut tracker = AdaptiveTracker::default();
+        let id = MachineId::derive(b"box");
+        let report = |seed: &[u8], used: u64, paused: bool| AttemptReport {
+            attempt: AttemptRef {
+                attempt_id: AttemptId::derive(seed),
+                generation: 1,
+            },
+            job_id: bella_core::JobId::derive(seed),
+            state: LocalAttemptState::Running,
+            last_event_seq: 1,
+            reserved: ResourceVector::new(1000, 4 << 30, 0),
+            usage: Some(UsageSummary {
+                memory_current_bytes: used << 30,
+                paused,
+                ..UsageSummary::default()
+            }),
+            usage_sampled_at: None,
+        };
+        let short = [AvailabilityFlag::PressureLimited];
+        let mut beat = |flags: &[AvailabilityFlag], reports: &[AttemptReport], at: u64| {
+            tracker
+                .observe_pauses(&id, flags, reports, UnixMillis(at * 1000))
+                .map(|record| (record.memory_scale_bps, record.evictions))
+        };
+        assert_eq!(beat(&short, &[report(b"a", 3, false)], 0), None);
+        // One that uses more than it reserved says nothing about the others.
+        assert_eq!(beat(&short, &[report(b"a", 5, true)], 1), None);
+        // Paused for lack of disk.
+        assert_eq!(beat(&[], &[report(b"b", 3, true)], 2), None);
+        assert_eq!(beat(&short, &[], 3), None);
+        let paused = [report(b"c", 3, true)];
+        assert_eq!(beat(&short, &paused, 4), Some((8500, 1)));
+        // It is still the same pause at the next heartbeat.
+        assert_eq!(beat(&short, &paused, 6), None);
+        assert_eq!(beat(&short, &[], 300), None);
+        assert_eq!(beat(&short, &paused, 302), Some((7225, 2)));
+    }
+
+    #[test]
+    fn shortages_lower_the_memory_cap_and_it_recovers_slowly() {
         let mut tracker = AdaptiveTracker::default();
         let id = MachineId::derive(b"box");
         let t0 = UnixMillis(1_000_000);
         let secs = |s: u64| t0.plus(Duration::from_secs(s));
         let minutes = |m: u64| secs(m * 60);
 
-        assert_eq!(tracker.record_eviction(&id, t0).memory_scale_bps, 8500);
-        // A second victim of the same incident counts but does not cut again.
-        let same = tracker.record_eviction(&id, secs(3));
+        assert_eq!(tracker.record_shortage(&id, t0).memory_scale_bps, 8500);
+        // A second one in the same incident counts but does not cut again.
+        let same = tracker.record_shortage(&id, secs(3));
         assert_eq!((same.memory_scale_bps, same.evictions), (8500, 2));
-        let next = tracker.record_eviction(&id, minutes(5));
+        let next = tracker.record_shortage(&id, minutes(5));
         assert_eq!((next.memory_scale_bps, next.evictions), (7225, 3));
         assert_eq!(tracker.cpu_scale_bps(&id), MAX_SCALE_BPS);
 
-        // Clean runs soon after an eviction do not hand memory back.
+        // Clean runs soon after it do not hand memory back.
         for m in 6..12 {
             assert!(tracker.record_clean_run(&id, minutes(m)).is_none());
         }
@@ -509,7 +583,7 @@ mod tests {
 
         // The floor holds however often it happens.
         for n in 0..10 {
-            tracker.record_eviction(&id, minutes(100 + n * 2));
+            tracker.record_shortage(&id, minutes(100 + n * 2));
         }
         assert_eq!(tracker.memory_scale_bps(&id), MIN_MEMORY_SCALE_BPS);
     }

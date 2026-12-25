@@ -10,7 +10,9 @@ use crate::workspace_cache::WorkspaceCachePool;
 use crate::{CACHE_DIR, JOURNAL_FILE, SPOOL_DIR, Tuning, WorkerConfig};
 use bella_contain::{ContainError, Containment, Limits, Scope};
 use bella_core::job::{Outcome, QueueReasonCode};
-use bella_core::machine::{AvailabilityFlag, Inventory, LocalControl, MachinePolicy, Telemetry};
+use bella_core::machine::{
+    AvailabilityFlag, Hardware, Inventory, LocalControl, MachinePolicy, Telemetry,
+};
 use bella_core::platform::Os;
 use bella_core::protocol::{
     AttemptEvent, AttemptRef, CommandEnvelope, CommandResult, ControllerCommand, ControllerMsg,
@@ -26,7 +28,7 @@ use bella_journal::{
     RevokeOutcome, StartDecision,
 };
 use bella_probe::{ManagedUsage, Sampler};
-use bella_protect::{Action, Budget, Grant, History, Input, ProtectConfig};
+use bella_protect::{Action, Budget, Grant, History, Input};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -98,13 +100,6 @@ pub(crate) enum StopReason {
     AuthorityLapsed,
     /// The attempt's absolute deadline passed.
     HardDeadline,
-    /// The protection loop evicted it.
-    Evicted {
-        detail: String,
-        resource_exhausted: bool,
-    },
-    /// Its workspace outgrew the scratch disk reservation.
-    DiskExhausted { used: u64, limit: u64 },
     /// The daemon is shutting down.
     Shutdown,
     /// The journal could not record a step, so nothing more may run.
@@ -119,20 +114,6 @@ impl StopReason {
                 detail: "the execution authority lapsed without controller contact; the worker stopped the attempt on its own".to_string(),
             },
             StopReason::HardDeadline => Outcome::TimedOut { step: None },
-            StopReason::Evicted {
-                detail,
-                resource_exhausted: true,
-            } => Outcome::ResourceExhausted {
-                detail: detail.clone(),
-            },
-            StopReason::Evicted { detail, .. } => Outcome::InfraInterrupted {
-                detail: detail.clone(),
-            },
-            StopReason::DiskExhausted { used, limit } => Outcome::ResourceExhausted {
-                detail: format!(
-                    "the workspace grew to {used} bytes, above the scratch disk reservation of {limit} bytes"
-                ),
-            },
             StopReason::Shutdown => Outcome::InfraInterrupted {
                 detail: "the worker was shut down while the attempt was running".to_string(),
             },
@@ -163,6 +144,11 @@ pub(crate) struct AttemptHandle {
     pub scope: Mutex<Option<Box<dyn Scope>>>,
     usage: Mutex<(UsageSummary, Option<UnixMillis>)>,
     pub disk_bytes: AtomicU64,
+    /// The protection loop holds the processes where they are. Changed only
+    /// under the lock of `scope`.
+    paused: AtomicBool,
+    /// How long the running step has done nothing.
+    pub idle_ms: AtomicU64,
     /// Processes may exist.
     pub started: AtomicBool,
     started_at: Mutex<Option<UnixMillis>>,
@@ -186,6 +172,8 @@ impl AttemptHandle {
             scope: Mutex::new(None),
             usage: Mutex::new((UsageSummary::default(), None)),
             disk_bytes: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            idle_ms: AtomicU64::new(0),
             started: AtomicBool::new(false),
             started_at: Mutex::new(None),
             state: Mutex::new(state),
@@ -319,6 +307,8 @@ impl AttemptHandle {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         usage.disk_bytes = self.disk_bytes.load(Ordering::SeqCst);
+        usage.paused = self.is_paused();
+        usage.idle_ms = self.idle_ms.load(Ordering::SeqCst);
         let cache_state = self
             .cache_state
             .lock()
@@ -348,6 +338,33 @@ impl AttemptHandle {
         if let Some(measured) = measured {
             self.record_usage(measured, now);
         }
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Hold the processes in `scope`, which is this attempt's, or let them
+    /// go on.
+    pub(crate) fn hold(&self, scope: &mut dyn Scope, paused: bool) -> Result<(), ContainError> {
+        if paused {
+            // Some of them may be held even if this fails.
+            self.paused.store(true, Ordering::SeqCst);
+            scope.pause().inspect_err(|_| {
+                if scope.resume().is_ok() {
+                    self.paused.store(false, Ordering::SeqCst);
+                }
+            })
+        } else {
+            scope.resume()?;
+            self.paused.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The scope was stopped, which lets held processes go first.
+    pub(crate) fn scope_stopped(&self) {
+        self.paused.store(false, Ordering::SeqCst);
     }
 
     pub(crate) fn mark_started(&self, now: UnixMillis) {
@@ -400,7 +417,12 @@ impl AttemptHandle {
                 .started_at
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
-            suspended: false,
+            paused: self.is_paused(),
+            working: self.offer.spec.environment.is_none()
+                && matches!(
+                    self.state(),
+                    LocalAttemptState::Preparing | LocalAttemptState::Running
+                ),
         }
     }
 }
@@ -827,7 +849,7 @@ impl Core {
         }
         let telemetry = self.sample(managed);
 
-        let mut evictions = Vec::new();
+        let mut told = Vec::new();
         let changed = {
             let mut guard = self.state();
             let state = &mut *guard;
@@ -865,30 +887,32 @@ impl Core {
                         attempt_id,
                         cpu_milli,
                     } => {
-                        let done = state
-                            .attempts
-                            .get(attempt_id)
-                            .is_some_and(|handle| set_cpu_limit(handle, &state.policy, *cpu_milli));
+                        let done = state.attempts.get(attempt_id).is_some_and(|handle| {
+                            set_cpu_limit(handle, &state.policy, input.hardware, *cpu_milli)
+                        });
                         if done {
                             applied.push(action);
                         }
                     }
-                    Action::Evict { attempt_id, reason } => {
-                        if let Some(handle) = state.attempts.get(attempt_id) {
-                            let grant = handle.grant();
-                            let over = grant.memory_excess()
-                                > self.tuning.protect.memory_excess_tolerance_bytes;
-                            let detail = if over {
-                                format!(
-                                    "evicted for exceeding its memory reservation: used {} bytes (peak {} bytes) against a reservation of {} bytes; {reason}",
-                                    grant.memory_in_use(),
-                                    handle.usage().memory_peak_bytes,
-                                    grant.reserved.memory_bytes
-                                )
-                            } else {
-                                format!("{}: {reason}", bella_core::job::PROTECTIVE_EVICTION)
-                            };
-                            evictions.push((handle.clone(), detail, over));
+                    Action::Pause { attempt_id, reason } => {
+                        let Some(handle) = state.attempts.get(attempt_id) else {
+                            continue;
+                        };
+                        if let Some(held) = hold(handle, true) {
+                            if held {
+                                told.push((handle.clone(), format!(
+                                    "paused: {reason}. It goes on by itself when the machine has recovered or nothing else runs there."
+                                )));
+                            }
+                            applied.push(action);
+                        }
+                    }
+                    Action::Resume { attempt_id } => {
+                        let Some(handle) = state.attempts.get(attempt_id) else {
+                            continue;
+                        };
+                        if hold(handle, false) == Some(true) {
+                            told.push((handle.clone(), "going on after a pause".to_string()));
                             applied.push(action);
                         }
                     }
@@ -920,16 +944,12 @@ impl Core {
             state.budget = Some(budget);
             changed
         };
-        for (handle, detail, over) in evictions {
-            tracing::warn!(attempt = %handle.id(), %detail, "evicting an attempt");
-            let _ = self.journal.request_cancel(&handle.attempt, &detail);
-            handle.request_stop(
-                StopReason::Evicted {
-                    detail,
-                    resource_exhausted: over,
-                },
-                None,
-            );
+        let changed = changed || !told.is_empty();
+        for (handle, text) in told {
+            tracing::warn!(attempt = %handle.id(), "{text}");
+            if let Some(logs) = self.logs.get(handle.id()) {
+                logs.system(crate::SYSTEM_STEP, &format!("[builderella] {text}"));
+            }
         }
         if changed {
             self.heartbeat_wake.notify_one();
@@ -1975,10 +1995,33 @@ impl Core {
     }
 }
 
+/// Hold an attempt or let it go on, as the protection loop proposed.
+/// `None` when it could not be tried or has to be tried again; otherwise
+/// whether it happened. An adapter that cannot hold processes is not asked
+/// again before the cooldown.
+fn hold(handle: &AttemptHandle, paused: bool) -> Option<bool> {
+    let Ok(mut scope) = handle.scope.try_lock() else {
+        return None;
+    };
+    let scope = scope.as_mut()?;
+    match handle.hold(scope.as_mut(), paused) {
+        Ok(()) => Some(true),
+        Err(error) => {
+            tracing::warn!(attempt = %handle.id(), %error, paused, "could not pause an attempt or let it go on");
+            paused.then_some(false)
+        }
+    }
+}
+
 /// Apply a CPU limit proposed by the protection loop. `true` when the
 /// limit is in force or the adapter cannot limit CPU at all, in which case
 /// proposing it again would change nothing.
-fn set_cpu_limit(handle: &AttemptHandle, policy: &MachinePolicy, cpu_milli: u64) -> bool {
+fn set_cpu_limit(
+    handle: &AttemptHandle,
+    policy: &MachinePolicy,
+    hardware: &Hardware,
+    cpu_milli: u64,
+) -> bool {
     let Ok(mut scope) = handle.scope.try_lock() else {
         return false;
     };
@@ -1987,9 +2030,7 @@ fn set_cpu_limit(handle: &AttemptHandle, policy: &MachinePolicy, cpu_milli: u64)
     };
     let limits = Limits {
         cpu_milli: Some(cpu_milli),
-        memory_bytes: nonzero(handle.offer.reservation.memory_bytes),
-        max_processes: None,
-        low_priority: policy.low_priority,
+        ..scope_limits(&handle.offer.reservation, policy, hardware)
     };
     match scope.set_limits(&limits) {
         Ok(()) | Err(ContainError::Unsupported(_)) => true,
@@ -2004,21 +2045,21 @@ pub(crate) fn nonzero(value: u64) -> Option<u64> {
     (value > 0).then_some(value)
 }
 
-/// The limits of a new scope for a reservation.
 /// The containment limits for one attempt.
 ///
-/// The memory cap is not the reservation but
-/// [`Grant::memory_cap`](bella_protect::Grant::memory_cap) of it: a
-/// reservation is the agent's estimate, and a hard cap at it fails a build
-/// that guesses low, which pushes agents to reserve far more than they use.
+/// The memory cap is everything the machine gives to managed work, not the
+/// reservation: that is the agent's estimate, and a cap at it kills a build
+/// that guessed low. What an attempt uses beyond its reservation is charged
+/// to it, and the protection loop pauses it first when memory runs short.
 pub(crate) fn scope_limits(
     reservation: &ResourceVector,
     policy: &MachinePolicy,
-    protect: &ProtectConfig,
+    hardware: &Hardware,
 ) -> Limits {
+    let ceiling = policy.managed_ceiling(hardware).memory_bytes;
     Limits {
         cpu_milli: nonzero(reservation.cpu_milli),
-        memory_bytes: nonzero(Grant::memory_cap(reservation.memory_bytes, protect)),
+        memory_bytes: nonzero(ceiling.max(reservation.memory_bytes)),
         max_processes: None,
         low_priority: policy.low_priority,
     }

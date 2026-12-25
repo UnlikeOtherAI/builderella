@@ -46,9 +46,18 @@
 //!   is `q.memory`, or at most `idle_entry_bytes` on a machine that holds
 //!   no grant, so every machine can take one job while pressure is normal.
 //!
-//! An offered or start-authorised grant counts with `u_i = 0`. A suspended
-//! grant counts exactly like a running one: suspension frees no memory and
-//! no tokens, and it is never proposed as memory relief.
+//! An offered or start-authorised grant counts with `u_i = 0`. A paused
+//! grant counts exactly like a running one: a pause frees no memory and no
+//! tokens.
+//!
+//! # Nothing is stopped
+//!
+//! A job that is stopped has wasted everything it did, and runs again. A
+//! machine that runs short therefore takes no new work and pauses attempts
+//! ([`Action::Pause`]): they stop growing, the others finish and give their
+//! memory back, and the paused ones go on. One attempt always keeps running,
+//! so that something finishes. Use beyond a reservation is charged and
+//! reported, and only decides who is paused first.
 //!
 //! # Tokens
 //!
@@ -87,7 +96,7 @@ use std::time::Duration;
 ///
 /// A grant is in the list from the moment the offer is accepted until its
 /// release proof. It holds its whole reservation for that entire time,
-/// started or not, suspended or not.
+/// started or not, paused or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
     pub attempt_id: AttemptId,
@@ -112,9 +121,14 @@ pub struct Grant {
     pub priority: Priority,
     pub retry_class: RetryClass,
     pub started_at: Option<UnixMillis>,
-    /// The attempt's processes are stopped. This changes nothing in any
-    /// sum: a suspended attempt still holds its memory and its tokens.
-    pub suspended: bool,
+    /// The attempt's processes are paused. This changes nothing in any
+    /// sum: a paused attempt still holds its memory and its tokens.
+    pub paused: bool,
+    /// The attempt runs steps that will end. `false` for an environment,
+    /// whose services somebody uses, and for one that is over but not
+    /// released. Only a working attempt is paused, and only one counts as
+    /// the attempt that must go on.
+    pub working: bool,
 }
 
 impl Grant {
@@ -167,18 +181,6 @@ impl Grant {
         unused.min(allowance)
     }
 
-    /// The memory cap of a job's scope for this reservation: see
-    /// [`ProtectConfig::memory_cap_percent`]. Zero means no cap.
-    pub fn memory_cap(reserved: u64, config: &ProtectConfig) -> u64 {
-        if reserved == 0 {
-            return 0;
-        }
-        let scaled = u128::from(reserved) * u128::from(config.memory_cap_percent.max(100)) / 100;
-        u64::try_from(scaled)
-            .unwrap_or(u64::MAX)
-            .max(reserved.saturating_add(config.memory_cap_slack_bytes))
-    }
-
     /// Memory used beyond the reservation: `max(u_i − r_i, 0)`.
     pub fn memory_excess(&self) -> u64 {
         self.memory_in_use()
@@ -193,6 +195,16 @@ impl Grant {
             0
         };
         self.reserved.disk_bytes.saturating_sub(used)
+    }
+
+    /// Scratch disk used beyond the reservation.
+    pub fn disk_excess(&self) -> u64 {
+        if !self.started {
+            return 0;
+        }
+        self.disk_used_bytes
+            .unwrap_or(0)
+            .saturating_sub(self.reserved.disk_bytes)
     }
 }
 
@@ -216,7 +228,7 @@ pub struct Input<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtectConfig {
     /// A sample older than this is not fresh, and nothing is admitted or
-    /// evicted on it. Default 5 s: five missed protection intervals.
+    /// paused on it. Default 5 s: five missed protection intervals.
     pub telemetry_max_age: Duration,
     /// Margin `G` kept on top of the available-memory floor in the
     /// immediate-safety check, covering what happens between a sample and
@@ -225,24 +237,24 @@ pub struct ProtectConfig {
     /// A grant is an offender once it uses more than its memory
     /// reservation plus this much. Use beyond the reservation is charged
     /// from the first byte; the tolerance only decides when the grant is
-    /// evicted first under pressure. Default 64 MiB.
+    /// paused first under pressure. Default 64 MiB.
     pub memory_excess_tolerance_bytes: u64,
     /// Memory pressure must stay at `Warning` or above this long before
     /// admission is stopped and CPU limits are reduced. Default 5 s.
     pub pressure_warning_grace: Duration,
-    /// Memory pressure must stay `Critical` this long before an eviction.
+    /// Memory pressure must stay `Critical` this long before a pause.
     /// Default 3 s.
     pub pressure_critical_grace: Duration,
-    /// Available memory must stay below the policy floor this long before
-    /// an eviction. Default 2 s.
+    /// Available memory, or free disk, must stay below the policy floor
+    /// this long before a pause. Default 2 s.
     pub floor_breach_grace: Duration,
-    /// Pressure must stay normal, and memory above the floor, this long
-    /// before admission resumes. Default 30 s.
+    /// Pressure must stay normal, and memory and disk above their floors,
+    /// this long before a paused grant goes on, and then admission resumes.
+    /// Default 30 s.
     pub recovery_period: Duration,
-    /// Minimum time between two evictions, so the first can take effect
-    /// and show up in telemetry. Default 15 s: the 10 s terminate grace
-    /// plus time to observe the result.
-    pub eviction_cooldown: Duration,
+    /// Minimum time after a grant was paused or resumed before the next is,
+    /// so the first can take effect and show up in telemetry. Default 15 s.
+    pub pause_cooldown: Duration,
     /// No CPU limit is proposed below this (or below the grant's own
     /// reservation when that is smaller). Default 500.
     pub min_cpu_milli_per_attempt: u64,
@@ -269,17 +281,9 @@ pub struct ProtectConfig {
     pub growth_allowance_max_bytes: u64,
     /// A machine holding no grant needs only this much immediate headroom,
     /// or the request if it is smaller, to take one job, so every machine
-    /// can always run at least one build while pressure is normal. The
-    /// pressure loop still evicts if the host runs short. Default 4 GiB.
+    /// can always run at least one build while pressure is normal.
+    /// Default 4 GiB.
     pub idle_entry_bytes: u64,
-    /// A job's containment scope refuses memory beyond
-    /// `max(r × memory_cap_percent / 100, r + memory_cap_slack_bytes)` for
-    /// a reservation `r`, not beyond `r` itself: a reservation is an
-    /// estimate, and a cap at it fails builds that guess low. Use beyond
-    /// `r` is charged at its real size, and the pressure loop evicts the
-    /// biggest overrunner first. Defaults 200 % and 8 GiB.
-    pub memory_cap_percent: u64,
-    pub memory_cap_slack_bytes: u64,
 }
 
 impl Default for ProtectConfig {
@@ -292,7 +296,7 @@ impl Default for ProtectConfig {
             pressure_critical_grace: Duration::from_secs(3),
             floor_breach_grace: Duration::from_secs(2),
             recovery_period: Duration::from_secs(30),
-            eviction_cooldown: Duration::from_secs(15),
+            pause_cooldown: Duration::from_secs(15),
             min_cpu_milli_per_attempt: 500,
             pressure_cpu_percent: 50,
             cpu_limit_step_milli: 250,
@@ -301,8 +305,6 @@ impl Default for ProtectConfig {
             growth_allowance_min_bytes: 1024 * MIB,
             growth_allowance_max_bytes: 4 * 1024 * MIB,
             idle_entry_bytes: 4 * 1024 * MIB,
-            memory_cap_percent: 200,
-            memory_cap_slack_bytes: 8 * 1024 * MIB,
         }
     }
 }
@@ -350,9 +352,8 @@ impl fmt::Display for Rejection {
 
 impl std::error::Error for Rejection {}
 
-/// Something the worker should do to protect the host.
-///
-/// There is no suspend action: suspending a process frees no memory.
+/// Something the worker should do to protect the host. None of it ends an
+/// attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     /// Refuse offers until [`Action::ResumeAdmission`].
@@ -362,11 +363,13 @@ pub enum Action {
         attempt_id: AttemptId,
         cpu_milli: u64,
     },
-    /// Terminate the attempt and clean it up. At most one per call.
-    Evict {
+    /// Hold the attempt's processes where they are. At most one per call.
+    Pause {
         attempt_id: AttemptId,
         reason: String,
     },
+    /// Let a paused attempt go on. At most one per call.
+    Resume { attempt_id: AttemptId },
     /// Accept offers again, subject to [`admit`].
     ResumeAdmission,
 }

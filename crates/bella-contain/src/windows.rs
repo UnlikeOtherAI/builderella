@@ -171,10 +171,22 @@ use windows_sys::Win32::System::Threading::{
     EXTENDED_STARTUPINFO_PRESENT, GetActiveProcessorCount, GetCurrentProcess, GetExitCodeProcess,
     INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     NORMAL_PRIORITY_CLASS, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
+
+// Win32 can only suspend single threads. These two act on a whole process at
+// once and have been exported by every Windows since XP.
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+/// How often [`Scope::pause`] looks for members to hold.
+const PAUSE_PASSES: u32 = 5;
 
 /// Exit code of every process ended by [`Scope::kill`].
 pub const KILL_EXIT_CODE: u32 = 1;
@@ -532,7 +544,11 @@ fn process_ids(job: HANDLE) -> Result<Vec<u32>, ContainError> {
 /// `job`. While the handle is open the id cannot be reused, so it is safe to
 /// act on `pid` for as long as the returned handle lives.
 fn open_member(job: HANDLE, pid: u32) -> Option<OwnedHandle> {
-    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    open_member_with(job, pid, PROCESS_SYNCHRONIZE)
+}
+
+fn open_member_with(job: HANDLE, pid: u32, access: u32) -> Option<OwnedHandle> {
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | access;
     // SAFETY: no pointers are involved; failure is reported as null.
     let handle = unsafe { OpenProcess(access, 0, pid) };
     if handle.is_null() {
@@ -1413,6 +1429,9 @@ pub struct JobScope {
     port: Option<OwnedHandle>,
     events: Mutex<LimitEvents>,
     roots: Vec<Root>,
+    /// Members this handle has suspended. Every suspension has to be undone
+    /// exactly once, and the open handle keeps the id from being reused.
+    paused: Vec<(u32, OwnedHandle)>,
     logical_cpus: u32,
 }
 
@@ -1755,8 +1774,7 @@ impl Scope for JobScope {
             memory_peak_bytes: limits.PeakJobMemoryUsed as u64,
             processes: accounting.ActiveProcesses,
             disk_bytes: 0,
-            warm_caches: Vec::new(),
-            cold_caches: Vec::new(),
+            ..UsageSummary::default()
         })
     }
 
@@ -1774,7 +1792,43 @@ impl Scope for JobScope {
         apply_limits(self.handle(), limits, self.logical_cpus)
     }
 
+    /// Suspends every member. One that a member started meanwhile is found
+    /// by the next pass.
+    fn pause(&mut self) -> Result<(), ContainError> {
+        for _ in 0..PAUSE_PASSES {
+            let mut found = false;
+            for pid in process_ids(self.handle())? {
+                if self.paused.iter().any(|(held, _)| *held == pid) {
+                    continue;
+                }
+                let Some(member) = open_member_with(self.handle(), pid, PROCESS_SUSPEND_RESUME)
+                else {
+                    continue;
+                };
+                // SAFETY: the handle is open with PROCESS_SUSPEND_RESUME.
+                if unsafe { NtSuspendProcess(raw(&member)) } >= 0 {
+                    self.paused.push((pid, member));
+                    found = true;
+                }
+            }
+            if !found {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), ContainError> {
+        for (_, member) in self.paused.drain(..) {
+            // SAFETY: the handle is open with PROCESS_SUSPEND_RESUME. A
+            // member that has ended since refuses, which is fine.
+            unsafe { NtResumeProcess(raw(&member)) };
+        }
+        Ok(())
+    }
+
     fn terminate(&mut self) -> Result<(), ContainError> {
+        self.resume()?;
         self.send_ctrl_break().map(|_| ())
     }
 
@@ -1819,8 +1873,10 @@ impl Scope for JobScope {
 
 impl Drop for JobScope {
     /// An empty scope has nothing to adopt, so its keeper goes with the
-    /// handle and the job disappears. A scope with members keeps its keeper.
+    /// handle and the job disappears. A scope with members keeps its keeper,
+    /// and nobody else could let them go on.
     fn drop(&mut self) {
+        let _ = self.resume();
         if accounting(self.handle()).is_ok_and(|accounting| accounting.ActiveProcesses == 0) {
             end_keepers(raw(&self.keeper_job));
         }
@@ -1995,6 +2051,7 @@ impl JobObjects {
             port: Some(port),
             events: Mutex::new(LimitEvents::default()),
             roots: Vec::new(),
+            paused: Vec::new(),
             logical_cpus: self.logical_cpus,
         })
     }
@@ -2044,6 +2101,7 @@ impl JobObjects {
             port,
             events: Mutex::new(LimitEvents::default()),
             roots: Vec::new(),
+            paused: Vec::new(),
             logical_cpus: self.logical_cpus,
         };
         scope.ensure_keeper()?;

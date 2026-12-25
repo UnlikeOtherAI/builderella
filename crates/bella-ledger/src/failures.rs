@@ -53,8 +53,8 @@ impl Alike {
     pub fn words(self) -> &'static str {
         match self {
             Self::Errors => "failed with the same errors",
-            Self::TimedOut => "hit the time limit in the same step",
-            Self::Exhausted => "ran out of the resources it reserved",
+            Self::TimedOut => "hung past the time limit in the same step",
+            Self::Exhausted => "ran out of memory",
         }
     }
 }
@@ -742,11 +742,11 @@ impl Ledger {
                          (read_logs with errors: true) shows"
                     ),
                     Alike::TimedOut => format!(
-                        "read with `bella logs {newest}` where the time went, then make the \
-                         step faster or raise `timeout`"
+                        "read with `bella logs {newest}` what the step was waiting for when it \
+                         stopped printing and using CPU"
                     ),
                     Alike::Exhausted => {
-                        format!("`bella job {newest}` says what ran out; raise that reservation")
+                        format!("`bella job {newest}` says what ran out; make it use less, or reserve as much as it needs so that it gets a machine which has it")
                     }
                 },
                 run,

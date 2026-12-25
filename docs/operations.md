@@ -109,9 +109,11 @@ person at a workstation can also act locally, with or without the
 controller: `bella worker pause`, `resume`, `drain`, `undrain` and
 `boost --for 30m`.
 
-On macOS the limits are advisory: process groups cannot cap memory, so the
-worker watches usage and evicts work that exceeds its reservation under
-pressure. Linux and Windows enforce them in the kernel.
+A machine that runs short of memory or disk takes no new work and pauses jobs,
+those that use more than they reserved first, until it has recovered. One job
+always goes on. Nothing is stopped, and the log and `bella job` say which job
+is paused. Linux and Windows also cap each job in the kernel at what the
+machine gives to all jobs together. macOS has no such cap.
 
 ## Dedicating machines to specific workloads
 
@@ -228,7 +230,8 @@ so the agent can fix it:
 | `job_failed` | A job failed, hit a limit, was cut off or was rejected, nobody in the thread has read the result for 30 s, and the thread has not submitted the same work again. |
 | `stuck` | No machine can ever run a queued job (after 2 min), those that could are out of contact (10 min), or it has waited longer than `--warn-queued-after`. |
 | `piling_up` | Three or more runs of the same work on the same machines are unfinished, the oldest for 5 min. |
-| `not_clearing` | A job was cancelled 10 min ago and still runs, its cleanup could not be verified, its machine has been out of contact for 10 min, it has printed nothing for 30 min, or its environment has been up for an hour. |
+| `not_clearing` | A job was cancelled 10 min ago and still runs, its cleanup could not be verified, its machine has been out of contact for 10 min, it has neither printed anything nor used CPU for 10 min, it has printed nothing for 30 min, or its environment has been up for an hour. |
+| `over_limit` | A running job uses 10% more memory or disk than it asked for, or is past its time limit. It goes on. Once a day for the same work. |
 
 One message carries everything that waits for the thread. It names jobs, steps
 and line numbers but quotes no build output, says that the user did not type it,
@@ -283,8 +286,10 @@ Use `--credentials <file>` if the read credentials are outside the account's
 default location. If the check fails, keep the current service running and
 verify access to the controller from that login session.
 
-1. `bella worker drain --data-dir …` on each worker (or `bella machine drain`
-   from an admin), and wait until it runs nothing.
+1. `bella worker drain --wait --data-dir …` on each worker returns when the
+   machine runs nothing. From elsewhere, `bella machine drain` starts the same;
+   wait until `bella fleet` shows nothing reserved there. Stopping a worker
+   ends the jobs that still run on it.
 2. Stop the worker service, retain its previous executable, and start the
    replacement. Confirm in `bella fleet` that the same machine has reconnected
    with fresh telemetry before clearing the maintenance drain. If it fails

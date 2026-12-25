@@ -229,6 +229,19 @@ pub fn job_detail(job: &JobView) -> String {
         if attempt.released_at.is_some() {
             line.push_str(", released");
         }
+        if attempt.outcome.is_none()
+            && let Some(usage) = &attempt.usage
+        {
+            if usage.paused {
+                line.push_str(", paused while the machine runs short of memory or disk");
+            }
+            if usage.idle_ms > 0 {
+                line.push_str(&format!(
+                    ", no output and no CPU use for {} min",
+                    usage.idle_ms / 60_000
+                ));
+            }
+        }
         lines.push(line);
         if let Some(reason) = &attempt.quarantine_reason {
             lines.push(format!("  quarantined: {reason}"));

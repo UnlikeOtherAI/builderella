@@ -1,7 +1,8 @@
 //! Historical execution profiles from comparable, completed attempts.
 //! Provides per-machine service time forecasts and safe historical CPU and
 //! memory right-sizing (with exhaustion/timeout floors so an OOM or timeout
-//! never shrinks a reservation).
+//! never shrinks a reservation), and the memory of work that is seen to use
+//! more than it reserves.
 use crate::db::{all_rows, id, ms, opt_json, text, to_json, uint};
 use crate::{Ledger, Result};
 use bella_core::UnixMillis;
@@ -17,6 +18,11 @@ use std::time::Duration;
 /// Minimum clean samples before automatic right-sizing reduces an over-reserved
 /// CPU or memory envelope.
 const RIGHTSIZE_MIN_SAMPLES: usize = 4;
+/// Runs that say how much memory the work needs when it is more than it
+/// reserves. After as many runs that need less it is no longer reserved.
+const GROWTH_SAMPLES: usize = 5;
+/// Use beyond the reservation that is not worth reserving.
+const GROWTH_TOLERANCE_BYTES: u64 = 128 * MIB;
 /// Minimum right-sized memory reservation (512 MiB).
 const RIGHTSIZE_MIN_BYTES: u64 = 512 * MIB;
 /// Rounding quantum for right-sized memory reservations (256 MiB).
@@ -50,9 +56,10 @@ pub struct Profile {
     pub advice: Vec<String>,
     /// Offer to release includes transfer, setup, execution and collection.
     pub service_ms: BTreeMap<MachineId, u64>,
-    /// Safe right-sized memory reservation in bytes when recent clean runs
-    /// consistently peaked well below the declared reservation with zero
-    /// memory limit exhaustions. `None` keeps the declared reservation.
+    /// The memory to reserve in bytes: more than declared when one of the
+    /// latest runs used more, less when recent clean runs consistently
+    /// peaked well below the declared reservation with zero memory limit
+    /// exhaustions. `None` keeps the declared reservation.
     pub suggested_memory_bytes: Option<u64>,
     /// Safe right-sized CPU reservation in milli-CPUs when recent clean runs
     /// consistently averaged well below the declared CPU reservation with zero
@@ -219,6 +226,15 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
     let ran_out_of_memory = samples
         .iter()
         .any(|s| matches!(s.outcome, Outcome::ResourceExhausted { .. }));
+    // However such a run ended, it did use that much.
+    let used = samples
+        .iter()
+        .filter_map(|s| s.usage.as_ref())
+        .map(|usage| usage.memory_peak_bytes)
+        .filter(|peak| *peak > 0)
+        .take(GROWTH_SAMPLES)
+        .max()
+        .unwrap_or(0);
     let mut workers = BTreeMap::<MachineId, Vec<u64>>::new();
     let mut workers_all = BTreeMap::<MachineId, Vec<u64>>::new();
     let (mut peaks, mut queue, mut duration, mut cpu, mut avg_cpus, mut disk) =
@@ -291,7 +307,12 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
     } else {
         report.advice.push(format!("Only {} measured peaks. Keep the declared memory reservation until at least 8 samples are available.",peaks.len()));
     }
-    if peaks.len() >= RIGHTSIZE_MIN_SAMPLES
+    if reserved_mem > 0 && used > reserved_mem.saturating_add(GROWTH_TOLERANCE_BYTES) {
+        report.suggested_memory_bytes = Some(round_up(
+            used.saturating_add(used / 10),
+            RIGHTSIZE_QUANTUM_BYTES,
+        ));
+    } else if peaks.len() >= RIGHTSIZE_MIN_SAMPLES
         && !ran_out_of_memory
         && reserved_mem > RIGHTSIZE_MIN_BYTES
     {
@@ -607,6 +628,21 @@ mod tests {
             summarize(samples, 10 * GIB, 4000).suggested_memory_bytes,
             None
         );
+
+        // One run that used more is enough to reserve more, however it ended,
+        // until as many later runs as count needed less.
+        let mut hungry = sample(11 * GIB);
+        hungry.outcome = Outcome::Failed {
+            step: None,
+            exit_code: Some(1),
+        };
+        let mut samples = vec![sample(2 * GIB); 4];
+        samples.push(hungry);
+        let grown = summarize(samples.clone(), 10 * GIB, 4000).suggested_memory_bytes;
+        assert_eq!(grown, Some(12 * GIB + 256 * MIB));
+        samples.insert(0, sample(2 * GIB));
+        let shrunk = summarize(samples, 10 * GIB, 4000).suggested_memory_bytes;
+        assert_eq!(shrunk, Some(2 * GIB + 768 * MIB));
 
         // Fewer than 4 samples never shrink.
         assert_eq!(

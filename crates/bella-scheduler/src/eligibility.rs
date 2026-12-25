@@ -1585,7 +1585,7 @@ pub(crate) fn load_blocker_labeled(
             Code::WaitingForCapacity,
             false,
             format!(
-                "learned memory cap ({pct}%, after evictions) needs {}; {} free ({} of {} reserved)",
+                "learned memory cap ({pct}%, after it ran short) needs {}; {} free ({} of {} reserved)",
                 units::amount("memory", peak.memory_bytes),
                 units::bare("memory", cap.saturating_sub(reserved)),
                 units::bare("memory", reserved),

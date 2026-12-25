@@ -286,6 +286,10 @@ impl LocalAttemptState {
     }
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageSummary {
     pub cpu_time_ms: u64,
@@ -293,6 +297,14 @@ pub struct UsageSummary {
     pub memory_peak_bytes: u64,
     pub processes: u32,
     pub disk_bytes: u64,
+    /// The worker holds the processes where they are because the machine
+    /// runs short of memory or disk. They go on by themselves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// How long the running step has neither printed anything nor used CPU,
+    /// unless it said that it waits on purpose. Zero below a minute.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub idle_ms: u64,
     /// Declared workspace cache mounts whose slot already had warm contents before steps ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warm_caches: Vec<String>,

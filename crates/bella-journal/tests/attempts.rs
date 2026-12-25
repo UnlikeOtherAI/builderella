@@ -646,8 +646,7 @@ fn the_first_outcome_stands_and_releases_nothing() {
         memory_peak_bytes: 3 * GIB,
         processes: 0,
         disk_bytes: GIB,
-        warm_caches: Vec::new(),
-        cold_caches: Vec::new(),
+        ..UsageSummary::default()
     };
     assert!(matches!(
         journal.record_outcome(id, &failed, &usage),

@@ -26,7 +26,8 @@ pub use parse::{
     DEFAULT_READY_INTERVAL_MS, DEFAULT_READY_TIMEOUT_SECS, MAIN_STEP, MAX_STEPS, parse,
 };
 pub use resolve::{
-    AD_HOC_RECIPE, DEFAULT_MAX_ATTEMPTS, Overrides, PolicyLimits, Resolved, ad_hoc, resolve,
+    AD_HOC_RECIPE, DEFAULT_MAX_ATTEMPTS, Overrides, PolicyLimits, REPEATABLE_MAX_ATTEMPTS,
+    Resolved, ad_hoc, resolve,
 };
 
 use bella_core::platform::{CapabilityRequirement, PlatformSelector};

@@ -286,8 +286,9 @@ pub enum WorkerCmd {
     Pause(DataDirArg),
     /// Accept new work again after `pause`.
     Resume(DataDirArg),
-    /// Accept no new work and let the machine run empty.
-    Drain(DataDirArg),
+    /// Accept no new work and let the machine run empty. Do this before you
+    /// stop or upgrade a worker: a stop ends whatever still runs.
+    Drain(DrainArgs),
     /// End `drain`.
     Undrain(DataDirArg),
     /// Allow managed work the static ceiling for a while.
@@ -328,6 +329,15 @@ pub struct WorkerRunArgs {
 pub struct DataDirArg {
     #[arg(long, value_name = "DIR")]
     pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct DrainArgs {
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: PathBuf,
+    /// Return only when nothing runs on the machine any more.
+    #[arg(long)]
+    pub wait: bool,
 }
 
 #[derive(Debug, Args)]

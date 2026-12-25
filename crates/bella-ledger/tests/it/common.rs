@@ -167,8 +167,7 @@ pub fn usage() -> UsageSummary {
         memory_peak_bytes: 512 << 20,
         processes: 0,
         disk_bytes: 4096,
-        warm_caches: Vec::new(),
-        cold_caches: Vec::new(),
+        ..UsageSummary::default()
     }
 }
 

@@ -13,8 +13,8 @@ use bella_core::platform::{
 };
 use bella_core::resources::ResourceVector;
 use bella_recipe::{
-    AD_HOC_RECIPE, DEFAULT_MAX_ATTEMPTS, Issue, MAIN_STEP, Overrides, PolicyLimits, Resolved,
-    Severity, ad_hoc, resolve,
+    AD_HOC_RECIPE, DEFAULT_MAX_ATTEMPTS, Issue, MAIN_STEP, Overrides, PolicyLimits,
+    REPEATABLE_MAX_ATTEMPTS, Resolved, Severity, ad_hoc, resolve,
 };
 use common::*;
 use std::collections::BTreeMap;
@@ -350,6 +350,20 @@ fn a_timeout_above_the_limit_is_lowered_with_a_warning() {
     let Resolved { spec, warnings } = resolved(inherited, "test", &none(), &limits);
     assert_eq!(spec.timeout_secs, 3600);
     assert_eq!(warning_at(&warnings, "defaults.timeout").line, Some(5));
+}
+
+#[test]
+fn a_recipe_that_says_it_may_be_repeated_is_repeated() {
+    let attempts = |line: &str| {
+        let file = PLAIN.replace("cpu = 1", &format!("cpu = 1\n{line}"));
+        resolved(&file, "test", &none(), &free()).spec.max_attempts
+    };
+    assert_eq!(attempts("retry = \"pure\""), REPEATABLE_MAX_ATTEMPTS);
+    assert_eq!(attempts("retry = \"isolated\""), REPEATABLE_MAX_ATTEMPTS);
+    assert_eq!(attempts("retry = \"external\""), 1);
+    assert_eq!(attempts("retry = \"pure\"\nmax_attempts = 1"), 1);
+    // Nobody said that it may run twice.
+    assert_eq!(attempts(""), 1);
 }
 
 #[test]

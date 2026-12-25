@@ -11,13 +11,13 @@ use crate::fleet::fleet_state;
 use crate::state::App;
 use crate::warnings;
 use bella_core::UnixMillis;
-use bella_core::ids::JobId;
+use bella_core::ids::{JobId, MachineId};
 use bella_core::job::{QueueReason, QueueReasonCode};
 use bella_core::protocol::ControllerCommand;
 use bella_ledger::profile::ad_hoc_command_signature;
 use bella_ledger::{Ledger, LedgerError};
-use bella_scheduler::{OfferSetback, PlannedOffer, QueuedJob, RunHistory};
-use std::collections::HashMap;
+use bella_scheduler::{FleetState, OfferSetback, PlannedOffer, QueuedJob, RunHistory};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -99,11 +99,12 @@ async fn recover(app: &App) -> Result<(), LedgerError> {
 }
 
 /// Give each queued job what earlier runs of the same work show: how long
-/// it takes and where it runs out of time. The reads are bounded, and a job
-/// without history is placed as before.
-pub(crate) fn apply_history(ledger: &Ledger, queue: &mut [QueuedJob]) {
+/// it takes, where it runs out of time and how much it really uses. The
+/// reads are bounded, and a job without history is placed as before.
+pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
+    let mut queue = std::mem::take(&mut state.queue);
     let mut profiles = HashMap::new();
-    for job in queue {
+    for job in &mut queue {
         // Every bare command carries the same recipe name, so its steps tell
         // it apart.
         let commands = job
@@ -135,9 +136,18 @@ pub(crate) fn apply_history(ledger: &Ledger, queue: &mut [QueuedJob]) {
             timed_out_on: profile.timed_out_on.clone(),
             passed_on: profile.passed_on.clone(),
         };
+        let declared = job.spec.envelope.peak.memory_bytes;
+        if let Some(seen) = profile.suggested_memory_bytes
+            && seen > declared
+        {
+            let grown = within_every_machine(state, job, seen);
+            if grown > declared {
+                let spec = std::sync::Arc::make_mut(&mut job.spec);
+                spec.envelope.peak.memory_bytes = grown;
+            }
+        }
         // Apply historical memory and CPU right-sizing only on first
-        // attempts; retries after a failure, timeout, or eviction always
-        // receive the full declared reservation.
+        // attempts; retries always receive the full declared reservation.
         if job.attempts_made > 0 {
             continue;
         }
@@ -156,6 +166,24 @@ pub(crate) fn apply_history(ledger: &Ledger, queue: &mut [QueuedJob]) {
             spec.envelope.initial.cpu_milli = spec.envelope.initial.cpu_milli.min(sized_cpu);
         }
     }
+    state.queue = queue;
+}
+
+/// As much of `wanted` memory as every machine has that could take the job
+/// as it was declared: reserving more must not take a machine away from it.
+fn within_every_machine(state: &FleetState, job: &QueuedJob, wanted: u64) -> u64 {
+    let possible: HashSet<MachineId> = bella_scheduler::evaluate(state, job)
+        .into_iter()
+        .filter(|(_, verdict)| !matches!(verdict, Err(blocker) if blocker.permanent))
+        .map(|(id, _)| id)
+        .collect();
+    state
+        .machines
+        .iter()
+        .filter(|machine| possible.contains(&machine.id))
+        .map(|machine| machine.managed_ceiling.memory_bytes)
+        .min()
+        .map_or(0, |smallest| wanted.min(smallest))
 }
 
 async fn pass(
@@ -172,7 +200,7 @@ async fn pass(
             if state.queue.is_empty() {
                 return Ok(state);
             }
-            apply_history(ledger, &mut state.queue);
+            apply_history(ledger, &mut state);
             Ok(state)
         })
         .await?;

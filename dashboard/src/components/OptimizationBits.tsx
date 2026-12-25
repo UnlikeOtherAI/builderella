@@ -41,6 +41,8 @@ const CACHE_BADGE: Record<string, { label: string; tone: Tone; title: string }> 
 
 const HINT_TAG: Record<string, string> = {
   overreserved_memory: 'Over-reserved RAM',
+  underreserved_memory: 'Under-reserved RAM',
+  past_time_limit: 'Past time limit',
   overreserved_cpu: 'Over-reserved CPU',
   single_host_pin: 'Pinned host',
   ad_hoc_heavy_job: 'Ad-hoc heavy',

@@ -1,6 +1,6 @@
 //! What the thread that submitted a job is told about it, and when.
 
-use crate::common::{Fixture, fixture, released, spec, vector};
+use crate::common::{Fixture, boot, exited, fixture, heartbeat, released, scope, spec, vector};
 use crate::messages::{run, thread};
 use bella_core::api::{MessageRule, Notice, NoticeState, SubmitJobRequest};
 use bella_core::ids::{JobId, MachineId, SessionId};
@@ -8,7 +8,10 @@ use bella_core::job::{
     JobSpec, LeaseSpec, MachineBlocker, Outcome, QueueReason, QueueReasonCode as Code,
 };
 use bella_core::platform::PlacementChoice;
-use bella_core::protocol::{AttemptEvent, AttemptRef};
+use bella_core::protocol::{
+    AttemptEvent, AttemptRef, AttemptReport, LocalAttemptState, UsageSummary,
+};
+use bella_core::resources::ResourceEnvelope;
 use bella_ledger::ThreadMail;
 use std::time::Duration;
 
@@ -402,6 +405,87 @@ fn a_job_that_does_not_end_is_reported() {
 }
 
 #[test]
+fn a_running_job_that_takes_more_than_it_asked_for_is_reported() {
+    let f = fixture();
+    let one = f.machine("one");
+    let mut seq = 0;
+    let mut beat = |job: &JobId, attempt: &AttemptRef, usage: UsageSummary| {
+        seq += 1;
+        let mut hb = heartbeat(&one, &boot(1), 1, seq);
+        hb.sent_at = f.now();
+        hb.attempts.push(AttemptReport {
+            attempt: attempt.clone(),
+            job_id: job.clone(),
+            state: LocalAttemptState::Running,
+            last_event_seq: 1,
+            reserved: vector(1000, 1),
+            usage: Some(usage),
+            usage_sampled_at: Some(f.now()),
+        });
+        f.ledger.record_heartbeat(&hb).unwrap();
+    };
+    let memory = |tenths: u64| UsageSummary {
+        memory_peak_bytes: tenths * (1 << 30) / 10,
+        ..Default::default()
+    };
+    let small = || {
+        let mut small = spec();
+        small.envelope = ResourceEnvelope::fixed(vector(1000, 1));
+        small.timeout_secs = 20 * 60;
+        small
+    };
+    let run = |who: &str| {
+        let job = submit(&f, who, "1", small());
+        let attempt = started(&f, &job, &one);
+        f.events(&attempt, 1, vec![AttemptEvent::Started { scope: scope() }]);
+        (job, attempt)
+    };
+
+    let (job, attempt) = run("a");
+    beat(&job, &attempt, memory(11));
+    assert!(mail(&f).is_empty(), "close enough");
+    let mut usage = memory(25);
+    usage.paused = true;
+    beat(&job, &attempt, usage);
+    let text = told(&f);
+    assert!(
+        text.contains("2.5 GiB of memory (1.0 GiB asked for)")
+            && text.contains("paused right now because one runs short")
+            && text.contains("set `memory` in its recipe"),
+        "{text}"
+    );
+    assert_eq!(notices(&f, MessageRule::OverLimit).len(), 1);
+    // The next run of the same work is no news today.
+    f.events(&attempt, 2, vec![exited(Outcome::Succeeded), released()]);
+    let (job, attempt) = run("a");
+    beat(&job, &attempt, memory(25));
+    assert!(mail(&f).is_empty());
+
+    // Past its time limit, and later without a sign of life.
+    let (job, attempt) = run("b");
+    for _ in 0..2 {
+        f.advance_secs(9 * 60);
+        beat(&job, &attempt, memory(5));
+        assert!(mail(&f).is_empty());
+    }
+    f.advance_secs(3 * 60);
+    beat(&job, &attempt, memory(5));
+    let text = told(&f);
+    assert!(
+        text.contains("21 min of time (its limit is 20 min)") && text.contains("set `timeout`"),
+        "{text}"
+    );
+    let mut usage = memory(5);
+    usage.idle_ms = 11 * 60_000;
+    beat(&job, &attempt, usage);
+    let text = told(&f);
+    assert!(
+        text.contains("has done nothing on one for 11 min"),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_environment_nobody_finishes_is_reported() {
     let f = fixture();
     let one = f.machine("one");
@@ -433,7 +517,7 @@ fn an_environment_nobody_finishes_is_reported() {
     assert!(mail(&f).is_empty());
     f.advance_secs(61);
     assert!(told(&f).contains("kept its services running on one for 60 min"));
-    f.events(&attempt, 3, vec![crate::common::exited(Outcome::Succeeded)]);
+    f.events(&attempt, 3, vec![exited(Outcome::Succeeded)]);
     f.events(&attempt, 4, vec![released()]);
     f.advance_secs(60);
     assert!(mail(&f).is_empty());

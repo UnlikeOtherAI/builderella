@@ -1,6 +1,6 @@
 //! Acceptance scenarios assigned to this crate: A04, A05, A06, A07, A08, A65.
 
-use crate::common::{GIB, Host, MIB, T0, evicted, id, offered, request, running};
+use crate::common::{GIB, Host, MIB, T0, id, keeper, offered, paused, request, resumed, running};
 use bella_core::job::{Priority, QueueReasonCode};
 use bella_core::machine::{MachineProfile, PressureLevel};
 use bella_protect::{Action, History, Input, actions, admit, budget};
@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 
 const EXAMPLE_MEMORY: u64 = 32 * GIB - 32 * GIB / 100 * 20;
 
-/// Exhaustive on purpose: a new kind of action, such as a suspension, has
-/// to be considered here before this file compiles again.
+/// Exhaustive on purpose: a new kind of action, such as one that ends an
+/// attempt, has to be considered here before this file compiles again.
 fn kind(action: &Action) -> &'static str {
     match action {
         Action::StopAdmission { .. } => "stop",
         Action::SetCpuLimit { .. } => "cpu",
-        Action::Evict { .. } => "evict",
+        Action::Pause { .. } => "pause",
+        Action::Resume { .. } => "go on",
         Action::ResumeAdmission => "resume",
     }
 }
@@ -63,10 +64,11 @@ fn a04_offered_and_unstarted_grants_count_in_full() {
     assert_eq!(slot.code, QueueReasonCode::MachineConcurrencyLimit);
 }
 
-/// A05: use beyond a reservation is charged at once, leaves admission open
-/// and is remedied by evicting the offender once the host is under pressure.
+/// A05: use beyond a reservation is charged at once and leaves admission
+/// open. It never ends the attempt; the offender is the first to be paused
+/// when the host runs short.
 #[test]
-fn a05_observed_excess_is_charged_and_is_evicted_under_pressure() {
+fn a05_observed_excess_is_charged_and_pauses_nobody_until_the_host_runs_short() {
     let mut host = Host::shared_workstation();
     let mut bystander = running(2, 1000, 2 * GIB, GIB);
     bystander.priority = Priority::Maintenance;
@@ -87,28 +89,37 @@ fn a05_observed_excess_is_charged_and_is_evicted_under_pressure() {
     host.admit(&request(1000, GIB))
         .expect("an overrun is charged, it does not close the machine");
 
-    // The host is fine: the excess is reported, nothing is evicted.
+    // Warning is no emergency: the excess is reported, nobody is paused.
     let mut history = History::new();
-    assert_eq!(host.tick(&mut history), vec![]);
-
-    // Under pressure the offender goes at once, without a grace period,
-    // and not the lower-priority attempt that kept its promise.
     host.set_pressure(PressureLevel::Warning);
-    let todo = host.tick(&mut history);
-    assert_eq!(todo.len(), 1, "{todo:?}");
-    assert!(matches!(
-        &todo[0],
-        Action::Evict { attempt_id, reason }
-            if *attempt_id == id(1)
-                && reason.starts_with("memory pressure is warning, available 30.0 GiB; evicting attempt ")
-                && reason.ends_with("which uses 6.0 GiB of memory against a 4.0 GiB reservation (2.0 GiB over)")
-    ));
+    for _ in 0..30 {
+        assert_eq!(paused(&host.tick(&mut history)), vec![]);
+    }
 
-    // Available memory below the floor has the same effect.
+    // Under critical pressure the offender waits, and not the
+    // lower-priority attempt that kept its promise.
+    host.set_pressure(PressureLevel::Critical);
+    let todo: Vec<Action> = (0..4).flat_map(|_| host.tick(&mut history)).collect();
+    assert!(
+        matches!(
+            todo.last(),
+            Some(Action::Pause { attempt_id, reason })
+                if *attempt_id == id(1)
+                    && reason.starts_with("memory pressure has been critical for 3.0 s")
+                    && reason.ends_with("which uses 6.0 GiB of memory against a 4.0 GiB reservation (2.0 GiB over)")
+        ),
+        "{todo:?}"
+    );
+
+    // Alone it goes on whatever it uses: pausing it would help nobody.
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 2000, 4 * GIB, 6 * GIB)];
+    host.grants = vec![running(1, 2000, 4 * GIB, 20 * GIB)];
     host.set_available(GIB);
-    assert_eq!(evicted(&host.tick(&mut History::new())), vec![id(1)]);
+    host.set_pressure(PressureLevel::Critical);
+    let mut history = History::new();
+    for _ in 0..60 {
+        assert_eq!(paused(&host.tick(&mut history)), vec![]);
+    }
 
     // Within the tolerance: still charged at real use, admission stays open.
     let mut host = Host::shared_workstation();
@@ -120,14 +131,12 @@ fn a05_observed_excess_is_charged_and_is_evicted_under_pressure() {
         EXAMPLE_MEMORY - 4 * GIB - 32 * MIB
     );
     assert!(budget.reasons[0].contains("charged at its real use"));
-    host.set_pressure(PressureLevel::Warning);
-    assert_eq!(evicted(&host.tick(&mut History::new())), vec![]);
 }
 
-/// A06: suspending an attempt frees neither memory nor tokens, and is never
-/// the answer to memory pressure.
+/// A06: pausing an attempt frees neither memory nor tokens. It stops growing,
+/// and goes on when the others have finished.
 #[test]
-fn a06_a_suspended_grant_still_holds_its_memory_and_tokens() {
+fn a06_a_paused_grant_still_holds_its_memory_and_tokens() {
     let mut host = Host::shared_workstation();
     host.policy.tokens = BTreeMap::from([("ios-simulator".to_string(), 1)]);
     let mut held = running(1, 2000, 20 * GIB, 12 * GIB);
@@ -152,27 +161,29 @@ fn a06_a_suspended_grant_still_holds_its_memory_and_tokens() {
     assert!(while_running[3].is_err());
     assert_eq!(budget_running.free.token("ios-simulator"), 0);
 
-    host.grants[0].suspended = true;
-    let while_suspended: Vec<_> = requests.iter().map(|q| host.admit(q)).collect();
-    assert_eq!(while_suspended, while_running);
+    host.grants[0].paused = true;
+    let while_paused: Vec<_> = requests.iter().map(|q| host.admit(q)).collect();
+    assert_eq!(while_paused, while_running);
     assert_eq!(host.budget(), budget_running);
 
-    // Memory relief for a host with a suspended attempt is its eviction.
+    // While another attempt runs it waits for calm; without one it goes on
+    // at once, or nothing would ever finish.
+    host.grants.push(keeper());
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
-    let mut kinds = Vec::new();
-    for _ in 1..=4 {
-        kinds.extend(host.tick(&mut history).iter().map(kind));
+    for _ in 0..30 {
+        assert_eq!(resumed(&host.tick(&mut history)), vec![]);
     }
-    assert_eq!(kinds, vec!["stop", "cpu", "evict"]);
+    host.grants.pop();
+    assert_eq!(resumed(&host.tick(&mut history)), vec![id(1)]);
 }
 
 /// A07: the pressure response has hysteresis. A noisy signal neither stops
-/// and resumes admission in turn, nor evicts.
+/// and resumes admission in turn, nor pauses anybody.
 #[test]
 fn a07_pressure_response_has_hysteresis_and_does_not_flap() {
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 2 * GIB, GIB)];
+    host.grants = vec![running(1, 1000, 2 * GIB, GIB), keeper()];
     let mut history = History::new();
     let mut log: Vec<(u64, &'static str)> = Vec::new();
     let mut run = |host: &mut Host, history: &mut History, level: PressureLevel| {
@@ -192,7 +203,7 @@ fn a07_pressure_response_has_hysteresis_and_does_not_flap() {
         run(&mut host, &mut history, Warning);
     }
     // 67–126 s: noisy again, with critical spikes. Stays stopped; no
-    // critical run lasts three seconds, so nothing is evicted.
+    // critical run lasts three seconds, so nobody is paused.
     for second in 0..60 {
         let level = match second % 4 {
             0 => Normal,
@@ -210,7 +221,14 @@ fn a07_pressure_response_has_hysteresis_and_does_not_flap() {
 
     assert_eq!(
         log,
-        vec![(66, "stop"), (66, "cpu"), (156, "cpu"), (156, "resume")]
+        vec![
+            (66, "stop"),
+            (66, "cpu"),
+            (66, "cpu"),
+            (156, "cpu"),
+            (156, "cpu"),
+            (156, "resume"),
+        ]
     );
 }
 
@@ -219,7 +237,7 @@ fn a07_pressure_response_has_hysteresis_and_does_not_flap() {
 #[test]
 fn a08_protection_decisions_take_no_controller_input() {
     let mut host = Host::with(MachineProfile::ProtectedWorkstation, 10, 32);
-    host.grants = vec![running(1, 4000, 8 * GIB, 4 * GIB)];
+    host.grants = vec![running(1, 4000, 8 * GIB, 4 * GIB), keeper()];
 
     // This is everything a decision can depend on. The pattern names every
     // field: adding a "connected" or controller-supplied input would stop
@@ -251,8 +269,8 @@ fn a08_protection_decisions_take_no_controller_input() {
         kinds.extend(host.tick(&mut history).iter().map(kind));
     }
     // 1 s: CPU limited to the 3 CPUs the foreground leaves. 3 s: memory
-    // below the floor for two seconds: stop, halve the CPU limit, evict.
-    assert_eq!(kinds, vec!["cpu", "stop", "cpu", "evict"]);
+    // below the floor for two seconds: stop, halve the CPU limits, pause.
+    assert_eq!(kinds, vec!["cpu", "cpu", "stop", "cpu", "cpu", "pause"]);
     assert_eq!(history.cpu_limit(&id(1)), Some(2000));
 
     // The same inputs give the same decisions, whenever and wherever asked.

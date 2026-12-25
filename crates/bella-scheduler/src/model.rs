@@ -71,7 +71,7 @@ pub struct MachineState {
     /// `0` or `>= 10_000` means 100% (no reduction).
     pub adaptive_cpu_scale_bps: u16,
     /// Learned share of the memory capacity that attempts may reserve side
-    /// by side, in basis points, lowered after the machine had to evict one.
+    /// by side, in basis points, lowered after the machine had to pause one.
     /// `0` or `>= 10_000` means 100% (no reduction).
     pub adaptive_memory_scale_bps: u16,
 }

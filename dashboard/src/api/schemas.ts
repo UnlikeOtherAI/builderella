@@ -240,6 +240,8 @@ export const OptimizationCode = openEnum([
   'uncached_build',
   'cold_cache_prime',
   'overreserved_memory',
+  'underreserved_memory',
+  'past_time_limit',
   'overreserved_cpu',
   'single_host_pin',
   'ad_hoc_heavy_job',
@@ -422,6 +424,8 @@ export const UsageSummary = z.object({
   memory_peak_bytes: u64,
   processes: u32,
   disk_bytes: u64,
+  paused: opt(z.boolean()),
+  idle_ms: opt(u64),
   warm_caches: list(z.string()),
   cold_caches: list(z.string()),
 });

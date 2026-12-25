@@ -840,8 +840,7 @@ fn usage(cpu_time_secs: u64, current: u64, peak: u64, processes: u32) -> UsageSu
         memory_peak_bytes: peak,
         processes,
         disk_bytes: 6 * GIB,
-        warm_caches: Vec::new(),
-        cold_caches: Vec::new(),
+        ..UsageSummary::default()
     }
 }
 

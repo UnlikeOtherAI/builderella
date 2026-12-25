@@ -11,7 +11,7 @@ use crate::core::{AttemptHandle, Core, StopReason, describe_incompatibilities, s
 use crate::env;
 use crate::readiness;
 use crate::spool::{AttemptLogs, LogWatch, Pump};
-use bella_contain::{Child, ExitInfo, LimitHits, Membership, ProcessSpec};
+use bella_contain::{Child, ExitInfo, LimitHits, Limits, Membership, ProcessSpec};
 use bella_core::AttemptId;
 use bella_core::ids::Digest;
 use bella_core::job::{CleanupState, CommandSpec, Outcome, ReadinessProbe, StepKind, StepSpec};
@@ -46,6 +46,9 @@ const NO_OUTPUT_ACTIVE_CPU_MILLI: u64 = 20;
 /// Bounds for how often `no_output_timeout` samples containment CPU usage.
 const NO_OUTPUT_CPU_SAMPLE_MIN: Duration = Duration::from_millis(250);
 const NO_OUTPUT_CPU_SAMPLE_MAX: Duration = Duration::from_secs(2);
+
+/// A step that did nothing for less than this is not reported as idle.
+const IDLE_REPORTED: Duration = Duration::from_secs(60);
 
 /// Start the runner thread of an attempt whose start permit is fresh.
 pub(crate) fn launch(core: &Arc<Core>, handle: Arc<AttemptHandle>) {
@@ -281,6 +284,7 @@ fn cleanup_pass(
                     return Err(format!("scope `{name}` could not be stopped: {error}"));
                 }
             }
+            handle.scope_stopped();
             if let Ok(usage) = scope.usage() {
                 handle.record_usage(usage, core.clock.now());
             }
@@ -312,8 +316,7 @@ fn cleanup_pass(
 
     // Return mounted persistent workspace caches to their slot pool after the
     // scope is proven empty and before the attempt workspace is removed.
-    let preserve_caches = !matches!(handle.stop_reason(), Some(StopReason::DiskExhausted { .. }));
-    core.workspace_caches.release(handle.id(), preserve_caches);
+    core.workspace_caches.release(handle.id(), true);
 
     if let Some(workspace) = &record.workspace {
         let path = Path::new(workspace);
@@ -452,12 +455,13 @@ struct Service {
 enum End {
     Exit(ExitInfo),
     Stop,
-    StepTimeout(u64),
-    NoOutputTimeout {
-        limit_secs: u64,
+    /// Past its time limit, and nothing has moved for `idle_secs`.
+    Hung {
+        idle_secs: u64,
         recent_cpu_milli: u64,
     },
-    JobTimeout,
+    /// A cleanup step used up the time for cleaning up.
+    CleanupTimeout(u64),
     WaitFailed(String),
 }
 
@@ -481,8 +485,11 @@ struct Run<'a> {
     failure: Option<Outcome>,
     /// `Started` was emitted.
     started: bool,
-    /// When the job's own timeout ends.
+    /// When the job's time limit is reached. Nothing is stopped for that
+    /// alone, see [`Run::wait`].
     job_deadline: Instant,
+    /// The log says that the job passed its time limit.
+    late: bool,
     monitor: Option<JoinHandle<()>>,
     /// Shared persistent `(tool_cache_dir, project_cache_dir)` for steps.
     shared_caches: Option<(PathBuf, PathBuf)>,
@@ -509,6 +516,7 @@ impl<'a> Run<'a> {
             failure: None,
             started: false,
             job_deadline: Instant::now() + Duration::from_secs(offer.spec.timeout_secs),
+            late: false,
             monitor: None,
             shared_caches,
             offer,
@@ -521,6 +529,14 @@ impl<'a> Run<'a> {
 
     fn stopped(&self) -> bool {
         self.handle.stop_reason().is_some()
+    }
+
+    fn limits(&self) -> Limits {
+        scope_limits(
+            &self.offer.reservation,
+            &self.policy,
+            &self.core.inventory.borrow().hardware,
+        )
     }
 
     fn note(&self, step: &str, text: &str) {
@@ -676,11 +692,7 @@ impl<'a> Run<'a> {
         }
 
         // Scope: journaled before the first spawn.
-        let limits = scope_limits(
-            &self.offer.reservation,
-            &self.policy,
-            &self.core.tuning.protect,
-        );
+        let limits = self.limits();
         let scope = match self
             .core
             .containment
@@ -931,7 +943,7 @@ impl<'a> Run<'a> {
                 shared_caches,
             ),
         };
-        let (spawned, identity) = {
+        let (spawned, identity) = loop {
             let mut guard = self
                 .handle
                 .scope
@@ -940,8 +952,20 @@ impl<'a> Run<'a> {
             let scope = guard
                 .as_mut()
                 .ok_or_else(|| "the attempt has no containment scope".to_string())?;
+            if self.handle.is_paused() {
+                // A new process would not be held, or starting it would
+                // hang and keep the scope locked.
+                if self.handle.state() == LocalAttemptState::Running && !self.stopped() {
+                    drop(guard);
+                    self.handle.sleep(self.core.tuning.poll_interval);
+                    continue;
+                }
+                self.handle
+                    .hold(scope.as_mut(), false)
+                    .map_err(|error| error.to_string())?;
+            }
             let spawned = scope.spawn(&spec).map_err(|error| error.to_string())?;
-            (spawned, scope.identity())
+            break (spawned, scope.identity());
         };
         let id = self.id().clone();
         let _ = self.journal(|tx| tx.set_scope(&id, &identity));
@@ -996,6 +1020,7 @@ impl<'a> Run<'a> {
             {
                 tracing::warn!(attempt = %self.id(), %error, "could not stop the attempt's scope");
             }
+            self.handle.scope_stopped();
         }
         let stopped: Vec<String> = self
             .services
@@ -1053,10 +1078,6 @@ impl<'a> Run<'a> {
                 if self.stopped() {
                     break;
                 }
-                if Instant::now() >= self.job_deadline {
-                    self.job_timed_out(None);
-                    break;
-                }
                 self.poll_services();
                 if !self.dependencies_met(step) {
                     let _ = self.set_step(&step.name, StepState::Skipped, None);
@@ -1084,20 +1105,6 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn job_timed_out(&mut self, running: Option<&str>) {
-        let timeout = self.offer.spec.timeout_secs;
-        self.note(
-            running.unwrap_or(SYSTEM_STEP),
-            &format!(
-                "the job exceeded its timeout of {timeout} s; stopping every process of the attempt"
-            ),
-        );
-        self.fail(Outcome::TimedOut { step: None });
-        // Later steps are not started: the job as a whole is over.
-        self.job_deadline = Instant::now();
-        self.stop_scope(self.grace());
-    }
-
     fn step_output_bytes(&self, step: &str) -> u64 {
         self.logs
             .as_ref()
@@ -1119,95 +1126,128 @@ impl<'a> Run<'a> {
 
     /// Wait for a foreground process. `budget` is the end of the cleanup
     /// phase when this is a cleanup step, which ignores stop requests.
+    ///
+    /// A job that passes its time limit has used all that time for what it
+    /// did, and stopping it throws that away. So a limit alone stops
+    /// nothing; only a step that is past it and has neither printed anything
+    /// nor used CPU for a while is taken to hang.
     fn wait(&mut self, child: &mut dyn Child, step: &StepSpec, budget: Option<Instant>) -> End {
         let started = Instant::now();
         let poll = self.core.tuning.poll_interval;
-        let no_output_limit = if budget.is_none() {
-            let secs = step
-                .no_output_timeout_secs
-                .or(self.offer.spec.no_output_timeout_secs)
-                .unwrap_or(bella_core::defaults::NO_OUTPUT_TIMEOUT.as_secs());
-            (secs > 0).then_some(secs)
-        } else {
-            None
-        };
+        if let Some(end) = budget {
+            loop {
+                match child.try_wait() {
+                    Ok(Some(exit)) => return End::Exit(exit),
+                    Ok(None) => {}
+                    Err(error) => return End::WaitFailed(error.to_string()),
+                }
+                let now = Instant::now();
+                if let Some(limit) = step.timeout_secs
+                    && now >= started + Duration::from_secs(limit)
+                {
+                    return End::CleanupTimeout(limit);
+                }
+                if now >= end {
+                    return End::CleanupTimeout(self.offer.spec.cleanup_timeout_secs);
+                }
+                std::thread::sleep(poll);
+            }
+        }
+
+        let name = step.name.as_str();
+        let step_limit = step
+            .timeout_secs
+            .map(|secs| (started + Duration::from_secs(secs), secs));
+        // Zero turns off only the warning: a step past its limit has to
+        // count as hanging at some point.
+        let declared = step
+            .no_output_timeout_secs
+            .or(self.offer.spec.no_output_timeout_secs);
+        let idle_secs = declared
+            .filter(|secs| *secs > 0)
+            .unwrap_or(bella_core::defaults::NO_OUTPUT_TIMEOUT.as_secs());
+        let idle_limit = Duration::from_secs(idle_secs);
+        let mut warn_idle = declared != Some(0);
+        let mut warn_late = true;
+        let sample_every =
+            (idle_limit / 4).clamp(NO_OUTPUT_CPU_SAMPLE_MIN, NO_OUTPUT_CPU_SAMPLE_MAX);
+
         let mut last_activity = started;
-        let mut last_output_bytes = self.step_output_bytes(&step.name);
-        let mut last_cpu_sample = no_output_limit.and_then(|_| {
-            self.sample_scope_cpu_ms(false)
-                .map(|cpu_ms| (started, cpu_ms))
-        });
+        let mut last_output_bytes = self.step_output_bytes(name);
+        let mut last_sample = self.sample_scope_cpu_ms(false).map(|cpu| (started, cpu));
+        let mut next_sample = started + sample_every;
         let mut recent_cpu_milli: u64 = 0;
-        let cpu_sample_interval = no_output_limit
-            .map(|secs| {
-                (Duration::from_secs(secs) / 4)
-                    .clamp(NO_OUTPUT_CPU_SAMPLE_MIN, NO_OUTPUT_CPU_SAMPLE_MAX)
-            })
-            .unwrap_or(NO_OUTPUT_CPU_SAMPLE_MAX);
-        let mut next_cpu_sample = started + cpu_sample_interval;
         loop {
             match child.try_wait() {
                 Ok(Some(exit)) => return End::Exit(exit),
                 Ok(None) => {}
                 Err(error) => return End::WaitFailed(error.to_string()),
             }
-            let now = Instant::now();
-            if let Some(limit) = step.timeout_secs
-                && now >= started + Duration::from_secs(limit)
-            {
-                return End::StepTimeout(limit);
+            if self.stopped() {
+                return End::Stop;
             }
-            match budget {
-                Some(end) => {
-                    if now >= end {
-                        return End::StepTimeout(self.offer.spec.cleanup_timeout_secs);
-                    }
-                    std::thread::sleep(poll);
-                }
-                None => {
-                    if self.stopped() {
-                        return End::Stop;
-                    }
-                    if now >= self.job_deadline {
-                        return End::JobTimeout;
-                    }
-                    if let Some(limit_secs) = no_output_limit {
-                        let cur_output_bytes = self.step_output_bytes(&step.name);
-                        if cur_output_bytes > last_output_bytes {
-                            last_output_bytes = cur_output_bytes;
-                            last_activity = now;
-                        }
-                        let limit = Duration::from_secs(limit_secs);
-                        let due_for_timeout = now >= last_activity + limit;
-                        if now >= next_cpu_sample || due_for_timeout {
-                            next_cpu_sample = now + cpu_sample_interval;
-                            if let Some(cur_cpu_ms) = self.sample_scope_cpu_ms(due_for_timeout) {
-                                if let Some((prev_at, prev_cpu_ms)) = last_cpu_sample {
-                                    let elapsed_ms =
-                                        now.saturating_duration_since(prev_at).as_millis() as u64;
-                                    let delta_cpu_ms = cur_cpu_ms.saturating_sub(prev_cpu_ms);
-                                    if let Some(cpu_milli) =
-                                        delta_cpu_ms.saturating_mul(1000).checked_div(elapsed_ms)
-                                    {
-                                        recent_cpu_milli = cpu_milli;
-                                        if cpu_milli >= NO_OUTPUT_ACTIVE_CPU_MILLI {
-                                            last_activity = now;
-                                        }
-                                    }
-                                }
-                                last_cpu_sample = Some((now, cur_cpu_ms));
+            let now = Instant::now();
+            let output_bytes = self.step_output_bytes(name);
+            if output_bytes > last_output_bytes || self.handle.is_paused() {
+                last_output_bytes = output_bytes;
+                last_activity = now;
+            }
+            let looks_idle = now >= last_activity + idle_limit;
+            if now >= next_sample || looks_idle {
+                next_sample = now + sample_every;
+                if let Some(cpu_ms) = self.sample_scope_cpu_ms(looks_idle) {
+                    if let Some((at, before)) = last_sample {
+                        let elapsed_ms = now.saturating_duration_since(at).as_millis() as u64;
+                        let used_ms = cpu_ms.saturating_sub(before);
+                        if let Some(milli) = used_ms.saturating_mul(1000).checked_div(elapsed_ms) {
+                            recent_cpu_milli = milli;
+                            if milli >= NO_OUTPUT_ACTIVE_CPU_MILLI {
+                                last_activity = now;
                             }
                         }
-                        if now >= last_activity + limit {
-                            return End::NoOutputTimeout {
-                                limit_secs,
-                                recent_cpu_milli,
-                            };
-                        }
                     }
-                    self.handle.sleep(poll);
+                    last_sample = Some((now, cpu_ms));
                 }
             }
+
+            let step_late = step_limit.filter(|(at, _)| now >= *at);
+            let job_late = now >= self.job_deadline;
+            if warn_late && let Some((_, limit)) = step_late {
+                warn_late = false;
+                self.note(name, &past_limit("the step", limit));
+            }
+            if job_late && !self.late {
+                self.late = true;
+                self.note(name, &past_limit("the job", self.offer.spec.timeout_secs));
+            }
+            let idle = now.saturating_duration_since(last_activity);
+            let told = if idle >= IDLE_REPORTED && declared != Some(0) {
+                idle.as_millis() as u64
+            } else {
+                0
+            };
+            self.handle.idle_ms.store(told, Ordering::SeqCst);
+            if idle >= idle_limit {
+                if step_late.is_some() || job_late {
+                    return End::Hung {
+                        idle_secs,
+                        recent_cpu_milli,
+                    };
+                }
+                if warn_idle {
+                    warn_idle = false;
+                    self.note(
+                        name,
+                        &format!(
+                            "step `{name}` has printed nothing and used almost no CPU for \
+                             {idle_secs} s. It keeps running, but if it is still like this at its \
+                             time limit it is stopped. If it waits on purpose, say so with \
+                             `no_output_timeout` in builderella.toml."
+                        ),
+                    );
+                }
+            }
+            self.handle.sleep(poll);
         }
     }
 
@@ -1231,7 +1271,9 @@ impl<'a> Run<'a> {
                 return;
             }
         };
-        match self.wait(child.as_mut(), step, budget) {
+        let end = self.wait(child.as_mut(), step, budget);
+        self.handle.idle_ms.store(0, Ordering::SeqCst);
+        match end {
             End::Exit(exit) => {
                 self.drain_last_pumps();
                 let code = exit_code(&exit);
@@ -1247,53 +1289,37 @@ impl<'a> Run<'a> {
                     }
                 }
             }
-            End::StepTimeout(limit) => {
+            End::CleanupTimeout(limit) => {
                 self.note(
                     name,
-                    &format!("the step exceeded its timeout of {limit} s; stopping every process of the attempt"),
+                    &format!("the cleanup step was stopped after {limit} s"),
                 );
                 self.stop_scope(self.grace());
                 reap(child.as_mut());
                 self.drain_last_pumps();
                 let _ = self.set_step(name, StepState::TimedOut, None);
-                if budget.is_none() {
-                    self.fail(Outcome::TimedOut {
-                        step: Some(name.to_string()),
-                    });
-                }
             }
-            End::NoOutputTimeout {
-                limit_secs,
+            End::Hung {
+                idle_secs,
                 recent_cpu_milli,
             } => {
-                let recent_cpu_pct = recent_cpu_milli as f64 / 10.0;
                 self.note(
                     name,
                     &format!(
-                        "step `{name}` produced no output and was idle (recent CPU \
-                         {recent_cpu_pct:.1}%) for {limit_secs} s (no_output_timeout); stopping \
-                         every process of the attempt. If this step legitimately waits silently \
-                         without using CPU, raise or disable the limit with \
-                         `no_output_timeout = \"30m\"` (or `\"none\"`) in builderella.toml, \
-                         `--no-output-timeout <duration>` on the CLI, or \
-                         `no_output_timeout_secs` in MCP."
+                        "step `{name}` is past its time limit, and for {idle_secs} s it printed \
+                         nothing and used almost no CPU ({:.1}% of one core), so it hangs; \
+                         stopping every process of the attempt. If it was waiting on purpose, \
+                         raise `timeout` or `no_output_timeout` in builderella.toml.",
+                        recent_cpu_milli as f64 / 10.0
                     ),
                 );
                 self.stop_scope(self.grace());
                 reap(child.as_mut());
                 self.drain_last_pumps();
                 let _ = self.set_step(name, StepState::TimedOut, None);
-                if budget.is_none() {
-                    self.fail(Outcome::TimedOut {
-                        step: Some(name.to_string()),
-                    });
-                }
-            }
-            End::JobTimeout => {
-                self.job_timed_out(Some(name));
-                reap(child.as_mut());
-                self.drain_last_pumps();
-                let _ = self.set_step(name, StepState::Stopped, None);
+                self.fail(Outcome::TimedOut {
+                    step: Some(name.to_string()),
+                });
             }
             End::Stop => {
                 self.stop_scope(self.grace());
@@ -1343,7 +1369,7 @@ impl<'a> Run<'a> {
         };
 
         if let Some(readiness) = &step.readiness {
-            let deadline = Instant::now() + Duration::from_secs(readiness.timeout_secs);
+            let mut deadline = Instant::now() + Duration::from_secs(readiness.timeout_secs);
             let interval = Duration::from_millis(readiness.interval_ms.max(10));
             loop {
                 if let Ok(Some(exit)) = child.try_wait() {
@@ -1356,6 +1382,12 @@ impl<'a> Run<'a> {
                         exit_code: code,
                     });
                     return;
+                }
+                if self.handle.is_paused() && !self.stopped() {
+                    // A held service cannot become ready.
+                    self.handle.sleep(interval);
+                    deadline += interval;
+                    continue;
                 }
                 let ready = match &readiness.probe {
                     ReadinessProbe::Tcp { port } => readiness::tcp_ready(*port),
@@ -1377,12 +1409,6 @@ impl<'a> Run<'a> {
                     return;
                 }
                 let now = Instant::now();
-                if now >= self.job_deadline {
-                    self.job_timed_out(Some(name));
-                    reap(child.as_mut());
-                    let _ = self.set_step(name, StepState::Stopped, None);
-                    return;
-                }
                 if now >= deadline {
                     self.note(
                         name,
@@ -1618,13 +1644,7 @@ impl<'a> Run<'a> {
             // A limit ended it, not the job's own logic.
             let detail = if hits.memory > 0 {
                 let reserved = self.offer.reservation.memory_bytes;
-                let limit = scope_limits(
-                    &self.offer.reservation,
-                    &self.policy,
-                    &self.core.tuning.protect,
-                )
-                .memory_bytes
-                .unwrap_or(reserved);
+                let limit = self.limits().memory_bytes.unwrap_or(reserved);
                 format!(
                     "the attempt hit its memory limit {} time(s): peak {} bytes against a limit of {} bytes ({} bytes reserved)",
                     hits.memory, usage.memory_peak_bytes, limit, reserved
@@ -1715,6 +1735,13 @@ impl<'a> Run<'a> {
     }
 }
 
+fn past_limit(what: &str, secs: u64) -> String {
+    format!(
+        "{what} has passed its time limit of {secs} s. It keeps running for as long as it prints \
+         something or uses CPU. If it always takes this long, raise `timeout` in builderella.toml."
+    )
+}
+
 /// Collect the exit status of a process whose scope was just stopped.
 fn reap(child: &mut dyn Child) {
     let deadline = Instant::now() + REAP_LIMIT;
@@ -1768,52 +1795,30 @@ fn cannot_run_as_specified(error: &MaterializeError) -> bool {
     )
 }
 
-/// Measure the workspace against the scratch disk reservation until the
-/// attempt is done. Exceeding it stops the attempt.
+/// Measure the workspace until the attempt is done. What it uses beyond its
+/// scratch disk reservation is charged to it and reported.
 ///
-/// When no scratch disk limit is declared (`disk_bytes == 0`), skips the
-/// background filesystem walk completely so large workspaces (for example
-/// `node_modules` or `target`) do not burn continuous CPU and I/O. When a
-/// limit is active, adapts the sleep interval to at least 20x the walk time
-/// (capped at 60 s) so monitoring stays below ~5% of one CPU core.
+/// An attempt that reserves no disk is not measured: with some 100 000 files
+/// the listing alone would cost more than it tells.
 fn spawn_monitor(
     core: &Arc<Core>,
     handle: &Arc<AttemptHandle>,
     workspace: &Path,
 ) -> Option<JoinHandle<()>> {
-    let limit = handle.offer.reservation.disk_bytes;
-    if limit == 0 {
+    if handle.offer.reservation.disk_bytes == 0 {
         return None;
     }
-    let core = core.clone();
+    let interval = core.tuning.disk_check_interval;
     let handle = handle.clone();
     let workspace = workspace.to_path_buf();
     std::thread::Builder::new()
         .name(format!("bella-disk-{}", short_id(handle.id())))
         .spawn(move || {
             while !handle.is_done() {
-                let walk_started = Instant::now();
                 let excluded = handle.mounted_cache_paths();
                 let used = collect::tree_bytes_excluding(&workspace, &excluded);
                 handle.disk_bytes.store(used, Ordering::SeqCst);
-                if used > limit {
-                    let reason = StopReason::DiskExhausted { used, limit };
-                    let detail = match reason.outcome() {
-                        Outcome::ResourceExhausted { detail } => detail,
-                        _ => String::new(),
-                    };
-                    if handle.request_stop(reason, None) {
-                        tracing::warn!(attempt = %handle.id(), used, limit, "the workspace outgrew its disk reservation");
-                        let _ = core.journal.request_cancel(&handle.attempt, &detail);
-                    }
-                }
-                let adaptive = walk_started.elapsed().saturating_mul(20);
-                let pause = core
-                    .tuning
-                    .disk_check_interval
-                    .max(adaptive)
-                    .min(Duration::from_secs(60));
-                handle.sleep_until_done(pause);
+                handle.sleep_until_done(interval);
             }
         })
         .ok()

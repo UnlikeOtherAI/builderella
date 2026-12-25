@@ -244,11 +244,11 @@ steps win and you get a warning pointing at the number that is too small.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `priority` | `maintenance`, `background`, `normal`, `interactive` or `urgent` | `normal` | The queue band. Lower bands still make progress under load. `urgent` needs permission from fleet policy. |
-| `timeout` | duration | `1h` | Wall-clock limit for the whole job. |
+| `timeout` | duration | `1h` | How long the whole job should take at most. A job past it is not stopped while it prints something or uses CPU: its thread is told, and only a step that does neither for `no_output_timeout` is stopped. |
 | `cleanup_timeout` | duration | `2m` | Time allowed for cleanup after the steps end. |
-| `no_output_timeout` | duration or `"none"` | `10m` | Idle silence limit for `task` and `test` steps (also settable per step). Only fires when a step produces neither output nor active CPU (`>= 2%` of one core). Set `"0s"`, `"none"`, or `"off"` to disable. |
+| `no_output_timeout` | duration or `"none"` | `10m` | When a `task` or `test` step (also settable per step) that produces neither output nor active CPU (`>= 2%` of one core) counts as hanging. Before the time limit that is only reported, after it the step is stopped. Set `"0s"`, `"none"`, or `"off"` for a step that waits on purpose: it is not reported, and past the time limit it gets 10 minutes. |
 | `retry` | `pure`, `isolated` or `external` | `pure` | What the job touches, which decides whether a lost attempt may be repeated. `pure`: nothing outside its workspace (compiling, linting, isolated tests). `isolated`: state that belongs to the attempt and is replaced before a retry. `external`: something shared, such as publishing or migrating a database; never repeated automatically. |
-| `max_attempts` | whole number, at least 1 | `1` | Attempts in total, including the first. Only attempts lost to infrastructure (a worker that vanished, a machine that slept) are repeated. A failing test is a result, not a reason to retry. |
+| `max_attempts` | whole number, at least 1 | `3` with `retry = "pure"` or `"isolated"` in the recipe, else `1` | Attempts in total, including the first. Only attempts lost to infrastructure (a worker that vanished, a machine that slept) are repeated. A failing test is a result, not a reason to retry. |
 | `cloud` | `existing-only`, `manual`, `auto-overflow` or `hybrid` | `existing-only` | Whether paid capacity may be created for the job. `existing-only`: enrolled machines only. `manual`: a person may authorise cloud capacity for this job. `auto-overflow`: standing policy may add it. `hybrid`: both. |
 | `lan_only` | boolean | `false` | The source may not leave your network: no cloud or remote workers. |
 | `disconnected` | duration | `0s` | How long a running attempt may continue when its worker loses contact with the controller. The machine's own limit also applies. |
@@ -319,7 +319,7 @@ either).
 | `needs` | array of step names | none | Steps that must have finished, or for a service become ready, before this one starts. |
 | `shell`, `cwd` | | the recipe's | As for a recipe, for this step only. |
 | `env` | table of strings | none | Variables for this step, on top of the recipe's `env`. |
-| `timeout` | duration | none | Limit for this step alone. The job's `timeout` still applies. |
+| `timeout` | duration | none | The same limit for this step alone. The job's `timeout` still applies. |
 | `cpu`, `memory`, `disk`, `tokens` | | none | What this step needs; see [What it reserves](#what-it-reserves). |
 | `ports` | array of port numbers | none | Services only: loopback ports the service listens on. They are published as the endpoints of an [environment](#environments). |
 | `ready` | table | none | Services only: when the service counts as started. |

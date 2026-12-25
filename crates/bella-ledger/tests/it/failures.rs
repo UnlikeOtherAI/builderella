@@ -286,7 +286,7 @@ fn stopped_runs_are_compared_by_how_they_were_stopped() {
     let second = run(&f, "s1").end(&one, "error: b\n", slow());
     let history = view(&f, &second).failure_history.unwrap();
     assert!(
-        history.message.contains("hit the time limit"),
+        history.message.contains("hung past the time limit"),
         "{}",
         history.message
     );

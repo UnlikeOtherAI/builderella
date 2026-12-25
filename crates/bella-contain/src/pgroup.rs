@@ -106,6 +106,9 @@ pub const LOW_PRIORITY_NICE: i32 = 10;
 const KILL_DEADLINE: Duration = Duration::from_secs(2);
 const KILL_POLL: Duration = Duration::from_millis(10);
 
+/// How often [`Scope::pause`] looks for members to hold.
+const PAUSE_PASSES: u32 = 3;
+
 /// PIDs of leaders whose exit status is held by a `std::process::Child` in
 /// a live scope of this process. Only that handle may wait for them.
 static OWNED_CHILDREN: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
@@ -1040,8 +1043,7 @@ impl Scope for PgScope {
             memory_peak_bytes: state.peak_memory_bytes,
             processes: census.count(),
             disk_bytes: 0,
-            warm_caches: Vec::new(),
-            cold_caches: Vec::new(),
+            ..UsageSummary::default()
         })
     }
 
@@ -1102,6 +1104,24 @@ impl Scope for PgScope {
                 "restoring normal priority of running processes",
             ));
         }
+        Ok(())
+    }
+
+    /// SIGSTOP. A member that was forking while the process table was read is
+    /// found by the next read.
+    fn pause(&mut self) -> Result<(), ContainError> {
+        let mut state = self.lock();
+        for _ in 0..PAUSE_PASSES {
+            let census = state.refresh()?;
+            state.signal(&census, libc::SIGSTOP);
+        }
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), ContainError> {
+        let mut state = self.lock();
+        let census = state.refresh()?;
+        state.signal(&census, libc::SIGCONT);
         Ok(())
     }
 

@@ -24,6 +24,9 @@ pub use bella_core::job::AD_HOC_RECIPE;
 /// Attempts a job gets when neither the recipe nor policy says otherwise:
 /// one, so nothing runs twice unless the author allowed it.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 1;
+/// Attempts a job gets when its recipe sets `retry` to `pure` or `isolated`
+/// without a number. Only an attempt the fleet lost is repeated.
+pub const REPEATABLE_MAX_ATTEMPTS: u32 = 3;
 
 /// Version of the canonical form hashed into `recipe_digest`. Changing what
 /// the digest covers changes this number, and with it every digest.
@@ -186,6 +189,11 @@ pub fn resolve(
         priority: found.priority,
         retry_class: found.retry_class,
         max_attempts: found.max_attempts,
+        default_attempts: if found.may_repeat {
+            REPEATABLE_MAX_ATTEMPTS
+        } else {
+            DEFAULT_MAX_ATTEMPTS
+        },
         timeout_secs: found.timeout_secs,
         cleanup_timeout_secs: found.cleanup_timeout_secs,
         no_output_timeout_secs: found.no_output_timeout_secs,
@@ -263,6 +271,7 @@ pub fn ad_hoc(
         priority: Priority::default(),
         retry_class: RetryClass::default(),
         max_attempts: None,
+        default_attempts: DEFAULT_MAX_ATTEMPTS,
         timeout_secs: None,
         cleanup_timeout_secs: None,
         no_output_timeout_secs: None,
@@ -289,6 +298,8 @@ struct Draft {
     priority: Priority,
     retry_class: RetryClass,
     max_attempts: Option<u32>,
+    /// When `max_attempts` says nothing.
+    default_attempts: u32,
     timeout_secs: Option<u64>,
     cleanup_timeout_secs: Option<u64>,
     no_output_timeout_secs: Option<u64>,
@@ -458,7 +469,7 @@ fn finalize(
         &format_duration_secs,
     );
     let max_attempts = report.lower(
-        u64::from(draft.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS)),
+        u64::from(draft.max_attempts.unwrap_or(draft.default_attempts)),
         limits.max_attempts.map(|limit| u64::from(limit.max(1))),
         draft.max_attempts.map(|_| Source::Recipe("max_attempts")),
         "an attempt count",

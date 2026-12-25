@@ -1,7 +1,7 @@
 //! `bella worker …`: enrollment, the daemon, the machine owner's local
 //! controls and the commissioning self-test.
 
-use crate::cli::{BoostArgs, DataDirArg, EnrollArgs, SelfTestArgs, WorkerRunArgs};
+use crate::cli::{BoostArgs, DataDirArg, DrainArgs, EnrollArgs, SelfTestArgs, WorkerRunArgs};
 use crate::ctx::{Ctx, runtime, shutdown_signal};
 use crate::error::{CliError, CliResult, Exit, wire_name};
 use crate::output::utc;
@@ -388,6 +388,30 @@ pub fn local_control(
 ) -> CliResult<Exit> {
     let handle = local_handle(&args.data_dir)?;
     let control = change(&handle).map_err(|error| CliError::local(error.to_string()))?;
+    ctx.out.emit(&control, || control_text(&control));
+    Ok(Exit::Success)
+}
+
+pub fn drain(ctx: &Ctx, args: &DrainArgs) -> CliResult<Exit> {
+    let failed = |error: bella_journal::JournalError| CliError::local(error.to_string());
+    let handle = local_handle(&args.data_dir)?;
+    let control = handle.set_draining(true).map_err(failed)?;
+    if args.wait {
+        let mut last = 0;
+        // An offer the daemon took just before it saw the drain is there by
+        // the second look.
+        let mut quiet = 0;
+        while quiet < 2 {
+            let running = handle.running().map_err(failed)?;
+            quiet = if running == 0 { quiet + 1 } else { 0 };
+            if running != last && running > 0 {
+                ctx.out
+                    .note(format!("waiting for {running} running attempt(s)"));
+            }
+            last = running;
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    }
     ctx.out.emit(&control, || control_text(&control));
     Ok(Exit::Success)
 }

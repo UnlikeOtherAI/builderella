@@ -645,14 +645,19 @@ impl Session {
         let machine = self.machine().clone();
         let adaptive_update = {
             let now = self.app.now();
-            lock(&self.app.adaptive).observe_heartbeat(
+            let mut adaptive = lock(&self.app.adaptive);
+            let update = adaptive.observe_heartbeat(
                 &machine,
                 &heartbeat.telemetry,
                 &heartbeat.flags,
                 !heartbeat.attempts.is_empty(),
                 self.app.tuning.telemetry_stale_after,
                 now,
-            )
+            );
+            // The later record holds what the earlier one changed.
+            adaptive
+                .observe_pauses(&machine, &heartbeat.flags, &heartbeat.attempts, now)
+                .or(update)
         };
         let was_out_of_contact = lock(&self.app.out_of_contact).contains(&machine);
         let recorded = self
@@ -999,7 +1004,7 @@ impl Session {
                         // that it copes with its load.
                         let updated = match &outcome {
                             Some(outcome) if outcome.is_protective_eviction() => {
-                                Some(lock(&self.app.adaptive).record_eviction(self.machine(), now))
+                                Some(lock(&self.app.adaptive).record_shortage(self.machine(), now))
                             }
                             Some(Outcome::Succeeded | Outcome::Failed { .. }) => {
                                 lock(&self.app.adaptive).record_clean_run(self.machine(), now)

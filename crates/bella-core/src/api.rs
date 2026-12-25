@@ -368,6 +368,10 @@ pub enum OptimizationCode {
     ColdCachePrime,
     /// Peak memory was far below the reserved amount.
     OverreservedMemory,
+    /// Peak memory was above the reserved amount.
+    UnderreservedMemory,
+    /// The job ran or runs longer than its time limit.
+    PastTimeLimit,
     /// Average CPU consumption was far below the reserved amount.
     OverreservedCpu,
     /// Pinned to one machine (`--machine`), preventing spillover across idle peers.
@@ -653,6 +657,8 @@ pub enum MessageRule {
     /// A job does not end: silent, lost, not stopping, not cleaned up, or
     /// kept as an environment.
     NotClearing,
+    /// A job uses more memory, disk or time than it asked for. It goes on.
+    OverLimit,
     /// A machine fails work whose exact source passes on other machines.
     MachineSuspect,
     /// A recipe has failed every time it ran.
@@ -1155,11 +1161,11 @@ pub struct AdaptiveLoadView {
     /// Clean attempt completions counted toward the next scale recovery step.
     pub clean_runs: u32,
     /// Share of the machine's memory that work may reserve side by side, in
-    /// basis points. Lowered when the machine had to evict an attempt that
+    /// basis points. Lowered when the machine had to pause an attempt that
     /// was within its own reservation. Earlier controllers omit it.
     #[serde(default = "full_scale")]
     pub memory_scale_bps: u16,
-    /// Such evictions so far.
+    /// Such incidents so far.
     #[serde(default)]
     pub evictions: u32,
     /// Cumulative unresponsiveness or overload distress events observed.

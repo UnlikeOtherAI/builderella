@@ -1,6 +1,6 @@
 //! What the conversations that submitted jobs should be told: a result
 //! nobody read, a job that cannot start, runs that pile up, a job that does
-//! not end.
+//! not end or takes more than it asked for.
 //!
 //! The notices are worked out from the current state on every look. One that
 //! stops being true before it was sent is cleared, so a thread that was busy
@@ -16,7 +16,7 @@ use crate::failures::{self, Alike, Work};
 use crate::{Ledger, Result, distribution, jobs};
 use bella_core::api::{Audience, FailureHistory, JobView, MessageRule, NoticeState, SessionInfo};
 use bella_core::ids::{Digest, JobId, SessionId};
-use bella_core::job::{JobPhase, Outcome, QueueReason, QueueReasonCode as Code};
+use bella_core::job::{JobPhase, Outcome, QueueReason, QueueReasonCode as Code, RetryClass};
 use bella_core::platform::PlacementChoice;
 use rusqlite::params;
 use std::collections::HashSet;
@@ -32,8 +32,9 @@ const NEVER_RUNS: Duration = Duration::from_secs(2 * 60);
 /// Machines restart and laptops wake up.
 const OUT_OF_CONTACT: Duration = Duration::from_secs(10 * 60);
 const CANCELLING: Duration = Duration::from_secs(10 * 60);
-/// The worker itself stops a step that is silent and uses no CPU after 10
-/// minutes, so this one is busy.
+/// A step that neither prints nor uses CPU for this long probably hangs.
+const IDLE: Duration = Duration::from_secs(10 * 60);
+/// One that prints nothing for this long may be busy with something useless.
 const SILENT: Duration = Duration::from_secs(30 * 60);
 const ENVIRONMENT: Duration = Duration::from_secs(60 * 60);
 /// Unfinished runs of one piece of work, and the age of the oldest, that
@@ -113,6 +114,15 @@ fn in_step(step: Option<&String>) -> String {
         Some(step) if plain(step) => format!(" in step `{step}`"),
         _ => String::new(),
     }
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// More than was asked for, by enough to matter.
+fn exceeds(used: u64, asked: u64) -> bool {
+    asked > 0 && used > asked.saturating_add(asked / 10)
 }
 
 fn minutes(span: Duration) -> String {
@@ -318,31 +328,46 @@ fn failed(c: &Ctx<'_>, session: &SessionId, own: &mut Own) -> Result<Option<Draf
             ));
         }
         Some(Outcome::TimedOut { step }) => {
-            text.push_str(&format!(" hit its time limit{}.", in_step(step.as_ref())));
+            text.push_str(&match step {
+                Some(_) => format!(
+                    " was stopped{}: it was past its time limit, and for a while it had neither \
+                     printed anything nor used CPU.",
+                    in_step(step.as_ref())
+                ),
+                None => " ran for a day longer than its time limit and was stopped.".into(),
+            });
             if let Some(history) = &own.view.failure_history {
                 text.push_str(&known_from(history, Alike::TimedOut));
             }
-            text.push_str(
-                " Find out what it was doing before you run it again or raise the limit.",
-            );
+            text.push_str(" Find out what it was waiting for before you run it again.");
         }
         Some(Outcome::ResourceExhausted { .. }) => {
-            text.push_str(" used more than it reserved and was stopped.");
+            text.push_str(" needed more memory than its machine can give to jobs.");
             if let Some(history) = &own.view.failure_history {
                 text.push_str(&known_from(history, Alike::Exhausted));
             }
             text.push_str(&format!(
-                " `bella job {id}` (get_job) says which limit it hit; reserve more or use less."
+                " `bella job {id}` (get_job) says how much it used. Make it use less, for example \
+                 with fewer parallel processes, or reserve that much so that it gets a machine \
+                 which has it."
             ));
         }
-        Some(outcome @ Outcome::InfraInterrupted { .. }) => {
-            text.push_str(if outcome.is_protective_eviction() {
-                " was stopped because its machine ran out of memory. The source is not to blame; \
-                 submit it again."
-            } else {
+        Some(Outcome::InfraInterrupted { .. }) => {
+            text.push_str(
                 " was cut off by the fleet, for example because its machine went away. The \
-                 source is not to blame; submit it again."
+                 source is not to blame; submit it again.",
+            );
+            let asks = own.view.spec.as_ref().is_some_and(|spec| {
+                !spec.is_ad_hoc()
+                    && spec.max_attempts < 2
+                    && spec.retry_class != RetryClass::ExternalSideEffects
             });
+            if asks {
+                text.push_str(
+                    " If it touches nothing outside its workspace, `retry = \"pure\"` in its \
+                     recipe lets Bella repeat it by itself next time.",
+                );
+            }
         }
         Some(Outcome::Rejected { .. }) => {
             let known = count(
@@ -595,6 +620,77 @@ fn not_clearing(c: &Ctx<'_>, own: &Own) -> Result<Option<Draft>> {
     }))
 }
 
+/// What a running job takes beyond what it asked for. It goes on; whoever
+/// submitted it can see to it that the next run fits.
+fn over_limit(c: &Ctx<'_>, own: &Own) -> Option<Draft> {
+    let view = &own.view;
+    let spec = view.spec.as_ref()?;
+    let attempt = view
+        .current_attempt()
+        .filter(|attempt| view.phase == JobPhase::Executing && !attempt.uncertain)?;
+    if view.cancel_requested {
+        return None;
+    }
+    let asked = &spec.envelope.peak;
+    let (mut over, mut fix, mut paused) = (Vec::new(), Vec::new(), false);
+    if let Some(usage) = &attempt.usage {
+        paused = usage.paused;
+        if exceeds(usage.memory_peak_bytes, asked.memory_bytes) {
+            over.push(format!(
+                "{} of memory ({} asked for)",
+                gib(usage.memory_peak_bytes),
+                gib(asked.memory_bytes)
+            ));
+            fix.push("`memory`");
+        }
+        if exceeds(usage.disk_bytes, asked.disk_bytes) {
+            over.push(format!(
+                "{} of disk ({} asked for)",
+                gib(usage.disk_bytes),
+                gib(asked.disk_bytes)
+            ));
+            fix.push("`disk`");
+        }
+    }
+    let limit = Duration::from_secs(spec.timeout_secs);
+    let ran = attempt
+        .started_at
+        .map_or(Duration::ZERO, |at| c.now.since(at));
+    if spec.environment.is_none() && ran > limit {
+        over.push(format!(
+            "{} of time (its limit is {})",
+            minutes(ran),
+            minutes(limit)
+        ));
+        fix.push("`timeout`");
+    }
+    if over.is_empty() {
+        return None;
+    }
+    let on = machine(view);
+    Some(Draft {
+        key: format!("over:{}", own.lane),
+        rule: MessageRule::OverLimit,
+        work_key: None,
+        job: view.id.clone(),
+        text: format!(
+            "{} takes more than it asked for on {on}: {}. It is not stopped for that, but it \
+             slows down what runs beside it{}. Check in `bella logs {}` (read_logs) that it does \
+             what it should. Then make it need less, or set {} in its recipe to what it needs, so \
+             that Bella can plan for it.",
+            job(own),
+            over.join(", "),
+            if paused {
+                format!(", and it is paused right now because {on} runs short")
+            } else {
+                format!(", and it is the first to be paused when {on} runs short")
+            },
+            view.id,
+            fix.join(" and ")
+        ),
+    })
+}
+
 fn cancelled_at(c: &Ctx<'_>, view: &JobView) -> Result<Option<bella_core::UnixMillis>> {
     if !view.cancel_requested {
         return Ok(None);
@@ -628,7 +724,20 @@ fn unresponsive(c: &Ctx<'_>, view: &JobView, on: &str) -> Result<Option<(&'stati
         },
     )?;
     let ago = |at: u64| Duration::from_millis(c.now.0.saturating_sub(at));
+    let idle = view
+        .current_attempt()
+        .and_then(|attempt| attempt.usage.as_ref())
+        .map_or(Duration::ZERO, |usage| Duration::from_millis(usage.idle_ms));
     Ok(match observed {
+        Some((false, ..)) if idle >= IDLE && view.phase == JobPhase::Executing => Some((
+            "idle",
+            format!(
+                " has done nothing on {on} for {}: no output and almost no CPU. It probably waits \
+                 for something that does not come. Look at it (`bella logs {id}`, read_logs) and \
+                 cancel it if it hangs. Bella stops it only once it is past its time limit too.",
+                minutes(idle)
+            ),
+        )),
         Some((true, Some(contact), _)) if ago(contact) >= OUT_OF_CONTACT => Some((
             "contact",
             format!(
@@ -675,13 +784,14 @@ fn drafts(c: &Ctx<'_>, patience: Duration) -> Result<Vec<(SessionInfo, Vec<Draft
         drafts.extend(piles(c, &open));
         for one in &open {
             drafts.extend(not_clearing(c, one)?);
+            drafts.extend(over_limit(c, one));
         }
-        // What names no single job is said once a day, whichever jobs it is
-        // about by then.
+        // What is not about one job alone is said once a day, whichever jobs
+        // it is about by then.
         for draft in &mut drafts {
             if draft.key.is_empty() {
                 draft.key = format!("waiting:{}:{today}", session.id);
-            } else if draft.rule == MessageRule::PilingUp {
+            } else if matches!(draft.rule, MessageRule::PilingUp | MessageRule::OverLimit) {
                 draft.key = format!("{}:{}:{today}", draft.key, session.id);
             }
         }

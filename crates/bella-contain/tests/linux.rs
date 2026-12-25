@@ -607,6 +607,37 @@ fn cpu_limit_throttles_busy_loops() {
 }
 
 #[test]
+fn a_paused_scope_uses_no_cpu_until_it_goes_on() {
+    let _serial = serial();
+    let Some(adapter) = adapter() else { return };
+    let (mut scope, _janitor) = new_scope(&adapter, "pause", &Limits::default());
+    let mut busy = scope.spawn(&sh(BUSY)).expect("spawn");
+    let cpu = |scope: &CgroupScope| scope.usage().unwrap().cpu_time_ms;
+    let limit = Duration::from_secs(10);
+    assert!(wait_until(limit, || cpu(&scope) >= 100));
+
+    scope.pause().unwrap();
+    let before = cpu(&scope);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(cpu(&scope), before);
+    assert_eq!(keyed(&scope, "cgroup.events", "frozen"), 1);
+
+    scope.resume().unwrap();
+    assert!(wait_until(limit, || cpu(&scope) >= before + 100));
+
+    // A stop reaches it while it is paused.
+    scope.pause().unwrap();
+    scope.terminate().unwrap();
+    assert!(wait_exit(&mut busy, limit).signal.is_some());
+    let mut second = scope.spawn(&sh(BUSY)).expect("spawn");
+    scope.pause().unwrap();
+    scope.kill().unwrap();
+    wait_exit(&mut second, limit);
+    expect_empty(&scope);
+    destroy(scope).unwrap();
+}
+
+#[test]
 fn limits_are_written_at_creation_and_rewritten_on_a_live_scope() {
     let _serial = serial();
     let Some(adapter) = adapter() else { return };

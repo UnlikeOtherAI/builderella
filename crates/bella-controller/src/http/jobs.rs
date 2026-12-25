@@ -688,7 +688,7 @@ pub(crate) async fn explain(
                 });
             }
             let mut state = fleet_state(app, &app.ledger)?;
-            crate::dispatch::apply_history(&app.ledger, &mut state.queue);
+            crate::dispatch::apply_history(&app.ledger, &mut state);
             let position = bella_scheduler::queue_position(&state, &id);
             let reason = bella_scheduler::explain(&state, &id)
                 .or(job.queue_reason)

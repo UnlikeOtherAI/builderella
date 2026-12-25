@@ -25,7 +25,7 @@
 //!   `Start` whose permit the journal reports as fresh launches the runner; a
 //!   retransmitted `Start` is acknowledged as a duplicate.
 //! * **Local protection needs no controller.** The protection loop samples,
-//!   budgets, limits and evicts on its own thread whether or not a
+//!   budgets, limits and pauses on its own thread whether or not a
 //!   connection exists, and checks every attempt's execution authority on
 //!   each pass, so a machine that slept stops stale work before anything
 //!   else runs.
