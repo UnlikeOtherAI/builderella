@@ -1377,6 +1377,8 @@ impl Core {
         match message {
             ControllerMsg::Welcome { .. } => Ok(Vec::new()),
             ControllerMsg::Ping { nonce } => Ok(vec![WorkerMsg::Pong { nonce }]),
+            // Handled by the connection, which does not wait for it.
+            ControllerMsg::ThreadMessage { .. } => Ok(Vec::new()),
             ControllerMsg::Close { reason } => Err(format!("closed by the controller: {reason}")),
             ControllerMsg::EventsAcked {
                 attempt_id,

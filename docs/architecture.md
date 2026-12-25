@@ -300,13 +300,21 @@ warns the next submitter; `failure_evidence` quotes the lines and is
 computed on request. The controller indexes after each release and, at
 start, what it missed.
 
-`plan_messages` then records what threads and the owner would be told about
-the failure: this thread has failed alike three times, another thread hits
-the errors you are still failing with, this machine fails sources that pass
-elsewhere, this recipe has never passed. Each is recorded once
-(`planned_messages`, the newest 1000), and nothing sends them: a message
-interrupts a thread, and one that waits for a person's answer would take it
-for the answer. `GET /messages` lets administrators judge them first.
+`note_for_owner` then notes what a failure says about its machine (it fails
+sources that pass elsewhere) or its recipe (it has never passed).
+`GET /messages` lists that and every notice below; the newest 1000 are kept.
+
+Threads: `watch_threads` looks at the jobs of every session with a thread and
+works out what the thread should be told: a job failed and the session has not
+read the result (`result_seen`), one cannot start or waits for long, three or
+more runs of the same work on the same machines are unfinished, one does not
+end. A notice has one key per problem. It waits until it is sent and is
+cleared if it stops being true first, so a thread hears once and only what
+still holds. The same failing work is reported three times a day at most,
+the third time with the request to stop and tell the user, and a thread gets at
+most ten messages a day. The text consists of ids, names that are plainly
+names, numbers and fixed words: a message arrives as if the user had typed it,
+so build output, reasons quoted from a recipe and model notes stay out.
 
 Notes: `add_note` keeps a model's explanation of a failed job if the job's own
 output supports it (cited lines were quoted, named files occur in them or in
@@ -499,6 +507,11 @@ in-process on port 0.
   stored. With an alert webhook configured, the controller's only outbound
   HTTP connection posts each warning condition when it starts and stops,
   signed with HMAC-SHA256, from an in-memory outbox.
+* Every 30 s what waits for a thread goes to the connected worker whose host
+  name is the session's `origin_machine` and which reports the `t3`
+  capability, as one `ThreadMessage` per thread. A busy thread is asked again
+  after up to 2 min. If the worker's answer is lost, the message is sent again;
+  its closing marker lets the worker see that the thread has it.
 * Covers end to end: A01, A02, A12, A13, A14, A15, A21, A22, A37, A59, A60, A61.
 
 Wire details the client and the controller share:
@@ -522,6 +535,9 @@ Wire details the client and the controller share:
 * **Snapshots.** The controller stores the manifest's canonical bytes as an
   object; its digest is the snapshot id and `manifest_digest`.
 * **Idempotency.** `POST /jobs` reads the `idempotency-key` header.
+* **Session.** Requests of `bella` and its MCP server carry their session's id
+  in `bella-session`. Reading a finished job, its log or its error lines with
+  it marks the result as read. It grants nothing.
 * **Long poll.** `GET /jobs/{id}/wait` holds for at most 60 s.
 * **Events.** `GET /events` is `text/event-stream`. Each event has
   `id: <seq>`, `event: <kind>` and `data: <EventRecord JSON>`. With
@@ -555,6 +571,10 @@ One process per physical machine.
   announced, outcome reported, cleanup steps run, scope stopped and
   verified empty, workspace removed, release proof sent. Anything that
   cannot be verified is quarantined.
+* Messages to T3 Code threads go through the machine's `t3` command, beside the
+  connection loop. A thread that is working, waits for its user, was stopped
+  or is snoozed is left alone; a closed one is given up. For a subagent that
+  has finished, its parent gets the message.
 * Steps get a minimal environment: system essentials, `BELLA_*` variables,
   then the recipe's and the step's. Nothing else from the worker leaks in.
 * Authority: past `valid_until` plus the permitted disconnected time, or

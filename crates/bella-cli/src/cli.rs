@@ -82,8 +82,8 @@ pub enum Command {
     Fleet,
     /// List running jobs with output or resource findings and active placement warnings.
     Reports,
-    /// List the messages the controller would send to agent threads and to
-    /// you about repeated failures (administrators). Nothing is sent
+    /// List what agent threads were or will be told about their jobs, and
+    /// what was noted for you about machines and recipes (administrators).
     Messages(MessagesArgs),
     /// Have language models explain failed jobs, and compare what they say
     /// with what fixed the jobs. Agents do not see the explanations.
@@ -166,6 +166,10 @@ pub struct ControllerRunArgs {
     /// contact this long.
     #[arg(long, value_name = "DURATION", default_value = "10m")]
     pub warn_offline_after: String,
+    /// Do not send agent threads messages about their jobs. `bella messages`
+    /// still lists what they would be told.
+    #[arg(long)]
+    pub no_thread_messages: bool,
     /// POST each stuck job and silent machine, when it starts and when it
     /// ends, to this https:// URL as JSON.
     #[arg(long, value_name = "URL")]

@@ -474,6 +474,7 @@ fn message_kind(message: &WorkerMsg) -> &'static str {
         WorkerMsg::Log { .. } => "log",
         WorkerMsg::InventoryChanged { .. } => "inventory_changed",
         WorkerMsg::Pong { .. } => "pong",
+        WorkerMsg::ThreadMessageResult { .. } => "thread_message_result",
     }
 }
 
@@ -613,6 +614,10 @@ impl Session {
                 Flow::Continue
             }
             WorkerMsg::Pong { .. } => Flow::Continue,
+            WorkerMsg::ThreadMessageResult { id, result } => {
+                crate::threads::answered(&self.app, self.machine(), id, result).await;
+                Flow::Continue
+            }
         }
     }
 

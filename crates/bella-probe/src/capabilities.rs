@@ -5,10 +5,11 @@
 //! parsers in [`crate::parse`]. Detectors only read: nothing is installed,
 //! selected, or added to `PATH`.
 
-use crate::exec::{CommandOutput, ProbeOptions, Runner};
+use crate::exec::{CommandOutput, ProbeOptions, Runner, executable_in};
 use crate::parse;
 use crate::sys;
 use bella_core::platform::{Capability, CapabilityState};
+use bella_core::protocol::T3_CAPABILITY;
 use bella_core::version;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -124,6 +125,7 @@ const DETECTORS: &[Detector] = &[
     detect_docker,
     detect_android_sdk,
     detect_gui_session,
+    detect_t3,
 ];
 
 /// Run every detector and return the capabilities in a stable order.
@@ -467,6 +469,30 @@ fn detect_sccache(context: &Context) -> Vec<Capability> {
     tool(context, "sccache", &["sccache"], &["--version"], |o| {
         parse::bare(o.stdout.trim().strip_prefix("sccache ")?)
     })
+}
+
+/// T3 Code, through which its conversations on this machine are reached. The
+/// desktop app and the installer put the command where a service's `PATH`
+/// does not lead. It is only looked for: the app updates itself often, and a
+/// changed version in the inventory would void every cached result.
+fn detect_t3(context: &Context) -> Vec<Capability> {
+    let home = std::env::home_dir();
+    let usual = [".t3/bin", ".local/bin"]
+        .iter()
+        .filter_map(|dir| Some(home.as_ref()?.join(dir)));
+    let found = context.runner.find(T3_CAPABILITY).or_else(|| {
+        usual
+            .into_iter()
+            .find_map(|dir| executable_in(&dir, T3_CAPABILITY))
+    });
+    found
+        .map(|path| {
+            let mut entry = capability(T3_CAPABILITY, None, CapabilityState::Installed);
+            set_path(&mut entry, &path);
+            entry
+        })
+        .into_iter()
+        .collect()
 }
 
 fn detect_nextest(context: &Context) -> Vec<Capability> {
@@ -1313,6 +1339,20 @@ mod tests {
         let path = PathBuf::from(&found[0].attributes["path"]);
         assert_eq!(path.parent(), Some(dir.path()));
         assert!(!found[0].attributes.contains_key("error"));
+    }
+
+    /// Its updates would otherwise change the inventory results are keyed by.
+    #[test]
+    fn t3_code_is_reported_by_place_and_never_by_version() {
+        let (dir, context) = fake_tool("t3", "echo ran >\"$0.ran\"; echo 0.1.16");
+        let found = detect_t3(&context);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, T3_CAPABILITY);
+        assert_eq!(found[0].version, None);
+        assert_eq!(found[0].state, CapabilityState::Installed);
+        let path = PathBuf::from(&found[0].attributes["path"]);
+        assert_eq!(path.parent(), Some(dir.path()));
+        assert!(!dir.path().join("t3.ran").exists(), "t3 was run");
     }
 
     #[test]

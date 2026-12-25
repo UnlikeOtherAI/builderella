@@ -437,7 +437,7 @@ pub(crate) fn is_other_session(a: Option<&SessionInfo>, b: Option<&SessionInfo>)
     matches!((a, b), (Some(a), Some(b)) if a.id != b.id)
 }
 
-fn ordinal(n: u32) -> String {
+pub(crate) fn ordinal(n: u32) -> String {
     let suffix = match (n % 10, n % 100) {
         (_, 11..=13) => "th",
         (1, _) => "st",

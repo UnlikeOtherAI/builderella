@@ -22,7 +22,7 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "macros", "process", "io-util"] }
 
 [dev-dependencies]
 tempfile.workspace = true

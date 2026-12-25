@@ -306,7 +306,31 @@ async fn read(
     rx: &mut mpsc::Receiver<ControllerMsg>,
     control: &mpsc::UnboundedSender<WorkerMsg>,
 ) -> String {
+    // One at a time, and beside the messages that follow: T3 Code can take
+    // seconds to answer.
+    let threads = Arc::new(tokio::sync::Mutex::new(()));
     while let Some(message) = rx.recv().await {
+        let message = match message {
+            ControllerMsg::ThreadMessage {
+                id,
+                thread_ref,
+                text,
+                marker,
+            } => {
+                let program = crate::threads::program(&core.inventory.borrow());
+                let (control, turn) = (control.clone(), threads.clone());
+                tokio::spawn(async move {
+                    let _turn = turn.lock().await;
+                    let result =
+                        crate::threads::deliver(program, &thread_ref, &text, &marker).await;
+                    // Without a connection the controller asks again, and
+                    // the message is found in the thread.
+                    let _ = control.send(WorkerMsg::ThreadMessageResult { id, result });
+                });
+                continue;
+            }
+            message => message,
+        };
         let handler = core.clone();
         let replies = match blocking(move || handler.on_message(generation, message)).await {
             Ok(Ok(replies)) => replies,

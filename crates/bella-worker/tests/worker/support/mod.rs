@@ -849,6 +849,7 @@ impl Ctl {
                     self.ack_log(&key);
                 }
             }
+            WorkerMsg::ThreadMessageResult { .. } => {}
         }
     }
 

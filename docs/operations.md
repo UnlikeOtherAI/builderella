@@ -217,6 +217,38 @@ as a repeat. HTTPS receivers are checked against the operating system's
 trust store; plain `http://` is accepted for a receiver on the local
 network.
 
+## Messages to agent threads
+
+A job submitted from a T3 Code thread belongs to that thread. When the thread
+has ended its turn, Bella sends it a message if one of its jobs needs attention,
+so the agent can fix it:
+
+| `rule` | Sent when |
+| --- | --- |
+| `job_failed` | A job failed, hit a limit, was cut off or was rejected, nobody in the thread has read the result for 30 s, and the thread has not submitted the same work again. |
+| `stuck` | No machine can ever run a queued job (after 2 min), those that could are out of contact (10 min), or it has waited longer than `--warn-queued-after`. |
+| `piling_up` | Three or more runs of the same work on the same machines are unfinished, the oldest for 5 min. |
+| `not_clearing` | A job was cancelled 10 min ago and still runs, its cleanup could not be verified, its machine has been out of contact for 10 min, it has printed nothing for 30 min, or its environment has been up for an hour. |
+
+One message carries everything that waits for the thread. It names jobs, steps
+and line numbers but quotes no build output, says that the user did not type it,
+and asks the agent to do nothing the user has not asked for. It never
+interrupts: a thread that is working, waits for an answer, was stopped or is
+snoozed is asked again every two minutes, and what has been solved by then is
+left out. A thread that is archived or settled gets nothing. Work that fails
+three times in a day without passing is not reported again; the third message
+asks the agent to stop and tell the user. A thread gets at most ten messages a
+day.
+
+For this a worker must run on the machine that runs T3 Code, as a user who may
+run its `t3` command (on `PATH`, in `~/.t3/bin` or `~/.local/bin`); the machine then
+shows the `t3` capability. `bella messages` lists every message and why one
+still waits. `bella controller run --no-thread-messages` sends none and keeps
+the list.
+
+A job that joined another session's identical run is reported to the session
+that submitted the run.
+
 ## Backups and restore
 
 Everything the controller knows is in its data directory: `ledger.sqlite`

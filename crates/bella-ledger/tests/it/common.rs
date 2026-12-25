@@ -9,7 +9,8 @@ use bella_core::job::{CommandSpec, JobSpec, Outcome, StepKind, StepSpec};
 use bella_core::machine::{Hardware, Inventory, LocalControl, MachineProfile, OsInfo, Telemetry};
 use bella_core::platform::{Arch, Os, Platform};
 use bella_core::protocol::{
-    AttemptEvent, AttemptEventMsg, AttemptRef, Heartbeat, OfferDecision, ReleaseProof, UsageSummary,
+    AttemptEvent, AttemptEventMsg, AttemptRef, Heartbeat, OfferDecision, ReleaseProof,
+    ScopeIdentity, ScopeKind, UsageSummary,
 };
 use bella_core::resources::{ResourceEnvelope, ResourceVector};
 use bella_core::snapshot::{Consistency, SnapshotMeta};
@@ -168,6 +169,14 @@ pub fn usage() -> UsageSummary {
         disk_bytes: 4096,
         warm_caches: Vec::new(),
         cold_caches: Vec::new(),
+    }
+}
+
+pub fn scope() -> ScopeIdentity {
+    ScopeIdentity {
+        kind: ScopeKind::LinuxCgroup,
+        name: "bella-attempt".into(),
+        detail: "/sys/fs/cgroup/bella/attempt".into(),
     }
 }
 

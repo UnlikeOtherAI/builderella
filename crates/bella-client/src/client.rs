@@ -4,8 +4,8 @@
 use crate::error::ClientError;
 use crate::retry::{Attempts, RetryPolicy};
 use crate::tls;
-use bella_core::ApiError;
-use bella_core::api::API_PREFIX;
+use bella_core::api::{API_PREFIX, SESSION_HEADER};
+use bella_core::{ApiError, SessionId};
 use bella_net::{ClientCredentials, ControllerUrl, Fingerprint};
 use bytes::Bytes;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
@@ -84,6 +84,9 @@ impl Default for ClientOptions {
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
+    /// Sent with every request, so that the controller knows which results
+    /// the session has read.
+    session: Option<HeaderValue>,
 }
 
 struct Inner {
@@ -166,7 +169,15 @@ impl Client {
                 authorization,
                 options,
             }),
+            session: None,
         })
+    }
+
+    /// The same client, naming `session` as the one its requests come from.
+    pub fn for_session(mut self, session: &SessionId) -> Client {
+        // An id is plain ASCII.
+        self.session = HeaderValue::from_str(session.as_str()).ok();
+        self
     }
 
     /// The controller this client talks to.
@@ -226,6 +237,9 @@ impl Client {
         }
         if let Some(accept) = call.accept {
             request = request.header(ACCEPT, accept);
+        }
+        if let Some(session) = &self.session {
+            request = request.header(HeaderName::from_static(SESSION_HEADER), session.clone());
         }
         for (name, value) in &call.headers {
             request = request.header(name.clone(), value.clone());

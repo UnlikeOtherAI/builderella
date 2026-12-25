@@ -248,16 +248,15 @@ pub fn reports(ctx: &Ctx) -> CliResult<Exit> {
 
 pub fn messages(ctx: &Ctx, args: &crate::cli::MessagesArgs) -> CliResult<Exit> {
     use bella_core::api::{Audience, ListMessagesQuery};
-    let messages = ctx.blocking()?.planned_messages(&ListMessagesQuery {
+    let notices = ctx.blocking()?.notices(&ListMessagesQuery {
         limit: Some(args.limit),
     })?;
-    ctx.out.emit(&messages, || {
-        if messages.is_empty() {
-            return "No messages recorded.".into();
+    ctx.out.emit(&notices, || {
+        if notices.is_empty() {
+            return "No messages.".into();
         }
-        let mut lines = vec!["Recorded only: none of these was sent.".to_string()];
-        for message in &messages {
-            let to = match &message.audience {
+        let one = |notice: &bella_core::api::Notice| {
+            let to = match &notice.audience {
                 Audience::Owner => "you".to_string(),
                 Audience::Thread {
                     thread_ref,
@@ -267,15 +266,22 @@ pub fn messages(ctx: &Ctx, args: &crate::cli::MessagesArgs) -> CliResult<Exit> {
                     origin_machine.as_deref().unwrap_or("an unnamed machine")
                 ),
             };
-            lines.push(format!(
-                "\n{}  {}  {}  to {to}\n  {}",
-                crate::output::utc(message.at),
-                message.project_name,
-                wire_name(&message.rule),
-                message.text
-            ));
-        }
-        lines.join("\n")
+            let mut state = wire_name(&notice.state);
+            if let Some(sent) = notice.sent_at {
+                state.push_str(&format!(" {}", crate::output::utc(sent)));
+            }
+            if let Some(detail) = &notice.detail {
+                state.push_str(&format!(" ({detail})"));
+            }
+            format!(
+                "{}  {}  {}  to {to}  {state}\n  {}",
+                crate::output::utc(notice.at),
+                notice.project_name,
+                wire_name(&notice.rule),
+                notice.text
+            )
+        };
+        notices.iter().map(one).collect::<Vec<_>>().join("\n\n")
     });
     Ok(Exit::Success)
 }

@@ -194,10 +194,35 @@ pub enum ControllerMsg {
     Ping {
         nonce: u64,
     },
+    /// Hand a message to a conversation on this machine. Only sent to a
+    /// worker whose inventory lists [`T3_CAPABILITY`].
+    ThreadMessage {
+        id: u64,
+        /// [`SessionInfo::thread_ref`](crate::api::SessionInfo::thread_ref).
+        thread_ref: String,
+        text: String,
+        /// How `text` ends. A thread that already shows it has the message.
+        marker: String,
+    },
     /// The controller is about to close the connection, with the reason.
     Close {
         reason: String,
     },
+}
+
+/// Capability of a machine whose worker can reach T3 Code threads.
+pub const T3_CAPABILITY: &str = "t3";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThreadDelivery {
+    /// The thread has the message.
+    Sent,
+    /// Not now: the thread is working, waits for its user, or T3 Code did
+    /// not answer.
+    Later { reason: String },
+    /// The thread is closed or does not exist.
+    Gone { reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -484,6 +509,11 @@ pub enum WorkerMsg {
     },
     Pong {
         nonce: u64,
+    },
+    /// What became of a [`ControllerMsg::ThreadMessage`].
+    ThreadMessageResult {
+        id: u64,
+        result: ThreadDelivery,
     },
 }
 

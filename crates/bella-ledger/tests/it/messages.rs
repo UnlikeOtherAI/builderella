@@ -1,13 +1,13 @@
-//! Messages that would be sent about failures: who, when and how often.
+//! What the owner of the fleet is told about its machines and recipes.
 
 use crate::common::{Fixture, base64, fixture, spec, vector};
 use bella_core::SessionId;
-use bella_core::api::{Audience, MessageRule, PlannedMessage, SessionInfo, SubmitJobRequest};
+use bella_core::api::{Audience, MessageRule, Notice, NoticeState, SessionInfo, SubmitJobRequest};
 use bella_core::ids::{JobId, MachineId};
 use bella_core::job::{JobSpec, Outcome};
 use bella_core::protocol::{LogChunk, LogStream};
 
-fn thread(name: &str) -> SessionInfo {
+pub fn thread(name: &str) -> SessionInfo {
     SessionInfo {
         id: SessionId::derive(name.as_bytes()),
         label: None,
@@ -17,7 +17,9 @@ fn thread(name: &str) -> SessionInfo {
     }
 }
 
-fn run(
+/// Submit as thread `who`, run on `machine` and end with `error` in the log,
+/// or pass. A minute goes by.
+pub fn run(
     f: &Fixture,
     who: Option<&str>,
     recipe: &str,
@@ -66,92 +68,25 @@ fn run(
     f.advance_secs(60);
     if error.is_some() {
         assert!(f.ledger.index_failure(&job).unwrap());
-        f.ledger.plan_messages(&job).unwrap();
-        assert_eq!(f.ledger.plan_messages(&job).unwrap(), 0, "each once");
+        f.ledger.note_for_owner(&job).unwrap();
+        assert_eq!(f.ledger.note_for_owner(&job).unwrap(), 0, "each once");
     }
     job
 }
 
-fn recorded(f: &Fixture, rule: MessageRule) -> Vec<PlannedMessage> {
-    f.ledger
-        .planned_messages(100)
+fn recorded(f: &Fixture, rule: MessageRule) -> Vec<Notice> {
+    let notices: Vec<Notice> = f
+        .ledger
+        .notices(100)
         .unwrap()
         .into_iter()
-        .filter(|message| message.rule == rule)
-        .collect()
-}
-
-fn reader(message: &PlannedMessage) -> &str {
-    match &message.audience {
-        Audience::Thread { thread_ref, .. } => thread_ref,
-        Audience::Owner => "owner",
+        .filter(|notice| notice.rule == rule)
+        .collect();
+    for notice in &notices {
+        assert_eq!(notice.audience, Audience::Owner);
+        assert_eq!(notice.state, NoticeState::Recorded);
     }
-}
-
-#[test]
-fn a_thread_hears_once_after_its_third_equal_failure() {
-    let f = fixture();
-    let one = f.machine("one");
-    let fail = |source: &str| run(&f, Some("a"), "check", source, &one, Some("x is missing"));
-    fail("1");
-    fail("2");
-    assert!(recorded(&f, MessageRule::RepeatedInThread).is_empty());
-    let third = fail("3");
-    fail("4");
-    let messages = recorded(&f, MessageRule::RepeatedInThread);
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].job_id, third);
-    assert_eq!(reader(&messages[0]), "t3:a");
-    assert!(
-        messages[0]
-            .text
-            .starts_with("3 runs of `check` in this thread")
-            && !messages[0].text.contains("missing"),
-        "{}",
-        messages[0].text
-    );
-}
-
-#[test]
-fn a_pass_or_an_unnamed_session_starts_no_message() {
-    let f = fixture();
-    let one = f.machine("one");
-    run(&f, Some("a"), "check", "1", &one, Some("x"));
-    run(&f, Some("a"), "check", "2", &one, Some("x"));
-    run(&f, Some("a"), "check", "3", &one, None);
-    run(&f, Some("a"), "check", "4", &one, Some("x"));
-    for source in ["1", "2", "3", "4"] {
-        run(&f, None, "lint", source, &one, Some("y"));
-    }
-    assert!(f.ledger.planned_messages(100).unwrap().is_empty());
-}
-
-#[test]
-fn threads_that_still_fail_alike_hear_of_each_other() {
-    let f = fixture();
-    let one = f.machine("one");
-    let first = run(&f, Some("a"), "check", "1", &one, Some("base is broken"));
-    // This one has fixed it for itself.
-    run(&f, Some("b"), "check", "2", &one, Some("base is broken"));
-    run(&f, Some("b"), "check", "3", &one, None);
-    let messages = recorded(&f, MessageRule::SharedFailure);
-    assert_eq!(messages.len(), 1);
-    assert_eq!(reader(&messages[0]), "t3:a");
-    assert!(messages[0].text.contains(first.as_str()));
-
-    let last = run(&f, Some("c"), "check", "4", &one, Some("base is broken"));
-    assert_eq!(
-        recorded(&f, MessageRule::SharedFailure).len(),
-        1,
-        "a was told, b passed"
-    );
-    let view = f.ledger.job(&last).unwrap();
-    assert!(view.failure_history.unwrap().other_session.is_some());
-
-    // After a day nobody is still working on it.
-    f.advance_secs(25 * 60 * 60);
-    run(&f, Some("d"), "check", "5", &one, Some("base is broken"));
-    assert_eq!(recorded(&f, MessageRule::SharedFailure).len(), 1);
+    notices
 }
 
 #[test]
@@ -168,7 +103,6 @@ fn the_owner_hears_about_a_machine_that_alone_fails_work() {
     }
     let messages = recorded(&f, MessageRule::MachineSuspect);
     assert_eq!(messages.len(), 1);
-    assert_eq!(reader(&messages[0]), "owner");
     assert!(
         messages[0].text.starts_with("odd failed 3 jobs"),
         "{}",
@@ -212,12 +146,17 @@ fn the_owner_hears_about_a_recipe_that_never_passed() {
 }
 
 #[test]
-fn failures_found_late_lead_to_no_message() {
+fn failures_found_late_are_not_noted() {
     let f = fixture();
     let one = f.machine("one");
-    let job = run(&f, Some("a"), "check", "1", &one, Some("x"));
+    let mut last = None;
+    for i in 0..5 {
+        let error = "z".repeat(i + 1);
+        last = Some(run(&f, None, "new", "1", &one, Some(&error)));
+    }
+    assert_eq!(recorded(&f, MessageRule::NeverPassed).len(), 1);
     f.advance_secs(2 * 60 * 60);
-    assert_eq!(f.ledger.plan_messages(&job).unwrap(), 0);
+    assert_eq!(f.ledger.note_for_owner(&last.unwrap()).unwrap(), 0);
 }
 
 #[test]

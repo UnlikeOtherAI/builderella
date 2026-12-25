@@ -16,10 +16,10 @@ use axum::http::HeaderMap;
 use bella_core::ErrorCode;
 use bella_core::api::{
     ArtifactView, ExplainResponse, FailureEvidence, IDEMPOTENCY_HEADER, JobView, ListJobsQuery,
-    ListMessagesQuery, LogPage, LogQuery, PlacementOption, PlanRequest, PlanResponse,
-    PlannedMessage, ProjectPolicy, SubmissionKind, SubmitJobRequest, WaitQuery, WaitResponse,
+    ListMessagesQuery, LogPage, LogQuery, Notice, PlacementOption, PlanRequest, PlanResponse,
+    ProjectPolicy, SESSION_HEADER, SubmissionKind, SubmitJobRequest, WaitQuery, WaitResponse,
 };
-use bella_core::ids::JobId;
+use bella_core::ids::{JobId, SessionId};
 use bella_core::job::{
     CloudMode, JobPhase, JobSpec, Priority, QueueReason, QueueReasonCode, StepKind,
 };
@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Most steps one job may have.
 const MAX_STEPS: usize = 256;
@@ -318,14 +318,35 @@ pub(crate) async fn list(
     Ok(Json(jobs))
 }
 
+/// The session a request names was given the job's result, if it has one:
+/// there is no need to send it a message about it.
+async fn seen(app: &App, headers: &HeaderMap, job: &JobId) {
+    let session: Option<SessionId> = headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    let Some(session) = session else { return };
+    let id = job.clone();
+    if let Err(error) = app
+        .db(move |ledger| ledger.result_seen(&id, &session))
+        .await
+    {
+        warn!(%error, job_id = %job, "not recorded that the result was read");
+    }
+}
+
 /// `GET /jobs/{id}`, with the frozen specification.
 pub(crate) async fn show(
     State(app): State<App>,
     _viewer: Viewer,
     ApiPath(id): ApiPath,
+    headers: HeaderMap,
 ) -> ApiResult<Json<JobView>> {
     let id: JobId = parse_id(&id)?;
     let mut job = app.db(move |ledger| ledger.job(&id)).await?;
+    if job.outcome.is_some() {
+        seen(&app, &headers, &job.id).await;
+    }
     let now = app.now();
     warnings::annotate(&mut job, now, &app.tuning.warnings);
     optimize::annotate_job(&mut job, now);
@@ -339,6 +360,7 @@ pub(crate) async fn wait(
     State(app): State<App>,
     _viewer: Viewer,
     ApiPath(id): ApiPath,
+    headers: HeaderMap,
     ApiQuery(query): ApiQuery<WaitQuery>,
 ) -> ApiResult<Json<WaitResponse>> {
     let id: JobId = parse_id(&id)?;
@@ -360,6 +382,9 @@ pub(crate) async fn wait(
             None => job.outcome.is_some() || job.phase.is_terminal(),
         };
         if done {
+            if job.outcome.is_some() {
+                seen(&app, &headers, &id).await;
+            }
             return Ok(Json(WaitResponse {
                 job,
                 timed_out: false,
@@ -496,9 +521,11 @@ pub(crate) async fn logs(
     State(app): State<App>,
     _viewer: Viewer,
     ApiPath(id): ApiPath,
+    headers: HeaderMap,
     ApiQuery(query): ApiQuery<LogQuery>,
 ) -> ApiResult<Json<LogPage>> {
     let id: JobId = parse_id(&id)?;
+    seen(&app, &headers, &id).await;
     Ok(Json(
         app.db(move |ledger| ledger.read_logs(&id, &query)).await?,
     ))
@@ -510,24 +537,25 @@ pub(crate) async fn evidence(
     State(app): State<App>,
     _viewer: Viewer,
     ApiPath(id): ApiPath,
+    headers: HeaderMap,
 ) -> ApiResult<Json<FailureEvidence>> {
     let id: JobId = parse_id(&id)?;
+    seen(&app, &headers, &id).await;
     Ok(Json(
         app.db(move |ledger| ledger.failure_evidence(&id)).await?,
     ))
 }
 
-/// `GET /messages`: what the controller would have told threads and the
-/// owner (administrators only: it covers every project).
+/// `GET /messages`: what threads were or will be told about their jobs, and
+/// what was noted for the owner (administrators only: it covers every
+/// project).
 pub(crate) async fn messages(
     State(app): State<App>,
     _admin: crate::auth::Admin,
     ApiQuery(query): ApiQuery<ListMessagesQuery>,
-) -> ApiResult<Json<Vec<PlannedMessage>>> {
+) -> ApiResult<Json<Vec<Notice>>> {
     let limit = query.limit.unwrap_or(100).clamp(1, 1000);
-    Ok(Json(
-        app.db(move |ledger| ledger.planned_messages(limit)).await?,
-    ))
+    Ok(Json(app.db(move |ledger| ledger.notices(limit)).await?))
 }
 
 /// `GET /jobs/{id}/artifacts`: the current attempt's outputs whose objects

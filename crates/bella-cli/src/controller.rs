@@ -33,6 +33,7 @@ fn config(args: &ControllerRunArgs) -> CliResult<ControllerConfig> {
     };
     config.tuning.warnings.queued = duration("warn-queued-after", &args.warn_queued_after)?;
     config.tuning.warnings.offline = duration("warn-offline-after", &args.warn_offline_after)?;
+    config.tuning.thread_messages = !args.no_thread_messages;
     if let Some(url) = &args.alert_webhook {
         let secret = match &args.alert_secret_file {
             Some(path) => Some(alert_secret(path)?),

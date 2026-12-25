@@ -293,11 +293,16 @@ could not, without capturing or uploading anything.
 | `bella env list`, `env show <id>`, `env renew <id>`, `env finish <id>` | Environments kept alive after a job. |
 
 When `bella submit`, `submit-build` or `mcp` runs in a T3 Code thread
-(`T3CODE_THREAD_ID` is set), the job records that thread as its session, so
-later results can say whether another thread already hit the same errors.
+(`T3CODE_THREAD_ID` is set), the job records that thread as its session. Later
+results can then say whether another thread already hit the same errors, and the
+thread gets a [message](operations.md#messages-to-agent-threads) when one of
+its jobs needs attention.
 
-`bella messages [--limit N]` (administrators) lists what the controller
-would tell threads and the owner about repeated failures. Nothing is sent.
+`bella messages [--limit N]` (administrators) lists those messages and what
+became of them: `waiting` (with the reason), `sent`, `cleared` (it was no longer
+true) or `dropped` (the thread is closed). It also lists what was noted for you
+(`recorded`): a machine that fails work which passes elsewhere, and a recipe
+that has never passed.
 
 ### `bella advisor run|check|report`
 

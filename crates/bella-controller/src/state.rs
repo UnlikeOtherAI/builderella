@@ -153,6 +153,8 @@ pub(crate) struct Shared {
     pub complete_snapshots: Mutex<HashSet<SnapshotId>>,
     /// Learned per-machine adaptive load caps and rolling CPU usage samples.
     pub adaptive: Mutex<AdaptiveTracker>,
+    /// Messages to threads that a worker has, or that wait.
+    pub deliveries: Mutex<crate::threads::Deliveries>,
     pub shutdown: CancellationToken,
 }
 
@@ -197,6 +199,7 @@ impl Shared {
             gc_gate: RwLock::new(()),
             complete_snapshots: Mutex::new(HashSet::new()),
             adaptive: Mutex::new(adaptive),
+            deliveries: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
         }
     }

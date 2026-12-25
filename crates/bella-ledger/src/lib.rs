@@ -72,12 +72,14 @@ mod reconcile;
 mod records;
 mod reports;
 mod schema;
+mod threads;
 mod views;
 
 pub use error::LedgerError;
 pub use jobs::JobEvaluationRow;
 pub use records::*;
 pub use rusqlite;
+pub use threads::ThreadMail;
 
 use bella_core::ids::{FleetId, JobId, SnapshotId};
 use bella_core::job::JobSpec;

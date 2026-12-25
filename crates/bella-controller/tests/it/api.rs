@@ -1126,9 +1126,7 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
 
 #[tokio::test]
 async fn failures_are_searched_compared_and_announced_to_the_next_submitter() {
-    use bella_core::api::{
-        Audience, FailureEvidence, JobView, MessageRule, PlannedMessage, SessionInfo, WarningCode,
-    };
+    use bella_core::api::{FailureEvidence, JobView, SessionInfo, WarningCode};
     use bella_core::job::Outcome;
 
     let harness = Harness::start().await;
@@ -1177,32 +1175,6 @@ async fn failures_are_searched_compared_and_announced_to_the_next_submitter() {
     );
     assert_eq!(second.failure_errors.unwrap().first_line, 2);
     assert_eq!(history.other_session, Some(jobs[0].clone()));
-
-    // What the first thread would be told is recorded, for administrators.
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    let messages = loop {
-        let messages: Vec<PlannedMessage> = harness.admin_api().get("/messages").await;
-        if !messages.is_empty() {
-            break messages;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "never recorded");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert_eq!(messages.len(), 1, "{messages:?}");
-    assert_eq!(messages[0].rule, MessageRule::SharedFailure);
-    assert_eq!(messages[0].job_id, jobs[1]);
-    assert_eq!(
-        messages[0].audience,
-        Audience::Thread {
-            thread_ref: "t3:thread-one".into(),
-            origin_machine: Some("desk".into()),
-        }
-    );
-    let refusal = developer
-        .try_get::<Vec<PlannedMessage>>("/messages")
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.error.code, ErrorCode::Forbidden);
 
     let viewer = harness.api(&harness.token(Role::Viewer).await);
     let evidence: FailureEvidence = viewer.get(&format!("/jobs/{}/evidence", jobs[1])).await;

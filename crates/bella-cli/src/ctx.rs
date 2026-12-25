@@ -60,11 +60,15 @@ impl Ctx {
     }
 
     pub fn client(&self) -> CliResult<Client> {
-        Ok(Client::from_credentials(&self.credentials()?)?)
+        let client = Client::from_credentials(&self.credentials()?)?;
+        Ok(match crate::session::of_thread("cli") {
+            Some(session) => client.for_session(&session.id),
+            None => client,
+        })
     }
 
     pub fn blocking(&self) -> CliResult<BlockingClient> {
-        Ok(BlockingClient::from_credentials(&self.credentials()?)?)
+        Ok(BlockingClient::from_client(self.client()?)?)
     }
 }
 

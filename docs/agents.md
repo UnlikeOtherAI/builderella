@@ -170,6 +170,10 @@ Arguments worth knowing:
    that could is offline, or it has waited too long. A submission also lists
    the fleet's stuck jobs and silent machines. Act on a `never_runnable`
    warning at once; waiting does not help it.
+   In a T3 Code thread that has ended its turn, Bella
+   [sends a message](operations.md#messages-to-agent-threads) when a job of the
+   thread failed unread, cannot start, piles up with others or does not end. A
+   job that passes sends none.
 5. `get_artifacts` to list or fetch outputs.
 6. `finish_environment` as soon as an environment is no longer needed.
 
