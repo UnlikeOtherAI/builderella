@@ -15,6 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+/// Longer deadline for heavy Apple developer tools (`xcodebuild`, `simctl`)
+/// which routinely take >5 s when the host is compiling concurrently.
+const XCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Longest diagnostic kept in an `error` attribute.
 const MAX_ERROR_CHARS: usize = 200;
@@ -654,6 +659,12 @@ fn detect_jdk(context: &Context) -> Vec<Capability> {
             candidates.push((binary, None));
         }
     }
+    for home in standard_jdk_homes() {
+        let binary = home.join("bin").join(java_name);
+        if binary.is_file() {
+            candidates.push((binary, Some(home)));
+        }
+    }
 
     for (binary, declared_home) in candidates {
         let resolved = std::fs::canonicalize(&binary).unwrap_or_else(|_| binary.clone());
@@ -787,7 +798,11 @@ fn detect_xcode(context: &Context) -> Vec<Capability> {
     let Some(xcodebuild) = context.runner.find("xcodebuild") else {
         return Vec::new();
     };
-    let output = match context.runner.run(&xcodebuild, &["-version"]) {
+    let xcode_timeout = context.runner.timeout().max(XCODE_PROBE_TIMEOUT);
+    let output = match context
+        .runner
+        .run_with_timeout(&xcodebuild, &["-version"], xcode_timeout)
+    {
         Ok(output) => output,
         Err(failure) => {
             let mut entry = unhealthy("xcode", None, &failure.to_string());
@@ -813,7 +828,10 @@ fn detect_xcode(context: &Context) -> Vec<Capability> {
     if let Some(build) = &xcode.build {
         set(&mut entry, "build", build);
     }
-    match context.runner.run(&xcodebuild, &["-showsdks"]) {
+    match context
+        .runner
+        .run_with_timeout(&xcodebuild, &["-showsdks"], xcode_timeout)
+    {
         Ok(sdks) if sdks.success => {
             set(
                 &mut entry,
@@ -844,10 +862,11 @@ fn detect_ios_simulators(context: &Context) -> Vec<Capability> {
     let Some(xcrun) = context.runner.find("xcrun") else {
         return Vec::new();
     };
-    let output = match context
-        .runner
-        .run(&xcrun, &["simctl", "list", "runtimes", "--json"])
-    {
+    let output = match context.runner.run_with_timeout(
+        &xcrun,
+        &["simctl", "list", "runtimes", "--json"],
+        context.runner.timeout().max(XCODE_PROBE_TIMEOUT),
+    ) {
         Ok(output) => output,
         Err(failure) => return vec![unhealthy("ios-simulator", None, &failure.to_string())],
     };
@@ -1081,17 +1100,86 @@ fn detect_docker(context: &Context) -> Vec<Capability> {
     found
 }
 
-/// The Android SDK named by `ANDROID_HOME` or `ANDROID_SDK_ROOT`.
+/// Standard JDK installation directories searched when `JAVA_HOME` / `PATH`
+/// do not expose a JDK (common for non-login background worker services).
+fn standard_jdk_homes() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if cfg!(windows) {
+        for var in ["ProgramFiles", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
+                for vendor in ["Eclipse Adoptium", "Microsoft", "Java", "Temurin"] {
+                    let dir = base.join(vendor);
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            if entry.path().is_dir() {
+                                roots.push(entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if !cfg!(target_os = "macos") {
+        let mut parents = vec![PathBuf::from("/usr/lib/jvm"), PathBuf::from("/opt")];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            parents.push(home.join(".local/opt"));
+        }
+        for parent in parents {
+            if let Ok(entries) = std::fs::read_dir(&parent) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() && path.join("bin/java").is_file() {
+                        roots.push(path);
+                    }
+                }
+            }
+        }
+    }
+    roots.sort();
+    roots
+}
+
+/// Standard Android SDK directories checked when `ANDROID_HOME` and
+/// `ANDROID_SDK_ROOT` are unset (for example under a systemd or launchd
+/// worker that did not inherit login-shell profile variables).
+fn standard_android_sdk_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            roots.push(local.join("Android").join("Sdk"));
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            roots.push(home.join("Library/Android/sdk"));
+        }
+    } else {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            roots.push(home.join("Android/Sdk"));
+        }
+        roots.push(PathBuf::from("/opt/android-sdk"));
+        roots.push(PathBuf::from("/usr/lib/android-sdk"));
+    }
+    roots
+}
+
+/// The Android SDK named by `ANDROID_HOME` or `ANDROID_SDK_ROOT`, falling back
+/// to the operating system's standard SDK location when present on disk.
 fn detect_android_sdk(_context: &Context) -> Vec<Capability> {
-    let root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+    let env_root = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
         .iter()
         .filter_map(std::env::var_os)
         .find(|value| !value.is_empty())
         .map(PathBuf::from);
-    match root {
-        Some(root) => vec![android_sdk_at(&root)],
-        None => Vec::new(),
+    if let Some(root) = env_root {
+        return vec![android_sdk_at(&root)];
     }
+    if let Some(root) = standard_android_sdk_roots()
+        .into_iter()
+        .find(|path| path.is_dir())
+    {
+        return vec![android_sdk_at(&root)];
+    }
+    Vec::new()
 }
 
 /// Describe the Android SDK at `root`.

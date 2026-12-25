@@ -1,7 +1,10 @@
-//! Read-only estimates from comparable, completed attempts. No change to
-//! the requested envelope. An exhausted memory limit is censored data.
+//! Historical execution profiles from comparable, completed attempts.
+//! Provides per-machine service time forecasts and safe historical memory
+//! right-sizing (with exhaustion floors so an OOM/limit hit never shrinks a
+//! reservation).
 use crate::db::{all_rows, id, opt_json, text, to_json, uint};
 use crate::{Ledger, Result};
+use bella_core::defaults::MIB;
 use bella_core::job::{JobSpec, Outcome};
 use bella_core::platform::Platform;
 use bella_core::protocol::UsageSummary;
@@ -9,13 +12,26 @@ use bella_core::{MachineId, ProjectId};
 use rusqlite::params;
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+/// Minimum clean samples with nonzero peak memory before automatic right-sizing
+/// reduces an over-reserved memory envelope.
+const RIGHTSIZE_MIN_SAMPLES: usize = 4;
+/// Minimum right-sized memory reservation (512 MiB).
+const RIGHTSIZE_MIN_BYTES: u64 = 512 * MIB;
+/// Rounding quantum for right-sized memory reservations (256 MiB).
+const RIGHTSIZE_QUANTUM_BYTES: u64 = 256 * MIB;
+
+#[derive(Clone, Default)]
 pub struct Profile {
     pub advice: Vec<String>,
     /// Offer to release includes transfer, setup, execution and collection.
     pub service_ms: BTreeMap<MachineId, u64>,
+    /// Safe right-sized memory reservation in bytes when recent clean runs
+    /// consistently peaked well below the declared reservation with zero
+    /// memory limit exhaustions. `None` keeps the declared reservation.
+    pub suggested_memory_bytes: Option<u64>,
 }
 
+#[derive(Clone)]
 struct Sample {
     worker: MachineId,
     queue: u64,
@@ -32,8 +48,16 @@ fn percentile(data: &mut [u64], percent: usize) -> u64 {
         .unwrap_or(0)
 }
 
+fn round_up(value: u64, quantum: u64) -> u64 {
+    if quantum == 0 {
+        return value;
+    }
+    value.div_ceil(quantum).saturating_mul(quantum)
+}
+
 fn summarize(samples: Vec<Sample>, reserved: u64) -> Profile {
     let mut workers = BTreeMap::<MachineId, Vec<u64>>::new();
+    let mut workers_all = BTreeMap::<MachineId, Vec<u64>>::new();
     let (mut peaks, mut queue, mut duration, mut cpu, mut disk) =
         (vec![], vec![], vec![], vec![], vec![]);
     let mut exhausted = 0;
@@ -51,8 +75,12 @@ fn summarize(samples: Vec<Sample>, reserved: u64) -> Profile {
             continue;
         }
         if s.current_inventory {
-            workers.entry(s.worker).or_default().push(s.duration);
+            workers
+                .entry(s.worker.clone())
+                .or_default()
+                .push(s.duration);
         }
+        workers_all.entry(s.worker).or_default().push(s.duration);
         queue.push(s.queue);
         duration.push(s.duration);
         if let Some(u) = s.usage {
@@ -88,10 +116,29 @@ fn summarize(samples: Vec<Sample>, reserved: u64) -> Profile {
     } else {
         report.advice.push(format!("Only {} measured peaks. Keep the declared memory reservation until at least 8 samples are available.",peaks.len()));
     }
-    for (machine, mut times) in workers {
-        if times.len() >= 3 {
-            let median = percentile(&mut times, 50);
-            let p90 = percentile(&mut times, 90);
+    if peaks.len() >= RIGHTSIZE_MIN_SAMPLES && exhausted == 0 && reserved > RIGHTSIZE_MIN_BYTES {
+        let level = if peaks.len() < 20 { 100 } else { 95 };
+        let peak = percentile(&mut peaks, level);
+        // Add 30% safety headroom on top of observed P95/P100 peak, round to
+        // 256 MiB, and never shrink below 25% of declared or 512 MiB.
+        let with_margin = peak.saturating_add(peak.saturating_mul(30).div_ceil(100));
+        let floor = RIGHTSIZE_MIN_BYTES.max(reserved / 4);
+        let sized = round_up(with_margin.max(floor), RIGHTSIZE_QUANTUM_BYTES);
+        if sized < reserved {
+            report.suggested_memory_bytes = Some(sized);
+        }
+    }
+    // Prefer samples matching the exact current inventory when enough exist;
+    // otherwise fall back to recent clean runs on the same machine so routine
+    // probe revision bumps do not wipe out speed forecasts.
+    for (machine, mut all_times) in workers_all {
+        let times = match workers.get_mut(&machine) {
+            Some(exact) if exact.len() >= 2 => exact,
+            _ => &mut all_times,
+        };
+        if times.len() >= 2 {
+            let median = percentile(times, 50);
+            let p90 = percentile(times, 90);
             report
                 .service_ms
                 .insert(machine, median.saturating_add((p90 - median) / 2));
@@ -101,15 +148,17 @@ fn summarize(samples: Vec<Sample>, reserved: u64) -> Profile {
 }
 
 impl Ledger {
-    /// Bound the search even for heterogeneous ad-hoc jobs. Only exact
-    /// resolved specifications and the same origin qualify.
+    /// Bound the search even for heterogeneous ad-hoc jobs. Named recipes match
+    /// recent runs of the same `(project, recipe, origin)` so small input/env
+    /// tweaks preserve historical speed and memory profiles; ad-hoc jobs match
+    /// exact resolved specifications.
     pub fn execution_profile(
         &self,
         project: &ProjectId,
         spec: &JobSpec,
         origin: Platform,
     ) -> Result<Profile> {
-        const RECENT: &str = "WITH recent AS (
+        const RECENT_RECIPE: &str = "WITH recent AS (
                 SELECT id, generation, outcome, queued_at, spec, origin_platform, cleanup, cancel_requested
                 FROM jobs WHERE project_id=?1 AND recipe=?2 AND phase='finished'
                 ORDER BY finished_seq DESC LIMIT 128)
@@ -117,29 +166,44 @@ impl Ledger {
                        j.outcome,a.usage,coalesce(a.cache_inventory=m.inventory,0)
                 FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
                 JOIN machines m ON m.id=a.machine_id
-                WHERE j.spec=?3 AND j.origin_platform=?4 AND j.cleanup='released' AND j.cancel_requested=0
+                WHERE j.origin_platform=?3 AND j.cleanup='released' AND j.cancel_requested=0
+                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL";
+        const RECENT_ADHOC: &str = "WITH recent AS (
+                SELECT id, generation, outcome, queued_at, spec, origin_platform, cleanup, cancel_requested
+                FROM jobs WHERE project_id=?1 AND recipe='' AND phase='finished'
+                ORDER BY finished_seq DESC LIMIT 128)
+                SELECT a.machine_id, max(0,a.offered_at-j.queued_at),max(0,a.released_at-a.offered_at),
+                       j.outcome,a.usage,coalesce(a.cache_inventory=m.inventory,0)
+                FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
+                JOIN machines m ON m.id=a.machine_id
+                WHERE j.spec=?2 AND j.origin_platform=?3 AND j.cleanup='released' AND j.cancel_requested=0
                   AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL";
         self.read(|c| {
-            let samples = all_rows(
-                c.conn,
-                RECENT,
-                params![
-                    project.as_str(),
-                    spec.recipe,
-                    to_json(spec)?,
-                    to_json(&origin)?
-                ],
-                |r| {
-                    Ok(Sample {
-                        worker: id(r, 0)?,
-                        queue: uint(r, 1)?,
-                        duration: uint(r, 2)?,
-                        outcome: crate::db::from_json(&text(r, 3)?)?,
-                        usage: opt_json(r, 4)?,
-                        current_inventory: crate::db::flag(r, 5)?,
-                    })
-                },
-            )?;
+            let map_row = |r: &rusqlite::Row<'_>| -> Result<Sample> {
+                Ok(Sample {
+                    worker: id(r, 0)?,
+                    queue: uint(r, 1)?,
+                    duration: uint(r, 2)?,
+                    outcome: crate::db::from_json(&text(r, 3)?)?,
+                    usage: opt_json(r, 4)?,
+                    current_inventory: crate::db::flag(r, 5)?,
+                })
+            };
+            let samples = if !spec.recipe.is_empty() {
+                all_rows(
+                    c.conn,
+                    RECENT_RECIPE,
+                    params![project.as_str(), &spec.recipe, to_json(&origin)?],
+                    map_row,
+                )?
+            } else {
+                all_rows(
+                    c.conn,
+                    RECENT_ADHOC,
+                    params![project.as_str(), to_json(spec)?, to_json(&origin)?],
+                    map_row,
+                )?
+            };
             Ok(summarize(samples, spec.envelope.peak.memory_bytes))
         })
     }
@@ -172,5 +236,29 @@ mod tests {
         let profile = summarize(vec![failed], 0);
         assert!(profile.advice.iter().any(|s| s.contains("20 MiB")));
         assert!(profile.service_ms.is_empty());
+    }
+
+    #[test]
+    fn historical_memory_rightsizing_shrinks_overreserved_clean_recipes_only() {
+        const GIB: u64 = 1 << 30;
+        // 4 clean runs peaking at 2 GiB against a 10 GiB reservation ->
+        // 2 GiB * 1.30 = 2.6 GiB -> rounded up to 2.75 GiB (< 10 GiB).
+        let profile = summarize(vec![sample(2 * GIB); 4], 10 * GIB);
+        assert_eq!(profile.suggested_memory_bytes, Some(2 * GIB + 768 * MIB));
+
+        // Any memory limit exhaustion disables automatic shrinking.
+        let mut samples = vec![sample(2 * GIB); 6];
+        let mut failed = sample(2 * GIB);
+        failed.outcome = Outcome::ResourceExhausted {
+            detail: "the attempt hit its memory limit 1 time(s): peak 0 bytes against a limit of 2147483648 bytes (2147483648 bytes reserved)".into(),
+        };
+        samples.push(failed);
+        assert_eq!(summarize(samples, 10 * GIB).suggested_memory_bytes, None);
+
+        // Fewer than 4 samples never shrink.
+        assert_eq!(
+            summarize(vec![sample(2 * GIB); 3], 10 * GIB).suggested_memory_bytes,
+            None
+        );
     }
 }

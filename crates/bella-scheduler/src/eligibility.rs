@@ -105,6 +105,15 @@ pub(crate) struct PhysicalLoad {
     pub live_cpu_used_milli: u64,
     pub total_cpu_milli: u64,
     pub adaptive_cpu_scale_bps: u16,
+    /// True when this machine is a cross-OS VM guest (e.g. WSL2 Linux on a
+    /// Windows host) whose memory/disk are isolated inside its own VM budget.
+    pub cross_os_guest: bool,
+    /// Combined memory reserved across the physical host and all its guests.
+    pub all_memory_reserved: u64,
+    /// Combined quarantined memory across the physical host and all its guests.
+    pub all_memory_quarantined: u64,
+    /// Static physical host memory ceiling (hardware minus host foreground).
+    pub host_memory_ceiling: u64,
 }
 
 impl MachineState {
@@ -510,8 +519,22 @@ impl<'a> Fleet<'a> {
         let Some(host) = self.machines.iter().find(|m| &m.id == machine.host()) else {
             return load;
         };
+        let host_os = host.platform.os;
+        let machine_os = machine.platform.os;
+        let cross_os_guest = machine.policy.physical_host.is_some() && machine_os != host_os;
+        let host_eff = effective_capacity(&host.managed_ceiling, host.effective_budget.as_ref());
+        let capacity = if cross_os_guest {
+            ResourceVector {
+                cpu_milli: host_eff.cpu_milli,
+                memory_bytes: u64::MAX,
+                disk_bytes: u64::MAX,
+                tokens: host_eff.tokens,
+            }
+        } else {
+            host_eff
+        };
         let mut group = PhysicalLoad {
-            capacity: effective_capacity(&host.managed_ceiling, host.effective_budget.as_ref()),
+            capacity,
             reserved: ResourceVector::ZERO,
             quarantined: ResourceVector::ZERO,
             attempts: 0,
@@ -519,6 +542,10 @@ impl<'a> Fleet<'a> {
             live_cpu_used_milli: host.live_cpu_used_milli,
             total_cpu_milli: total_cpu_milli(host),
             adaptive_cpu_scale_bps: normalized_scale_bps(host.adaptive_cpu_scale_bps),
+            cross_os_guest,
+            all_memory_reserved: 0,
+            all_memory_quarantined: 0,
+            host_memory_ceiling: host.managed_ceiling.memory_bytes,
         };
         let mut shared = false;
         let mut guest_live_cpu = 0u64;
@@ -527,16 +554,75 @@ impl<'a> Fleet<'a> {
                 shared = true;
                 guest_live_cpu = guest_live_cpu.saturating_add(member.live_cpu_used_milli);
             }
-            group.reserved.add_assign_saturating(&member.reserved);
-            group.quarantined.add_assign_saturating(&member.quarantined);
+            group.reserved.cpu_milli = group
+                .reserved
+                .cpu_milli
+                .saturating_add(member.reserved.cpu_milli);
+            group.quarantined.cpu_milli = group
+                .quarantined
+                .cpu_milli
+                .saturating_add(member.quarantined.cpu_milli);
+            for (name, count) in &member.reserved.tokens {
+                *group.reserved.tokens.entry(name.clone()).or_insert(0) += *count;
+            }
+            for (name, count) in &member.quarantined.tokens {
+                *group.quarantined.tokens.entry(name.clone()).or_insert(0) += *count;
+            }
+            if !cross_os_guest && member.platform.os == machine_os {
+                group.reserved.memory_bytes = group
+                    .reserved
+                    .memory_bytes
+                    .saturating_add(member.reserved.memory_bytes);
+                group.reserved.disk_bytes = group
+                    .reserved
+                    .disk_bytes
+                    .saturating_add(member.reserved.disk_bytes);
+                group.quarantined.memory_bytes = group
+                    .quarantined
+                    .memory_bytes
+                    .saturating_add(member.quarantined.memory_bytes);
+                group.quarantined.disk_bytes = group
+                    .quarantined
+                    .disk_bytes
+                    .saturating_add(member.quarantined.disk_bytes);
+            }
+            group.all_memory_reserved = group
+                .all_memory_reserved
+                .saturating_add(member.reserved.memory_bytes);
+            group.all_memory_quarantined = group
+                .all_memory_quarantined
+                .saturating_add(member.quarantined.memory_bytes);
             group.attempts = group.attempts.saturating_add(member.held_attempts);
-            group.adaptive_cpu_scale_bps = group
-                .adaptive_cpu_scale_bps
-                .min(normalized_scale_bps(member.adaptive_cpu_scale_bps));
         }
         group.live_cpu_used_milli = group.live_cpu_used_milli.max(guest_live_cpu);
         load.physical = shared.then_some(group);
         load
+    }
+
+    fn host_blocks_guest(&self, host: &MachineState, machine: &MachineState) -> bool {
+        let cross_os_guest = machine.platform.os != host.platform.os;
+        let host_pressure_only = cross_os_guest
+            && !host.admitting
+            && host.flags.contains(&Flag::PressureLimited)
+            && !host
+                .flags
+                .iter()
+                .any(|f| !matches!(f, Flag::Quarantined | Flag::PressureLimited));
+        let host_has_blocking_flag = host.flags.iter().any(|f| {
+            if cross_os_guest {
+                !matches!(f, Flag::Quarantined | Flag::PressureLimited)
+            } else {
+                *f != Flag::Quarantined
+            }
+        });
+        !host.connected
+            || (!host.admitting && !host_pressure_only)
+            || !host.reconciled
+            || host.effective_budget.is_none()
+            || host
+                .telemetry_age_ms
+                .is_none_or(|age| age > self.state.config.stale_telemetry_ms)
+            || host_has_blocking_flag
     }
 
     fn physical_host_permanently_blocked(&self, job: &QueuedJob, machine: &MachineState) -> bool {
@@ -572,14 +658,7 @@ impl<'a> Fleet<'a> {
         {
             return true;
         }
-        !host.connected
-            || !host.admitting
-            || !host.reconciled
-            || host.effective_budget.is_none()
-            || host
-                .telemetry_age_ms
-                .is_none_or(|age| age > self.state.config.stale_telemetry_ms)
-            || host.flags.iter().any(|f| *f != Flag::Quarantined)
+        self.host_blocks_guest(host, machine)
     }
 
     /// Zero-allocation check: whether `host_blocker` would return `Some`.
@@ -713,19 +792,26 @@ impl<'a> Fleet<'a> {
             if p.limit.is_some_and(|limit| p.attempts >= limit) {
                 return false;
             }
-            if !p
-                .reserved
-                .sum_fits_within(&job.spec.envelope.peak, &p.capacity)
-            {
+            let peak = &job.spec.envelope.peak;
+            let shared_peak = if p.cross_os_guest {
+                ResourceVector {
+                    cpu_milli: peak.cpu_milli,
+                    memory_bytes: 0,
+                    disk_bytes: 0,
+                    tokens: peak.tokens.clone(),
+                }
+            } else {
+                peak.clone()
+            };
+            if !p.reserved.sum_fits_within(&shared_peak, &p.capacity) {
+                return false;
+            }
+            if p.all_memory_reserved.saturating_add(peak.memory_bytes) > p.host_memory_ceiling {
                 return false;
             }
             if p.attempts > 0 && p.adaptive_cpu_scale_bps < 10_000 {
                 let cap = scaled_cpu_milli(p.capacity.cpu_milli, p.adaptive_cpu_scale_bps);
-                if p.reserved
-                    .cpu_milli
-                    .saturating_add(job.spec.envelope.peak.cpu_milli)
-                    > cap
-                {
+                if p.reserved.cpu_milli.saturating_add(peak.cpu_milli) > cap {
                     return false;
                 }
             }
@@ -832,15 +918,7 @@ impl<'a> Fleet<'a> {
                     "request exceeds the physical host ceiling",
                 ));
             }
-            if !host.connected
-                || !host.admitting
-                || !host.reconciled
-                || host.effective_budget.is_none()
-                || host
-                    .telemetry_age_ms
-                    .is_none_or(|age| age > self.state.config.stale_telemetry_ms)
-                || host.flags.iter().any(|f| *f != Flag::Quarantined)
-            {
+            if self.host_blocks_guest(host, machine) {
                 physical_temp_blocker = Some(blocker_labeled(
                     &idx.label,
                     Code::ForegroundProtection,
@@ -1263,7 +1341,17 @@ pub(crate) fn load_blocker_labeled(
                 "physical host concurrency limit reached",
             ));
         }
-        if let Some(short) = p.reserved.sum_first_shortfall(peak, &p.capacity) {
+        let shared_peak = if p.cross_os_guest {
+            ResourceVector {
+                cpu_milli: peak.cpu_milli,
+                memory_bytes: 0,
+                disk_bytes: 0,
+                tokens: peak.tokens.clone(),
+            }
+        } else {
+            peak.clone()
+        };
+        if let Some(short) = p.reserved.sum_first_shortfall(&shared_peak, &p.capacity) {
             let dim = short.dimension.as_str();
             return Some(blocker_labeled(
                 machine_label,
@@ -1271,12 +1359,27 @@ pub(crate) fn load_blocker_labeled(
                 false,
                 format!(
                     "shared physical host budget needs {}, {} free across host and guests",
-                    units::amount(dim, units::dimension_of(peak, dim)),
+                    units::amount(dim, units::dimension_of(&shared_peak, dim)),
                     units::amount(
                         dim,
                         short
                             .available
                             .saturating_sub(units::dimension_of(&p.reserved, dim))
+                    )
+                ),
+            ));
+        }
+        if p.all_memory_reserved.saturating_add(peak.memory_bytes) > p.host_memory_ceiling {
+            return Some(blocker_labeled(
+                machine_label,
+                Code::WaitingForCapacity,
+                false,
+                format!(
+                    "shared physical host budget needs {}, {} free across host and guests",
+                    units::amount("memory", peak.memory_bytes),
+                    units::amount(
+                        "memory",
+                        p.host_memory_ceiling.saturating_sub(p.all_memory_reserved)
                     )
                 ),
             ));

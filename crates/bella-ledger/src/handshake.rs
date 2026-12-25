@@ -79,6 +79,14 @@ fn shortfall(
 
 /// Sum the original durable holds, including disconnected and quarantined
 /// siblings. There is no second counter to release or reconstruct.
+///
+/// Cross-OS VM guests (such as WSL2 Linux workers running on a Windows physical
+/// host) already carve their RAM and virtual disk out of the host OS before the
+/// host measures its available memory. They share physical CPU cores, tokens
+/// and concurrency limits with the physical host, and combined memory
+/// reservations across the host and all guests stay within the physical host's
+/// static memory ceiling, without double-subtracting guest VM memory from the
+/// host's remaining live budget.
 fn check_physical_budget(
     c: &Ctx<'_>,
     machine: &machines::MachineRow,
@@ -92,13 +100,46 @@ fn check_physical_budget(
         return Ok(());
     }
     let host = machines::load(c, host_id)?;
-    let mut flags = host.worker_flags.iter().chain(&host.controller_flags);
+    let machine_os = machine.inventory.os.platform.os;
+    let host_os = host.inventory.os.platform.os;
+    let cross_os_guest = machine.policy.physical_host.is_some() && machine_os != host_os;
+    let host_pressure_only = cross_os_guest
+        && !host.admitting
+        && host
+            .worker_flags
+            .contains(&bella_core::machine::AvailabilityFlag::PressureLimited)
+        && !host
+            .worker_flags
+            .iter()
+            .chain(&host.controller_flags)
+            .any(|f| {
+                !matches!(
+                    f,
+                    bella_core::machine::AvailabilityFlag::Quarantined
+                        | bella_core::machine::AvailabilityFlag::PressureLimited
+                )
+            });
+    let host_has_blocking_flag = host
+        .worker_flags
+        .iter()
+        .chain(&host.controller_flags)
+        .any(|f| {
+            if cross_os_guest {
+                !matches!(
+                    f,
+                    bella_core::machine::AvailabilityFlag::Quarantined
+                        | bella_core::machine::AvailabilityFlag::PressureLimited
+                )
+            } else {
+                *f != bella_core::machine::AvailabilityFlag::Quarantined
+            }
+        });
     if !host.is_live()
         || !host.connected
         || host
             .last_seen_at
             .is_none_or(|t| c.now.since(t) > bella_core::defaults::TELEMETRY_STALE_AFTER)
-        || !host.admitting
+        || (!host.admitting && !host_pressure_only)
         || host.reconciled_epoch != Some(c.epoch)
         || !host.policy.accept_builds
         || host.local_control.paused
@@ -108,7 +149,7 @@ fn check_physical_budget(
             .allowed_projects
             .as_ref()
             .is_some_and(|p| !p.contains(&job.project_id))
-        || flags.any(|f| *f != bella_core::machine::AvailabilityFlag::Quarantined)
+        || host_has_blocking_flag
     {
         return Err(LedgerError::PolicyDenied(
             "physical host is not admitting work".into(),
@@ -119,11 +160,25 @@ fn check_physical_budget(
             "physical host has no fresh budget".into(),
         ));
     };
-    let ceiling = host
-        .policy
-        .managed_ceiling(&host.inventory.hardware)
-        .min(&budget);
-    let mut total = machines::reserved(local);
+    let static_ceiling = host.policy.managed_ceiling(&host.inventory.hardware);
+    let effective_ceiling = static_ceiling.min(&budget);
+
+    let local_reserved = machines::reserved(local);
+    let mut shared_cpu_tokens = ResourceVector {
+        cpu_milli: local_reserved.cpu_milli,
+        memory_bytes: if cross_os_guest {
+            0
+        } else {
+            local_reserved.memory_bytes
+        },
+        disk_bytes: if cross_os_guest {
+            0
+        } else {
+            local_reserved.disk_bytes
+        },
+        tokens: local_reserved.tokens,
+    };
+    let mut all_memory_reserved = local_reserved.memory_bytes;
     let mut n = local.len();
     for id in guests
         .iter()
@@ -131,10 +186,52 @@ fn check_physical_budget(
         .filter(|id| *id != &machine.id)
     {
         let held = attempts::held_on_machine(c, id)?;
-        total = total.saturating_add(&machines::reserved(&held));
+        let sibling_reserved = machines::reserved(&held);
+        let sibling_os = if id == host_id {
+            host_os
+        } else {
+            machines::load(c, id)
+                .map(|m| m.inventory.os.platform.os)
+                .unwrap_or(host_os)
+        };
+        shared_cpu_tokens.cpu_milli = shared_cpu_tokens
+            .cpu_milli
+            .saturating_add(sibling_reserved.cpu_milli);
+        for (name, count) in &sibling_reserved.tokens {
+            *shared_cpu_tokens.tokens.entry(name.clone()).or_insert(0) += *count;
+        }
+        if !cross_os_guest && sibling_os == machine_os {
+            shared_cpu_tokens.memory_bytes = shared_cpu_tokens
+                .memory_bytes
+                .saturating_add(sibling_reserved.memory_bytes);
+            shared_cpu_tokens.disk_bytes = shared_cpu_tokens
+                .disk_bytes
+                .saturating_add(sibling_reserved.disk_bytes);
+        }
+        all_memory_reserved = all_memory_reserved.saturating_add(sibling_reserved.memory_bytes);
         n += held.len();
     }
-    if let Some(shortfall) = shortfall(&total, reservation, &ceiling) {
+    let req_for_shared = ResourceVector {
+        cpu_milli: reservation.cpu_milli,
+        memory_bytes: if cross_os_guest {
+            0
+        } else {
+            reservation.memory_bytes
+        },
+        disk_bytes: if cross_os_guest {
+            0
+        } else {
+            reservation.disk_bytes
+        },
+        tokens: reservation.tokens.clone(),
+    };
+    if let Some(shortfall) = shortfall(&shared_cpu_tokens, &req_for_shared, &effective_ceiling) {
+        return Err(LedgerError::Capacity { shortfall });
+    }
+    let all_mem_held = ResourceVector::new(0, all_memory_reserved, 0);
+    let all_mem_req = ResourceVector::new(0, reservation.memory_bytes, 0);
+    let all_mem_cap = ResourceVector::new(0, static_ceiling.memory_bytes, 0);
+    if let Some(shortfall) = shortfall(&all_mem_held, &all_mem_req, &all_mem_cap) {
         return Err(LedgerError::Capacity { shortfall });
     }
     if let Some(limit) = host.policy.max_concurrent_attempts

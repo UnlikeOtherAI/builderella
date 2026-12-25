@@ -194,10 +194,16 @@ pub fn pressure_from_macos_level(level: i64) -> PressureLevel {
 ///
 /// * `Critical`: the system's low-memory resource notification is
 ///   signalled, or less than 5 % of physical memory is available, or the
-///   commit charge is at or above 95 % of the commit limit.
+///   commit charge is at or above 98 % of the commit limit.
 /// * `Warning`: less than 10 % of physical memory is available, or the
-///   commit charge is at or above 90 % of the commit limit.
+///   commit charge is at or above 96 % of the commit limit, or commit
+///   charge is at or above 92 % while physical availability is below 15 %.
 /// * `Normal` otherwise.
+///
+/// Workstations running WSL2, IDEs or game engines routinely hold 90-93 %
+/// virtual commit charge while tens of GiB of physical RAM remain free with
+/// no paging pressure; requiring either near-exhausted commit or tight
+/// physical headroom prevents false admission lockouts.
 ///
 /// A commit limit of zero means the commit figures are unknown and only the
 /// physical ratio is used.
@@ -217,9 +223,12 @@ pub fn windows_pressure(
     } else {
         u128::from(commit_bytes) * 100 / u128::from(commit_limit_bytes)
     };
-    if low_memory_signalled || available_percent < 5 || commit_percent >= 95 {
+    if low_memory_signalled || available_percent < 5 || commit_percent >= 98 {
         PressureLevel::Critical
-    } else if available_percent < 10 || commit_percent >= 90 {
+    } else if available_percent < 10
+        || commit_percent >= 96
+        || (commit_percent >= 92 && available_percent < 15)
+    {
         PressureLevel::Warning
     } else {
         PressureLevel::Normal
@@ -665,9 +674,19 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=1234\n";
             windows_pressure(6 * GIB, 64 * GIB, 30 * GIB, 80 * GIB, false),
             PressureLevel::Warning
         );
-        // Commit charge at 90 % of the limit.
+        // 90 % commit with comfortable physical RAM (22+ % free) stays Normal.
         assert_eq!(
-            windows_pressure(20 * GIB, 64 * GIB, 72 * GIB, 80 * GIB, false),
+            windows_pressure(28 * GIB, 126 * GIB, 134 * GIB, 148 * GIB, false),
+            PressureLevel::Normal
+        );
+        // 92 % commit with tight physical RAM (< 15 % free) is Warning.
+        assert_eq!(
+            windows_pressure(8 * GIB, 64 * GIB, 74 * GIB, 80 * GIB, false),
+            PressureLevel::Warning
+        );
+        // Commit charge at 96 % of the limit is Warning even with physical headroom.
+        assert_eq!(
+            windows_pressure(20 * GIB, 64 * GIB, 77 * GIB, 80 * GIB, false),
             PressureLevel::Warning
         );
         assert_eq!(
@@ -675,7 +694,7 @@ full avg10=0.00 avg60=0.00 avg300=0.00 total=1234\n";
             PressureLevel::Critical
         );
         assert_eq!(
-            windows_pressure(20 * GIB, 64 * GIB, 76 * GIB, 80 * GIB, false),
+            windows_pressure(20 * GIB, 64 * GIB, 79 * GIB, 80 * GIB, false),
             PressureLevel::Critical
         );
         // The OS low-memory signal overrides comfortable ratios.

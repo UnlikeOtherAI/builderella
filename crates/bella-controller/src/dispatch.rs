@@ -100,22 +100,38 @@ async fn pass(
             let mut profiles = HashMap::new();
             for job in &mut state.queue {
                 // Bound speculative reads. Lack of history cannot block dispatch.
-                let Ok(bytes) =
+                let Ok(bytes) = (if !job.spec.recipe.is_empty() {
+                    serde_json::to_vec(&(
+                        &job.project,
+                        &job.spec.recipe,
+                        job.origin_platform,
+                        job.spec.envelope.peak.memory_bytes,
+                    ))
+                } else {
                     serde_json::to_vec(&(&job.project, job.spec.as_ref(), job.origin_platform))
-                else {
+                }) else {
                     continue;
                 };
                 let key = bella_core::Digest::of_bytes(&bytes);
-                if profiles.len() < 32 || profiles.contains_key(&key) {
-                    job.service_ms = profiles
-                        .entry(key)
-                        .or_insert_with(|| {
-                            ledger
-                                .execution_profile(&job.project, &job.spec, job.origin_platform)
-                                .unwrap_or_default()
-                                .service_ms
-                        })
-                        .clone();
+                if profiles.len() < 64 || profiles.contains_key(&key) {
+                    let profile = profiles.entry(key).or_insert_with(|| {
+                        ledger
+                            .execution_profile(&job.project, &job.spec, job.origin_platform)
+                            .unwrap_or_default()
+                    });
+                    job.service_ms = profile.service_ms.clone();
+                    // Apply historical memory right-sizing only on first attempts;
+                    // retries after a failure or eviction always receive the full
+                    // declared reservation.
+                    if job.attempts_made == 0
+                        && let Some(sized_mem) = profile.suggested_memory_bytes
+                        && sized_mem < job.spec.envelope.peak.memory_bytes
+                    {
+                        let spec = std::sync::Arc::make_mut(&mut job.spec);
+                        spec.envelope.peak.memory_bytes = sized_mem;
+                        spec.envelope.initial.memory_bytes =
+                            spec.envelope.initial.memory_bytes.min(sized_mem);
+                    }
                 }
             }
             Ok(state)

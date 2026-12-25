@@ -416,3 +416,98 @@ fn adaptive_cpu_cap_limits_concurrent_stacking_but_allows_idle_recovery() {
         reason.message
     );
 }
+
+#[test]
+fn memory_spillover_routes_to_calmer_machine_even_when_cpu_is_low() {
+    let p = project("app");
+    let mut mem_hot = machine("server1", 32, 32);
+    mem_hot.policy.profile = MachineProfile::DedicatedBuilder;
+    // Low CPU (4/32 = 12.5%) but high reserved memory (24/32 = 75% -> spillover).
+    mem_hot.reserved = vector(4, 24);
+    let mut calm = machine("maxis-linux", 32, 64);
+    calm.policy.profile = MachineProfile::ProtectedWorkstation;
+
+    let work = job("build", &p, 0, spec(4, 6));
+    let plan = schedule(&fleet(
+        vec![mem_hot, calm.clone()],
+        vec![p],
+        vec![work.clone()],
+    ));
+    assert_eq!(offered_machine(&plan, &work), calm.id);
+}
+
+#[test]
+fn partial_service_ms_keeps_fast_machine_ahead_of_slow_when_peer_is_cold() {
+    let p = project("app");
+    let fast = machine("fast", 8, 16);
+    let slow = machine("slow", 16, 64);
+    let cold = machine("cold", 16, 64);
+
+    let mut work = job("build", &p, 0, spec(2, 4));
+    work.service_ms.insert(fast.id.clone(), 10_000);
+    work.service_ms.insert(slow.id.clone(), 60_000);
+
+    // Cold machine gets the median forecast (35s), so fast (10s) still wins.
+    let plan = schedule(&fleet(
+        vec![fast.clone(), slow.clone(), cold.clone()],
+        vec![p.clone()],
+        vec![work.clone()],
+    ));
+    assert_eq!(offered_machine(&plan, &work), fast.id);
+
+    // When fast is unavailable, cold (median 35s) beats demonstrably slow (60s).
+    let mut fast_busy = fast;
+    fast_busy.admitting = false;
+    let plan2 = schedule(&fleet(
+        vec![fast_busy, slow, cold.clone()],
+        vec![p],
+        vec![work.clone()],
+    ));
+    assert_eq!(offered_machine(&plan2, &work), cold.id);
+}
+
+#[test]
+fn cross_os_wsl_guest_is_not_double_counted_or_locked_out_by_host_pressure() {
+    use bella_core::machine::AvailabilityFlag;
+    use bella_core::platform::{Arch, Os, Platform};
+
+    let p = project("app");
+    let mut host = machine("maxis", 32, 128);
+    host.platform = Platform {
+        os: Os::Windows,
+        arch: Arch::X86_64,
+    };
+    // Windows host has only 24 GiB remaining after WSL2 took 64 GiB, and is
+    // currently flagged PressureLimited.
+    host.effective_budget = Some(vector(32, 24));
+    host.admitting = false;
+    host.flags.push(AvailabilityFlag::PressureLimited);
+
+    let mut guest = machine("maxis-linux", 32, 64);
+    guest.platform = Platform {
+        os: Os::Linux,
+        arch: Arch::X86_64,
+    };
+    guest.policy.physical_host = Some(host.id.clone());
+    guest.reserved = vector(8, 24);
+    guest.held_attempts = 2;
+
+    // A 4 CPU / 16 GiB Linux job fits inside maxis-linux (40 GiB / 24 CPU free)
+    // and combined physical memory (40 <= 128 GiB) even though Windows has only
+    // 24 GiB remaining and is PressureLimited.
+    let mut linux_spec = spec(4, 16);
+    linux_spec.compatibility.build_hosts = vec![bella_core::platform::PlatformSelector::default()];
+    let work = job("linux-build", &p, 0, linux_spec);
+
+    let plan = schedule(&fleet(
+        vec![host.clone(), guest.clone()],
+        vec![p.clone()],
+        vec![work.clone()],
+    ));
+    assert_eq!(offered_machine(&plan, &work), guest.id);
+
+    // Thermal overheating on the physical host STILL blocks the WSL2 guest.
+    host.flags.push(AvailabilityFlag::Overheated);
+    let hot_plan = schedule(&fleet(vec![host, guest], vec![p], vec![work]));
+    assert!(hot_plan.offers.is_empty());
+}
