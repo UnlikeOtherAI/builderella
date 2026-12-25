@@ -254,13 +254,13 @@ pub fn run(ctx: &Ctx, args: &McpArgs) -> CliResult<Exit> {
     } else {
         args.roots.clone()
     };
-    let session = SessionInfo {
+    let session = crate::session::of_thread("mcp").unwrap_or_else(|| SessionInfo {
         id: SessionId::generate(),
         label: None,
         agent: Some("mcp".into()),
         origin_machine: Some(bella_probe::hostname()),
         thread_ref: None,
-    };
+    });
     let mut options = ServerOptions::new(roots, session);
     options.dashboard_url = Some(credentials.url.to_string());
     if let Some(text) = &args.max_wait {

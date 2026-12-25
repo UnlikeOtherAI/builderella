@@ -292,6 +292,13 @@ could not, without capturing or uploading anything.
 | `bella explain <id>` | Why a job is waiting, per machine, with suggestions. |
 | `bella env list`, `env show <id>`, `env renew <id>`, `env finish <id>` | Environments kept alive after a job. |
 
+When `bella submit`, `submit-build` or `mcp` runs in a T3 Code thread
+(`T3CODE_THREAD_ID` is set), the job records that thread as its session, so
+later results can say whether another thread already hit the same errors.
+
+`bella messages [--limit N]` (administrators) lists what the controller
+would tell threads and the owner about repeated failures. Nothing is sent.
+
 ### Warnings
 
 The controller tells submitters what stops a job, instead of leaving it to

@@ -250,7 +250,13 @@ pub fn submit_build(ctx: &Ctx, dir: &Path, path: &Path, doctor: bool) -> CliResu
             },
         );
     }
-    let receipt = work::submit_build(&ctx.blocking()?, dir, build, None).map_err(work_error)?;
+    let receipt = work::submit_build(
+        &ctx.blocking()?,
+        dir,
+        build,
+        crate::session::of_thread("cli"),
+    )
+    .map_err(work_error)?;
     ctx.out.print_json(&receipt);
     Ok(if receipt.error.is_some() {
         Exit::Refused
@@ -274,7 +280,8 @@ pub fn submit(ctx: &Ctx, args: &SubmitArgs) -> CliResult<Exit> {
         .idempotency_key
         .clone()
         .unwrap_or_else(bella_client::new_idempotency_key);
-    let submitted = work::submit(&client, &request, &key, None).map_err(work_error)?;
+    let submitted = work::submit(&client, &request, &key, crate::session::of_thread("cli"))
+        .map_err(work_error)?;
 
     for warning in &submitted.warnings {
         ctx.out.note(warning);

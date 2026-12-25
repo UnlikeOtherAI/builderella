@@ -58,7 +58,8 @@ async fn run_sweeps(app: &App) {
 }
 
 /// Search the output of failed jobs, so that the next failure can be
-/// compared with them. Starts with those an earlier process left behind.
+/// compared with them, and record what other threads and the owner would be
+/// told. Starts with those an earlier process left behind.
 pub(crate) async fn run_failure_index(app: App) {
     loop {
         // Taken before the query: a job that fails during it is seen next.
@@ -70,8 +71,21 @@ pub(crate) async fn run_failure_index(app: App) {
                         return;
                     }
                     let id = job.clone();
-                    if let Err(error) = app.db(move |ledger| ledger.index_failure(&id)).await {
-                        warn!(%error, job_id = %job, "failed job not indexed");
+                    let planned = app
+                        .db(move |ledger| {
+                            if ledger.index_failure(&id)? {
+                                ledger.plan_messages(&id)
+                            } else {
+                                Ok(0)
+                            }
+                        })
+                        .await;
+                    match planned {
+                        Ok(0) => {}
+                        Ok(planned) => {
+                            debug!(planned, job_id = %job, "messages recorded, not sent")
+                        }
+                        Err(error) => warn!(%error, job_id = %job, "failed job not indexed"),
                     }
                 }
             }

@@ -15,6 +15,7 @@ mod logging;
 mod mcp;
 mod output;
 mod service;
+mod session;
 mod work;
 mod worker;
 
@@ -102,6 +103,7 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
         Command::Explain(args) => jobs::explain(ctx, args),
         Command::Env(command) => jobs::env(ctx, command),
         Command::Reports => admin::reports(ctx),
+        Command::Messages(args) => admin::messages(ctx, args),
         Command::Fleet => admin::fleet(ctx),
         Command::Queue => admin::queue(ctx),
         Command::Machine(command) => admin::machine(ctx, command),

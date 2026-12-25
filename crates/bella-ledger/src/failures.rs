@@ -5,13 +5,14 @@
 //! returns words the build printed.
 
 use crate::db::{
-    Ctx, all_rows, count, exec, id, int, ms, opt_json, opt_row, opt_text, text, to_json, uint,
+    Ctx, all_rows, count, exec, id, int, ms, opt_json, opt_row, opt_text, text, time, to_json, uint,
 };
 use crate::evidence::{self, Evidence, Line};
 use crate::{Ledger, LedgerError, Result, jobs, logs};
+use bella_core::UnixMillis;
 use bella_core::api::{
     ErrorSummary, EvidenceLine, FailureEvidence, FailureHelp, FailureHistory, JobView,
-    PassedElsewhere, Warning, WarningCode, WarningScope,
+    PassedElsewhere, SessionInfo, Warning, WarningCode, WarningScope,
 };
 use bella_core::ids::{Digest, JobId, SnapshotId};
 use bella_core::job::{AD_HOC_RECIPE, CommandSpec, JobPhase, JobSpec, Outcome};
@@ -34,14 +35,14 @@ const EXHAUSTED: &str = "resources exhausted";
 
 /// How runs that share `signatures` ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Alike {
+pub(crate) enum Alike {
     Errors,
     TimedOut,
     Exhausted,
 }
 
 impl Alike {
-    fn of(signatures: &[String]) -> Self {
+    pub fn of(signatures: &[String]) -> Self {
         match signatures.first() {
             Some(s) if s.starts_with(TIMED_OUT) => Self::TimedOut,
             Some(s) if s == EXHAUSTED => Self::Exhausted,
@@ -49,7 +50,7 @@ impl Alike {
         }
     }
 
-    fn words(self) -> &'static str {
+    pub fn words(self) -> &'static str {
         match self {
             Self::Errors => "failed with the same errors",
             Self::TimedOut => "hit the time limit in the same step",
@@ -78,16 +79,16 @@ impl Searched {
 }
 
 /// What is kept about one failed job.
-struct Findings {
+pub(crate) struct Findings {
     step: Option<String>,
     errors: Option<ErrorSummary>,
     help: Option<FailureHelp>,
-    signatures: Vec<String>,
+    pub signatures: Vec<String>,
 }
 
 /// Jobs whose own work failed. An interruption, a cancellation or a
 /// rejection says nothing about the work.
-fn failed(job: &JobView) -> bool {
+pub(crate) fn failed(job: &JobView) -> bool {
     job.phase == JobPhase::Finished
         && matches!(
             job.outcome,
@@ -199,7 +200,7 @@ fn help(job: &JobView, found: &Searched) -> Option<FailureHelp> {
     })
 }
 
-fn stored(c: &Ctx<'_>, job: &JobId) -> Result<Option<Findings>> {
+pub(crate) fn stored(c: &Ctx<'_>, job: &JobId) -> Result<Option<Findings>> {
     let found = opt_row(
         c.conn,
         "SELECT step, errors, help FROM job_failures WHERE job_id = ?1",
@@ -227,15 +228,15 @@ fn stored(c: &Ctx<'_>, job: &JobId) -> Result<Option<Findings>> {
 
 /// Two jobs do the same work when they run the same recipe, or for jobs
 /// without one the same commands.
-struct Work {
-    key: String,
-    recipe: String,
+pub(crate) struct Work {
+    pub key: String,
+    pub recipe: String,
     /// The commands as stored, for ad-hoc jobs only.
-    steps: Option<String>,
+    pub steps: Option<String>,
 }
 
 impl Work {
-    fn of(spec: &JobSpec) -> Result<Self> {
+    pub fn of(spec: &JobSpec) -> Result<Self> {
         if !spec.is_ad_hoc() {
             return Ok(Self {
                 key: spec.recipe.clone(),
@@ -251,7 +252,7 @@ impl Work {
         })
     }
 
-    fn noun(&self) -> String {
+    pub fn noun(&self) -> String {
         match self.steps {
             Some(_) => "this command".into(),
             None => format!("`{}`", self.recipe),
@@ -259,16 +260,18 @@ impl Work {
     }
 }
 
-struct Match {
-    job: JobId,
-    snapshot: String,
-    machine: String,
-    finished_seq: u64,
+pub(crate) struct Match {
+    pub job: JobId,
+    pub snapshot: String,
+    pub machine: String,
+    pub finished_seq: u64,
+    pub finished_at: UnixMillis,
+    pub session: Option<SessionInfo>,
 }
 
 /// Earlier failures of the same work with every one of `signatures`, newest
 /// first.
-fn matches(
+pub(crate) fn matches(
     c: &Ctx<'_>,
     project: &str,
     work: &Work,
@@ -281,8 +284,9 @@ fn matches(
     }
     all_rows(
         c.conn,
-        "SELECT f.job_id, f.snapshot_id, m.name, f.finished_seq
+        "SELECT f.job_id, f.snapshot_id, m.name, f.finished_seq, f.finished_at, j.session
          FROM job_failures f JOIN machines m ON m.id = f.machine_id
+         JOIN jobs j ON j.id = f.job_id
          WHERE f.project_id = ?1 AND f.work_key = ?2 AND f.finished_seq < ?3
            AND f.finished_at >= ?4
            AND (SELECT COUNT(*) FROM job_error_signatures s WHERE s.job_id = f.job_id
@@ -303,6 +307,8 @@ fn matches(
                 snapshot: text(row, 1)?,
                 machine: text(row, 2)?,
                 finished_seq: uint(row, 3)?,
+                finished_at: time(row, 4)?,
+                session: opt_json(row, 5)?,
             })
         },
     )
@@ -329,7 +335,11 @@ fn passed(c: &Ctx<'_>, project: &str, work: &Work, after: u64, before: u64) -> R
 
 /// A run of exactly this job's source that succeeded, on another machine
 /// than the job's own if it had one.
-fn passed_elsewhere(c: &Ctx<'_>, job: &JobView, work: &Work) -> Result<Option<PassedElsewhere>> {
+pub(crate) fn passed_elsewhere(
+    c: &Ctx<'_>,
+    job: &JobView,
+    work: &Work,
+) -> Result<Option<PassedElsewhere>> {
     opt_row(
         c.conn,
         "SELECT j.id, m.name FROM jobs j
@@ -357,7 +367,7 @@ fn passed_elsewhere(c: &Ctx<'_>, job: &JobView, work: &Work) -> Result<Option<Pa
     )
 }
 
-fn finished_seq(c: &Ctx<'_>, job: &JobId) -> Result<Option<u64>> {
+pub(crate) fn finished_seq(c: &Ctx<'_>, job: &JobId) -> Result<Option<u64>> {
     Ok(opt_row(
         c.conn,
         "SELECT finished_seq FROM jobs WHERE id = ?1",
@@ -367,7 +377,7 @@ fn finished_seq(c: &Ctx<'_>, job: &JobId) -> Result<Option<u64>> {
     .flatten())
 }
 
-fn oldest_compared(c: &Ctx<'_>) -> i64 {
+pub(crate) fn oldest_compared(c: &Ctx<'_>) -> i64 {
     ms(c.now).saturating_sub(i64::try_from(MEMORY.as_millis()).unwrap_or(i64::MAX))
 }
 
@@ -412,10 +422,19 @@ fn history(
             None => false,
         },
         passed_elsewhere,
+        other_session: earlier
+            .iter()
+            .find(|m| is_other_session(m.session.as_ref(), job.session.as_ref()))
+            .map(|m| m.job.clone()),
         message: String::new(),
     };
     history.message = describe(Alike::of(&found.signatures), work, &history);
     Ok(Some(history))
+}
+
+/// Both are known and differ.
+pub(crate) fn is_other_session(a: Option<&SessionInfo>, b: Option<&SessionInfo>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a.id != b.id)
 }
 
 fn ordinal(n: u32) -> String {
@@ -462,6 +481,9 @@ fn describe(alike: Alike, work: &Work, history: &FailureHistory) -> String {
         }
         if history.passed_between {
             parts.push("It passed in between, possibly with other source.".into());
+        }
+        if let Some(other) = &history.other_session {
+            parts.push(format!("Another session hit it too, in {other}."));
         }
     }
     match &history.passed_elsewhere {

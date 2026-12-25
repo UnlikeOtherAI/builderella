@@ -5,10 +5,10 @@ use crate::error::ClientError;
 use bella_core::api::{
     ArtifactView, CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse,
     EnvironmentView, ExplainResponse, FailureEvidence, FleetOverview, IDEMPOTENCY_HEADER, JobView,
-    ListJobsQuery, LogPage, LogQuery, MachineView, MissingObjectsRequest, MissingObjectsResponse,
-    PairingCodeResponse, PlanRequest, PlanResponse, ProjectPolicy, ProjectView, QueueView,
-    RegisterSnapshotRequest, SnapshotView, SubmitJobRequest, TokenResponse, UpdateMachineRequest,
-    WaitQuery, WaitResponse, WhoAmI,
+    ListJobsQuery, ListMessagesQuery, LogPage, LogQuery, MachineView, MissingObjectsRequest,
+    MissingObjectsResponse, PairingCodeResponse, PlanRequest, PlanResponse, PlannedMessage,
+    ProjectPolicy, ProjectView, QueueView, RegisterSnapshotRequest, SnapshotView, SubmitJobRequest,
+    TokenResponse, UpdateMachineRequest, WaitQuery, WaitResponse, WhoAmI,
 };
 use bella_core::{EnvironmentId, JobId, MachineId, SnapshotId};
 use reqwest::Method;
@@ -274,6 +274,16 @@ impl Client {
     pub async fn job_evidence(&self, id: &JobId) -> Result<FailureEvidence, ClientError> {
         let url = self.endpoint(&["jobs", id.as_str(), "evidence"])?;
         self.json(&Call::new(Method::GET, url)).await
+    }
+
+    /// `GET /messages`: what the controller would have told threads and
+    /// the owner (admin).
+    pub async fn planned_messages(
+        &self,
+        query: &ListMessagesQuery,
+    ) -> Result<Vec<PlannedMessage>, ClientError> {
+        let url = self.endpoint(&["messages"])?;
+        self.json(&Call::new(Method::GET, url).query(query)?).await
     }
 
     /// `GET /jobs/{id}/artifacts`.

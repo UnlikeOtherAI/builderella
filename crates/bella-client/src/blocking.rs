@@ -8,10 +8,10 @@ use crate::object_store::HttpObjectStore;
 use bella_core::api::{
     ArtifactView, CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse,
     EnvironmentView, EventRecord, ExplainResponse, FailureEvidence, FleetOverview, JobView,
-    ListJobsQuery, LogPage, LogQuery, MachineView, MissingObjectsRequest, MissingObjectsResponse,
-    PairingCodeResponse, PlanRequest, PlanResponse, ProjectPolicy, ProjectView, QueueView,
-    RegisterSnapshotRequest, SnapshotView, SubmitJobRequest, TokenResponse, UpdateMachineRequest,
-    WaitQuery, WaitResponse, WhoAmI,
+    ListJobsQuery, ListMessagesQuery, LogPage, LogQuery, MachineView, MissingObjectsRequest,
+    MissingObjectsResponse, PairingCodeResponse, PlanRequest, PlanResponse, PlannedMessage,
+    ProjectPolicy, ProjectView, QueueView, RegisterSnapshotRequest, SnapshotView, SubmitJobRequest,
+    TokenResponse, UpdateMachineRequest, WaitQuery, WaitResponse, WhoAmI,
 };
 use bella_core::{EnvironmentId, JobId, MachineId, SnapshotId};
 use bella_net::{ClientCredentials, ControllerUrl, Fingerprint};
@@ -216,6 +216,7 @@ blocking_calls! {
     fn unpin_queue(&self) -> bella_core::api::UnpinQueueResponse;
     fn job_logs(&self, id: &JobId, query: &LogQuery) -> LogPage;
     fn job_evidence(&self, id: &JobId) -> FailureEvidence;
+    fn planned_messages(&self, query: &ListMessagesQuery) -> Vec<PlannedMessage>;
     fn job_artifacts(&self, id: &JobId) -> Vec<ArtifactView>;
     fn explain_job(&self, id: &JobId) -> ExplainResponse;
     fn environments(&self) -> Vec<EnvironmentView>;

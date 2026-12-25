@@ -11,6 +11,7 @@ mod jobs;
 mod lifecycle;
 mod logs;
 mod machines;
+mod messages;
 mod persistence;
 mod projects;
 mod randomized;

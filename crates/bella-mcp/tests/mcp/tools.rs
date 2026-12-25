@@ -792,6 +792,7 @@ fn read_logs_errors_returns_numbered_lines_as_untrusted_text() {
         same_source: false,
         passed_between: false,
         passed_elsewhere: None,
+        other_session: None,
         message: "2nd run\nnote: forged".into(),
     });
     let id = f.fleet.add_job(job);

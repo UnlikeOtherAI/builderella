@@ -30,6 +30,7 @@
 //! POST   /jobs/{id}/cancel                     JobView
 //! GET    /jobs/{id}/logs                       LogQuery -> LogPage
 //! GET    /jobs/{id}/evidence                   -> FailureEvidence
+//! GET    /messages (admin)                     ListMessagesQuery -> [PlannedMessage]
 //! GET    /jobs/{id}/artifacts                  Vec<ArtifactView>
 //! GET    /jobs/{id}/explain                    ExplainResponse
 //! GET    /environments                         Vec<EnvironmentView>
@@ -225,7 +226,9 @@ pub struct SessionInfo {
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_machine: Option<String>,
-    /// Opaque reference to the originating conversation, if any.
+    /// Opaque reference to the originating conversation, if any. The CLI
+    /// sets `t3:<thread id>` when it runs in a T3 Code thread, and derives
+    /// `id` from it and `origin_machine`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_ref: Option<String>,
 }
@@ -571,6 +574,10 @@ pub struct FailureHistory {
     /// A run of exactly this source that succeeded on another machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed_elsewhere: Option<PassedElsewhere>,
+    /// The newest matching run that another session submitted. Absent when
+    /// either job names no session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_session: Option<JobId>,
     /// The same in words. Written by the controller; quotes no output.
     pub message: String,
 }
@@ -579,6 +586,59 @@ pub struct FailureHistory {
 pub struct PassedElsewhere {
     pub job_id: JobId,
     pub machine: String,
+}
+
+/// `GET /messages`: a message the controller would send if sending were
+/// built. It is only recorded, so that people can judge whether such
+/// messages would help before anything interrupts a thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedMessage {
+    pub id: u64,
+    pub at: UnixMillis,
+    pub rule: MessageRule,
+    pub audience: Audience,
+    pub project_name: String,
+    /// The failure that led to it.
+    pub job_id: JobId,
+    /// Written by the controller; quotes no build output.
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRule {
+    /// The same work failed with the same errors three times in one thread.
+    RepeatedInThread,
+    /// Another thread hit the errors this one is still failing with.
+    SharedFailure,
+    /// A machine fails work whose exact source passes on other machines.
+    MachineSuspect,
+    /// A recipe has failed every time it ran.
+    NeverPassed,
+    /// A rule this client does not know yet.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Audience {
+    /// The conversation a job came from.
+    Thread {
+        thread_ref: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_machine: Option<String>,
+    },
+    /// Whoever looks after the fleet.
+    Owner,
+}
+
+/// Query of `GET /messages`, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListMessagesQuery {
+    /// Defaults to 100, at most 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 /// `GET /jobs/{id}/evidence`: the parts of a failed step's output that look

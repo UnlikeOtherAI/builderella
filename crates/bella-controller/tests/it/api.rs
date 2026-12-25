@@ -978,7 +978,9 @@ async fn adaptive_load_backs_off_on_expired_offer_and_persists_across_restart() 
 
 #[tokio::test]
 async fn failures_are_searched_compared_and_announced_to_the_next_submitter() {
-    use bella_core::api::{FailureEvidence, JobView, WarningCode};
+    use bella_core::api::{
+        Audience, FailureEvidence, JobView, MessageRule, PlannedMessage, SessionInfo, WarningCode,
+    };
     use bella_core::job::Outcome;
 
     let harness = Harness::start().await;
@@ -993,9 +995,15 @@ async fn failures_are_searched_compared_and_announced_to_the_next_submitter() {
         let snapshot = harness
             .snapshot(&developer, "app", &[("a", source.as_bytes())])
             .await;
-        let job: JobView = developer
-            .post("/jobs", &request("app", snapshot, spec()))
-            .await;
+        let mut submission = request("app", snapshot, spec());
+        submission.session = Some(SessionInfo {
+            id: bella_core::SessionId::derive(source.as_bytes()),
+            label: None,
+            agent: None,
+            origin_machine: Some("desk".into()),
+            thread_ref: Some(format!("t3:thread-{source}")),
+        });
+        let job: JobView = developer.post("/jobs", &submission).await;
         assert!(job.warnings.is_empty(), "{:?}", job.warnings);
         let offer = worker.start_next().await;
         worker
@@ -1020,6 +1028,33 @@ async fn failures_are_searched_compared_and_announced_to_the_next_submitter() {
         (2, Some(jobs[0].clone()))
     );
     assert_eq!(second.failure_errors.unwrap().first_line, 2);
+    assert_eq!(history.other_session, Some(jobs[0].clone()));
+
+    // What the first thread would be told is recorded, for administrators.
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    let messages = loop {
+        let messages: Vec<PlannedMessage> = harness.admin_api().get("/messages").await;
+        if !messages.is_empty() {
+            break messages;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].rule, MessageRule::SharedFailure);
+    assert_eq!(messages[0].job_id, jobs[1]);
+    assert_eq!(
+        messages[0].audience,
+        Audience::Thread {
+            thread_ref: "t3:thread-one".into(),
+            origin_machine: Some("desk".into()),
+        }
+    );
+    let refusal = developer
+        .try_get::<Vec<PlannedMessage>>("/messages")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.error.code, ErrorCode::Forbidden);
 
     let viewer = harness.api(&harness.token(Role::Viewer).await);
     let evidence: FailureEvidence = viewer.get(&format!("/jobs/{}/evidence", jobs[1])).await;

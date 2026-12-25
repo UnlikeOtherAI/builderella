@@ -62,6 +62,7 @@ mod identity;
 mod jobs;
 mod logs;
 mod machines;
+mod messages;
 mod phase;
 pub mod profile;
 mod projects;

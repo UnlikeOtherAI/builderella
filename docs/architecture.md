@@ -299,6 +299,14 @@ warns the next submitter; `failure_evidence` quotes the lines and is
 computed on request. The controller indexes after each release and, at
 start, what it missed.
 
+`plan_messages` then records what threads and the owner would be told about
+the failure: this thread has failed alike three times, another thread hits
+the errors you are still failing with, this machine fails sources that pass
+elsewhere, this recipe has never passed. Each is recorded once
+(`planned_messages`, the newest 1000), and nothing sends them: a message
+interrupts a thread, and one that waits for a person's answer would take it
+for the answer. `GET /messages` lets administrators judge them first.
+
 `with_transaction` and component-scoped migrations
 (`apply_component_migrations`) let `bella-cloud` keep its tables in the
 same database.

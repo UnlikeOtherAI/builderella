@@ -246,6 +246,40 @@ pub fn reports(ctx: &Ctx) -> CliResult<Exit> {
     Ok(Exit::Success)
 }
 
+pub fn messages(ctx: &Ctx, args: &crate::cli::MessagesArgs) -> CliResult<Exit> {
+    use bella_core::api::{Audience, ListMessagesQuery};
+    let messages = ctx.blocking()?.planned_messages(&ListMessagesQuery {
+        limit: Some(args.limit),
+    })?;
+    ctx.out.emit(&messages, || {
+        if messages.is_empty() {
+            return "No messages recorded.".into();
+        }
+        let mut lines = vec!["Recorded only: none of these was sent.".to_string()];
+        for message in &messages {
+            let to = match &message.audience {
+                Audience::Owner => "you".to_string(),
+                Audience::Thread {
+                    thread_ref,
+                    origin_machine,
+                } => format!(
+                    "thread {thread_ref} on {}",
+                    origin_machine.as_deref().unwrap_or("an unnamed machine")
+                ),
+            };
+            lines.push(format!(
+                "\n{}  {}  {}  to {to}\n  {}",
+                crate::output::utc(message.at),
+                message.project_name,
+                wire_name(&message.rule),
+                message.text
+            ));
+        }
+        lines.join("\n")
+    });
+    Ok(Exit::Success)
+}
+
 pub fn fleet(ctx: &Ctx) -> CliResult<Exit> {
     let client = ctx.blocking()?;
     let fleet = client.fleet()?;

@@ -163,6 +163,8 @@ fn isolate(command: &mut Command, root: &Path) {
         .env("LOCALAPPDATA", home.join("AppData").join("Local"))
         .env("BELLA_CREDENTIALS", root.join("credentials.json"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        // The machine that runs the tests may itself be driven by T3 Code.
+        .env_remove("T3CODE_THREAD_ID")
         .env_remove("BELLA_SERVICE_NAME")
         .env_remove("RUST_LOG");
 }

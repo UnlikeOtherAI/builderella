@@ -16,8 +16,8 @@ use axum::http::HeaderMap;
 use bella_core::ErrorCode;
 use bella_core::api::{
     ArtifactView, ExplainResponse, FailureEvidence, IDEMPOTENCY_HEADER, JobView, ListJobsQuery,
-    LogPage, LogQuery, PlacementOption, PlanRequest, PlanResponse, ProjectPolicy, SubmissionKind,
-    SubmitJobRequest, WaitQuery, WaitResponse,
+    ListMessagesQuery, LogPage, LogQuery, PlacementOption, PlanRequest, PlanResponse,
+    PlannedMessage, ProjectPolicy, SubmissionKind, SubmitJobRequest, WaitQuery, WaitResponse,
 };
 use bella_core::ids::JobId;
 use bella_core::job::{
@@ -487,6 +487,19 @@ pub(crate) async fn evidence(
     let id: JobId = parse_id(&id)?;
     Ok(Json(
         app.db(move |ledger| ledger.failure_evidence(&id)).await?,
+    ))
+}
+
+/// `GET /messages`: what the controller would have told threads and the
+/// owner (administrators only: it covers every project).
+pub(crate) async fn messages(
+    State(app): State<App>,
+    _admin: crate::auth::Admin,
+    ApiQuery(query): ApiQuery<ListMessagesQuery>,
+) -> ApiResult<Json<Vec<PlannedMessage>>> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    Ok(Json(
+        app.db(move |ledger| ledger.planned_messages(limit)).await?,
     ))
 }
 

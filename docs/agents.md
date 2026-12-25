@@ -161,8 +161,9 @@ Arguments worth knowing:
    `read_logs` in between shows progress.
 4. On failure, `read_logs` with `errors: true` shows what went wrong.
    `get_job` names the failing step and exit code, and `failure_history`
-   says whether earlier runs failed with the same errors and whether the
-   same source passed on another machine. If the job stays queued, `explain_queue` says why.
+   says whether earlier runs failed with the same errors, whether another
+   T3 Code thread submitted one of them and whether the same source passed on
+   another machine. If the job stays queued, `explain_queue` says why.
    `submit_job`, `submit_build`, `get_job`, `wait_job`, `build_status` and
    `list_fleet` return a `warnings` array of lines, each with its fix, when
    a job cannot make progress: no machine can ever run it, every machine

@@ -82,6 +82,9 @@ pub enum Command {
     Fleet,
     /// List running jobs with output or resource findings and active placement warnings.
     Reports,
+    /// List the messages the controller would send to agent threads and to
+    /// you about repeated failures (administrators). Nothing is sent
+    Messages(MessagesArgs),
     /// Queued jobs and fair-share standing.
     Queue,
     /// Inspect and administer one machine.
@@ -547,6 +550,13 @@ pub struct LogsArgs {
     /// like errors, numbered, with some context and the end.
     #[arg(long, conflicts_with_all = ["follow", "step", "tail"])]
     pub errors: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MessagesArgs {
+    /// At most this many, newest first.
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
 }
 
 #[derive(Debug, Args)]
