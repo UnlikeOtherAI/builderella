@@ -979,8 +979,10 @@ async fn adaptive_load_backs_off_on_expired_offer_and_persists_across_restart() 
 #[tokio::test]
 async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
     use bella_core::api::{OptimizationCode, PlanRequest, PlanResponse};
+    use bella_core::job::{CleanupState, JobPhase, Outcome};
     use bella_core::platform::{Arch, Os, Platform};
     use bella_core::protocol::{AttemptEvent, ScopeIdentity, ScopeKind, UsageSummary};
+    use bella_core::resources::{ResourceEnvelope, ResourceVector};
 
     let harness = Harness::start().await;
     let mut worker = harness.worker("builder-one").await;
