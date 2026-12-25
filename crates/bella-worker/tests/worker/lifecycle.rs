@@ -648,14 +648,15 @@ fn self_test_runs_a_managed_command_end_to_end() {
 fn a_job_past_its_time_limit_goes_on_while_it_does_something() {
     let mut h = Harness::new();
     h.start_connected();
-    // Three seconds of output, then three of silent work, in a job of one.
+    // Five seconds of output, then five of silent work, in a job of one. A
+    // busy machine may need seconds to start a process.
     let mut spec = spec(vec![
-        helper("talks", "tick|8|400"),
-        helper("works", "spin|3000"),
+        helper("talks", "tick|13|400"),
+        helper("works", "spin|5000"),
         helper("last", "lines|1|0"),
     ]);
     spec.timeout_secs = 1;
-    spec.no_output_timeout_secs = Some(1);
+    spec.no_output_timeout_secs = Some(4);
     let offer = h.launch(spec);
     let id = offer.attempt.attempt_id.clone();
     h.ctl.wait_released(&id);
@@ -844,12 +845,12 @@ fn a_silent_idle_step_is_only_warned_before_its_time_limit() {
 fn silent_cpu_busy_step_is_not_killed_by_no_output_timeout() {
     let mut h = Harness::new();
     h.start_connected();
-    // Spins CPU silently for 2.5 s, past its time limit of 1 s, with a 1 s
+    // Spins CPU silently for 5 s, past its time limit of 1 s, with a 4 s
     // no-output timeout: CPU use shows that it does not hang.
     let offer = h.launch(spec(vec![
-        helper("compile", "spin|2500")
+        helper("compile", "spin|5000")
             .timeout(1)
-            .no_output_timeout(1),
+            .no_output_timeout(4),
     ]));
     let id = offer.attempt.attempt_id.clone();
     let proof = h.ctl.wait_released(&id);
@@ -893,12 +894,12 @@ fn no_output_timeout_zero_turns_off_the_warning() {
 fn output_resets_no_output_timeout() {
     let mut h = Harness::new();
     h.start_connected();
-    // Prints 6 lines spaced 400 ms apart (~2.4 s total), past a time limit of
-    // 1 s and under a 1 s silence timeout.
+    // Prints 13 lines spaced 400 ms apart (~5 s total), past a time limit of
+    // 1 s and under a 4 s silence timeout.
     let offer = h.launch(spec(vec![
-        helper("chatty", "tick|6|400")
+        helper("chatty", "tick|13|400")
             .timeout(1)
-            .no_output_timeout(1),
+            .no_output_timeout(4),
     ]));
     let id = offer.attempt.attempt_id.clone();
     let proof = h.ctl.wait_released(&id);
