@@ -336,19 +336,20 @@ fn machine_detail(machine: &MachineView) -> String {
     let mut lines = vec![machine_line(machine)];
     let os = &machine.inventory.os;
     lines.push(format!(
-        "  {} {} ({}), {} logical CPUs, {} memory",
+        "  {} {} ({}), {} logical CPUs, {} memory, worker {}",
         os.platform,
         os.os_version,
         os.hostname,
         machine.inventory.hardware.logical_cpus,
-        crate::output::human_bytes(machine.inventory.hardware.memory_bytes)
+        crate::output::human_bytes(machine.inventory.hardware.memory_bytes),
+        machine.inventory.worker_version
     ));
     let policy = &machine.policy;
     if let Some(parent) = &policy.physical_host {
         lines.push(format!("  shares physical budget with {parent}"));
     }
     lines.push(format!(
-        "  policy revision {}: {}, builds {}, foreground {}% CPU / {}% memory, low priority {}",
+        "  policy revision {}: {}, builds {}, standby {}, foreground {}% CPU / {}% memory, low priority {}",
         policy.revision,
         wire_name(&policy.profile),
         if policy.accept_builds {
@@ -356,6 +357,7 @@ fn machine_detail(machine: &MachineView) -> String {
         } else {
             "refused"
         },
+        policy.standby,
         policy.foreground_cpu_percent,
         policy.foreground_memory_percent,
         policy.low_priority
@@ -531,6 +533,9 @@ fn patched_policy(
     if let Some(value) = args.accept_builds {
         policy.accept_builds = value;
     }
+    if let Some(value) = args.standby {
+        policy.standby = value;
+    }
     for (flag, value) in [
         ("foreground-cpu", args.foreground_cpu),
         ("foreground-memory", args.foreground_memory),
@@ -691,7 +696,7 @@ fn patched_project(mut policy: ProjectPolicy, args: &ProjectSetArgs) -> ProjectP
 }
 
 pub fn version(ctx: &Ctx) -> CliResult<Exit> {
-    let binary = env!("CARGO_PKG_VERSION");
+    let binary = bella_core::BUILD_VERSION;
     let controller = match ctx.try_credentials() {
         Ok(Some(credentials)) => match BlockingClient::from_credentials(&credentials)
             .and_then(|client| client.version())
