@@ -185,6 +185,7 @@ fn code_name(code: WarningCode) -> &'static str {
         WarningCode::MachineOffline => "machine_offline",
         WarningCode::ProjectQueueBacklog => "project_queue_backlog",
         WarningCode::WorkerVersionDrift => "worker_version_drift",
+        WarningCode::UnhealthyCapabilities => "unhealthy_capabilities",
         // A note to one submitter, never sent as an alert.
         WarningCode::RepeatedFailure => "repeated_failure",
         WarningCode::Other => "other",

@@ -254,6 +254,20 @@ fn is_absent_alias(program: &Path) -> bool {
             .any(|part| part.as_os_str().eq_ignore_ascii_case("WindowsApps"))
 }
 
+/// Corepack (`corepack enable`) installs shims for `yarn` and `pnpm` even when
+/// a package manager has never been prepared locally. Probes run with
+/// `COREPACK_ENABLE_NETWORK=0`, so an uncached shim exits nonzero reporting
+/// that network access is disabled; treat it as absent rather than `Unhealthy`.
+fn is_uncached_corepack_shim(name: &str, output: &CommandOutput) -> bool {
+    if !matches!(name, "yarn" | "pnpm") || output.success {
+        return false;
+    }
+    let text = output.combined();
+    text.contains("Network access disabled by the environment")
+        || text.contains("can't reach npm repository")
+        || text.contains("COREPACK_ENABLE_NETWORK")
+}
+
 /// Detect one command-line tool.
 ///
 /// The first of `programs` found on the search path is run with `args`.
@@ -280,6 +294,7 @@ fn tool(
                 Some(version) if output.success => installed(name, version),
                 Some(version) => unhealthy(name, Some(version), &output.status_text()),
                 None if is_absent_alias(&path) => continue,
+                None if is_uncached_corepack_shim(name, &output) => continue,
                 None => unhealthy(name, None, &failure_reason(&output)),
             },
             Err(failure) => unhealthy(name, None, &failure.to_string()),
@@ -1354,6 +1369,24 @@ mod tests {
             ..requirement("python")
         };
         assert!(python_two.check(&found).is_ok());
+    }
+
+    #[test]
+    fn uncached_corepack_yarn_shim_is_treated_as_absent() {
+        let (_dir, context) = fake_tool(
+            "yarn",
+            "echo Network access disabled by the environment >&2\nexit 1",
+        );
+        assert!(detect_yarn(&context).is_empty());
+    }
+
+    #[test]
+    fn genuinely_broken_yarn_remains_unhealthy() {
+        let (_dir, context) = fake_tool("yarn", "echo unexpected syntax error >&2\nexit 1");
+        let found = detect_yarn(&context);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "yarn");
+        assert_eq!(found[0].state, CapabilityState::Unhealthy);
     }
 
     #[test]

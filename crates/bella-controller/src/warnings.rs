@@ -11,6 +11,7 @@ use bella_core::api::{JobView, MachineView, Warning, WarningCode, WarningScope};
 use bella_core::ids::JobId;
 use bella_core::job::{JobPhase, QueueReason, QueueReasonCode as Code};
 use bella_core::machine::{AvailabilityFlag, MachineLifecycle, MachineProfile};
+use bella_core::platform::CapabilityState;
 use bella_ledger::{Ledger, LedgerError};
 use std::time::Duration;
 
@@ -370,6 +371,9 @@ pub(crate) fn for_fleet(
     if let Some(drift) = version_drift_warning(machines, crate::http::CONTROLLER_VERSION) {
         warnings.push(drift);
     }
+    if let Some(unhealthy) = unhealthy_capabilities_warning(machines) {
+        warnings.push(unhealthy);
+    }
     warnings
 }
 
@@ -428,6 +432,55 @@ pub(crate) fn version_drift_warning(
         ),
         jobs: Vec::new(),
         machines: drifted.iter().map(|(m, _)| m.name.clone()).collect(),
+        since: None,
+    })
+}
+
+pub(crate) fn unhealthy_capabilities_warning(machines: &[MachineView]) -> Option<Warning> {
+    let mut affected: Vec<(&MachineView, Vec<&str>)> = machines
+        .iter()
+        .filter(|m| m.connected && m.lifecycle == MachineLifecycle::Ready)
+        .filter_map(|m| {
+            let mut caps: Vec<&str> = m
+                .inventory
+                .capabilities
+                .iter()
+                .filter(|cap| cap.state == CapabilityState::Unhealthy)
+                .map(|cap| cap.name.as_str())
+                .collect();
+            caps.sort_unstable();
+            caps.dedup();
+            (!caps.is_empty()).then_some((m, caps))
+        })
+        .collect();
+    if affected.is_empty() {
+        return None;
+    }
+    affected.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    let named: Vec<String> = affected
+        .iter()
+        .map(|(m, caps)| format!("{} ({})", m.name, caps.join(", ")))
+        .collect();
+    let count = affected.len();
+    let (noun, verb) = if count == 1 {
+        ("machine", "reports")
+    } else {
+        ("machines", "report")
+    };
+    Some(Warning {
+        scope: WarningScope::Fleet,
+        code: WarningCode::UnhealthyCapabilities,
+        message: format!(
+            "{count} connected {noun} {verb} unhealthy capabilities: {}",
+            listed(&named)
+        ),
+        fix: Some(
+            "inspect each host's probe error with `bella machine show <name>` (or `bella --json fleet`) \
+             and repair or restart the affected service/toolchain"
+                .into(),
+        ),
+        jobs: Vec::new(),
+        machines: affected.iter().map(|(m, _)| m.name.clone()).collect(),
         since: None,
     })
 }
@@ -768,5 +821,51 @@ mod tests {
             "{}",
             warning.message
         );
+    }
+
+    #[test]
+    fn unhealthy_capabilities_warning_flags_connected_ready_machines() {
+        let mut minis: MachineView = serde_json::from_value(json!({
+            "id": bella_core::MachineId::derive(b"minis"),
+            "name": "minis",
+            "lifecycle": "ready",
+            "connected": true,
+            "flags": [],
+            "policy": bella_core::machine::MachinePolicy::defaults_for(MachineProfile::DedicatedBuilder),
+            "inventory": {
+                "revision": 1,
+                "hardware": { "logical_cpus": 8, "memory_bytes": 16_000_000_000u64, "disks": [], "gpus": [] },
+                "os": { "platform": { "os": "windows", "arch": "x86_64" }, "os_version": "10", "kernel": "10", "hostname": "minis" },
+                "capabilities": [
+                    { "name": "docker", "state": "unhealthy", "attributes": { "error": "daemon stopped" } },
+                    { "name": "pnpm", "version": "11.8.0", "state": "installed", "attributes": {} }
+                ],
+                "executors": [],
+                "worker_version": "0.1.0+abc1234"
+            },
+            "last_seen_at": NOW,
+            "local_control": { "paused": false, "draining": false },
+            "managed_ceiling": { "cpu_milli": 8000, "memory_bytes": 12_000_000_000u64, "disk_bytes": 0 },
+            "reserved": { "cpu_milli": 0, "memory_bytes": 0, "disk_bytes": 0 },
+            "enforcement": { "cpu": "hard", "memory": "hard", "process_tree": "hard", "process_count": "hard", "disk": "advisory", "verified": true, "notes": [] },
+            "attempts": []
+        }))
+        .expect("machine view");
+        let mut offline = minis.clone();
+        offline.name = "offline-box".into();
+        offline.connected = false;
+
+        let warning = unhealthy_capabilities_warning(&[minis.clone(), offline])
+            .expect("connected machine with unhealthy capability should warn");
+        assert_eq!(warning.code, WarningCode::UnhealthyCapabilities);
+        assert_eq!(warning.machines, vec!["minis".to_string()]);
+        assert!(
+            warning.message.contains("minis (docker)"),
+            "{}",
+            warning.message
+        );
+
+        minis.inventory.capabilities.retain(|c| c.name != "docker");
+        assert!(unhealthy_capabilities_warning(&[minis]).is_none());
     }
 }

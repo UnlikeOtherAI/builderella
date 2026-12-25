@@ -204,10 +204,16 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
         }
     }
 
-    // 3. Single-host pin detection (when spec is loaded).
-    if let Some(spec) = &job.spec
-        && let PlacementChoice::Machine { machine } = &spec.placement
-    {
+    // 3. Single-host pin detection (from full spec or list-view pinned_machine).
+    let pinned_machine = job
+        .spec
+        .as_ref()
+        .and_then(|spec| match &spec.placement {
+            PlacementChoice::Machine { machine } => Some(machine.as_str()),
+            _ => None,
+        })
+        .or(job.pinned_machine.as_deref());
+    if let Some(machine) = pinned_machine {
         hints.push(OptimizationHint {
             code: OptimizationCode::SingleHostPin,
             severity: OptimizationSeverity::Warning,
@@ -475,5 +481,19 @@ mod tests {
         assert_eq!(warns.len(), 1);
         assert_eq!(warns[0].code, WarningCode::ProjectQueueBacklog);
         assert_eq!(warns[0].jobs, vec![older1.id, older2.id]);
+    }
+
+    #[test]
+    fn flags_single_host_pin_without_loaded_spec() {
+        let mut job = make_job("pin1", "nessie", "calendar-check", "queued", 30_000);
+        job.spec = None;
+        job.pinned_machine = Some("server1".into());
+        annotate_job(&mut job, UnixMillis(NOW));
+        let pin = job
+            .optimization_hints
+            .iter()
+            .find(|h| h.code == OptimizationCode::SingleHostPin)
+            .expect("single_host_pin hint should appear on list views");
+        assert!(pin.message.contains("server1"), "{}", pin.message);
     }
 }
