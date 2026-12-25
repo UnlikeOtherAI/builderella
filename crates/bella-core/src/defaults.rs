@@ -32,6 +32,9 @@ pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(120);
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Default silence limit for a task step that produces no output while CPU-idle.
 pub const NO_OUTPUT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a queued job that no enrolled machine can ever run stays queued
+/// before the controller automatically rejects it.
+pub const NEVER_RUNNABLE_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Interactive environment lease defaults.
 pub const ENV_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);

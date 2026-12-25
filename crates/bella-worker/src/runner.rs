@@ -115,8 +115,32 @@ pub(crate) fn recover(core: &Arc<Core>, record: AttemptRecord, detail: &str, pro
         }
     }
     core.events_pending(&attempt.attempt_id);
-    finish_cleanup(core, &handle, &[], proven);
-    handle.busy.store(false, Ordering::SeqCst);
+    // Run startup cleanup on a background thread so deleting large workspaces
+    // (such as `node_modules` on Windows) never blocks the worker from
+    // connecting and reconciling with the controller. The handle stays
+    // registered in `Cleaning`/`Quarantined` with `busy = true` until cleanup
+    // finishes and releases the reservation.
+    let thread_core = core.clone();
+    let thread_handle = handle.clone();
+    let owned_proven = proven.map(str::to_string);
+    let spawned = std::thread::Builder::new()
+        .name(format!("bella-recover-{}", short_id(handle.id())))
+        .spawn(move || {
+            finish_cleanup(&thread_core, &thread_handle, &[], owned_proven.as_deref());
+            thread_handle.busy.store(false, Ordering::SeqCst);
+        });
+    match spawned {
+        Ok(thread) => core.adopt_thread(thread),
+        Err(error) => {
+            tracing::warn!(
+                attempt = %attempt.attempt_id,
+                %error,
+                "could not spawn recovery cleanup thread; running synchronously"
+            );
+            finish_cleanup(core, &handle, &[], proven);
+            handle.busy.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Try the cleanup of a quarantined attempt again, on a thread of its own.

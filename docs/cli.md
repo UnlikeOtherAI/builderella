@@ -300,10 +300,11 @@ the job is queued and something is wrong; `bella fleet` carries the fleet's.
 
 | `code` | Scope | When |
 | --- | --- | --- |
-| `never_runnable` | job | No enrolled machine can ever run the job as submitted: a capability no machine has, a platform the fleet lacks, a machine pin, a request larger than any machine. |
+| `never_runnable` | job | No enrolled machine can ever run the job as submitted: a capability no machine has, a platform the fleet lacks, a machine pin, a request larger than any machine. After 5 minutes without change, the controller automatically rejects the job (`Outcome::Rejected`) with the blockers and fix. |
 | `no_machine_online` | job | Every machine that could run the job is out of contact. |
 | `queued_too_long` | job | The job has waited longer than `--warn-queued-after`. |
-| `machine_offline` | fleet | An enrolled machine has been out of contact longer than `--warn-offline-after`. |
+| `machine_offline` | fleet | An enrolled machine (not portable, cloud, or `--standby true`) has been out of contact longer than `--warn-offline-after`. |
+| `worker_version_drift` | fleet | One or more connected workers report a different build version than the controller. |
 
 Each warning has a `message`, a `fix` (what to change, and whether the job
 then starts by itself or must be resubmitted), the `since` time and, for
@@ -326,7 +327,7 @@ controller also pushes them as they start and stop
 | `bella machine rename <machine> <name>` | Administrators. |
 | `bella machine drain <machine>`, `undrain <machine>` | Administrators. Stop or resume offering new work. |
 | `bella machine retire <machine>` | Administrators. Stop offering work and revoke the machine's credentials. |
-| `bella machine policy <machine> [flags]` | Administrators. `--profile`, `--accept-builds true\|false`, `--foreground-cpu PERCENT`, `--foreground-memory PERCENT`, `--max-concurrent N` (0 removes the limit), `--low-priority true\|false`, `--max-disconnected DURATION`, `--disk-floor SIZE` (free space always kept on the work volume, default 50 GiB), `--disk-floor-percent PERCENT` (also keep this share free; the larger applies; 0, the default, turns it off), `--dedicate RULE` (repeat; restrict the machine to matching workloads such as `platform:macos`, `target:ios`, `capability:xcode`, `pool:apple`, or `pinned`), `--clear-dedication`, `--pool POOL` / `--clear-pools`, `--allow-project PROJECT` / `--allow-all-projects`. |
+| `bella machine policy <machine> [flags]` | Administrators. `--profile`, `--accept-builds true\|false`, `--standby true\|false` (intentionally powered-off machine kept enrolled without `machine_offline` warnings), `--foreground-cpu PERCENT`, `--foreground-memory PERCENT`, `--max-concurrent N` (0 removes the limit), `--low-priority true\|false`, `--max-disconnected DURATION`, `--disk-floor SIZE` (free space always kept on the work volume, default 50 GiB), `--disk-floor-percent PERCENT` (also keep this share free; the larger applies; 0, the default, turns it off), `--dedicate RULE` (repeat; restrict the machine to matching workloads such as `platform:macos`, `target:ios`, `capability:xcode`, `pool:apple`, or `pinned`), `--clear-dedication`, `--pool POOL` / `--clear-pools`, `--allow-project PROJECT` / `--allow-all-projects`. |
 | `bella project list`, `project show <name>` | Projects and their policy. |
 | `bella project set <name> [flags]` | Administrators. `--weight N`, `--max-concurrent N`, `--max-environments N` (0 removes a limit), `--cloud existing-only\|manual\|auto-overflow\|hybrid`, `--lan-only true\|false`, `--allow-urgent true\|false`. |
 

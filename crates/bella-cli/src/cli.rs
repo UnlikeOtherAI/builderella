@@ -606,6 +606,10 @@ pub struct MachinePolicyArgs {
     pub profile: Option<Profile>,
     #[arg(long, value_name = "BOOL")]
     pub accept_builds: Option<bool>,
+    /// Mark an intentionally powered-off / on-demand machine as standby so
+    /// being offline does not raise `machine_offline` warnings.
+    #[arg(long, value_name = "BOOL")]
+    pub standby: Option<bool>,
     /// Share of CPU withheld for the foreground, in percent.
     #[arg(long, value_name = "PERCENT")]
     pub foreground_cpu: Option<u8>,

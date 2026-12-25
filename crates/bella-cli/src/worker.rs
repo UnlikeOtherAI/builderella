@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// Version reported in the worker's inventory.
-const WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const WORKER_VERSION: &str = bella_core::BUILD_VERSION;
 /// Messages buffered in each direction between the worker and its socket.
 const CHANNEL_DEPTH: usize = 256;
 

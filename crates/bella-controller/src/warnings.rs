@@ -72,7 +72,7 @@ fn job_warning(code: WarningCode, message: String, fix: String, since: UnixMilli
 /// What a job that can never run needs, read from the most telling machine
 /// blocker: platform mismatches are what keeps most machines out of most
 /// jobs, so another reason is preferred when there is one.
-fn never_runnable_fix(reason: &QueueReason, job: &JobId) -> String {
+pub(crate) fn never_runnable_fix(reason: &QueueReason, job: &JobId) -> String {
     let telling = reason
         .blockers
         .iter()
@@ -235,10 +235,11 @@ pub(crate) fn offline_for(
     let expected = matches!(
         machine.lifecycle,
         MachineLifecycle::Ready | MachineLifecycle::Probing
-    ) && !matches!(
-        machine.policy.profile,
-        MachineProfile::PortableBuilder | MachineProfile::EphemeralCloud
-    );
+    ) && !machine.policy.standby
+        && !matches!(
+            machine.policy.profile,
+            MachineProfile::PortableBuilder | MachineProfile::EphemeralCloud
+        );
     let silent = !machine.connected
         || machine.flags.iter().any(|flag| {
             matches!(
@@ -353,8 +354,9 @@ pub(crate) fn for_fleet(
                 listed(&named)
             ),
             fix: Some(
-                "start the worker service on each, or retire a machine that is gone for good \
-                 (`bella machine retire <name>`)"
+                "start the worker service on each, mark an intentionally powered-off host as \
+                 standby (`bella machine policy <name> --standby true`), or retire a machine \
+                 that is gone for good (`bella machine retire <name>`)"
                     .into(),
             ),
             jobs: Vec::new(),
@@ -364,7 +366,70 @@ pub(crate) fn for_fleet(
     }
     let (_, backlog_warnings) = crate::optimize::queue_backlog(queued, now);
     warnings.extend(backlog_warnings);
+
+    if let Some(drift) = version_drift_warning(machines, crate::http::CONTROLLER_VERSION) {
+        warnings.push(drift);
+    }
     warnings
+}
+
+/// True when a connected worker reports a different release/build version than
+/// the controller. Test harnesses that use synthetic `-test` versions or plain
+/// dev versions on both sides are ignored.
+pub(crate) fn version_drifted(worker: &str, controller: &str) -> bool {
+    if worker.is_empty() || controller.is_empty() || worker == controller {
+        return false;
+    }
+    if worker.contains("test") || controller.contains("test") {
+        return false;
+    }
+    worker.contains('+') || controller.contains('+') || worker != controller
+}
+
+pub(crate) fn version_drift_warning(
+    machines: &[MachineView],
+    controller_version: &str,
+) -> Option<Warning> {
+    let mut drifted: Vec<(&MachineView, &str)> = machines
+        .iter()
+        .filter(|m| {
+            m.connected
+                && m.lifecycle == MachineLifecycle::Ready
+                && version_drifted(&m.inventory.worker_version, controller_version)
+        })
+        .map(|m| (m, m.inventory.worker_version.as_str()))
+        .collect();
+    if drifted.is_empty() {
+        return None;
+    }
+    drifted.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    let named: Vec<String> = drifted
+        .iter()
+        .map(|(m, ver)| format!("{} ({ver})", m.name))
+        .collect();
+    let count = drifted.len();
+    let (noun, verb) = if count == 1 {
+        ("worker", "runs")
+    } else {
+        ("workers", "run")
+    };
+    Some(Warning {
+        scope: WarningScope::Fleet,
+        code: WarningCode::WorkerVersionDrift,
+        message: format!(
+            "{count} connected {noun} {verb} a different build than controller \
+             {controller_version}: {}",
+            listed(&named)
+        ),
+        fix: Some(
+            "upgrade and restart the drifted worker service(s) so all hosts share the same \
+             release and probe fixes"
+                .into(),
+        ),
+        jobs: Vec::new(),
+        machines: drifted.iter().map(|(m, _)| m.name.clone()).collect(),
+        since: None,
+    })
 }
 
 #[cfg(test)]
@@ -623,6 +688,85 @@ mod tests {
         assert_eq!(
             duration(Duration::from_secs(3 * 86_400 + 4 * 3600)),
             "3 d 4 h"
+        );
+    }
+
+    #[test]
+    fn standby_machine_suppresses_offline_warning() {
+        let mut machine: MachineView = serde_json::from_value(json!({
+            "id": bella_core::MachineId::derive(b"server2"),
+            "name": "server2",
+            "lifecycle": "ready",
+            "connected": false,
+            "flags": ["stale", "unreachable"],
+            "policy": bella_core::machine::MachinePolicy::defaults_for(MachineProfile::DedicatedBuilder),
+            "inventory": {
+                "revision": 1,
+                "hardware": { "logical_cpus": 12, "memory_bytes": 16_000_000_000u64, "disks": [], "gpus": [] },
+                "os": { "platform": { "os": "linux", "arch": "x86_64" }, "os_version": "26.04", "kernel": "6.8", "hostname": "server2" },
+                "capabilities": [],
+                "executors": [],
+                "worker_version": "0.1.0"
+            },
+            "last_seen_at": NOW - 60 * MINUTE,
+            "local_control": { "paused": false, "draining": false },
+            "managed_ceiling": { "cpu_milli": 12000, "memory_bytes": 12_000_000_000u64, "disk_bytes": 0 },
+            "reserved": { "cpu_milli": 0, "memory_bytes": 0, "disk_bytes": 0 },
+            "enforcement": { "cpu": "hard", "memory": "hard", "process_tree": "hard", "process_count": "hard", "disk": "advisory", "verified": true, "notes": [] },
+            "attempts": []
+        }))
+        .expect("machine view");
+        assert!(offline_for(&machine, UnixMillis(NOW), Duration::from_secs(600)).is_some());
+        machine.policy.standby = true;
+        assert!(offline_for(&machine, UnixMillis(NOW), Duration::from_secs(600)).is_none());
+    }
+
+    #[test]
+    fn worker_version_drift_flags_mismatched_connected_workers() {
+        assert!(version_drifted("0.1.0", "0.1.0+abc1234"));
+        assert!(version_drifted("0.1.0+1111111", "0.1.0+2222222"));
+        assert!(!version_drifted("0.1.0+abc1234", "0.1.0+abc1234"));
+        assert!(!version_drifted("0.1.0", "0.1.0"));
+        assert!(!version_drifted("0.0.0-test", "0.1.0+abc1234"));
+
+        let make_machine = |name: &str, connected: bool, version: &str| -> MachineView {
+            serde_json::from_value(json!({
+                "id": bella_core::MachineId::derive(name.as_bytes()),
+                "name": name,
+                "lifecycle": "ready",
+                "connected": connected,
+                "flags": [],
+                "policy": bella_core::machine::MachinePolicy::defaults_for(MachineProfile::DedicatedBuilder),
+                "inventory": {
+                    "revision": 1,
+                    "hardware": { "logical_cpus": 8, "memory_bytes": 16_000_000_000u64, "disks": [], "gpus": [] },
+                    "os": { "platform": { "os": "linux", "arch": "x86_64" }, "os_version": "26.04", "kernel": "6.8", "hostname": name },
+                    "capabilities": [],
+                    "executors": [],
+                    "worker_version": version
+                },
+                "last_seen_at": NOW,
+                "local_control": { "paused": false, "draining": false },
+                "managed_ceiling": { "cpu_milli": 8000, "memory_bytes": 12_000_000_000u64, "disk_bytes": 0 },
+                "reserved": { "cpu_milli": 0, "memory_bytes": 0, "disk_bytes": 0 },
+                "enforcement": { "cpu": "hard", "memory": "hard", "process_tree": "hard", "process_count": "hard", "disk": "advisory", "verified": true, "notes": [] },
+                "attempts": []
+            }))
+            .expect("machine view")
+        };
+        let machines = vec![
+            make_machine("dictator", true, "0.1.0"),
+            make_machine("maxis", true, "0.1.0+abc1234"),
+            make_machine("server2", false, "0.1.0"),
+        ];
+        let warning = version_drift_warning(&machines, "0.1.0+abc1234")
+            .expect("connected drifted worker should warn");
+        assert_eq!(warning.code, WarningCode::WorkerVersionDrift);
+        assert_eq!(warning.machines, vec!["dictator".to_string()]);
+        assert!(
+            warning.message.contains("dictator (0.1.0)"),
+            "{}",
+            warning.message
         );
     }
 }

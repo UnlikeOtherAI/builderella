@@ -668,13 +668,21 @@ impl<'a> Fleet<'a> {
         let spec = &*job.spec;
         let compat = &spec.compatibility;
 
-        let chosen = matches!(
-            spec.placement,
-            PlacementChoice::Require { .. } | PlacementChoice::Machine { .. }
-        );
         if compat.build_hosts.is_empty() {
-            if !chosen && machine.platform != job.origin_platform {
-                return true;
+            match &spec.placement {
+                PlacementChoice::Require { .. } | PlacementChoice::Machine { .. } => {}
+                PlacementChoice::Prefer { platform } => {
+                    if !platform.matches(machine.platform, &machine.os_version)
+                        && machine.platform != job.origin_platform
+                    {
+                        return true;
+                    }
+                }
+                PlacementChoice::Any | PlacementChoice::Pool { .. } => {
+                    if machine.platform != job.origin_platform {
+                        return true;
+                    }
+                }
             }
         } else if !compat
             .build_hosts
@@ -1057,18 +1065,31 @@ impl<'a> Fleet<'a> {
         let placement =
             |message: String| blocker_labeled(&idx.label, Code::PlacementConstraint, true, message);
 
-        let chosen = matches!(
-            spec.placement,
-            PlacementChoice::Require { .. } | PlacementChoice::Machine { .. }
-        );
         if compat.build_hosts.is_empty() {
-            if !chosen && machine.platform != job.origin_platform {
-                return Some(wrong_platform(format!(
-                    "the recipe declares no build hosts, so the job is pinned to the platform \
-                     that submitted it ({}); this machine is {}",
-                    job.origin_platform,
-                    describe(machine)
-                )));
+            match &spec.placement {
+                PlacementChoice::Require { .. } | PlacementChoice::Machine { .. } => {}
+                PlacementChoice::Prefer { platform } => {
+                    if !platform.matches(machine.platform, &machine.os_version)
+                        && machine.platform != job.origin_platform
+                    {
+                        return Some(wrong_platform(format!(
+                            "the submission prefers {platform} (or the submitting platform {}); \
+                             this machine is {}",
+                            job.origin_platform,
+                            describe(machine)
+                        )));
+                    }
+                }
+                PlacementChoice::Any | PlacementChoice::Pool { .. } => {
+                    if machine.platform != job.origin_platform {
+                        return Some(wrong_platform(format!(
+                            "the recipe declares no build hosts, so the job is pinned to the \
+                             platform that submitted it ({}); this machine is {}",
+                            job.origin_platform,
+                            describe(machine)
+                        )));
+                    }
+                }
             }
         } else if !compat
             .build_hosts

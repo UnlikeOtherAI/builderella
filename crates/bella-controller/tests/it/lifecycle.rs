@@ -1298,7 +1298,7 @@ async fn garbage_collection_keeps_what_live_jobs_need() {
 /// retiring a machine.
 #[tokio::test]
 async fn plan_queue_and_machine_administration() {
-    use bella_core::api::{PlanRequest, PlanResponse, QueueView, UpdateMachineRequest};
+    use bella_core::api::{PlanRequest, PlanResponse, UpdateMachineRequest};
 
     let harness = Harness::start().await;
     let developer = harness.developer().await;
@@ -1348,7 +1348,7 @@ async fn plan_queue_and_machine_administration() {
     // A draining machine is offered nothing; the job waits in the queue.
     let waiting = harness.submit(&developer, "app", spec()).await;
     assert_no_start_or_offer(&mut worker, "a draining machine").await;
-    let queue: QueueView = developer.get("/queue").await;
+    let queue: bella_core::api::QueueView = developer.get("/queue").await;
     assert_eq!(queue.entries.len(), 1);
     let _: bella_core::api::MachineView = admin
         .try_patch(
@@ -1381,4 +1381,69 @@ async fn plan_queue_and_machine_administration() {
         open_socket(harness.addr(), None, &token).await.err(),
         Some(401)
     );
+}
+
+#[tokio::test]
+async fn never_runnable_jobs_are_automatically_rejected_after_ttl() {
+    let harness = Harness::start_with(|config| {
+        config.tuning.never_runnable_ttl = Duration::from_secs(60);
+    })
+    .await;
+    let developer_token = harness.token(bella_core::api::Role::Developer).await;
+    let developer = harness.api(&developer_token);
+    let enrolled = harness.enroll("linux-builder", 8, 32).await;
+    let (mut worker, _) = FakeWorker::connect(&harness, &enrolled, boot(1), 1, Vec::new()).await;
+    worker.heartbeat().await;
+
+    // Permanently unrunnable: requires a capability no machine has.
+    let mut impossible = spec();
+    impossible
+        .compatibility
+        .requires
+        .push(bella_core::platform::CapabilityRequirement::named(
+            "nonexistent-sdk",
+        ));
+    let doomed = harness.submit(&developer, "app", impossible).await;
+    assert_eq!(doomed.phase, JobPhase::Queued);
+
+    // Wait until the first scheduling pass records `no_compatible_machine`.
+    harness
+        .job_until(&doomed.id, "never_runnable queue reason", |job| {
+            job.queue_reason
+                .as_ref()
+                .is_some_and(|r| r.code == bella_core::job::QueueReasonCode::NoCompatibleMachine)
+        })
+        .await;
+
+    // Before TTL expires, the job stays queued with a never_runnable warning.
+    harness.advance(Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mid = harness.job(&doomed.id).await;
+    assert_eq!(mid.phase, JobPhase::Queued);
+    assert!(
+        mid.warnings
+            .iter()
+            .any(|w| w.code == bella_core::api::WarningCode::NeverRunnable),
+        "{:?}",
+        mid.warnings
+    );
+
+    // Once TTL elapses, the controller rejects the job automatically.
+    harness.advance(Duration::from_secs(35));
+    let rejected = harness
+        .job_until(&doomed.id, "automatic rejection", |job| {
+            job.phase == JobPhase::Finished
+        })
+        .await;
+    match rejected.outcome {
+        Some(Outcome::Rejected { detail }) => {
+            assert!(
+                detail.contains("automatically rejected") && detail.contains("fix:"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected automatic Outcome::Rejected, got {other:?}"),
+    }
+    let queue: bella_core::api::QueueView = developer.get("/queue").await;
+    assert!(queue.entries.is_empty(), "{:?}", queue.entries);
 }

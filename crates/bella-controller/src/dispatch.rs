@@ -9,8 +9,10 @@
 
 use crate::fleet::fleet_state;
 use crate::state::App;
+use crate::warnings;
+use bella_core::UnixMillis;
 use bella_core::ids::JobId;
-use bella_core::job::QueueReason;
+use bella_core::job::{QueueReason, QueueReasonCode};
 use bella_core::protocol::ControllerCommand;
 use bella_ledger::LedgerError;
 use bella_scheduler::{OfferSetback, PlannedOffer};
@@ -37,13 +39,21 @@ pub(crate) async fn run(app: App) {
     // Reasons as last written, so an unchanged queue costs no write.
     let mut written: HashMap<JobId, QueueReason> = HashMap::new();
     let mut reports = HashMap::new();
+    // Jobs observed as permanently unrunnable (`no_compatible_machine`), seeded
+    // from any already recorded in the ledger before restart so long-stuck jobs
+    // are cleaned up promptly without waiting a fresh grace period.
+    let mut never_runnable_since: HashMap<JobId, UnixMillis> = app
+        .db(|ledger| ledger.queued_never_runnable_timestamps())
+        .await
+        .unwrap_or_default();
     loop {
         tokio::select! {
             () = app.shutdown.cancelled() => return,
             () = app.dispatch_kicked() => {}
             _ = tick.tick() => {}
         }
-        if let Err(error) = pass(&app, &mut written, &mut reports).await {
+        if let Err(error) = pass(&app, &mut written, &mut reports, &mut never_runnable_since).await
+        {
             warn!(%error, "dispatch pass failed");
         }
         // A burst of changes is served by the next pass, not one pass each.
@@ -88,6 +98,7 @@ async fn pass(
     app: &App,
     written: &mut HashMap<JobId, QueueReason>,
     reports: &mut HashMap<JobId, Vec<bella_core::job::MachineBlocker>>,
+    never_runnable_since: &mut HashMap<JobId, UnixMillis>,
 ) -> Result<(), LedgerError> {
     crate::http::snapshots::advance_builds(app).await?;
     let shared = app.clone();
@@ -157,9 +168,12 @@ async fn pass(
     if state.queue.is_empty() {
         written.clear();
         reports.clear();
+        never_runnable_since.clear();
         return Ok(());
     }
 
+    let has_enrolled_machines = !state.machines.is_empty();
+    let pass_now = state.now;
     // Run CPU scheduling outside the SQLite reader pool so DB readers stay free.
     let (schedule, current_reports_bt) =
         tokio::task::spawn_blocking(move || bella_scheduler::schedule_and_warnings(&state))
@@ -208,6 +222,63 @@ async fn pass(
     }
     // A job that left the queue gets its reason written afresh if it returns.
     written.retain(|job, _| schedule.reasons.contains_key(job));
+
+    // Automatically reject queued jobs that every enrolled machine permanently
+    // blocks (`no_compatible_machine`) once they outlive `never_runnable_ttl`.
+    let ttl = app.tuning.never_runnable_ttl;
+    if has_enrolled_machines && !ttl.is_zero() {
+        let mut to_reject: Vec<(JobId, String)> = Vec::new();
+        for (job_id, reason) in &schedule.reasons {
+            let permanently_unrunnable = reason.code == QueueReasonCode::NoCompatibleMachine
+                && !reason.blockers.is_empty()
+                && reason.blockers.iter().all(|b| b.permanent);
+            if permanently_unrunnable {
+                let since = *never_runnable_since
+                    .entry(job_id.clone())
+                    .or_insert(pass_now);
+                let waited = pass_now.since(since);
+                if waited >= ttl {
+                    let fix = warnings::never_runnable_fix(reason, job_id);
+                    let detail = format!(
+                        "automatically rejected after {} because no enrolled machine can ever run \
+                         this job: {} (fix: {})",
+                        warnings::duration(waited),
+                        reason.message,
+                        fix
+                    );
+                    to_reject.push((job_id.clone(), detail));
+                }
+            } else {
+                never_runnable_since.remove(job_id);
+            }
+        }
+        never_runnable_since.retain(|job_id, _| {
+            schedule
+                .reasons
+                .get(job_id)
+                .is_some_and(|r| r.code == QueueReasonCode::NoCompatibleMachine)
+        });
+        if !to_reject.is_empty() {
+            let rejected = app
+                .db(move |ledger| ledger.reject_never_runnable_jobs(&to_reject))
+                .await?;
+            if !rejected.is_empty() {
+                for job_id in &rejected {
+                    written.remove(job_id);
+                    reports.remove(job_id);
+                    never_runnable_since.remove(job_id);
+                    info!(
+                        %job_id,
+                        ttl_secs = ttl.as_secs(),
+                        "automatically rejected permanently unrunnable job"
+                    );
+                }
+                app.events.touch();
+            }
+        }
+    } else {
+        never_runnable_since.clear();
+    }
 
     let mut offered = false;
     for planned in schedule.offers {

@@ -164,9 +164,10 @@ conditions hold:
 
 | `condition` | Holds while |
 | --- | --- |
-| `never_runnable/<job id>` | No enrolled machine can ever run the queued job as submitted. |
+| `never_runnable/<job id>` | No enrolled machine can ever run the queued job as submitted (automatically rejected after 5 minutes). |
 | `no_machine_online/<job id>` | Every machine that could run the queued job is out of contact. |
-| `machine_offline/<machine id>` | The machine has been out of contact longer than `--warn-offline-after`. |
+| `machine_offline/<machine id>` | The machine has been out of contact longer than `--warn-offline-after` (skipped for portable, cloud, and `--standby true` machines). |
+| `worker_version_drift/<machine id>` | A connected worker reports a different build version than the controller. |
 | `queued_too_long` | One or more jobs have waited longer than `--warn-queued-after`; `warning.jobs` lists them. |
 
 A condition that starts holding is sent once as `alert.raised`, and once as

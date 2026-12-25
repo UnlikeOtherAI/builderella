@@ -1470,3 +1470,38 @@ fn dedicated_machine_accepts_only_matching_workloads_or_explicit_pins() {
     ));
     assert_eq!(offered_machine(&plan, &pin_job), dictator.id);
 }
+
+#[test]
+fn prefer_platform_on_adhoc_job_from_dedicated_mac_runs_on_preferred_linux() {
+    let p = project("nessie");
+    let mut dictator = mac("dictator");
+    dictator.policy.dedicated_to = vec![bella_core::machine::DedicationRule::Platform {
+        platform: PlatformSelector::os(Os::Macos),
+    }];
+    let linux = machine("server1", 16, 32);
+    let win = windows("maxis");
+
+    let mut adhoc = spec(1, 1);
+    adhoc.compatibility.build_hosts.clear();
+    adhoc.placement = PlacementChoice::Prefer {
+        platform: PlatformSelector::os(Os::Linux),
+    };
+    let mut submitted = job("prefer-linux", &p, 0, adhoc);
+    submitted.origin_platform = dictator.platform;
+
+    let state = fleet(
+        vec![dictator, linux.clone(), win.clone()],
+        vec![p],
+        vec![submitted.clone()],
+    );
+    let plan = schedule(&state);
+    assert_eq!(offered_machine(&plan, &submitted), linux.id);
+
+    // Windows is neither the preferred platform nor the origin platform.
+    let win_blocker = evaluate(&state, &submitted)
+        .into_iter()
+        .find(|(id, _)| *id == win.id)
+        .and_then(|(_, v)| v.err())
+        .expect("windows is excluded");
+    assert_eq!(win_blocker.code, Code::WrongPlatform);
+}
