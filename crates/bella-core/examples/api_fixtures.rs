@@ -762,6 +762,10 @@ fn job(key: &str, project: &Project, spec: JobSpec, phase: JobPhase, age_secs: u
         warnings: Vec::new(),
         cache_status: None,
         optimization_hints: Vec::new(),
+        pinned_machine: match &spec.placement {
+            PlacementChoice::Machine { machine } => Some(machine.clone()),
+            _ => None,
+        },
         queue_reason: None,
         envelope: spec.envelope.clone(),
         created_at: ago(age_secs),

@@ -413,6 +413,10 @@ pub struct JobView {
     /// Deterministic caching, sizing, placement, and backlog hints for humans and LLMs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optimization_hints: Vec<OptimizationHint>,
+    /// Machine name when the job was explicitly pinned via `placement = machine`,
+    /// populated even on list views that omit `spec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_machine: Option<String>,
     pub id: JobId,
     pub project_id: ProjectId,
     pub project_name: String,
@@ -509,6 +513,8 @@ pub enum WarningCode {
     ProjectQueueBacklog,
     /// One or more connected workers run an older or different build than the controller.
     WorkerVersionDrift,
+    /// One or more connected workers report unhealthy probed capabilities.
+    UnhealthyCapabilities,
     /// A code this client does not know yet.
     #[serde(other)]
     Other,
