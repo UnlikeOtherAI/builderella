@@ -3,6 +3,7 @@
 use super::render::{name, tag};
 use super::{Call, Failure, Output, ToolResult, flag_arg, job_id_arg, job_id_schema, text_arg};
 use crate::sanitize::{prefix_within, strip_controls, suffix_within};
+use bella_core::JobId;
 use bella_core::api::LogQuery;
 use serde_json::{Map, Value, json};
 
@@ -35,6 +36,10 @@ pub(super) fn input() -> Value {
             "tail": {
                 "type": "boolean",
                 "description": "true starts one page before the current end of the log instead of at the beginning. Not together with `cursor`."
+            },
+            "errors": {
+                "type": "boolean",
+                "description": "For a failed job: true searches the failed step's whole output and returns the lines that look like errors, numbered, with context and the last lines. `next_cursor` then reads the log from the first error on. Not together with `cursor`, `tail` or `step`."
             }
         }
     })
@@ -83,6 +88,16 @@ pub(super) fn read(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
         return Err(Failure::Invalid(
             "give either `cursor` or `tail: true`, not both".into(),
         ));
+    }
+    if flag_arg(arguments, "errors") == Some(true) {
+        if cursor.is_some() || tail || text_arg(arguments, "step").is_some() {
+            return Err(Failure::Invalid(
+                "`errors: true` searches the failed step's whole output; leave out `cursor`, \
+                 `tail` and `step`"
+                    .into(),
+            ));
+        }
+        return errors(call, &id);
     }
     let limit = call.config.max_log_bytes;
     let page = call.fleet.logs(
@@ -170,6 +185,71 @@ pub(super) fn read(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
     fields.insert("next_cursor".into(), json!(page.next_cursor));
     fields.insert("truncated".into(), json!(page.truncated));
     fields.insert("complete".into(), json!(page.complete));
+    Ok(Output::new(lines, fields))
+}
+
+/// The failed step's error lines, as one entry of numbered text.
+fn errors(call: &Call<'_>, id: &JobId) -> ToolResult {
+    let evidence = call.fleet.evidence(id)?;
+    if evidence.cursor.len() > MAX_CURSOR_BYTES {
+        return Err(Failure::Other(
+            "the controller returned a log cursor that is too long to pass on".into(),
+        ));
+    }
+    let limit = call.config.max_log_bytes;
+    let mut text = String::new();
+    let mut omitted = 0;
+    for line in evidence.numbered() {
+        let line = strip_controls(&line).replace('\n', " ");
+        if text.len() + line.len() + 1 > limit {
+            omitted += line.len() + 1;
+        } else {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    let step = name(&evidence.step);
+    let machine = name(&evidence.machine);
+    let found = match &evidence.summary {
+        Some(summary) => format!(
+            "{} different error(s), the first on line {}",
+            summary.errors, summary.first_line
+        ),
+        None => "no line looks like an error, so this is only the end".into(),
+    };
+    let mut lines = vec![
+        format!(
+            "Errors in job {id}, step `{step}` on {machine}: {found}. {NOTICE} Every line of log text below starts with \"| \", then its line number in the step's output."
+        ),
+        format!("[step {step} / mixed, {} lines]", evidence.total_lines),
+    ];
+    lines.extend(text.lines().map(|line| format!("| {line}")));
+    lines.push("[end of errors]".into());
+    if omitted > 0 {
+        lines.push(format!("{omitted} byte(s) did not fit and were left out."));
+    }
+    if evidence.unsearched_bytes > 0 {
+        lines.push(format!(
+            "{} byte(s) in the middle of the output were not searched.",
+            evidence.unsearched_bytes
+        ));
+    }
+    lines.push(format!(
+        "To read the log from the first error on, call read_logs with cursor {}.",
+        Value::String(evidence.cursor.clone())
+    ));
+    let mut fields = Map::new();
+    fields.insert("job_id".into(), json!(id.as_str()));
+    fields.insert("notice".into(), json!(NOTICE));
+    fields.insert("bytes".into(), json!(text.len()));
+    fields.insert(
+        "entries".into(),
+        json!([{"step": step, "stream": "mixed", "text": text}]),
+    );
+    fields.insert("omitted_bytes".into(), json!(omitted));
+    fields.insert("next_cursor".into(), json!(evidence.cursor));
+    fields.insert("truncated".into(), json!(false));
+    fields.insert("complete".into(), json!(true));
     Ok(Output::new(lines, fields))
 }
 

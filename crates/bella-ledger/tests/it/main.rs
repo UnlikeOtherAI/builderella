@@ -4,12 +4,15 @@
 mod artifacts;
 mod common;
 mod environments;
+mod failures;
 mod handshake;
 mod identity;
 mod jobs;
 mod lifecycle;
 mod logs;
 mod machines;
+mod messages;
+mod notes;
 mod persistence;
 mod projects;
 mod randomized;

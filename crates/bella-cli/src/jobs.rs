@@ -33,6 +33,8 @@ const LOG_POLL: Duration = Duration::from_millis(300);
 const FAILURE_TAIL_BYTES: u64 = 2048;
 /// Lines of it shown.
 const FAILURE_TAIL_LINES: usize = 20;
+/// Errors from before that tail that are shown with it.
+const FAILURE_ERRORS: usize = 5;
 
 pub fn parse_job_id(text: &str) -> CliResult<JobId> {
     text.trim()
@@ -248,7 +250,13 @@ pub fn submit_build(ctx: &Ctx, dir: &Path, path: &Path, doctor: bool) -> CliResu
             },
         );
     }
-    let receipt = work::submit_build(&ctx.blocking()?, dir, build, None).map_err(work_error)?;
+    let receipt = work::submit_build(
+        &ctx.blocking()?,
+        dir,
+        build,
+        crate::session::of_thread("cli"),
+    )
+    .map_err(work_error)?;
     ctx.out.print_json(&receipt);
     Ok(if receipt.error.is_some() {
         Exit::Refused
@@ -272,7 +280,8 @@ pub fn submit(ctx: &Ctx, args: &SubmitArgs) -> CliResult<Exit> {
         .idempotency_key
         .clone()
         .unwrap_or_else(bella_client::new_idempotency_key);
-    let submitted = work::submit(&client, &request, &key, None).map_err(work_error)?;
+    let submitted = work::submit(&client, &request, &key, crate::session::of_thread("cli"))
+        .map_err(work_error)?;
 
     for warning in &submitted.warnings {
         ctx.out.note(warning);
@@ -531,6 +540,15 @@ fn finish_wait(
     if exit == Exit::JobFailed
         && let Some(tail) = tail
     {
+        if !tail.errors.is_empty() {
+            ctx.out.note(format!(
+                "--- first errors in step {} (untrusted build output) ---",
+                tail.step
+            ));
+            for line in &tail.errors {
+                ctx.out.note(line);
+            }
+        }
         ctx.out.note(format!(
             "--- last output of step {} (untrusted build output) ---",
             tail.step
@@ -560,6 +578,9 @@ fn finish_wait(
         if let Some(help) = &job.failure_help {
             ctx.out.note(format!("{} — {}", help.machine, help.message));
         }
+        if let Some(history) = &job.failure_history {
+            ctx.out.note(&history.message);
+        }
         for hint in &job.optimization_hints {
             ctx.out.note(format!("optimize: {}", hint.line()));
         }
@@ -587,6 +608,8 @@ pub async fn wait_with_tail(
 /// The end of a failed step's output.
 pub struct FailureTail {
     pub step: String,
+    /// Errors before those lines, from a search of the whole output.
+    pub errors: Vec<String>,
     pub lines: Vec<String>,
 }
 
@@ -614,8 +637,23 @@ async fn failure_tail(client: &Client, job: &JobView) -> Option<FailureTail> {
         .collect();
     let lines: Vec<String> = text.lines().map(str::to_string).collect();
     let start = lines.len().saturating_sub(FAILURE_TAIL_LINES);
+    // An earlier controller cannot search; the end is still worth having.
+    let errors = match client.job_evidence(&job.id).await {
+        Ok(evidence) => {
+            let shown = (lines.len() - start) as u64;
+            evidence
+                .lines
+                .iter()
+                .filter(|line| line.error && line.number + shown <= evidence.total_lines)
+                .take(FAILURE_ERRORS)
+                .map(|line| format!("line {}: {}", line.number, line.text))
+                .collect()
+        }
+        Err(_) => Vec::new(),
+    };
     Some(FailureTail {
         step,
+        errors,
         lines: lines[start..].to_vec(),
     })
 }
@@ -641,6 +679,34 @@ pub fn logs(ctx: &Ctx, args: &LogsArgs) -> CliResult<Exit> {
         .transpose()?;
     let client = ctx.client()?;
     let out = ctx.out;
+    if args.errors {
+        let evidence = runtime()?.block_on(client.job_evidence(&id))?;
+        if out.json {
+            out.print_json(&json!(evidence));
+            return Ok(Exit::Success);
+        }
+        let found = match &evidence.summary {
+            Some(summary) => format!(
+                "{} different error(s), the first on line {}",
+                summary.errors, summary.first_line
+            ),
+            None => "no line that looks like an error; this is the end".to_string(),
+        };
+        out.note(format!(
+            "step {} on {}, {} lines: {found} (untrusted build output)",
+            evidence.step, evidence.machine, evidence.total_lines
+        ));
+        if evidence.unsearched_bytes > 0 {
+            out.note(format!(
+                "{} in the middle of the output were not searched",
+                crate::output::human_bytes(evidence.unsearched_bytes)
+            ));
+        }
+        for line in evidence.numbered() {
+            crate::output::print_line(&line);
+        }
+        return Ok(Exit::Success);
+    }
     runtime()?.block_on(async {
         let mut collected = Vec::new();
         let mut cursor = None;

@@ -11,7 +11,7 @@ use bella_core::platform::{Capability, Platform};
 use bella_core::resources::{EnforcementReport, ResourceVector};
 use bella_core::{JobId, MachineId, ProjectId, SessionId, UnixMillis};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// One enrolled machine as the controller currently knows it.
@@ -70,6 +70,21 @@ pub struct MachineState {
     /// Learned adaptive CPU ceiling scale in basis points (`1000..=10000`).
     /// `0` or `>= 10_000` means 100% (no reduction).
     pub adaptive_cpu_scale_bps: u16,
+    /// Learned share of the memory capacity that attempts may reserve side
+    /// by side, in basis points, lowered after the machine had to evict one.
+    /// `0` or `>= 10_000` means 100% (no reduction).
+    pub adaptive_memory_scale_bps: u16,
+}
+
+/// Where earlier runs of the same work finished, and where they ran out of
+/// time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunHistory {
+    /// Machines whose latest runs all hit the time limit, and how many did
+    /// in a row.
+    pub timed_out_on: BTreeMap<MachineId, u32>,
+    /// Machines that completed the work and have not timed out on it since.
+    pub passed_on: BTreeSet<MachineId>,
 }
 
 /// One job waiting in the queue.
@@ -77,6 +92,7 @@ pub struct MachineState {
 pub struct QueuedJob {
     /// Risk-adjusted offer-to-release estimates from matching completed jobs.
     pub service_ms: BTreeMap<MachineId, u64>,
+    pub history: RunHistory,
     pub id: JobId,
     pub project: ProjectId,
     pub session: Option<SessionId>,
@@ -210,6 +226,10 @@ pub struct SchedulerConfig {
     /// 75%) above which a machine spills overflow to less-busy eligible
     /// machines even if they are smaller or slower. `0` disables spillover.
     pub cpu_spillover_bps: u16,
+    /// How long a job waits for a machine that has completed the same work
+    /// before it is offered to one that timed out on it repeatedly. `0`
+    /// never waits.
+    pub timeout_avoid_ms: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -222,6 +242,7 @@ impl Default for SchedulerConfig {
             stale_telemetry_ms: u64::try_from(defaults::TELEMETRY_STALE_AFTER.as_millis())
                 .unwrap_or(u64::MAX),
             cpu_spillover_bps: 7500,
+            timeout_avoid_ms: 30 * 60 * 1000,
         }
     }
 }

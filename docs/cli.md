@@ -285,11 +285,31 @@ could not, without capturing or uploading anything.
 | `bella job <id>` | Phase, outcome, cleanup, attempts and steps, and the dashboard link. |
 | `bella wait <id> [--timeout D]` | Wait until the job is finished and released; exit with its status, or 3 on timeout. |
 | `bella logs <id> [--follow] [--step S] [--tail SIZE]` | Print the log. `--follow` keeps printing until the output is complete. Log text is untrusted build output. With `--json`, followed text goes to standard error. |
+| `bella logs <id> --errors` | Search the failed step's whole output and print the lines that look like errors, with line numbers, some context and the last 20 lines. |
 | `bella cancel <id>` | Request cancellation. The job ends, and its resources are released, once the worker has stopped and cleaned up. |
 | `bella unpin <id> [--platform P]` / `bella unpin --all` | Clear `--machine` pins on a queued job (submitter or admin) or on every pinned queued job (`--all`, administrators) so the scheduler can place them on any compatible worker. Ad-hoc commands preserve the pinned machine's OS unless `--platform` overrides it. |
 | `bella artifacts <id> [--download DIR]` | List artifacts, or download them below `DIR`, the newest attempt's copy of each path. Each file is verified against its digest and created new: an existing file is never overwritten (exit 2). |
 | `bella explain <id>` | Why a job is waiting, per machine, with suggestions. |
 | `bella env list`, `env show <id>`, `env renew <id>`, `env finish <id>` | Environments kept alive after a job. |
+
+When `bella submit`, `submit-build` or `mcp` runs in a T3 Code thread
+(`T3CODE_THREAD_ID` is set), the job records that thread as its session, so
+later results can say whether another thread already hit the same errors.
+
+`bella messages [--limit N]` (administrators) lists what the controller
+would tell threads and the owner about repeated failures. Nothing is sent.
+
+### `bella advisor run|check|report`
+
+Has language models explain failed jobs and compares what they say with what
+fixed the jobs. Agents do not see the explanations. See
+[models that explain failed jobs](advisor.md).
+
+| Command | Meaning |
+| --- | --- |
+| `run --config <file> [--once]` | Follow failed jobs until stopped, or with `--once` explain those that are open now and exit (2 if a model could not be asked). |
+| `check --config <file>` | Ask every configured model about a made-up failure. Exits 2 if one fails. Needs no controller. |
+| `report [--limit N]` | Administrators. The explanations and what became of the work, newest first. |
 
 ### Warnings
 
@@ -305,6 +325,7 @@ the job is queued and something is wrong; `bella fleet` carries the fleet's.
 | `queued_too_long` | job | The job has waited longer than `--warn-queued-after`. |
 | `machine_offline` | fleet | An enrolled machine (not portable, cloud, or `--standby true`) has been out of contact longer than `--warn-offline-after`. |
 | `worker_version_drift` | fleet | One or more connected workers report a different build version than the controller. |
+| `repeated_failure` | job | On a new job's receipt only: this exact source already failed the same recipe, or the last two or more runs of it all failed with the same errors. The job runs anyway. |
 
 Each warning has a `message`, a `fix` (what to change, and whether the job
 then starts by itself or must be resubmitted), the `since` time and, for

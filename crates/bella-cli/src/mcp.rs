@@ -9,8 +9,8 @@ use crate::jobs::{download_artifact, newest_artifacts};
 use crate::work::{self, WorkRequest};
 use bella_client::BlockingClient;
 use bella_core::api::{
-    ArtifactView, EnvironmentView, ExplainResponse, FleetOverview, JobView, LogPage, LogQuery,
-    PlanResponse, SessionInfo, WaitQuery, WaitResponse,
+    ArtifactView, EnvironmentView, ExplainResponse, FailureEvidence, FleetOverview, JobView,
+    LogPage, LogQuery, PlanResponse, SessionInfo, WaitQuery, WaitResponse,
 };
 use bella_core::{ApiError, EnvironmentId, ErrorCode, JobId, SessionId};
 use bella_mcp::{FleetOps, PlanArgs, ServerOptions, SubmitArgs, SubmitOutcome};
@@ -144,6 +144,10 @@ impl FleetOps for Fleet {
             .map_err(|e| e.into_api_error())
     }
 
+    fn evidence(&self, id: &JobId) -> Result<FailureEvidence, ApiError> {
+        self.client.job_evidence(id).map_err(|e| e.into_api_error())
+    }
+
     fn cancel(
         &self,
         id: &JobId,
@@ -250,13 +254,13 @@ pub fn run(ctx: &Ctx, args: &McpArgs) -> CliResult<Exit> {
     } else {
         args.roots.clone()
     };
-    let session = SessionInfo {
+    let session = crate::session::of_thread("mcp").unwrap_or_else(|| SessionInfo {
         id: SessionId::generate(),
         label: None,
         agent: Some("mcp".into()),
         origin_machine: Some(bella_probe::hostname()),
         thread_ref: None,
-    };
+    });
     let mut options = ServerOptions::new(roots, session);
     options.dashboard_url = Some(credentials.url.to_string());
     if let Some(text) = &args.max_wait {

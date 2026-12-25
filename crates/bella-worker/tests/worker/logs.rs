@@ -17,12 +17,16 @@ fn a_reconnect_mid_run_resends_events_and_logs_without_duplication() {
             .contains("line 0010")
             .then_some(())
     });
-    // Part of what arrived is acknowledged, the rest is not.
+    // Part of what arrived is acknowledged, the rest is not. A slow machine
+    // may deliver any number of lines at once, so wait for whatever is new.
+    let received = |ctl: &Ctl| {
+        let output = ctl.log(&id, "tick", LogStream::Stdout).len();
+        (ctl.event_seq.get(&id).copied(), output)
+    };
     h.ctl.ack_everything();
-    h.ctl.wait("more output", |ctl| {
-        ctl.log(&id, "tick", LogStream::Stdout)
-            .contains("line 0020")
-            .then_some(())
+    let acknowledged = received(&h.ctl);
+    h.ctl.wait("something new", |ctl| {
+        (received(ctl) != acknowledged).then_some(())
     });
     let acked_seq = h.ctl.acked_seq.get(&id).copied().unwrap_or(0);
     assert!(acked_seq > 0);
@@ -36,14 +40,16 @@ fn a_reconnect_mid_run_resends_events_and_logs_without_duplication() {
         .find(|report| report.attempt.attempt_id == id)
         .expect("the running attempt is reported");
     assert!(report.last_event_seq >= acked_seq);
+    // What the worker sends again is acknowledged as it arrives. Repeating
+    // the old acknowledgement instead would read as a sequence gap once the
+    // worker is two events ahead, and it would rightly send them again.
+    h.ctl.auto_ack = true;
     h.ctl.welcome();
     h.ctl
         .reconcile(vec![bella_core::protocol::ReconcileVerdict {
             attempt: offer.attempt.clone(),
             action: bella_core::protocol::ReconcileAction::Continue,
         }]);
-    h.ctl.auto_ack = true;
-    h.ctl.ack_everything();
     h.ctl.wait_released(&id);
     assert_eq!(h.ctl.outcome(&id), Some(Outcome::Succeeded));
 
@@ -250,9 +256,10 @@ fn stalled_unacked_log_tail_recovers_after_timeout_without_reconnect() {
     let mut h = Harness::with(options);
     h.start_connected();
     h.ctl.emulate_gaps = true;
-    // Drop the single stdout chunk silently (no subsequent chunk arrives to
-    // trigger a LogGap reply, so only the stall timer can recover it).
-    h.ctl.drop_next_stdout_chunks = 1;
+    // Drop all of stdout silently, in however many chunks it arrives (no
+    // later chunk triggers a LogGap reply, so only the stall timer can
+    // recover it).
+    h.ctl.drop_next_stdout_chunks = usize::MAX;
     let offer = h.launch(spec(vec![helper("build", "lines|3|0")]));
     let id = offer.attempt.attempt_id.clone();
     assert_eq!(h.ctl.wait_outcome(&id), Outcome::Succeeded);
@@ -268,6 +275,7 @@ fn stalled_unacked_log_tail_recovers_after_timeout_without_reconnect() {
         h.ctl.log(&id, "build", LogStream::Stdout).is_empty(),
         "dropped stdout chunk has not arrived yet"
     );
+    h.ctl.drop_next_stdout_chunks = 0;
     // Advance the manual clock past `delivery_stall_timeout`; the protection
     // tick must rewind and resend the tail, then deliver `Released`.
     h.manual

@@ -232,6 +232,8 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let has_caches = flag(row, 20)?;
     Ok(JobView {
         failure_help: None,
+        failure_errors: None,
+        failure_history: None,
         submission: None,
         cache_status: Some(initial_cache_status(result_cacheable, has_caches)),
         optimization_hints: Vec::new(),
@@ -473,17 +475,11 @@ fn submit(
     };
     // Reconnecting an MCP client changes its session label, not its build intent.
     // The original job retains the session that actually submitted it.
-    let digest_request;
-    let identity = if request.build.is_some() {
-        digest_request = SubmitJobRequest {
-            session: None,
-            ..request.clone()
-        };
-        &digest_request
-    } else {
-        request
+    let identity = SubmitJobRequest {
+        session: None,
+        ..request.clone()
     };
-    let request_digest = Digest::of_bytes(to_json(identity)?.as_bytes());
+    let request_digest = Digest::of_bytes(to_json(&identity)?.as_bytes());
     if let Some(key) = idempotency_key {
         if key.is_empty() || key.len() > 255 {
             return Err(LedgerError::Invalid(
@@ -498,7 +494,10 @@ fn submit(
             |row| Ok((text(row, 0)?, id::<JobId, _>(row, 1)?)),
         )?;
         if let Some((digest, job)) = previous {
-            if digest != request_digest.as_str() {
+            // Keys bound by an earlier version may cover the session too.
+            if digest != request_digest.as_str()
+                && digest != Digest::of_bytes(to_json(request)?.as_bytes()).as_str()
+            {
                 return Err(LedgerError::IdempotencyMismatch {
                     key: key.to_string(),
                 });
@@ -714,6 +713,8 @@ fn submit(
         phase: JobPhase::Queued,
         outcome: None,
         failure_help: None,
+        failure_errors: None,
+        failure_history: None,
         cleanup: CleanupState::NotStarted,
         cancel_requested: false,
         queue_reason: None,
@@ -1001,7 +1002,7 @@ impl Ledger {
     pub fn job(&self, job: &JobId) -> Result<JobView> {
         self.read(|c| {
             let mut result = view(c, job, true)?;
-            result.failure_help = crate::logs::failure_help(c, &result);
+            crate::failures::annotate(c, &mut result);
             Ok(result)
         })
     }

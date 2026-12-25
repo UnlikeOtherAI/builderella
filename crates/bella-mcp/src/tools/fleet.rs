@@ -69,9 +69,11 @@ pub(super) fn output() -> Value {
             "active_attempts": {"type": "integer"},
             "adaptive": {
                 "type": "object",
-                "description": "Learned adaptive load state: rolling average live CPU % and adaptive CPU cap % (lowered after unresponsiveness, raised after clean runs).",
+                "description": "Learned load state: rolling average live CPU %, the CPU cap % (lowered after unresponsiveness) and the memory cap % (lowered after the machine evicted a job that was within its reservation). Clean runs raise both.",
                 "properties": {
                     "cpu_scale_percent": {"type": "integer"},
+                    "memory_scale_percent": {"type": "integer"},
+                    "evictions": {"type": "integer"},
                     "avg_cpu_percent": {"type": "integer"},
                     "clean_runs": {"type": "integer"},
                     "distress_events": {"type": "integer"},
@@ -185,6 +187,11 @@ fn machine(view: &MachineView) -> (Value, String) {
             "cpu_scale_percent".into(),
             json!(adaptive.cpu_scale_bps / 100),
         );
+        obj.insert(
+            "memory_scale_percent".into(),
+            json!(adaptive.memory_scale_bps / 100),
+        );
+        obj.insert("evictions".into(), json!(adaptive.evictions));
         obj.insert("avg_cpu_percent".into(), json!(adaptive.avg_cpu_percent));
         obj.insert("clean_runs".into(), json!(adaptive.clean_runs));
         obj.insert("distress_events".into(), json!(adaptive.distress_events));
@@ -192,14 +199,22 @@ fn machine(view: &MachineView) -> (Value, String) {
             obj.insert("last_distress_reason".into(), json!(reason));
         }
         entry.insert("adaptive".into(), Value::Object(obj));
+        let memory = if adaptive.memory_scale_bps < 10_000 {
+            format!(
+                ", memory cap {}% after evictions",
+                adaptive.memory_scale_bps / 100
+            )
+        } else {
+            String::new()
+        };
         if adaptive.cpu_scale_bps < 10_000 {
             format!(
-                "; live cpu {}%, adaptive cap {}%",
+                "; live cpu {}%, adaptive cap {}%{memory}",
                 adaptive.avg_cpu_percent,
                 adaptive.cpu_scale_bps / 100
             )
-        } else if view.telemetry.is_some() {
-            format!("; live cpu {}%", adaptive.avg_cpu_percent)
+        } else if view.telemetry.is_some() || !memory.is_empty() {
+            format!("; live cpu {}%{memory}", adaptive.avg_cpu_percent)
         } else {
             String::new()
         }
