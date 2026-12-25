@@ -1770,23 +1770,33 @@ fn cannot_run_as_specified(error: &MaterializeError) -> bool {
 
 /// Measure the workspace against the scratch disk reservation until the
 /// attempt is done. Exceeding it stops the attempt.
+///
+/// When no scratch disk limit is declared (`disk_bytes == 0`), skips the
+/// background filesystem walk completely so large workspaces (for example
+/// `node_modules` or `target`) do not burn continuous CPU and I/O. When a
+/// limit is active, adapts the sleep interval to at least 20x the walk time
+/// (capped at 60 s) so monitoring stays below ~5% of one CPU core.
 fn spawn_monitor(
     core: &Arc<Core>,
     handle: &Arc<AttemptHandle>,
     workspace: &Path,
 ) -> Option<JoinHandle<()>> {
+    let limit = handle.offer.reservation.disk_bytes;
+    if limit == 0 {
+        return None;
+    }
     let core = core.clone();
     let handle = handle.clone();
     let workspace = workspace.to_path_buf();
-    let limit = handle.offer.reservation.disk_bytes;
     std::thread::Builder::new()
         .name(format!("bella-disk-{}", short_id(handle.id())))
         .spawn(move || {
             while !handle.is_done() {
+                let walk_started = Instant::now();
                 let excluded = handle.mounted_cache_paths();
                 let used = collect::tree_bytes_excluding(&workspace, &excluded);
                 handle.disk_bytes.store(used, Ordering::SeqCst);
-                if limit > 0 && used > limit {
+                if used > limit {
                     let reason = StopReason::DiskExhausted { used, limit };
                     let detail = match reason.outcome() {
                         Outcome::ResourceExhausted { detail } => detail,
@@ -1797,7 +1807,13 @@ fn spawn_monitor(
                         let _ = core.journal.request_cancel(&handle.attempt, &detail);
                     }
                 }
-                handle.sleep_until_done(core.tuning.disk_check_interval);
+                let adaptive = walk_started.elapsed().saturating_mul(20);
+                let pause = core
+                    .tuning
+                    .disk_check_interval
+                    .max(adaptive)
+                    .min(Duration::from_secs(60));
+                handle.sleep_until_done(pause);
             }
         })
         .ok()
