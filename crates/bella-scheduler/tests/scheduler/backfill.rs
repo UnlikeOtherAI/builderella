@@ -2,7 +2,7 @@
 
 use crate::support::*;
 use bella_core::UnixMillis;
-use bella_core::job::{Priority, QueueReasonCode as Code};
+use bella_core::job::{JobSpec, Priority, QueueReasonCode as Code};
 use bella_core::platform::PlacementChoice;
 use bella_core::resources::ResourceVector;
 use bella_scheduler::{
@@ -321,6 +321,53 @@ fn a10_the_job_that_has_waited_longest_always_gets_a_machine() {
         .map(|job| job.id.as_str())
         .collect();
     assert_eq!(names, vec![oldest.id.as_str(), newer.id.as_str()]);
+}
+
+#[test]
+fn urgent_work_passes_an_overdue_job_that_is_not_urgent() {
+    let p = project("app");
+    let releases = {
+        let mut other = project("releases");
+        other.policy.allow_urgent = true;
+        other
+    };
+    let with = |mut s: JobSpec, priority: Priority| {
+        s.priority = priority;
+        s
+    };
+    let overdue = job("overdue", &p, 900_000, spec(1, 12));
+    let small = job("small", &p, 2_000, spec(1, 2));
+    let urgent = job(
+        "urgent",
+        &releases,
+        1_000,
+        with(spec(1, 2), Priority::Urgent),
+    );
+    let plan_for = |overdue: &QueuedJob| {
+        let queue = vec![overdue.clone(), small.clone(), urgent.clone()];
+        let mut state = fleet(half_full(1), vec![p.clone(), releases.clone()], queue);
+        state.config = starving_after(600_000);
+        schedule(&state)
+    };
+
+    let plan = plan_for(&overdue);
+    assert_eq!(plan.offers.len(), 1);
+    assert!(offer_for(&plan, &urgent).is_some());
+    assert_eq!(
+        reason_for(&plan, &small).code,
+        Code::ReservedForOlderJob,
+        "{}",
+        reason_for(&plan, &small).message
+    );
+
+    // Urgent work that is overdue itself keeps its machine from both.
+    let overdue = job(
+        "overdue",
+        &releases,
+        900_000,
+        with(spec(1, 12), Priority::Urgent),
+    );
+    assert!(plan_for(&overdue).offers.is_empty());
 }
 
 #[test]

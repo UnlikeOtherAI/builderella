@@ -267,6 +267,7 @@ const HOLD_SHARE: usize = 3;
 struct Hold {
     job: JobId,
     waited_ms: u64,
+    urgent: bool,
 }
 
 struct Pass<'a> {
@@ -288,9 +289,10 @@ struct Pass<'a> {
     /// The job that has waited longest past the threshold and could run on
     /// some machine. It may always claim one.
     longest_waiting: Option<usize>,
-    /// Cached unplaced `QueueReason` by job shape for the current `(loads, holds)`.
+    /// Cached unplaced `QueueReason` by job shape and whether the job is
+    /// urgent, for the current `(loads, holds)`.
     /// Cleared whenever an offer or starvation hold changes fleet capacity.
-    reason_cache: HashMap<JobShapeKey<'a>, QueueReason>,
+    reason_cache: HashMap<(JobShapeKey<'a>, bool), QueueReason>,
     /// For a job only one machine could ever run: that machine.
     sole_machine: Vec<Option<usize>>,
     /// Per machine: jobs still waiting that could run nowhere else.
@@ -812,6 +814,12 @@ impl<'a> Pass<'a> {
         )
     }
 
+    /// What keeps a job of this urgency off a machine. Urgent work passes a
+    /// job that is overdue but not urgent itself.
+    fn hold_against(&self, mi: usize, urgent: bool) -> Option<&Hold> {
+        self.holds.get(&mi).filter(|hold| hold.urgent || !urgent)
+    }
+
     /// Returns `true` if the job was offered (mutating project/session/band loads).
     fn consider(&mut self, idx: usize, band: usize, pi: usize, si: usize, starving: bool) -> bool {
         let job = self.jobs[idx];
@@ -831,7 +839,7 @@ impl<'a> Pass<'a> {
         let cacheable_shape = (!starving
             && job.recently_rejected_by.is_empty()
             && job.history.timed_out_on.is_empty())
-        .then(|| job_shape_key(fleet, job));
+        .then(|| (job_shape_key(fleet, job), urgent));
         if let Some(shape) = cacheable_shape
             && let Some(cached) = self.reason_cache.get(&shape)
         {
@@ -845,7 +853,9 @@ impl<'a> Pass<'a> {
             let mut open = Vec::new();
             let mut any_open_measured = false;
             for mi in 0..machine_count {
-                if !self.holds.contains_key(&mi) && fleet.can_accept_now(job, mi, &self.loads[mi]) {
+                if self.hold_against(mi, urgent).is_none()
+                    && fleet.can_accept_now(job, mi, &self.loads[mi])
+                {
                     open.push(mi);
                     if job.service_ms.contains_key(&fleet.machines[mi].id) {
                         any_open_measured = true;
@@ -884,7 +894,7 @@ impl<'a> Pass<'a> {
             }
         } else {
             for mi in 0..machine_count {
-                if self.holds.contains_key(&mi) {
+                if self.hold_against(mi, urgent).is_some() {
                     continue;
                 }
                 if fleet.can_accept_now(job, mi, &self.loads[mi]) {
@@ -921,7 +931,7 @@ impl<'a> Pass<'a> {
                     holdable.push(mi);
                 }
                 blockers.push(found);
-            } else if let Some(hold) = self.holds.get(&mi) {
+            } else if let Some(hold) = self.hold_against(mi, urgent) {
                 possible.insert(machine.host());
                 kept_free.insert(machine.host());
                 blockers.push(held_back_blocker_labeled(
@@ -957,6 +967,7 @@ impl<'a> Pass<'a> {
                         Hold {
                             job: job.id.clone(),
                             waited_ms,
+                            urgent,
                         },
                     );
                 }
