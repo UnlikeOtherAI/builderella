@@ -15,9 +15,9 @@ use bella_core::job::{MachineBlocker, Priority, QueueReason, QueueReasonCode as 
 use bella_core::machine::MachineProfile;
 use bella_core::platform::{Compatibility, PlacementChoice, Platform};
 use bella_core::resources::ResourceVector;
-use bella_core::{JobId, ProjectId, SessionId, UnixMillis};
+use bella_core::{JobId, MachineId, ProjectId, SessionId, UnixMillis};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 
 const BANDS: usize = 5;
 const INTERACTIVE: usize = 3;
@@ -259,6 +259,10 @@ fn job_shape_key<'a>(fleet: &'a Fleet<'a>, job: &'a QueuedJob) -> JobShapeKey<'a
     }
 }
 
+/// One in this many of the machines a waiting job could use may be kept free
+/// for jobs past the starvation threshold, and never fewer than one.
+const HOLD_SHARE: usize = 3;
+
 /// A machine kept free for one job that has waited past the threshold.
 struct Hold {
     job: JobId,
@@ -281,6 +285,9 @@ struct Pass<'a> {
     band_share: [u64; BANDS],
     band_attempts: [u64; BANDS],
     holds: HashMap<usize, Hold>,
+    /// The job that has waited longest past the threshold and could run on
+    /// some machine. It may always claim one.
+    longest_waiting: Option<usize>,
     /// Cached unplaced `QueueReason` by job shape for the current `(loads, holds)`.
     /// Cleared whenever an offer or starvation hold changes fleet capacity.
     reason_cache: HashMap<JobShapeKey<'a>, QueueReason>,
@@ -380,6 +387,9 @@ fn run_pass<'a>(fleet: &'a Fleet<'a>, jobs: Vec<&'a QueuedJob>) -> Schedule {
     let threshold = fleet.state.config.starvation_threshold_ms;
     let (starving, fresh): (Vec<usize>, Vec<usize>) =
         (0..pass.jobs.len()).partition(|&idx| pass.waited_ms(idx) >= threshold);
+    pass.longest_waiting = starving.iter().copied().find(|&idx| {
+        (0..fleet.machines.len()).any(|mi| !fleet.is_permanently_blocked(pass.jobs[idx], mi))
+    });
     pass.run(&starving, true);
     pass.run(&fresh, false);
     pass.out
@@ -492,6 +502,7 @@ impl<'a> Pass<'a> {
             band_share,
             band_attempts,
             holds: HashMap::new(),
+            longest_waiting: None,
             reason_cache: HashMap::new(),
             sole_machine,
             waiting_only_here,
@@ -893,17 +904,26 @@ impl<'a> Pass<'a> {
         // Slow path: job cannot be placed right now; build exact per-machine blockers.
         let mut blockers = Vec::with_capacity(machine_count);
         let mut holdable = Vec::new();
+        // Hosts this job is only waiting for room on, and those of them that
+        // are kept free already.
+        let mut possible: BTreeSet<&MachineId> = BTreeSet::new();
+        let mut kept_free: BTreeSet<&MachineId> = BTreeSet::new();
         for (mi, machine) in fleet.machines.iter().enumerate() {
             let m_label = &fleet.machine_idx[mi].label;
             if let Some(found) = fleet.standing_blocker_mi(job, mi, Some(&self.loads[mi])) {
                 blockers.push(found);
             } else if let Some(found) = load_blocker_labeled(job, machine, m_label, &self.loads[mi])
             {
-                if starving && !self.holds.contains_key(&mi) {
+                possible.insert(machine.host());
+                if self.holds.contains_key(&mi) {
+                    kept_free.insert(machine.host());
+                } else {
                     holdable.push(mi);
                 }
                 blockers.push(found);
             } else if let Some(hold) = self.holds.get(&mi) {
+                possible.insert(machine.host());
+                kept_free.insert(machine.host());
                 blockers.push(held_back_blocker_labeled(
                     m_label,
                     format!(
@@ -917,7 +937,13 @@ impl<'a> Pass<'a> {
         }
 
         let mut reason = summarize(blockers);
-        if starving && let Some(mi) = self.machine_to_hold(job, &holdable) {
+        // Every machine kept free is one that serves nobody meanwhile, so
+        // jobs that wait together share a third of the machines they could
+        // use instead of stopping all of them at once.
+        let may_hold = starving
+            && (self.longest_waiting == Some(idx)
+                || kept_free.len() < (possible.len() / HOLD_SHARE).max(1));
+        if may_hold && let Some(mi) = self.machine_to_hold(job, &holdable) {
             let waited_ms = self.waited_ms(idx);
             reason.message.push_str(&format!(
                 "; this job has waited {}, so {} takes no other work until it fits",

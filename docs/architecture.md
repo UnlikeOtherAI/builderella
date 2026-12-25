@@ -351,7 +351,9 @@ input.
   sessions and accounts add no weight; bounded aging.
 * Backfill: small jobs may pass a large one unless it has waited past the
   starvation threshold, after which one eligible machine stops admitting
-  other work until the large job fits (`ReservedForOlderJob`).
+  other work until the large job fits (`ReservedForOlderJob`). At most a
+  third of the hosts a job could use are kept free this way at a time (at
+  least one), except that the longest waiting job may always claim one.
 * Placement honors an explicit platform preference among eligible workers.
   In the urgent band, rank those workers by available CPU, then RAM, after
   protection budgets and reservations. Break ties using ordinary placement:

@@ -3,8 +3,12 @@
 use crate::support::*;
 use bella_core::UnixMillis;
 use bella_core::job::{Priority, QueueReasonCode as Code};
+use bella_core::platform::PlacementChoice;
 use bella_core::resources::ResourceVector;
-use bella_scheduler::{OfferSetback, QueuedJob, SchedulerConfig, schedule};
+use bella_scheduler::{
+    MachineState, OfferSetback, ProjectState, QueuedJob, Schedule, SchedulerConfig, schedule,
+};
+use std::collections::BTreeSet;
 
 const TICK_MS: u64 = 1_000;
 
@@ -228,42 +232,113 @@ fn the_machine_where_the_job_fits_soonest_is_the_one_kept_free() {
     assert_eq!(offered_machine(&plan, &medium), beta.id);
 }
 
-#[test]
-fn each_starved_job_keeps_a_different_machine_free() {
-    let p = project("app");
-    let mut alpha = machine("alpha", 16, 16);
-    alpha.reserved = vector(1, 8);
-    alpha.held_attempts = 1;
-    let mut beta = machine("beta", 16, 16);
-    beta.reserved = vector(1, 8);
-    beta.held_attempts = 1;
+/// `count` machines with 8 GiB of 16 GiB in use.
+fn half_full(count: usize) -> Vec<MachineState> {
+    (0..count)
+        .map(|index| {
+            let mut state = machine(&format!("box-{index}"), 16, 16);
+            state.reserved = vector(1, 8);
+            state.held_attempts = 1;
+            state
+        })
+        .collect()
+}
 
-    let first = job("first", &p, 900_000, spec(1, 12));
-    let second = job("second", &p, 800_000, spec(1, 12));
-    let small = job("small", &p, 1_000, spec(1, 4));
-    let mut state = fleet(
-        vec![alpha, beta],
-        vec![p],
-        vec![first.clone(), second.clone(), small.clone()],
-    );
+/// Jobs that need 12 GiB, the first one waiting longest, all past 10 min.
+fn overdue(p: &ProjectState, count: u64) -> Vec<QueuedJob> {
+    (0..count)
+        .map(|index| job(&format!("large-{index}"), p, 900_000 - index, spec(1, 12)))
+        .collect()
+}
+
+/// The jobs a machine is kept free for.
+fn holders<'a>(plan: &Schedule, jobs: &'a [QueuedJob]) -> Vec<&'a QueuedJob> {
+    jobs.iter()
+        .filter(|job| {
+            reason_for(plan, job)
+                .message
+                .contains("takes no other work")
+        })
+        .collect()
+}
+
+#[test]
+fn a_fleet_that_is_behind_keeps_only_a_third_of_its_machines_free() {
+    let p = project("app");
+    let large = overdue(&p, 6);
+    let small: Vec<QueuedJob> = (0..6)
+        .map(|index| job(&format!("small-{index}"), &p, 1_000 - index, spec(1, 6)))
+        .collect();
+    let mut queue = large.clone();
+    queue.extend(small.iter().cloned());
+    let mut state = fleet(half_full(6), vec![p], queue);
+    state.config = starving_after(600_000);
+    let plan = schedule(&state);
+
+    // Two different machines are kept free, and the other four go on.
+    let held: BTreeSet<String> = holders(&plan, &large)
+        .iter()
+        .map(|job| {
+            let message = &reason_for(&plan, job).message;
+            let (before, _) = message.split_once(" takes no other work").unwrap();
+            before.rsplit(' ').next().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert_eq!(plan.offers.len(), 4);
+    let started = small
+        .iter()
+        .filter(|job| offer_for(&plan, job).is_some())
+        .count();
+    assert_eq!(started, 4);
+}
+
+#[test]
+fn a10_the_job_that_has_waited_longest_always_gets_a_machine() {
+    let p = project("app");
+    let urgent_project = {
+        let mut other = project("other");
+        other.policy.allow_urgent = true;
+        other
+    };
+    // Considered first because of its band, and it claims the one machine
+    // the ration allows on a fleet of two.
+    let newer = {
+        let mut s = spec(1, 12);
+        s.priority = Priority::Urgent;
+        job("newer", &urgent_project, 700_000, s)
+    };
+    let oldest = job("oldest", &p, 900_000, spec(1, 12));
+    let third = job("third", &p, 800_000, spec(1, 12));
+    let jobs = vec![oldest.clone(), third, newer.clone()];
+    let mut state = fleet(half_full(2), vec![p, urgent_project], jobs.clone());
     state.config = starving_after(600_000);
     let plan = schedule(&state);
 
     assert!(plan.offers.is_empty());
-    let held_back = reason_for(&plan, &small);
-    assert_eq!(held_back.code, Code::ReservedForOlderJob);
-    let mut holders: Vec<&str> = Vec::new();
-    for blocker in &held_back.blockers {
-        assert_eq!(blocker.code, Code::ReservedForOlderJob);
-        if blocker.message.contains(first.id.as_str()) {
-            holders.push("first");
-        }
-        if blocker.message.contains(second.id.as_str()) {
-            holders.push("second");
-        }
-    }
-    holders.sort_unstable();
-    assert_eq!(holders, vec!["first", "second"]);
+    let names: Vec<&str> = holders(&plan, &jobs)
+        .iter()
+        .map(|job| job.id.as_str())
+        .collect();
+    assert_eq!(names, vec![oldest.id.as_str(), newer.id.as_str()]);
+}
+
+#[test]
+fn jobs_for_different_machines_do_not_share_one_ration() {
+    let p = project("app");
+    let machines = half_full(2);
+    let pinned = |name: &str, index: usize, age: u64| {
+        let mut s = spec(1, 12);
+        s.placement = PlacementChoice::Machine {
+            machine: machines[index].name.clone(),
+        };
+        job(name, &p, age, s)
+    };
+    let jobs = vec![pinned("first", 0, 900_000), pinned("second", 1, 800_000)];
+    let mut state = fleet(machines.clone(), vec![p.clone()], jobs.clone());
+    state.config = starving_after(600_000);
+    let plan = schedule(&state);
+    assert_eq!(holders(&plan, &jobs).len(), 2);
 }
 
 #[test]

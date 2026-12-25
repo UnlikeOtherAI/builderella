@@ -96,6 +96,13 @@
 //! machine is claimed by at most one job, and a machine whose protection
 //! budget is currently below the request is never claimed.
 //!
+//! A claimed machine runs less than it could, so claims are rationed: a job
+//! claims one only while fewer than a third of the hosts it could use (but
+//! at least one) are claimed. The job that has waited longest is exempt,
+//! which keeps every wait bounded: each job is the longest waiting one in
+//! the end. Without the ration a queue that is ten minutes behind would
+//! stop every machine at once and fall further behind.
+//!
 //! # Placement
 //!
 //! Among machines that can take the job now: one satisfying a `Prefer`
