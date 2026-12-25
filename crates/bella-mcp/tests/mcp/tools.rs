@@ -1424,7 +1424,7 @@ fn submit_job_and_submit_build_surface_past_utilization_optimization_advice() {
         OptimizationCode, OptimizationHint, OptimizationSeverity, SubmissionKind,
     };
 
-    let f = fixture();
+    let mut f = fixture();
     f.fleet.set_submit_hints(vec![OptimizationHint {
         code: OptimizationCode::OverreservedMemory,
         severity: OptimizationSeverity::Warning,
