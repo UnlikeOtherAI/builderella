@@ -31,6 +31,9 @@
 //! GET    /jobs/{id}/logs                       LogQuery -> LogPage
 //! GET    /jobs/{id}/evidence                   -> FailureEvidence
 //! GET    /messages (admin)                     ListMessagesQuery -> [PlannedMessage]
+//! GET    /notes/wanted (developer)             WantedNotesQuery -> [WantedNote]
+//! POST   /jobs/{id}/notes (developer)          NoteRequest -> 204
+//! GET    /notes (admin)                        ListNotesQuery -> [FailureNote]
 //! GET    /jobs/{id}/artifacts                  Vec<ArtifactView>
 //! GET    /jobs/{id}/explain                    ExplainResponse
 //! GET    /environments                         Vec<EnvironmentView>
@@ -639,6 +642,130 @@ pub struct ListMessagesQuery {
     /// Defaults to 100, at most 1000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+}
+
+/// Longest `cause` of a [`NoteRequest`], in characters.
+pub const MAX_CAUSE_CHARS: usize = 500;
+/// Most output lines a [`NoteRequest`] may cite.
+pub const MAX_NOTE_LINES: usize = 6;
+
+/// `POST /jobs/{id}/notes`: a model's explanation of a failed job. The
+/// controller checks it against the job's own output and refuses one that
+/// cites other lines or names a file the output does not. Accepted notes are
+/// kept for comparison with what fixed the job. No job view shows them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteRequest {
+    /// The name its operator gave the model. One note per job and model.
+    pub model: String,
+    pub class: FailureClass,
+    /// One or two sentences: what is wrong, and where.
+    pub cause: String,
+    /// The output lines that show it, as [`FailureEvidence`] numbers them.
+    #[serde(default)]
+    pub lines: Vec<u64>,
+    /// Further separate failures the cause leaves out.
+    #[serde(default)]
+    pub others: u32,
+    /// How long the model took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    NeedsGit,
+    MissingTool,
+    MissingDependency,
+    MissingFile,
+    MissingConfig,
+    Resources,
+    Compile,
+    Lint,
+    Test,
+    Script,
+    /// The output does not show the cause.
+    Unclear,
+    /// The model gave no answer that could be accepted.
+    NoAnswer,
+    /// A class this version does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// Query of `GET /notes/wanted`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WantedNotesQuery {
+    pub model: String,
+}
+
+/// A recent failure the model has not explained yet. Of failures with the
+/// same errors only the first is listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WantedNote {
+    pub job_id: JobId,
+    pub project_name: String,
+    /// The job's source must stay on the local network, and so must its
+    /// output.
+    pub lan_only: bool,
+}
+
+/// Query of `GET /notes`, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListNotesQuery {
+    /// Defaults to 100, at most 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// `GET /notes`: a recorded explanation and what happened to the work next.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureNote {
+    pub job_id: JobId,
+    pub project_name: String,
+    pub recipe: String,
+    pub at: UnixMillis,
+    pub model: String,
+    pub class: FailureClass,
+    /// Written by a model that read untrusted output.
+    pub cause: String,
+    pub lines: Vec<u64>,
+    pub others: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// Absent until the same work passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<NoteFix>,
+}
+
+/// The later run of the same work that passed with the fewest changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteFix {
+    pub job_id: JobId,
+    pub verdict: NoteVerdict,
+    /// Files that differ between the failed source and the one that passed.
+    pub changed: u32,
+    /// Those of them the note names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<String>,
+}
+
+/// How a note compares with the fix. It is a hint, not a grade: a note can
+/// be right about a test whose fix was made in another file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteVerdict {
+    /// The fix changed a file the note names.
+    NamedTheFix,
+    /// The note names files, and the fix changed none of them.
+    NamedOtherFiles,
+    /// The note names no file of the source.
+    NamedNoFile,
+    /// The same source passed later, so nothing in it was wrong.
+    PassedUnchanged,
+    /// A verdict this client does not know.
+    #[serde(other)]
+    Other,
 }
 
 /// `GET /jobs/{id}/evidence`: the parts of a failed step's output that look

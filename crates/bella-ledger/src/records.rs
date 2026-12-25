@@ -382,6 +382,9 @@ pub struct LiveDigests {
     pub snapshot_manifests: BTreeSet<Digest>,
     /// Retained artifacts and test reports.
     pub artifacts: BTreeSet<Digest>,
+    /// Manifest objects that are kept without the files they list, to be
+    /// compared with a later source.
+    pub compared_manifests: BTreeSet<Digest>,
 }
 
 /// An environment whose lease has ended and that should be finished.

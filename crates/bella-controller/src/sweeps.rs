@@ -15,9 +15,10 @@ use bella_core::machine::{AvailabilityFlag, MachineLifecycle};
 use bella_core::protocol::ControllerCommand;
 use bella_core::snapshot::Manifest;
 use bella_core::store::{ObjectStore, get_bytes};
-use bella_ledger::{AttemptTarget, LedgerError};
+use bella_ledger::notes::NoteComparison;
+use bella_ledger::{AttemptTarget, LedgerError, notes};
 use bella_store::GcReport;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -59,11 +60,12 @@ async fn run_sweeps(app: &App) {
 
 /// Search the output of failed jobs, so that the next failure can be
 /// compared with them, and record what other threads and the owner would be
-/// told. Starts with those an earlier process left behind.
+/// told. Compare what passed since with the notes about earlier failures.
+/// Starts with those an earlier process left behind.
 pub(crate) async fn run_failure_index(app: App) {
     loop {
-        // Taken before the query: a job that fails during it is seen next.
-        let more = app.failures.notified();
+        // Taken before the query: a job that ends during it is seen next.
+        let more = app.job_results.notified();
         match app.db(|ledger| ledger.unindexed_failures(500)).await {
             Ok(jobs) => {
                 for job in jobs {
@@ -91,11 +93,47 @@ pub(crate) async fn run_failure_index(app: App) {
             }
             Err(error) => warn!(%error, "failed jobs not listed"),
         }
+        if let Err(failure) = compare_notes(&app).await {
+            warn!(?failure, "notes not compared with what passed");
+        }
         tokio::select! {
             () = app.shutdown.cancelled() => return,
             () = more => {}
         }
     }
+}
+
+/// Compare the source of each new pass with the source that failed before
+/// it, for failures a model has explained.
+async fn compare_notes(app: &App) -> Result<(), Failure> {
+    loop {
+        let due = app.db(|ledger| ledger.notes_to_compare()).await?;
+        if due.is_empty() || app.shutdown.is_cancelled() {
+            return Ok(());
+        }
+        compare_each(app, due).await?;
+    }
+}
+
+async fn compare_each(app: &App, due: Vec<NoteComparison>) -> Result<(), Failure> {
+    app.blocking(move |app| {
+        let mut manifests: HashMap<Digest, Option<Manifest>> = HashMap::new();
+        for one in due {
+            for digest in [&one.failed, &one.passed] {
+                manifests.entry(digest.clone()).or_insert_with(|| {
+                    let bytes = get_bytes(app.store.as_ref(), digest).ok()?;
+                    serde_json::from_slice(&bytes).ok()
+                });
+            }
+            let source = |digest| manifests.get(digest).and_then(Option::as_ref);
+            let result = source(&one.failed)
+                .zip(source(&one.passed))
+                .map(|(failed, passed)| notes::compare(failed, passed, &one.names));
+            app.ledger.record_comparison(&one, result)?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Garbage collection, on its own task because a pass over a large store
@@ -481,6 +519,7 @@ pub(crate) async fn collect_garbage(app: &App) -> Result<GcReport, Failure> {
         .blocking(move |app| {
             let roots = app.ledger.live_digests()?;
             let mut live: HashSet<Digest> = roots.artifacts.into_iter().collect();
+            live.extend(roots.compared_manifests);
             for manifest_digest in roots.snapshot_manifests {
                 let manifest = get_bytes(app.store.as_ref(), &manifest_digest)
                     .map_err(|error| error.to_string())

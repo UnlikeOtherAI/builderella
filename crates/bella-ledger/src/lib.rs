@@ -63,6 +63,7 @@ mod jobs;
 mod logs;
 mod machines;
 mod messages;
+pub mod notes;
 mod phase;
 pub mod profile;
 mod projects;

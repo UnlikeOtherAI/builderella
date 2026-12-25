@@ -85,6 +85,10 @@ pub enum Command {
     /// List the messages the controller would send to agent threads and to
     /// you about repeated failures (administrators). Nothing is sent
     Messages(MessagesArgs),
+    /// Have language models explain failed jobs, and compare what they say
+    /// with what fixed the jobs. Agents do not see the explanations.
+    #[command(subcommand)]
+    Advisor(AdvisorCmd),
     /// Queued jobs and fair-share standing.
     Queue,
     /// Inspect and administer one machine.
@@ -550,6 +554,40 @@ pub struct LogsArgs {
     /// like errors, numbered, with some context and the end.
     #[arg(long, conflicts_with_all = ["follow", "step", "tail"])]
     pub errors: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdvisorCmd {
+    /// Follow failed jobs and post each model's explanation until stopped.
+    Run(AdvisorRunArgs),
+    /// Ask every configured model about a made-up failure.
+    Check(AdvisorCheckArgs),
+    /// List the explanations and what became of the work (administrators).
+    Report(AdvisorReportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AdvisorRunArgs {
+    /// The file that lists the models, see `docs/advisor.md`.
+    #[arg(long, value_name = "FILE")]
+    pub config: PathBuf,
+    /// Explain the failures that are open now and exit.
+    #[arg(long)]
+    pub once: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AdvisorCheckArgs {
+    /// The file that lists the models, see `docs/advisor.md`.
+    #[arg(long, value_name = "FILE")]
+    pub config: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct AdvisorReportArgs {
+    /// At most this many explanations, newest first.
+    #[arg(long, default_value_t = 200)]
+    pub limit: u32,
 }
 
 #[derive(Debug, Args)]

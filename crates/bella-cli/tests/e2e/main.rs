@@ -5,6 +5,7 @@
 mod support;
 
 mod access;
+mod advisor;
 mod flows;
 mod lifecycle;
 mod mcp;

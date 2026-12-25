@@ -299,6 +299,18 @@ later results can say whether another thread already hit the same errors.
 `bella messages [--limit N]` (administrators) lists what the controller
 would tell threads and the owner about repeated failures. Nothing is sent.
 
+### `bella advisor run|check|report`
+
+Has language models explain failed jobs and compares what they say with what
+fixed the jobs. Agents do not see the explanations. See
+[models that explain failed jobs](advisor.md).
+
+| Command | Meaning |
+| --- | --- |
+| `run --config <file> [--once]` | Follow failed jobs until stopped, or with `--once` explain those that are open now and exit (2 if a model could not be asked). |
+| `check --config <file>` | Ask every configured model about a made-up failure. Exits 2 if one fails. Needs no controller. |
+| `report [--limit N]` | Administrators. The explanations and what became of the work, newest first. |
+
 ### Warnings
 
 The controller tells submitters what stops a job, instead of leaving it to

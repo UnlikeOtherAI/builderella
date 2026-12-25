@@ -4,6 +4,7 @@
 //! its own. Commands and exit codes are documented in `docs/cli.md`.
 
 mod admin;
+mod advisor;
 mod cli;
 mod components;
 mod controller;
@@ -20,7 +21,7 @@ mod work;
 mod worker;
 
 use clap::Parser;
-use cli::{Cli, Command, ControllerCmd, WorkerCmd};
+use cli::{AdvisorCmd, Cli, Command, ControllerCmd, WorkerCmd};
 use ctx::Ctx;
 use error::{CliResult, Exit};
 use output::Out;
@@ -30,7 +31,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let daemon = matches!(
         cli.command,
-        Command::Controller(ControllerCmd::Run(_)) | Command::Worker(WorkerCmd::Run(_))
+        Command::Controller(ControllerCmd::Run(_))
+            | Command::Worker(WorkerCmd::Run(_))
+            | Command::Advisor(AdvisorCmd::Run(_))
     );
     logging::init(cli.verbose, if daemon { "info" } else { "warn" });
     if daemon {
@@ -104,6 +107,7 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
         Command::Env(command) => jobs::env(ctx, command),
         Command::Reports => admin::reports(ctx),
         Command::Messages(args) => admin::messages(ctx, args),
+        Command::Advisor(command) => advisor::advisor(ctx, command),
         Command::Fleet => admin::fleet(ctx),
         Command::Queue => admin::queue(ctx),
         Command::Machine(command) => admin::machine(ctx, command),

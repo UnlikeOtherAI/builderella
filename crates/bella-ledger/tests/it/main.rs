@@ -12,6 +12,7 @@ mod lifecycle;
 mod logs;
 mod machines;
 mod messages;
+mod notes;
 mod persistence;
 mod projects;
 mod randomized;

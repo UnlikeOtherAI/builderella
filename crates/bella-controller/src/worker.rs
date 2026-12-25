@@ -1004,8 +1004,8 @@ impl Session {
                         if let Some(record) = updated {
                             self.app.save_adaptive(record).await;
                         }
-                        if outcome.is_some_and(|outcome| !outcome.is_success()) {
-                            self.app.failures.notify_one();
+                        if outcome.is_some() {
+                            self.app.job_results.notify_one();
                         }
                     }
                     self.app.changed();

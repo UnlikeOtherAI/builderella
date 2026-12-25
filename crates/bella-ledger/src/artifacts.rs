@@ -128,7 +128,8 @@ impl Ledger {
 
     /// The roots the object store must keep: the manifest of every
     /// snapshot used by a job that is not finished or still holds a
-    /// reservation, and every recorded artifact. See [`LiveDigests`] for
+    /// reservation, the manifests alone that notes about failures are still
+    /// compared with, and every recorded artifact. See [`LiveDigests`] for
     /// how manifests extend to the objects they list.
     pub fn live_digests(&self) -> Result<LiveDigests> {
         self.read(|c| {
@@ -151,9 +152,11 @@ impl Ledger {
                 params![],
                 |row| digest(row, 0),
             )?;
+            let compared_manifests = crate::notes::manifests(c)?;
             Ok(LiveDigests {
                 snapshot_manifests: snapshot_manifests.into_iter().collect(),
                 artifacts: artifacts.into_iter().collect(),
+                compared_manifests: compared_manifests.into_iter().collect(),
             })
         })
     }

@@ -27,6 +27,7 @@ bella-net = { path = "crates/bella-net" }
 bella-mcp = { path = "crates/bella-mcp" }
 bella-cloud = { path = "crates/bella-cloud" }
 bella-client = { path = "crates/bella-client" }
+bella-advisor = { path = "crates/bella-advisor" }
 bella-controller = { path = "crates/bella-controller" }
 bella-worker = { path = "crates/bella-worker" }
 bella-service = { path = "crates/bella-service" }
