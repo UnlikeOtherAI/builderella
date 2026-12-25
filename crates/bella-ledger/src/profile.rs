@@ -454,7 +454,7 @@ impl Ledger {
                     usage: opt_json(r, 2)?,
                 })
             };
-            let samples = if !is_ad_hoc_recipe(&spec.recipe) {
+            let samples = if !spec.is_ad_hoc() {
                 all_rows(
                     c.conn,
                     RECENT_RECIPE,
