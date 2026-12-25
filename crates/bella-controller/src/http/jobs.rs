@@ -233,6 +233,19 @@ pub(crate) async fn submit(
                 &request,
                 &dependencies,
             )?;
+            // Persist the initial queue reason for newly queued jobs so an
+            // immediate `GET /jobs` or `GET /queue` sees warnings before the
+            // async dispatch loop finishes its next pass.
+            if view.phase == JobPhase::Queued
+                && view.queue_reason.is_none()
+                && let Some(ref initial_reason) = reason
+                && app
+                    .ledger
+                    .set_queue_reason(&view.id, initial_reason)
+                    .unwrap_or(false)
+            {
+                view.queue_reason = Some(initial_reason.clone());
+            }
             let now = app.now();
             view.warnings = warnings::for_job(&view, reason.as_ref(), now, &thresholds);
             view.warnings.extend(warnings::fleet(
