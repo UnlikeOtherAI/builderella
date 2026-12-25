@@ -2,7 +2,8 @@
 
 use crate::common::{
     ATTEMPT_1, ATTEMPT_2, Client, FakeFleet, GIB, artifact_view, attempt_view, environment_view,
-    fleet_overview, job_view, machine_view, options, session, step_view, structured, text,
+    fleet_overview, job_view, machine_view, options, session, snapshot_id, step_view, structured,
+    text,
 };
 use bella_core::api::{
     EnvironmentState, ErrorSummary, EvidenceLine, ExplainResponse, FailureEvidence, FailureHistory,
