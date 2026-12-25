@@ -182,9 +182,24 @@ fn within_every_machine(state: &FleetState, job: &QueuedJob, wanted: u64) -> u64
         .machines
         .iter()
         .filter(|machine| possible.contains(&machine.id))
-        .map(|machine| machine.managed_ceiling.memory_bytes)
+        .map(|machine| {
+            most_for_one(
+                machine.managed_ceiling.memory_bytes,
+                machine.effective_budget.as_ref().map(|b| b.memory_bytes),
+                job.spec.envelope.peak.memory_bytes,
+            )
+        })
         .min()
         .map_or(0, |smallest| wanted.min(smallest))
+}
+
+/// The memory one job can have on a machine: what is granted at the moment,
+/// unless that would not do for the job as it was declared either.
+fn most_for_one(ceiling: u64, budget: Option<u64>, declared: u64) -> u64 {
+    budget
+        .map(|granted| granted.min(ceiling))
+        .filter(|granted| *granted >= declared)
+        .unwrap_or(ceiling)
 }
 
 async fn pass(
@@ -401,4 +416,18 @@ async fn offer(app: &App, planned: PlannedOffer) -> bool {
         app.kick_dispatch();
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::most_for_one;
+
+    #[test]
+    fn a_reservation_grows_to_what_a_machine_grants_now() {
+        assert_eq!(most_for_one(115, Some(107), 100), 107);
+        assert_eq!(most_for_one(115, Some(120), 100), 115);
+        // The declared job has to wait there too, for all of the machine.
+        assert_eq!(most_for_one(115, Some(60), 100), 115);
+        assert_eq!(most_for_one(115, None, 100), 115);
+    }
 }
