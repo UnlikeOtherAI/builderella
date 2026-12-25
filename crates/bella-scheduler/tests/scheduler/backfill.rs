@@ -6,7 +6,8 @@ use bella_core::job::{JobSpec, Priority, QueueReasonCode as Code};
 use bella_core::platform::PlacementChoice;
 use bella_core::resources::ResourceVector;
 use bella_scheduler::{
-    MachineState, OfferSetback, ProjectState, QueuedJob, Schedule, SchedulerConfig, schedule,
+    HeldAttempt, MachineState, OfferSetback, ProjectState, QueuedJob, Schedule, SchedulerConfig,
+    schedule,
 };
 use std::collections::BTreeSet;
 
@@ -361,13 +362,63 @@ fn urgent_work_passes_an_overdue_job_that_is_not_urgent() {
     );
 
     // Urgent work that is overdue itself keeps its machine from both.
-    let overdue = job(
-        "overdue",
+    let release = job(
+        "release",
         &releases,
         900_000,
         with(spec(1, 12), Priority::Urgent),
     );
-    assert!(plan_for(&overdue).offers.is_empty());
+    assert!(plan_for(&release).offers.is_empty());
+
+    // Also if the other overdue job was considered first, because urgent
+    // work holds something already.
+    let queue = vec![overdue, release, small, urgent];
+    let mut state = fleet(half_full(1), vec![p, releases.clone()], queue);
+    state.config = starving_after(600_000);
+    state.held = vec![HeldAttempt {
+        project: releases.id.clone(),
+        session: None,
+        priority: Priority::Urgent,
+        reserved: vector(1, 8),
+    }];
+    assert!(schedule(&state).offers.is_empty());
+}
+
+#[test]
+fn a_job_without_a_machine_to_wait_for_leaves_the_exemption_to_the_next() {
+    let p = project("app");
+    let releases = {
+        let mut other = project("releases");
+        other.policy.allow_urgent = true;
+        other
+    };
+    let mut machines = half_full(3);
+    machines[0].staying = vector(1, 8);
+    let stuck = {
+        let mut s = spec(1, 12);
+        s.placement = PlacementChoice::Machine {
+            machine: machines[0].name.clone(),
+        };
+        job("stuck", &p, 950_000, s)
+    };
+    let oldest = job("oldest", &p, 900_000, spec(1, 12));
+    // Considered first because of its band. It claims the one machine that
+    // the ration allows on the two that will have room.
+    let newer = {
+        let mut s = spec(1, 12);
+        s.priority = Priority::Urgent;
+        job("newer", &releases, 700_000, s)
+    };
+    let jobs = vec![stuck, oldest.clone(), newer.clone()];
+    let mut state = fleet(machines, vec![p, releases], jobs.clone());
+    state.config = starving_after(600_000);
+    let plan = schedule(&state);
+
+    let names: Vec<&str> = holders(&plan, &jobs)
+        .iter()
+        .map(|job| job.id.as_str())
+        .collect();
+    assert_eq!(names, vec![oldest.id.as_str(), newer.id.as_str()]);
 }
 
 #[test]

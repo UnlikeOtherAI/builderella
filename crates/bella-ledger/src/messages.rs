@@ -143,19 +143,25 @@ impl Ledger {
     /// Note for the owner what a job whose failure was just indexed says
     /// about its machine or its recipe. Returns how many notices are new.
     pub fn note_for_owner(&self, job: &JobId) -> Result<u32> {
-        self.write(|c| {
+        // Comparing with earlier failures takes long enough to be in the way
+        // of everything else that wants to write.
+        let (project, drafts) = self.read(|c| {
             let view = jobs::view(c, job, true)?;
-            let Some(spec) = &view.spec else {
-                return Ok(0);
-            };
             let finished = view.current_attempt().and_then(|a| a.released_at);
-            if !failures::failed(&view) || finished.is_none_or(|at| c.now.since(at) > FRESH) {
-                return Ok(0);
-            }
-            let work = Work::of(spec)?;
             let mut drafts = Vec::new();
-            drafts.extend(machine_suspect(c, &view)?);
-            drafts.extend(never_passed(c, &view, &work)?);
+            if let Some(spec) = &view.spec
+                && failures::failed(&view)
+                && finished.is_some_and(|at| c.now.since(at) <= FRESH)
+            {
+                drafts.extend(machine_suspect(c, &view)?);
+                drafts.extend(never_passed(c, &view, &Work::of(spec)?)?);
+            }
+            Ok((view.project_id, drafts))
+        })?;
+        if drafts.is_empty() {
+            return Ok(0);
+        }
+        self.write(|c| {
             let mut recorded = 0;
             for draft in drafts {
                 recorded += exec(
@@ -169,7 +175,7 @@ impl Ledger {
                         ms(c.now),
                         crate::db::enum_text(&draft.rule)?,
                         to_json(&Audience::Owner)?,
-                        view.project_id.as_str(),
+                        project.as_str(),
                         job.as_str(),
                         draft.text
                     ],

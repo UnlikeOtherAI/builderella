@@ -144,6 +144,7 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
             if grown > declared {
                 let spec = std::sync::Arc::make_mut(&mut job.spec);
                 spec.envelope.peak.memory_bytes = grown;
+                spec.envelope.maximum.memory_bytes = spec.envelope.maximum.memory_bytes.max(grown);
             }
         }
         // Apply historical memory and CPU right-sizing only on first

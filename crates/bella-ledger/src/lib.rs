@@ -84,7 +84,7 @@ pub use threads::ThreadMail;
 use bella_core::ids::{FleetId, JobId, SnapshotId};
 use bella_core::job::JobSpec;
 use bella_core::snapshot::SnapshotMeta;
-use bella_core::{Clock, UnixMillis};
+use bella_core::{Clock, Digest, UnixMillis};
 use db::Ctx;
 use rusqlite::{Connection, TransactionBehavior};
 use std::collections::{HashMap, VecDeque};
@@ -156,6 +156,8 @@ pub struct Ledger {
     /// Bounded cache of immutable job specs by job ID, avoiding repeated SQLite
     /// blob reads and JSON deserialization during scheduling and `/explain`.
     spec_cache: Mutex<HashMap<JobId, Arc<JobSpec>>>,
+    /// What earlier runs of the same work showed, until another one ends.
+    profile_cache: Mutex<HashMap<Digest, profile::Remembered>>,
     /// Bounded cache of immutable snapshot metadata by snapshot ID.
     snapshot_meta_cache: Mutex<HashMap<SnapshotId, Arc<SnapshotMeta>>>,
     clock: Arc<dyn Clock>,
@@ -238,6 +240,7 @@ impl Ledger {
             log_files: Mutex::new(logs::LogFilePool::default()),
             auth_generation: AtomicU64::new(0),
             spec_cache: Mutex::new(HashMap::new()),
+            profile_cache: Mutex::new(HashMap::new()),
             snapshot_meta_cache: Mutex::new(HashMap::new()),
             clock,
             epoch,

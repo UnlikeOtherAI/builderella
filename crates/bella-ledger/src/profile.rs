@@ -3,16 +3,17 @@
 //! memory right-sizing (with exhaustion/timeout floors so an OOM or timeout
 //! never shrinks a reservation), and the memory of work that is seen to use
 //! more than it reserves.
-use crate::db::{all_rows, id, ms, opt_json, text, to_json, uint};
+use crate::db::{all_rows, count, id, ms, opt_json, text, to_json, uint};
 use crate::{Ledger, Result};
 use bella_core::UnixMillis;
 use bella_core::defaults::MIB;
 use bella_core::job::{JobSpec, Outcome};
 use bella_core::platform::Platform;
 use bella_core::protocol::UsageSummary;
-use bella_core::{MachineId, ProjectId};
+use bella_core::{Digest, MachineId, ProjectId};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::PoisonError;
 use std::time::Duration;
 
 /// Minimum clean samples before automatic right-sizing reduces an over-reserved
@@ -41,14 +42,28 @@ const TIMEOUT_MEMORY: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 /// Stable signature of an ad-hoc job's commands (step names, kinds, commands,
 /// and working directories), ignoring volatile priority/placement/timeout/env
 /// tweaks so repeated ad-hoc runs share historical speed and sizing profiles.
-pub fn ad_hoc_command_signature(spec: &JobSpec) -> bella_core::Digest {
+pub fn ad_hoc_command_signature(spec: &JobSpec) -> Digest {
     let items: Vec<_> = spec
         .steps
         .iter()
         .map(|s| (&s.name, s.kind, &s.command, &s.cwd))
         .collect();
     let bytes = serde_json::to_vec(&items).unwrap_or_default();
-    bella_core::Digest::of_bytes(&bytes)
+    Digest::of_bytes(&bytes)
+}
+
+/// How long a profile is used while no further run ends. The age of a
+/// timeout and a machine's inventory count too, and change without a run.
+const REMEMBERED_FOR: Duration = Duration::from_secs(5 * 60);
+/// Profiles that are kept at once.
+const REMEMBERED: usize = 512;
+
+/// A [`Profile`] and what it was made from.
+pub(crate) struct Remembered {
+    /// The newest run of the recipe that counted.
+    newest: u64,
+    at: UnixMillis,
+    profile: Profile,
 }
 
 #[derive(Clone, Default)]
@@ -367,11 +382,74 @@ impl Ledger {
     /// recent runs of the same `(project, recipe, origin)` so small input/env
     /// tweaks preserve historical speed and memory profiles; ad-hoc jobs match
     /// runs of the same commands.
+    ///
+    /// The scheduler asks for every queued job whenever a machine reports, so
+    /// the answer is remembered until another run of the recipe ends.
     pub fn execution_profile(
         &self,
         project: &ProjectId,
         spec: &JobSpec,
         origin: Platform,
+    ) -> Result<Profile> {
+        let commands = spec.is_ad_hoc().then(|| ad_hoc_command_signature(spec));
+        let peak = &spec.envelope.peak;
+        let key = Digest::of_bytes(
+            to_json(&(
+                project,
+                &spec.recipe,
+                &commands,
+                origin,
+                peak.memory_bytes,
+                peak.cpu_milli,
+                spec.timeout_secs,
+            ))?
+            .as_bytes(),
+        );
+        let (newest, now) = self.read(|c| {
+            let newest = count(
+                c.conn,
+                "SELECT finished_seq FROM jobs
+                 WHERE project_id = ?1 AND recipe = ?2 AND phase = 'finished'
+                 ORDER BY finished_seq DESC LIMIT 1",
+                params![project.as_str(), &spec.recipe],
+            )?;
+            Ok((newest, c.now))
+        })?;
+        let cache = || {
+            self.profile_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some(known) = cache().get(&key)
+            && known.newest == newest
+            && now.since(known.at) < REMEMBERED_FOR
+        {
+            return Ok(known.profile.clone());
+        }
+        let profile = self.read_profile(project, spec, origin, commands.as_ref())?;
+        let mut cache = cache();
+        if cache.len() >= REMEMBERED {
+            cache.retain(|_, known| now.since(known.at) < REMEMBERED_FOR);
+        }
+        if cache.len() < REMEMBERED {
+            cache.insert(
+                key,
+                Remembered {
+                    newest,
+                    at: now,
+                    profile: profile.clone(),
+                },
+            );
+        }
+        Ok(profile)
+    }
+
+    fn read_profile(
+        &self,
+        project: &ProjectId,
+        spec: &JobSpec,
+        origin: Platform,
+        commands: Option<&Digest>,
     ) -> Result<Profile> {
         // `?4` asks for the specification, which only an ad-hoc job needs.
         const RECENT: &str = "WITH recent AS (
@@ -389,9 +467,6 @@ impl Ledger {
                   AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
                 ORDER BY j.finished_seq DESC";
         self.read(|c| {
-            // Every bare command carries the same recipe name, so its steps
-            // tell it apart.
-            let commands = spec.is_ad_hoc().then(|| ad_hoc_command_signature(spec));
             let since = UnixMillis(
                 c.now
                     .0
@@ -409,7 +484,9 @@ impl Ledger {
                     ms(since),
                 ],
                 |r| {
-                    if let Some(commands) = &commands {
+                    // Every bare command carries the same recipe name, so its
+                    // steps tell it apart.
+                    if let Some(commands) = commands {
                         let earlier: JobSpec = crate::db::from_json(&text(r, 7)?)?;
                         if ad_hoc_command_signature(&earlier) != *commands {
                             return Ok(None);

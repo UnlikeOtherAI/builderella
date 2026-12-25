@@ -286,8 +286,8 @@ struct Pass<'a> {
     band_share: [u64; BANDS],
     band_attempts: [u64; BANDS],
     holds: HashMap<usize, Hold>,
-    /// The job that has waited longest past the threshold and could run on
-    /// some machine. It may always claim one.
+    /// The job that has waited longest past the threshold among those that
+    /// some machine would have room for in the end. It may always claim one.
     longest_waiting: Option<usize>,
     /// Cached unplaced `QueueReason` by job shape and whether the job is
     /// urgent, for the current `(loads, holds)`.
@@ -390,7 +390,13 @@ fn run_pass<'a>(fleet: &'a Fleet<'a>, jobs: Vec<&'a QueuedJob>) -> Schedule {
     let (starving, fresh): (Vec<usize>, Vec<usize>) =
         (0..pass.jobs.len()).partition(|&idx| pass.waited_ms(idx) >= threshold);
     pass.longest_waiting = starving.iter().copied().find(|&idx| {
-        (0..fleet.machines.len()).any(|mi| !fleet.is_permanently_blocked(pass.jobs[idx], mi))
+        let job = pass.jobs[idx];
+        (0..fleet.machines.len()).any(|mi| {
+            fleet
+                .standing_blocker_mi(job, mi, Some(&pass.loads[mi]))
+                .is_none()
+                && pass.will_have_room(job, mi)
+        })
     });
     pass.run(&starving, true);
     pass.run(&fresh, false);
@@ -924,11 +930,13 @@ impl<'a> Pass<'a> {
                 blockers.push(found);
             } else if let Some(found) = load_blocker_labeled(job, machine, m_label, &self.loads[mi])
             {
-                possible.insert(machine.host());
-                if self.holds.contains_key(&mi) {
-                    kept_free.insert(machine.host());
-                } else {
-                    holdable.push(mi);
+                if self.will_have_room(job, mi) {
+                    possible.insert(machine.host());
+                    if self.hold_against(mi, urgent).is_some() {
+                        kept_free.insert(machine.host());
+                    } else {
+                        holdable.push(mi);
+                    }
                 }
                 blockers.push(found);
             } else if let Some(hold) = self.hold_against(mi, urgent) {
@@ -1041,49 +1049,51 @@ impl<'a> Pass<'a> {
         });
     }
 
+    /// Whether the job fits on a machine once the attempts there that will
+    /// end have ended.
+    ///
+    /// Draining a machine whose current budget is below the request would
+    /// not let the job start, so it goes on serving work that does fit until
+    /// the budget recovers. The same holds for one that lacks the room
+    /// because of attempts that stay ([`crate::MachineState::staying`]).
+    fn will_have_room(&self, job: &QueuedJob, mi: usize) -> bool {
+        let peak = &job.spec.envelope.peak;
+        let load = &self.loads[mi];
+        peak.fits_within_sub(&load.capacity, &self.fleet.machines[mi].staying)
+            && load.physical.as_ref().is_none_or(|p| {
+                let shared_peak = if p.cross_os_guest {
+                    ResourceVector {
+                        cpu_milli: peak.cpu_milli,
+                        memory_bytes: 0,
+                        disk_bytes: 0,
+                        tokens: peak.tokens.clone(),
+                    }
+                } else {
+                    peak.clone()
+                };
+                shared_peak.fits_within_sub(&p.capacity, &p.staying)
+                    && peak.memory_bytes
+                        <= p.host_memory_ceiling.saturating_sub(p.all_memory_staying)
+            })
+    }
+
     /// Among machines the job is only waiting for room on, the one it would
     /// fit soonest: the smallest part of the request still missing, then
     /// fewest attempts to wait for, then the lowest id.
     ///
-    /// A machine whose current budget is below the request is not a
-    /// candidate: draining it would not let the job start, so it goes on
-    /// serving work that does fit until the budget recovers. The same holds
-    /// for one that lacks the room because of attempts that stay
-    /// ([`MachineState::staying`]).
+    /// All of `holdable` will have room for it in the end
+    /// ([`Self::will_have_room`]).
     fn machine_to_hold(&self, job: &QueuedJob, holdable: &[usize]) -> Option<usize> {
         let peak = &job.spec.envelope.peak;
-        holdable
-            .iter()
-            .copied()
-            .filter(|&mi| {
-                peak.fits_within_sub(&self.loads[mi].capacity, &self.fleet.machines[mi].staying)
-                    && self.loads[mi].physical.as_ref().is_none_or(|p| {
-                        let shared_peak = if p.cross_os_guest {
-                            ResourceVector {
-                                cpu_milli: peak.cpu_milli,
-                                memory_bytes: 0,
-                                disk_bytes: 0,
-                                tokens: peak.tokens.clone(),
-                            }
-                        } else {
-                            peak.clone()
-                        };
-                        shared_peak.fits_within_sub(&p.capacity, &p.staying)
-                            && peak.memory_bytes
-                                <= p.host_memory_ceiling.saturating_sub(p.all_memory_staying)
-                    })
-            })
-            .min_by_key(|&mi| {
-                let load = &self.loads[mi];
-                let own_missing = missing_fraction_sub(peak, &load.capacity, &load.reserved);
-                let missing = match &load.physical {
-                    Some(p) => {
-                        own_missing.max(missing_fraction_sub(peak, &p.capacity, &p.reserved))
-                    }
-                    None => own_missing,
-                };
-                (missing, load.held_attempts, mi)
-            })
+        holdable.iter().copied().min_by_key(|&mi| {
+            let load = &self.loads[mi];
+            let own_missing = missing_fraction_sub(peak, &load.capacity, &load.reserved);
+            let missing = match &load.physical {
+                Some(p) => own_missing.max(missing_fraction_sub(peak, &p.capacity, &p.reserved)),
+                None => own_missing,
+            };
+            (missing, load.held_attempts, mi)
+        })
     }
 }
 

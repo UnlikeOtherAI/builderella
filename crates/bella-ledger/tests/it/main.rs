@@ -14,6 +14,7 @@ mod machines;
 mod messages;
 mod notes;
 mod persistence;
+mod profile;
 mod projects;
 mod randomized;
 mod reconcile;
