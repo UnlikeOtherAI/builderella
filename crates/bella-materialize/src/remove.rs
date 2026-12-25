@@ -31,7 +31,7 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
     let work = Work::default();
     work.lock().open.push(path.to_path_buf());
     std::thread::scope(|scope| {
-        for _ in 1..THREADS {
+        for _ in 1..threads() {
             // This thread works too, so fewer helpers only take longer.
             let _ = std::thread::Builder::new().spawn_scoped(scope, || work.run());
         }
@@ -51,7 +51,9 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 /// Threads that empty directories side by side. Windows opens every file to
 /// delete it and virus scanners look at each one, so one thread alone takes
 /// many minutes for a large `node_modules`.
-const THREADS: usize = if cfg!(windows) { 8 } else { 1 };
+fn threads() -> usize {
+    if cfg!(windows) { 8 } else { 1 }
+}
 
 /// The directories of a tree that is being removed.
 #[derive(Default)]
