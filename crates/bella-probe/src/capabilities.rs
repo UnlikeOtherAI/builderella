@@ -1375,14 +1375,14 @@ mod tests {
     fn uncached_corepack_yarn_shim_is_treated_as_absent() {
         let (_dir, context) = fake_tool(
             "yarn",
-            "echo Network access disabled by the environment; echo can't reach npm repository >&2; exit 1",
+            "echo Network access disabled by the environment >&2\nexit 1",
         );
         assert!(detect_yarn(&context).is_empty());
     }
 
     #[test]
     fn genuinely_broken_yarn_remains_unhealthy() {
-        let (_dir, context) = fake_tool("yarn", "echo unexpected syntax error >&2; exit 1");
+        let (_dir, context) = fake_tool("yarn", "echo unexpected syntax error >&2\nexit 1");
         let found = detect_yarn(&context);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "yarn");
