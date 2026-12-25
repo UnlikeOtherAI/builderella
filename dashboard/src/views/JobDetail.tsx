@@ -303,6 +303,22 @@ function AttemptSummary({ attempt, now, attempts }: { attempt: AttemptView; now:
           {attempt.started_at
             ? `${formatDuration(Math.max(until - attempt.started_at, 0))}${attempt.exited_at ? '' : ' so far'}`
             : 'not started'}
+          {!attempt.exited_at && attempt.usage?.paused ? (
+            <>
+              {' '}
+              <Chip tone="warn" title="The machine runs short of memory or disk. The job goes on by itself.">
+                Paused
+              </Chip>
+            </>
+          ) : null}
+          {!attempt.exited_at && attempt.usage?.idle_ms ? (
+            <>
+              {' '}
+              <Chip tone="warn" title="No output and almost no CPU use">
+                Idle for {formatDuration(attempt.usage.idle_ms)}
+              </Chip>
+            </>
+          ) : null}
         </Fact>
         <Fact label="Resources released">
           {attempt.released_at ? (

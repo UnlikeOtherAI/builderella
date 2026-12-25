@@ -868,6 +868,33 @@ fn usage_reports_cpu_memory_and_processes() {
 }
 
 #[test]
+fn a_paused_scope_uses_no_cpu_until_it_goes_on() {
+    let mut scope = Guard::new("pause", &Limits::default());
+    // The pipes stay open: the helper would stop if it could not write.
+    let Spawned {
+        mut child,
+        stdout: _stdout,
+        stderr: _stderr,
+    } = scope.spawn(&helper("spin", &["600000"])).unwrap();
+    let cpu = |scope: &JobScope| scope.usage().unwrap().cpu_time_ms;
+    wait_until("the loop to run", || cpu(&scope) >= 100);
+    // Pausing twice must not need resuming twice.
+    scope.pause().unwrap();
+    scope.pause().unwrap();
+    let before = cpu(&scope);
+    sleep(Duration::from_millis(500));
+    assert_eq!(cpu(&scope), before);
+    assert!(alive(&scope) >= 1);
+
+    scope.resume().unwrap();
+    wait_until("the loop to go on", || cpu(&scope) >= before + 100);
+
+    scope.pause().unwrap();
+    scope.kill().unwrap();
+    assert_eq!(wait_exit(child.as_mut()).code, Some(KILL_EXIT_CODE as i32));
+}
+
+#[test]
 fn stop_scope_terminates_then_kills_until_empty() {
     let mut scope = Guard::new("stop", &Limits::default());
     let mut polite = spawn_ready(&mut scope, "sleep", &["60"]);

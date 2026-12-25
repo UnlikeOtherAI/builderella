@@ -9,8 +9,8 @@ use bella_core::api::{
     ArtifactView, CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse,
     EnvironmentView, EventRecord, ExplainResponse, FailureEvidence, FailureNote, FleetOverview,
     JobView, ListJobsQuery, ListMessagesQuery, ListNotesQuery, LogPage, LogQuery, MachineView,
-    MissingObjectsRequest, MissingObjectsResponse, PairingCodeResponse, PlanRequest, PlanResponse,
-    PlannedMessage, ProjectPolicy, ProjectView, QueueView, RegisterSnapshotRequest, SnapshotView,
+    MissingObjectsRequest, MissingObjectsResponse, Notice, PairingCodeResponse, PlanRequest,
+    PlanResponse, ProjectPolicy, ProjectView, QueueView, RegisterSnapshotRequest, SnapshotView,
     SubmitJobRequest, TokenResponse, UpdateMachineRequest, WaitQuery, WaitResponse, WhoAmI,
 };
 use bella_core::{EnvironmentId, JobId, MachineId, SnapshotId};
@@ -216,7 +216,7 @@ blocking_calls! {
     fn unpin_queue(&self) -> bella_core::api::UnpinQueueResponse;
     fn job_logs(&self, id: &JobId, query: &LogQuery) -> LogPage;
     fn job_evidence(&self, id: &JobId) -> FailureEvidence;
-    fn planned_messages(&self, query: &ListMessagesQuery) -> Vec<PlannedMessage>;
+    fn notices(&self, query: &ListMessagesQuery) -> Vec<Notice>;
     fn notes(&self, query: &ListNotesQuery) -> Vec<FailureNote>;
     fn job_artifacts(&self, id: &JobId) -> Vec<ArtifactView>;
     fn explain_job(&self, id: &JobId) -> ExplainResponse;

@@ -177,6 +177,56 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
             });
         }
 
+        // What the job itself asked for: Builderella may have reserved less
+        // or more than that.
+        let declared = job.envelope.peak.memory_bytes;
+        if declared > 0 && usage.memory_peak_bytes > declared.saturating_add(declared / 10) {
+            let rec = usage
+                .memory_peak_bytes
+                .saturating_mul(110)
+                .div_ceil(100)
+                .div_ceil(256 * MIB)
+                .saturating_mul(256 * MIB);
+            hints.push(OptimizationHint {
+                code: OptimizationCode::UnderreservedMemory,
+                severity: OptimizationSeverity::Warning,
+                title: "Under-reserved memory".into(),
+                message: format!(
+                    "Peak memory was {} with {} reserved. The job is not stopped for that, but it is the first to be paused when its machine runs short, and it slows down whatever runs beside it.",
+                    format_gib(usage.memory_peak_bytes),
+                    format_gib(declared)
+                ),
+                action: Some(format!(
+                    "Raise `memory` in builderella.toml (or `--memory` for ad-hoc commands) to ~{}, or use less, for example with fewer parallel build processes. Until then Builderella reserves more for the next runs by itself, as far as the machines that can run it have it.",
+                    format_gib(rec)
+                )),
+                related_jobs: Vec::new(),
+            });
+        }
+        if let Some(limit_ms) = job
+            .spec
+            .as_ref()
+            .filter(|spec| spec.environment.is_none())
+            .map(|spec| spec.timeout_secs.saturating_mul(1000))
+            && limit_ms > 0
+            && wall_ms > limit_ms
+        {
+            hints.push(OptimizationHint {
+                code: OptimizationCode::PastTimeLimit,
+                severity: OptimizationSeverity::Warning,
+                title: "Past its time limit".into(),
+                message: format!(
+                    "The job has run for {} with a time limit of {}. It is stopped only when it also stops printing and using CPU.",
+                    warnings::duration(std::time::Duration::from_millis(wall_ms)),
+                    warnings::duration(std::time::Duration::from_millis(limit_ms))
+                ),
+                action: Some(
+                    "Check in the log that it makes progress. If it needs this long, raise `timeout` in builderella.toml (or `--timeout`), split the job, or give it more CPU.".into(),
+                ),
+                related_jobs: Vec::new(),
+            });
+        }
+
         let res_cpu = attempt.reserved.cpu_milli;
         if wall_ms >= CPU_EFFICIENCY_MIN_WALL_MS
             && res_cpu >= OVERRESERVED_CPU_MIN_MILLI
@@ -588,8 +638,7 @@ mod tests {
                 memory_peak_bytes: GIB, // 1 GiB of 8 GiB reserved (12%)
                 processes: 0,
                 disk_bytes: 0,
-                warm_caches: vec![],
-                cold_caches: vec![],
+                ..UsageSummary::default()
             }),
             offered_at: UnixMillis(NOW - 50_000),
             started_at: Some(UnixMillis(NOW - 45_000)),
@@ -612,6 +661,49 @@ mod tests {
         assert!(
             codes.contains(&OptimizationCode::OverreservedCpu),
             "{codes:?}"
+        );
+    }
+
+    #[test]
+    fn a_job_that_took_more_than_it_asked_for_says_what_to_change() {
+        let mut job = make_job("a", "app", "build", "executing", 60_000);
+        job.envelope = ResourceEnvelope::fixed(ResourceVector::new(1000, 2 * GIB, 0));
+        // What was reserved for it says nothing about what it asked for.
+        job.attempts.push(
+            serde_json::from_value(json!({
+                "id": AttemptId::derive(b"att"),
+                "generation": 1,
+                "machine_id": MachineId::derive(b"m"),
+                "machine_name": "server1",
+                "phase": "executing",
+                "cleanup": "not_started",
+                "uncertain": false,
+                "start_committed": true,
+                "reserved": ResourceVector::new(1000, 8 * GIB, 0),
+                "usage": UsageSummary {
+                    memory_peak_bytes: 5 * GIB,
+                    ..UsageSummary::default()
+                },
+                "offered_at": NOW - 50_000,
+                "started_at": NOW - 45_000,
+            }))
+            .unwrap(),
+        );
+        annotate_job(&mut job, UnixMillis(NOW));
+        let hint = job
+            .optimization_hints
+            .iter()
+            .find(|hint| hint.code == OptimizationCode::UnderreservedMemory)
+            .unwrap();
+        assert!(hint.message.contains("5.0 GiB with 2.0 GiB reserved"));
+        assert!(hint.action.as_ref().unwrap().contains("~5.5 GiB"));
+
+        job.envelope = ResourceEnvelope::fixed(ResourceVector::new(1000, 5 * GIB, 0));
+        annotate_job(&mut job, UnixMillis(NOW));
+        assert!(
+            !job.optimization_hints
+                .iter()
+                .any(|hint| hint.code == OptimizationCode::UnderreservedMemory)
         );
     }
 

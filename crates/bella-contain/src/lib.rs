@@ -140,7 +140,21 @@ pub trait Scope: Send {
     /// Change limits on a live scope. `Unsupported` when the adapter cannot.
     fn set_limits(&mut self, limits: &Limits) -> Result<(), ContainError>;
 
-    /// Ask every member to stop (SIGTERM, or the closest Windows equivalent).
+    /// Hold every member where it is, until [`Scope::resume`]. It keeps its
+    /// memory but uses no CPU and cannot grow. Do not spawn into a paused
+    /// scope: the new process would not start. A scope can still be
+    /// terminated and killed. `Unsupported` when the adapter cannot.
+    fn pause(&mut self) -> Result<(), ContainError> {
+        Err(ContainError::Unsupported("pausing"))
+    }
+
+    /// Let a paused scope go on. Does nothing to one that is not paused.
+    fn resume(&mut self) -> Result<(), ContainError> {
+        Ok(())
+    }
+
+    /// Ask every member to stop (SIGTERM, or the closest Windows
+    /// equivalent), paused or not.
     fn terminate(&mut self) -> Result<(), ContainError>;
 
     /// Forcibly stop every member, including descendants.

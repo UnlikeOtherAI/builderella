@@ -254,6 +254,24 @@ fn remove_tree_deletes_read_only_files_and_directories() {
 }
 
 #[test]
+fn remove_tree_deletes_wide_and_deep_trees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("tree");
+    for wide in 0..12 {
+        let mut dir = dest.join(format!("package-{wide}"));
+        for deep in 0..8 {
+            dir = dir.join(format!("level-{deep}"));
+            fs::create_dir_all(dir.join("empty")).unwrap();
+            for file in 0..4 {
+                fs::write(dir.join(format!("{file}.js")), b"x").unwrap();
+            }
+        }
+    }
+    remove_tree(&dest).unwrap();
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn remove_tree_tolerates_a_tree_that_is_already_gone() {
     let snap = sample();
     let tmp = tempfile::tempdir().unwrap();

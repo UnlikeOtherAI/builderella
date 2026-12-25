@@ -194,10 +194,35 @@ pub enum ControllerMsg {
     Ping {
         nonce: u64,
     },
+    /// Hand a message to a conversation on this machine. Only sent to a
+    /// worker whose inventory lists [`T3_CAPABILITY`].
+    ThreadMessage {
+        id: u64,
+        /// [`SessionInfo::thread_ref`](crate::api::SessionInfo::thread_ref).
+        thread_ref: String,
+        text: String,
+        /// How `text` ends. A thread that already shows it has the message.
+        marker: String,
+    },
     /// The controller is about to close the connection, with the reason.
     Close {
         reason: String,
     },
+}
+
+/// Capability of a machine whose worker can reach T3 Code threads.
+pub const T3_CAPABILITY: &str = "t3";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThreadDelivery {
+    /// The thread has the message.
+    Sent,
+    /// Not now: the thread is working, waits for its user, or T3 Code did
+    /// not answer.
+    Later { reason: String },
+    /// The thread is closed or does not exist.
+    Gone { reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +286,10 @@ impl LocalAttemptState {
     }
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageSummary {
     pub cpu_time_ms: u64,
@@ -268,6 +297,14 @@ pub struct UsageSummary {
     pub memory_peak_bytes: u64,
     pub processes: u32,
     pub disk_bytes: u64,
+    /// The worker holds the processes where they are because the machine
+    /// runs short of memory or disk. They go on by themselves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// How long the running step has neither printed anything nor used CPU,
+    /// unless it said that it waits on purpose. Zero below a minute.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub idle_ms: u64,
     /// Declared workspace cache mounts whose slot already had warm contents before steps ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warm_caches: Vec<String>,
@@ -484,6 +521,11 @@ pub enum WorkerMsg {
     },
     Pong {
         nonce: u64,
+    },
+    /// What became of a [`ControllerMsg::ThreadMessage`].
+    ThreadMessageResult {
+        id: u64,
+        result: ThreadDelivery,
     },
 }
 

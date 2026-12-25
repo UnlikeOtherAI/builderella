@@ -15,9 +15,9 @@ use bella_core::job::{MachineBlocker, Priority, QueueReason, QueueReasonCode as 
 use bella_core::machine::MachineProfile;
 use bella_core::platform::{Compatibility, PlacementChoice, Platform};
 use bella_core::resources::ResourceVector;
-use bella_core::{JobId, ProjectId, SessionId, UnixMillis};
+use bella_core::{JobId, MachineId, ProjectId, SessionId, UnixMillis};
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 
 const BANDS: usize = 5;
 const INTERACTIVE: usize = 3;
@@ -259,10 +259,15 @@ fn job_shape_key<'a>(fleet: &'a Fleet<'a>, job: &'a QueuedJob) -> JobShapeKey<'a
     }
 }
 
+/// One in this many of the machines a waiting job could use may be kept free
+/// for jobs past the starvation threshold, and never fewer than one.
+const HOLD_SHARE: usize = 3;
+
 /// A machine kept free for one job that has waited past the threshold.
 struct Hold {
     job: JobId,
     waited_ms: u64,
+    urgent: bool,
 }
 
 struct Pass<'a> {
@@ -281,9 +286,13 @@ struct Pass<'a> {
     band_share: [u64; BANDS],
     band_attempts: [u64; BANDS],
     holds: HashMap<usize, Hold>,
-    /// Cached unplaced `QueueReason` by job shape for the current `(loads, holds)`.
+    /// The job that has waited longest past the threshold among those that
+    /// some machine would have room for in the end. It may always claim one.
+    longest_waiting: Option<usize>,
+    /// Cached unplaced `QueueReason` by job shape and whether the job is
+    /// urgent, for the current `(loads, holds)`.
     /// Cleared whenever an offer or starvation hold changes fleet capacity.
-    reason_cache: HashMap<JobShapeKey<'a>, QueueReason>,
+    reason_cache: HashMap<(JobShapeKey<'a>, bool), QueueReason>,
     /// For a job only one machine could ever run: that machine.
     sole_machine: Vec<Option<usize>>,
     /// Per machine: jobs still waiting that could run nowhere else.
@@ -380,6 +389,15 @@ fn run_pass<'a>(fleet: &'a Fleet<'a>, jobs: Vec<&'a QueuedJob>) -> Schedule {
     let threshold = fleet.state.config.starvation_threshold_ms;
     let (starving, fresh): (Vec<usize>, Vec<usize>) =
         (0..pass.jobs.len()).partition(|&idx| pass.waited_ms(idx) >= threshold);
+    pass.longest_waiting = starving.iter().copied().find(|&idx| {
+        let job = pass.jobs[idx];
+        (0..fleet.machines.len()).any(|mi| {
+            fleet
+                .standing_blocker_mi(job, mi, Some(&pass.loads[mi]))
+                .is_none()
+                && pass.will_have_room(job, mi)
+        })
+    });
     pass.run(&starving, true);
     pass.run(&fresh, false);
     pass.out
@@ -492,6 +510,7 @@ impl<'a> Pass<'a> {
             band_share,
             band_attempts,
             holds: HashMap::new(),
+            longest_waiting: None,
             reason_cache: HashMap::new(),
             sole_machine,
             waiting_only_here,
@@ -801,6 +820,12 @@ impl<'a> Pass<'a> {
         )
     }
 
+    /// What keeps a job of this urgency off a machine. Urgent work passes a
+    /// job that is overdue but not urgent itself.
+    fn hold_against(&self, mi: usize, urgent: bool) -> Option<&Hold> {
+        self.holds.get(&mi).filter(|hold| hold.urgent || !urgent)
+    }
+
     /// Returns `true` if the job was offered (mutating project/session/band loads).
     fn consider(&mut self, idx: usize, band: usize, pi: usize, si: usize, starving: bool) -> bool {
         let job = self.jobs[idx];
@@ -820,7 +845,7 @@ impl<'a> Pass<'a> {
         let cacheable_shape = (!starving
             && job.recently_rejected_by.is_empty()
             && job.history.timed_out_on.is_empty())
-        .then(|| job_shape_key(fleet, job));
+        .then(|| (job_shape_key(fleet, job), urgent));
         if let Some(shape) = cacheable_shape
             && let Some(cached) = self.reason_cache.get(&shape)
         {
@@ -834,7 +859,9 @@ impl<'a> Pass<'a> {
             let mut open = Vec::new();
             let mut any_open_measured = false;
             for mi in 0..machine_count {
-                if !self.holds.contains_key(&mi) && fleet.can_accept_now(job, mi, &self.loads[mi]) {
+                if self.hold_against(mi, urgent).is_none()
+                    && fleet.can_accept_now(job, mi, &self.loads[mi])
+                {
                     open.push(mi);
                     if job.service_ms.contains_key(&fleet.machines[mi].id) {
                         any_open_measured = true;
@@ -873,7 +900,7 @@ impl<'a> Pass<'a> {
             }
         } else {
             for mi in 0..machine_count {
-                if self.holds.contains_key(&mi) {
+                if self.hold_against(mi, urgent).is_some() {
                     continue;
                 }
                 if fleet.can_accept_now(job, mi, &self.loads[mi]) {
@@ -893,17 +920,28 @@ impl<'a> Pass<'a> {
         // Slow path: job cannot be placed right now; build exact per-machine blockers.
         let mut blockers = Vec::with_capacity(machine_count);
         let mut holdable = Vec::new();
+        // Hosts this job is only waiting for room on, and those of them that
+        // are kept free already.
+        let mut possible: BTreeSet<&MachineId> = BTreeSet::new();
+        let mut kept_free: BTreeSet<&MachineId> = BTreeSet::new();
         for (mi, machine) in fleet.machines.iter().enumerate() {
             let m_label = &fleet.machine_idx[mi].label;
             if let Some(found) = fleet.standing_blocker_mi(job, mi, Some(&self.loads[mi])) {
                 blockers.push(found);
             } else if let Some(found) = load_blocker_labeled(job, machine, m_label, &self.loads[mi])
             {
-                if starving && !self.holds.contains_key(&mi) {
-                    holdable.push(mi);
+                if self.will_have_room(job, mi) {
+                    possible.insert(machine.host());
+                    if self.hold_against(mi, urgent).is_some() {
+                        kept_free.insert(machine.host());
+                    } else {
+                        holdable.push(mi);
+                    }
                 }
                 blockers.push(found);
-            } else if let Some(hold) = self.holds.get(&mi) {
+            } else if let Some(hold) = self.hold_against(mi, urgent) {
+                possible.insert(machine.host());
+                kept_free.insert(machine.host());
                 blockers.push(held_back_blocker_labeled(
                     m_label,
                     format!(
@@ -917,7 +955,13 @@ impl<'a> Pass<'a> {
         }
 
         let mut reason = summarize(blockers);
-        if starving && let Some(mi) = self.machine_to_hold(job, &holdable) {
+        // Every machine kept free is one that serves nobody meanwhile, so
+        // jobs that wait together share a third of the machines they could
+        // use instead of stopping all of them at once.
+        let may_hold = starving
+            && (self.longest_waiting == Some(idx)
+                || kept_free.len() < (possible.len() / HOLD_SHARE).max(1));
+        if may_hold && let Some(mi) = self.machine_to_hold(job, &holdable) {
             let waited_ms = self.waited_ms(idx);
             reason.message.push_str(&format!(
                 "; this job has waited {}, so {} takes no other work until it fits",
@@ -931,6 +975,7 @@ impl<'a> Pass<'a> {
                         Hold {
                             job: job.id.clone(),
                             waited_ms,
+                            urgent,
                         },
                     );
                 }
@@ -1004,51 +1049,51 @@ impl<'a> Pass<'a> {
         });
     }
 
+    /// Whether the job fits on a machine once the attempts there that will
+    /// end have ended.
+    ///
+    /// Draining a machine whose current budget is below the request would
+    /// not let the job start, so it goes on serving work that does fit until
+    /// the budget recovers. The same holds for one that lacks the room
+    /// because of attempts that stay ([`crate::MachineState::staying`]).
+    fn will_have_room(&self, job: &QueuedJob, mi: usize) -> bool {
+        let peak = &job.spec.envelope.peak;
+        let load = &self.loads[mi];
+        peak.fits_within_sub(&load.capacity, &self.fleet.machines[mi].staying)
+            && load.physical.as_ref().is_none_or(|p| {
+                let shared_peak = if p.cross_os_guest {
+                    ResourceVector {
+                        cpu_milli: peak.cpu_milli,
+                        memory_bytes: 0,
+                        disk_bytes: 0,
+                        tokens: peak.tokens.clone(),
+                    }
+                } else {
+                    peak.clone()
+                };
+                shared_peak.fits_within_sub(&p.capacity, &p.staying)
+                    && peak.memory_bytes
+                        <= p.host_memory_ceiling.saturating_sub(p.all_memory_staying)
+            })
+    }
+
     /// Among machines the job is only waiting for room on, the one it would
     /// fit soonest: the smallest part of the request still missing, then
     /// fewest attempts to wait for, then the lowest id.
     ///
-    /// A machine whose current budget is below the request is not a
-    /// candidate: draining it would not let the job start, so it goes on
-    /// serving work that does fit until the budget recovers.
+    /// All of `holdable` will have room for it in the end
+    /// ([`Self::will_have_room`]).
     fn machine_to_hold(&self, job: &QueuedJob, holdable: &[usize]) -> Option<usize> {
         let peak = &job.spec.envelope.peak;
-        holdable
-            .iter()
-            .copied()
-            // Waiting frees every reservation but a quarantined one.
-            .filter(|&mi| {
-                peak.fits_within_sub(
-                    &self.loads[mi].capacity,
-                    &self.fleet.machines[mi].quarantined,
-                ) && self.loads[mi].physical.as_ref().is_none_or(|p| {
-                    let shared_peak = if p.cross_os_guest {
-                        ResourceVector {
-                            cpu_milli: peak.cpu_milli,
-                            memory_bytes: 0,
-                            disk_bytes: 0,
-                            tokens: peak.tokens.clone(),
-                        }
-                    } else {
-                        peak.clone()
-                    };
-                    shared_peak.fits_within_sub(&p.capacity, &p.quarantined)
-                        && peak.memory_bytes
-                            <= p.host_memory_ceiling
-                                .saturating_sub(p.all_memory_quarantined)
-                })
-            })
-            .min_by_key(|&mi| {
-                let load = &self.loads[mi];
-                let own_missing = missing_fraction_sub(peak, &load.capacity, &load.reserved);
-                let missing = match &load.physical {
-                    Some(p) => {
-                        own_missing.max(missing_fraction_sub(peak, &p.capacity, &p.reserved))
-                    }
-                    None => own_missing,
-                };
-                (missing, load.held_attempts, mi)
-            })
+        holdable.iter().copied().min_by_key(|&mi| {
+            let load = &self.loads[mi];
+            let own_missing = missing_fraction_sub(peak, &load.capacity, &load.reserved);
+            let missing = match &load.physical {
+                Some(p) => own_missing.max(missing_fraction_sub(peak, &p.capacity, &p.reserved)),
+                None => own_missing,
+            };
+            (missing, load.held_attempts, mi)
+        })
     }
 }
 

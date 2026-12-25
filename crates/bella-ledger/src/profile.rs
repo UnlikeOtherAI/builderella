@@ -1,22 +1,29 @@
 //! Historical execution profiles from comparable, completed attempts.
 //! Provides per-machine service time forecasts and safe historical CPU and
 //! memory right-sizing (with exhaustion/timeout floors so an OOM or timeout
-//! never shrinks a reservation).
-use crate::db::{all_rows, id, ms, opt_json, text, to_json, uint};
+//! never shrinks a reservation), and the memory of work that is seen to use
+//! more than it reserves.
+use crate::db::{all_rows, count, id, ms, opt_json, text, to_json, uint};
 use crate::{Ledger, Result};
 use bella_core::UnixMillis;
 use bella_core::defaults::MIB;
 use bella_core::job::{JobSpec, Outcome};
 use bella_core::platform::Platform;
 use bella_core::protocol::UsageSummary;
-use bella_core::{MachineId, ProjectId};
+use bella_core::{Digest, MachineId, ProjectId};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::PoisonError;
 use std::time::Duration;
 
 /// Minimum clean samples before automatic right-sizing reduces an over-reserved
 /// CPU or memory envelope.
 const RIGHTSIZE_MIN_SAMPLES: usize = 4;
+/// Runs that say how much memory the work needs when it is more than it
+/// reserves. After as many runs that need less it is no longer reserved.
+const GROWTH_SAMPLES: usize = 5;
+/// Use beyond the reservation that is not worth reserving.
+const GROWTH_TOLERANCE_BYTES: u64 = 128 * MIB;
 /// Minimum right-sized memory reservation (512 MiB).
 const RIGHTSIZE_MIN_BYTES: u64 = 512 * MIB;
 /// Rounding quantum for right-sized memory reservations (256 MiB).
@@ -35,14 +42,28 @@ const TIMEOUT_MEMORY: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 /// Stable signature of an ad-hoc job's commands (step names, kinds, commands,
 /// and working directories), ignoring volatile priority/placement/timeout/env
 /// tweaks so repeated ad-hoc runs share historical speed and sizing profiles.
-pub fn ad_hoc_command_signature(spec: &JobSpec) -> bella_core::Digest {
+pub fn ad_hoc_command_signature(spec: &JobSpec) -> Digest {
     let items: Vec<_> = spec
         .steps
         .iter()
         .map(|s| (&s.name, s.kind, &s.command, &s.cwd))
         .collect();
     let bytes = serde_json::to_vec(&items).unwrap_or_default();
-    bella_core::Digest::of_bytes(&bytes)
+    Digest::of_bytes(&bytes)
+}
+
+/// How long a profile is used while no further run ends. The age of a
+/// timeout and a machine's inventory count too, and change without a run.
+const REMEMBERED_FOR: Duration = Duration::from_secs(5 * 60);
+/// Profiles that are kept at once.
+const REMEMBERED: usize = 512;
+
+/// A [`Profile`] and what it was made from.
+pub(crate) struct Remembered {
+    /// The newest run of the recipe that counted.
+    newest: u64,
+    at: UnixMillis,
+    profile: Profile,
 }
 
 #[derive(Clone, Default)]
@@ -50,9 +71,10 @@ pub struct Profile {
     pub advice: Vec<String>,
     /// Offer to release includes transfer, setup, execution and collection.
     pub service_ms: BTreeMap<MachineId, u64>,
-    /// Safe right-sized memory reservation in bytes when recent clean runs
-    /// consistently peaked well below the declared reservation with zero
-    /// memory limit exhaustions. `None` keeps the declared reservation.
+    /// The memory to reserve in bytes: more than declared when one of the
+    /// latest runs used more, less when recent clean runs consistently
+    /// peaked well below the declared reservation with zero memory limit
+    /// exhaustions. `None` keeps the declared reservation.
     pub suggested_memory_bytes: Option<u64>,
     /// Safe right-sized CPU reservation in milli-CPUs when recent clean runs
     /// consistently averaged well below the declared CPU reservation with zero
@@ -219,6 +241,15 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
     let ran_out_of_memory = samples
         .iter()
         .any(|s| matches!(s.outcome, Outcome::ResourceExhausted { .. }));
+    // However such a run ended, it did use that much.
+    let used = samples
+        .iter()
+        .filter_map(|s| s.usage.as_ref())
+        .map(|usage| usage.memory_peak_bytes)
+        .filter(|peak| *peak > 0)
+        .take(GROWTH_SAMPLES)
+        .max()
+        .unwrap_or(0);
     let mut workers = BTreeMap::<MachineId, Vec<u64>>::new();
     let mut workers_all = BTreeMap::<MachineId, Vec<u64>>::new();
     let (mut peaks, mut queue, mut duration, mut cpu, mut avg_cpus, mut disk) =
@@ -291,7 +322,12 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
     } else {
         report.advice.push(format!("Only {} measured peaks. Keep the declared memory reservation until at least 8 samples are available.",peaks.len()));
     }
-    if peaks.len() >= RIGHTSIZE_MIN_SAMPLES
+    if reserved_mem > 0 && used > reserved_mem.saturating_add(GROWTH_TOLERANCE_BYTES) {
+        report.suggested_memory_bytes = Some(round_up(
+            used.saturating_add(used / 10),
+            RIGHTSIZE_QUANTUM_BYTES,
+        ));
+    } else if peaks.len() >= RIGHTSIZE_MIN_SAMPLES
         && !ran_out_of_memory
         && reserved_mem > RIGHTSIZE_MIN_BYTES
     {
@@ -346,11 +382,74 @@ impl Ledger {
     /// recent runs of the same `(project, recipe, origin)` so small input/env
     /// tweaks preserve historical speed and memory profiles; ad-hoc jobs match
     /// runs of the same commands.
+    ///
+    /// The scheduler asks for every queued job whenever a machine reports, so
+    /// the answer is remembered until another run of the recipe ends.
     pub fn execution_profile(
         &self,
         project: &ProjectId,
         spec: &JobSpec,
         origin: Platform,
+    ) -> Result<Profile> {
+        let commands = spec.is_ad_hoc().then(|| ad_hoc_command_signature(spec));
+        let peak = &spec.envelope.peak;
+        let key = Digest::of_bytes(
+            to_json(&(
+                project,
+                &spec.recipe,
+                &commands,
+                origin,
+                peak.memory_bytes,
+                peak.cpu_milli,
+                spec.timeout_secs,
+            ))?
+            .as_bytes(),
+        );
+        let (newest, now) = self.read(|c| {
+            let newest = count(
+                c.conn,
+                "SELECT finished_seq FROM jobs
+                 WHERE project_id = ?1 AND recipe = ?2 AND phase = 'finished'
+                 ORDER BY finished_seq DESC LIMIT 1",
+                params![project.as_str(), &spec.recipe],
+            )?;
+            Ok((newest, c.now))
+        })?;
+        let cache = || {
+            self.profile_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some(known) = cache().get(&key)
+            && known.newest == newest
+            && now.since(known.at) < REMEMBERED_FOR
+        {
+            return Ok(known.profile.clone());
+        }
+        let profile = self.read_profile(project, spec, origin, commands.as_ref())?;
+        let mut cache = cache();
+        if cache.len() >= REMEMBERED {
+            cache.retain(|_, known| now.since(known.at) < REMEMBERED_FOR);
+        }
+        if cache.len() < REMEMBERED {
+            cache.insert(
+                key,
+                Remembered {
+                    newest,
+                    at: now,
+                    profile: profile.clone(),
+                },
+            );
+        }
+        Ok(profile)
+    }
+
+    fn read_profile(
+        &self,
+        project: &ProjectId,
+        spec: &JobSpec,
+        origin: Platform,
+        commands: Option<&Digest>,
     ) -> Result<Profile> {
         // `?4` asks for the specification, which only an ad-hoc job needs.
         const RECENT: &str = "WITH recent AS (
@@ -368,9 +467,6 @@ impl Ledger {
                   AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
                 ORDER BY j.finished_seq DESC";
         self.read(|c| {
-            // Every bare command carries the same recipe name, so its steps
-            // tell it apart.
-            let commands = spec.is_ad_hoc().then(|| ad_hoc_command_signature(spec));
             let since = UnixMillis(
                 c.now
                     .0
@@ -388,7 +484,9 @@ impl Ledger {
                     ms(since),
                 ],
                 |r| {
-                    if let Some(commands) = &commands {
+                    // Every bare command carries the same recipe name, so its
+                    // steps tell it apart.
+                    if let Some(commands) = commands {
                         let earlier: JobSpec = crate::db::from_json(&text(r, 7)?)?;
                         if ad_hoc_command_signature(&earlier) != *commands {
                             return Ok(None);
@@ -607,6 +705,21 @@ mod tests {
             summarize(samples, 10 * GIB, 4000).suggested_memory_bytes,
             None
         );
+
+        // One run that used more is enough to reserve more, however it ended,
+        // until as many later runs as count needed less.
+        let mut hungry = sample(11 * GIB);
+        hungry.outcome = Outcome::Failed {
+            step: None,
+            exit_code: Some(1),
+        };
+        let mut samples = vec![sample(2 * GIB); 4];
+        samples.push(hungry);
+        let grown = summarize(samples.clone(), 10 * GIB, 4000).suggested_memory_bytes;
+        assert_eq!(grown, Some(12 * GIB + 256 * MIB));
+        samples.insert(0, sample(2 * GIB));
+        let shrunk = summarize(samples, 10 * GIB, 4000).suggested_memory_bytes;
+        assert_eq!(shrunk, Some(2 * GIB + 768 * MIB));
 
         // Fewer than 4 samples never shrink.
         assert_eq!(

@@ -1,22 +1,12 @@
 use crate::common::{
-    boot, exited, fixture, lost, proof, released, spec, unknown_attempt, usage, vector,
+    boot, exited, fixture, lost, proof, released, scope, spec, unknown_attempt, usage, vector,
 };
 use bella_core::ErrorCode;
 use bella_core::ids::Digest;
 use bella_core::job::{CleanupState, JobPhase, Outcome, RetryClass};
 use bella_core::machine::AvailabilityFlag;
-use bella_core::protocol::{
-    ArtifactKind, AttemptEvent, AttemptRef, ReleaseProof, ScopeIdentity, ScopeKind, StepState,
-};
+use bella_core::protocol::{ArtifactKind, AttemptEvent, AttemptRef, ReleaseProof, StepState};
 use bella_ledger::{CancelOutcome, EventDisposition, JobDisposition, LedgerError, ReleaseOutcome};
-
-fn scope() -> ScopeIdentity {
-    ScopeIdentity {
-        kind: ScopeKind::LinuxCgroup,
-        name: "bella-attempt".into(),
-        detail: "/sys/fs/cgroup/bella/attempt".into(),
-    }
-}
 
 fn step(name: &str, state: StepState, exit_code: Option<i32>) -> AttemptEvent {
     AttemptEvent::StepChanged {

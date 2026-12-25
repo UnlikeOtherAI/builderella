@@ -75,6 +75,8 @@ pub struct Recipe {
     pub priority: Priority,
     /// `retry`.
     pub retry_class: RetryClass,
+    /// The recipe itself says that a lost attempt may be repeated.
+    pub may_repeat: bool,
     /// Total attempts including the first.
     pub max_attempts: Option<u32>,
     /// Wall-clock limit for the whole job.

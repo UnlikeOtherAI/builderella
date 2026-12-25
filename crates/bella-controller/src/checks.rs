@@ -102,7 +102,7 @@ mod tests {
             managed_ceiling: ResourceVector::ZERO,
             effective_budget: None,
             reserved: ResourceVector::ZERO,
-            quarantined: ResourceVector::ZERO,
+            staying: ResourceVector::ZERO,
             held_attempts: 0,
             connected: true,
             admitting: true,

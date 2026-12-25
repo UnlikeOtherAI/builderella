@@ -4,11 +4,11 @@
 use crate::support::*;
 use bella_core::AttemptId;
 use bella_core::defaults::{GIB, MIB};
-use bella_core::job::{Outcome, QueueReasonCode};
+use bella_core::job::{Outcome, QueueReasonCode, StepKind};
 use bella_core::machine::{AvailabilityFlag, PressureLevel};
 use bella_core::protocol::{
     AttemptEvent, CommandResult, ControllerCommand, ExecutionAuthority, LocalAttemptState,
-    OfferDecision, StepState,
+    LogStream, OfferDecision, StepState,
 };
 use bella_core::resources::{Enforcement, ResourceVector};
 use std::sync::atomic::Ordering;
@@ -21,16 +21,16 @@ fn quick_protection() -> Options {
     protect.pressure_warning_grace = Duration::from_millis(100);
     protect.pressure_critical_grace = Duration::from_millis(200);
     protect.floor_breach_grace = Duration::from_millis(200);
-    protect.eviction_cooldown = Duration::from_millis(200);
+    protect.recovery_period = Duration::from_millis(300);
+    protect.pause_cooldown = Duration::from_millis(200);
     options
 }
 
-/// Job scopes capped exactly at their memory reservation, so a test can hit
-/// the cap with a small allocation.
-fn exact_memory_caps() -> Options {
+/// A machine that gives no more than `bytes` of memory to managed work,
+/// which is also what caps each scope.
+fn memory_for_jobs(bytes: u64) -> Options {
     let mut options = Options::default();
-    options.tuning.protect.memory_cap_percent = 100;
-    options.tuning.protect.memory_cap_slack_bytes = 0;
+    options.policy.max_managed = Some(ResourceVector::new(16_000, bytes, 0));
     options
 }
 
@@ -50,7 +50,7 @@ fn wait_released_offline(h: &Harness, attempt: &AttemptId) -> bella_journal::Att
 
 #[test]
 fn a05_a_memory_limit_hit_is_resource_exhausted_not_a_failure() {
-    let mut h = Harness::with(exact_memory_caps());
+    let mut h = Harness::with(memory_for_jobs(GIB));
     let tamper = Tamper::default();
     tamper.memory_hits.store(1, Ordering::SeqCst);
     h.containment = Some(Tampered::native(&tamper));
@@ -76,40 +76,28 @@ fn a05_a_memory_limit_hit_is_resource_exhausted_not_a_failure() {
     );
 }
 
+/// Using more than was reserved, on a machine that runs out of memory, ends
+/// no job: this one is alone, so it is not even paused.
 #[test]
-fn a05_an_eviction_for_exceeding_the_reservation_is_resource_exhausted() {
+fn a05_a_job_beyond_its_memory_reservation_runs_to_its_end() {
     let mut h = Harness::with(quick_protection());
     let tamper = Tamper::default();
     h.containment = Some(Tampered::native(&tamper));
     h.start_connected();
-    let offer = h.launch(spec(vec![helper("grow", "sleep|60")]));
+    tamper.memory_bytes.store(4 * GIB, Ordering::SeqCst);
+    let offer = h.launch(spec(vec![helper("grow", "tick|20|100")]));
     let id = offer.attempt.attempt_id.clone();
     h.ctl.wait_step(&id, "grow", StepState::Running);
-    // The scope now reports four times its reservation, and the host is
-    // under pressure.
-    tamper.memory_bytes.store(4 * GIB, Ordering::SeqCst);
-    h.telemetry.lock().unwrap().memory_pressure = PressureLevel::Warning;
+    h.telemetry.lock().unwrap().memory_pressure = PressureLevel::Critical;
+    h.ctl
+        .wait_heartbeat("admission to stop", |beat| !beat.admitting);
     h.ctl.wait_released(&id);
-    match h.ctl.outcome(&id) {
-        Some(Outcome::ResourceExhausted { detail }) => {
-            assert!(
-                detail.contains("exceeding its memory reservation"),
-                "{detail}"
-            );
-            assert!(
-                detail.contains(&format!("used {} bytes", 4 * GIB)),
-                "{detail}"
-            );
-            assert!(
-                detail.contains(&format!("reservation of {GIB} bytes")),
-                "{detail}"
-            );
-        }
-        other => panic!(
-            "expected ResourceExhausted, got {other:?}\n{}",
-            h.ctl.dump()
-        ),
-    }
+    assert_eq!(
+        h.ctl.outcome(&id),
+        Some(Outcome::Succeeded),
+        "{}",
+        h.ctl.dump()
+    );
 }
 
 /// With an adapter that enforces memory (cgroup v2, job objects) a real
@@ -125,7 +113,7 @@ fn a05_a_real_process_over_a_hard_memory_limit_is_resource_exhausted() {
         return;
     }
     eprintln!("memory limit enforced by {}", containment.mechanism());
-    let mut h = Harness::with(exact_memory_caps());
+    let mut h = Harness::with(memory_for_jobs(128 * MIB));
     h.containment = Some(containment);
     h.start_connected();
     let mut spec = spec(vec![helper("hog", "hog|512|30")]);
@@ -146,12 +134,22 @@ fn a05_a_real_process_over_a_hard_memory_limit_is_resource_exhausted() {
 }
 
 #[test]
-fn a07_pressure_stops_admission_and_evicts_with_no_controller_connected() {
+fn a07_pressure_stops_admission_and_pauses_with_no_controller_connected() {
     let mut h = Harness::with(quick_protection());
     h.start_connected();
-    let offer = h.launch(spec(vec![helper("work", "sleep|60")]));
-    let id = offer.attempt.attempt_id.clone();
-    h.ctl.wait_step(&id, "work", StepState::Running);
+    let window = Duration::from_millis(400);
+    let mut jobs = Vec::new();
+    for name in ["older", "newer"] {
+        let file = h.outside(name);
+        let offer = h.launch(spec(vec![helper("work", &format!("beat|{file}"))]));
+        let id = offer.attempt.attempt_id.clone();
+        h.ctl.wait_step(&id, "work", StepState::Running);
+        wait_until("the job to write", || still_growing(&file, window));
+        jobs.push((id, file));
+    }
+    let [(older, first), (newer, second)] = &jobs[..] else {
+        unreachable!()
+    };
 
     // The controller goes away, then the host comes under pressure.
     h.connector.allow.store(false, Ordering::SeqCst);
@@ -161,17 +159,12 @@ fn a07_pressure_stops_admission_and_evicts_with_no_controller_connected() {
         telemetry.memory_pressure = PressureLevel::Critical;
         telemetry.memory_available_bytes = GIB;
     }
-    let record = wait_released_offline(&h, &id);
-    match record.outcome {
-        Some(Outcome::InfraInterrupted { detail }) => {
-            assert!(
-                detail.contains("evicted to protect the machine"),
-                "{detail}"
-            );
-            assert!(detail.contains("critical"), "{detail}");
-        }
-        other => panic!("expected an eviction, got {other:?}"),
-    }
+    // The newer one is held. The other goes on, so that something ends.
+    wait_until("the newer job to stand still", || {
+        !still_growing(second, window)
+    });
+    assert!(still_growing(first, window));
+    assert!(!still_growing(second, window));
 
     // Back online: admission is still stopped while the pressure lasts.
     h.connector.allow.store(true, Ordering::SeqCst);
@@ -192,8 +185,57 @@ fn a07_pressure_stops_admission_and_evicts_with_no_controller_connected() {
         }
         other => panic!("{other:?}"),
     }
-    // The eviction's events were delivered after the reconnect.
-    h.ctl.wait_released(&id);
+    let paused = |beat: &bella_core::protocol::Heartbeat, id: &AttemptId| {
+        beat.attempts
+            .iter()
+            .find(|report| report.attempt.attempt_id == *id)
+            .and_then(|report| report.usage.as_ref())
+            .map(|usage| usage.paused)
+    };
+    h.ctl.wait_heartbeat("a report of the pause", |beat| {
+        paused(beat, newer) == Some(true) && paused(beat, older) == Some(false)
+    });
+
+    // It goes on where it was, and work is taken again.
+    *h.telemetry.lock().unwrap() = calm_telemetry();
+    h.ctl.wait_heartbeat("the machine to recover", |beat| {
+        beat.admitting && paused(beat, newer) == Some(false)
+    });
+    assert!(still_growing(second, window));
+    let log = h
+        .ctl
+        .log(newer, bella_worker::SYSTEM_STEP, LogStream::System);
+    assert!(log.contains("paused: "), "{log}");
+    assert!(log.contains("going on after a pause"), "{log}");
+}
+
+/// A stop does not wait for the machine to recover.
+#[test]
+fn a07_a_paused_attempt_can_be_cancelled() {
+    let mut h = Harness::with(quick_protection());
+    h.start_connected();
+    let files = [h.outside("older"), h.outside("newer")];
+    let offers = files.each_ref().map(|file| {
+        let offer = h.launch(spec(vec![
+            helper("work", &format!("beat|{file}")),
+            helper("tidy", &format!("append|{file}.end|tidy")).kind(StepKind::Cleanup),
+        ]));
+        h.ctl
+            .wait_step(&offer.attempt.attempt_id, "work", StepState::Running);
+        offer
+    });
+    h.telemetry.lock().unwrap().memory_pressure = PressureLevel::Critical;
+    let newer = &offers[1].attempt;
+    h.ctl.wait_heartbeat("a report of the pause", |beat| {
+        beat.attempts.iter().any(|report| {
+            report.attempt == *newer && report.usage.as_ref().is_some_and(|usage| usage.paused)
+        })
+    });
+    h.ctl.cancel(newer, 1);
+    h.ctl.wait_released(&newer.attempt_id);
+    assert_eq!(h.ctl.outcome(&newer.attempt_id), Some(Outcome::Cancelled));
+    let tidied = std::fs::read_to_string(format!("{}.end", files[1])).unwrap();
+    assert_eq!(tidied, "tidy\n");
 }
 
 #[test]

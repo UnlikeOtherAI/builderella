@@ -61,7 +61,17 @@ pub fn offered(n: u32, cpu_milli: u64, memory_bytes: u64) -> Grant {
         priority: Priority::Normal,
         retry_class: RetryClass::Pure,
         started_at: None,
-        suspended: false,
+        paused: false,
+        working: true,
+    }
+}
+
+/// An attempt that is always the last to be paused, so that another can be.
+pub fn keeper() -> Grant {
+    Grant {
+        priority: Priority::Urgent,
+        started_at: None,
+        ..running(99, 1000, 2 * GIB, GIB)
     }
 }
 
@@ -172,6 +182,18 @@ impl Host {
         history.observe(&self.input());
         let todo = bella_protect::actions(&self.input(), history);
         history.record(&todo, self.now);
+        for action in &todo {
+            let (attempt_id, paused) = match action {
+                Action::Pause { attempt_id, .. } => (attempt_id, true),
+                Action::Resume { attempt_id } => (attempt_id, false),
+                _ => continue,
+            };
+            for grant in &mut self.grants {
+                if grant.attempt_id == *attempt_id {
+                    grant.paused = paused;
+                }
+            }
+        }
         todo
     }
 
@@ -181,11 +203,21 @@ impl Host {
     }
 }
 
-pub fn evicted(actions: &[Action]) -> Vec<AttemptId> {
+pub fn paused(actions: &[Action]) -> Vec<AttemptId> {
     actions
         .iter()
         .filter_map(|action| match action {
-            Action::Evict { attempt_id, .. } => Some(attempt_id.clone()),
+            Action::Pause { attempt_id, .. } => Some(attempt_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn resumed(actions: &[Action]) -> Vec<AttemptId> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Resume { attempt_id } => Some(attempt_id.clone()),
             _ => None,
         })
         .collect()

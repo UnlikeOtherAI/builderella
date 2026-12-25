@@ -208,12 +208,12 @@ fn an_environment_is_held_until_it_is_finished() {
 }
 
 #[test]
-fn a_step_over_its_timeout_is_timed_out_and_cleanup_still_runs() {
+fn a_step_that_hangs_past_its_time_limit_is_timed_out_and_cleanup_still_runs() {
     let mut h = Harness::new();
     h.start_connected();
     let marker = h.outside("cleanup-ran");
     let offer = h.launch(spec(vec![
-        helper("slow", "sleep|60").timeout(1),
+        helper("slow", "sleep|60").timeout(1).no_output_timeout(1),
         helper("after", "lines|1|0").needs(&["slow"]),
         helper("tidy", &format!("append|{marker}|tidy")).kind(StepKind::Cleanup),
     ]));
@@ -236,7 +236,8 @@ fn a_step_over_its_timeout_is_timed_out_and_cleanup_still_runs() {
     );
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "tidy\n");
     let note = h.ctl.log(&id, "slow", LogStream::System);
-    assert!(note.contains("timeout of 1 s"), "{note}");
+    assert!(note.contains("passed its time limit of 1 s"), "{note}");
+    assert!(note.contains("so it hangs"), "{note}");
 }
 
 #[test]
@@ -582,27 +583,27 @@ fn a66_a_hidden_background_process_is_never_released_while_known_alive() {
 }
 
 #[test]
-fn a47_a_workspace_over_its_disk_reservation_is_resource_exhausted() {
+fn a47_a_workspace_over_its_disk_reservation_goes_on_and_is_measured() {
     let mut h = Harness::new();
     h.start_connected();
-    let mut spec = spec(vec![helper("fill", "write|big.bin|3000000|60")]);
+    let mut spec = spec(vec![helper("fill", "write|big.bin|3000000|2")]);
     spec.envelope.peak.disk_bytes = 1_000_000;
     spec.envelope.maximum = spec.envelope.peak.clone();
     let offer = h.launch(spec);
     let id = offer.attempt.attempt_id.clone();
+    h.ctl.wait_heartbeat("the size of the workspace", |beat| {
+        beat.attempts
+            .iter()
+            .filter_map(|report| report.usage.as_ref())
+            .any(|usage| usage.disk_bytes >= 3_000_000)
+    });
     h.ctl.wait_released(&id);
-    match h.ctl.outcome(&id) {
-        Some(Outcome::ResourceExhausted { detail }) => {
-            assert!(
-                detail.contains("scratch disk reservation of 1000000 bytes"),
-                "{detail}"
-            );
-        }
-        other => panic!(
-            "expected ResourceExhausted, got {other:?}\n{}",
-            h.ctl.dump()
-        ),
-    }
+    assert_eq!(
+        h.ctl.outcome(&id),
+        Some(Outcome::Succeeded),
+        "{}",
+        h.ctl.dump()
+    );
     // The journal kept its reserve file for recovery records.
     let reserve = bella_journal::ReserveFile::beside(
         &h.data_dir().join(bella_worker::JOURNAL_FILE),
@@ -644,33 +645,63 @@ fn self_test_runs_a_managed_command_end_to_end() {
 }
 
 #[test]
-fn the_job_timeout_ends_the_attempt_as_timed_out() {
+fn a_job_past_its_time_limit_goes_on_while_it_does_something() {
+    let mut h = Harness::new();
+    h.start_connected();
+    // Five seconds of output, then five of silent work, in a job of one. A
+    // busy machine may need seconds to start a process.
+    let mut spec = spec(vec![
+        helper("talks", "tick|13|400"),
+        helper("works", "spin|5000"),
+        helper("last", "lines|1|0"),
+    ]);
+    spec.timeout_secs = 1;
+    spec.no_output_timeout_secs = Some(4);
+    let offer = h.launch(spec);
+    let id = offer.attempt.attempt_id.clone();
+    h.ctl.wait_released(&id);
+    assert_eq!(
+        h.ctl.outcome(&id),
+        Some(Outcome::Succeeded),
+        "{}",
+        h.ctl.dump()
+    );
+    let notes: String = ["talks", "works", "last"]
+        .map(|step| h.ctl.log(&id, step, LogStream::System))
+        .concat();
+    assert_eq!(
+        notes
+            .matches("the job has passed its time limit of 1 s")
+            .count(),
+        1,
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_job_that_hangs_past_its_time_limit_is_timed_out() {
     let mut h = Harness::new();
     h.start_connected();
     let mut spec = spec(vec![
         helper("slow", "sleep|60"),
-        helper("never", "lines|1|0"),
+        helper("never", "lines|1|0").needs(&["slow"]),
     ]);
     spec.timeout_secs = 1;
+    spec.no_output_timeout_secs = Some(1);
     let offer = h.launch(spec);
     let id = offer.attempt.attempt_id.clone();
     let proof = h.ctl.wait_released(&id);
     assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
-    assert_eq!(h.ctl.outcome(&id), Some(Outcome::TimedOut { step: None }));
-
-    // The job deadline includes preparation. Check the step history against
-    // whether the worker actually launched the first process.
-    let started = h
-        .ctl
-        .events_of(&id)
-        .into_iter()
-        .any(|event| matches!(event, AttemptEvent::Started { .. }));
-    let expected: &[StepState] = if started {
-        &[StepState::Running, StepState::Stopped]
-    } else {
-        &[StepState::Skipped]
-    };
-    assert_eq!(h.ctl.step_states(&id, "slow"), expected);
+    assert_eq!(
+        h.ctl.outcome(&id),
+        Some(Outcome::TimedOut {
+            step: Some("slow".to_string())
+        })
+    );
+    assert_eq!(
+        h.ctl.step_states(&id, "slow"),
+        [StepState::Running, StepState::TimedOut]
+    );
     assert_eq!(h.ctl.step_states(&id, "never"), [StepState::Skipped]);
 }
 
@@ -792,31 +823,21 @@ fn artifacts_beyond_the_allowance_are_not_collected() {
 }
 
 #[test]
-fn silent_idle_step_times_out_after_no_output_timeout() {
+fn a_silent_idle_step_is_only_warned_before_its_time_limit() {
     let mut h = Harness::new();
     h.start_connected();
-    let offer = h.launch(spec(vec![
-        helper("hung", "sleep|30").no_output_timeout(1),
-        helper("after", "lines|1|0").needs(&["hung"]),
-    ]));
+    let offer = h.launch(spec(vec![helper("waits", "sleep|3").no_output_timeout(1)]));
     let id = offer.attempt.attempt_id.clone();
-    let proof = h.ctl.wait_released(&id);
-    assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
+    h.ctl.wait_released(&id);
     assert_eq!(
         h.ctl.outcome(&id),
-        Some(Outcome::TimedOut {
-            step: Some("hung".to_string())
-        })
+        Some(Outcome::Succeeded),
+        "{}",
+        h.ctl.dump()
     );
-    assert_eq!(
-        h.ctl.step_states(&id, "hung"),
-        [StepState::Running, StepState::TimedOut]
-    );
-    assert_eq!(h.ctl.step_states(&id, "after"), [StepState::Skipped]);
-    let system = h.ctl.log(&id, "hung", LogStream::System);
+    let system = h.ctl.log(&id, "waits", LogStream::System);
+    assert_eq!(system.matches("has printed nothing").count(), 1, "{system}");
     assert!(system.contains("no_output_timeout"), "{system}");
-    assert!(system.contains("--no-output-timeout"), "{system}");
-    assert!(system.contains("no_output_timeout_secs"), "{system}");
     h.assert_no_workspaces();
 }
 
@@ -824,10 +845,12 @@ fn silent_idle_step_times_out_after_no_output_timeout() {
 fn silent_cpu_busy_step_is_not_killed_by_no_output_timeout() {
     let mut h = Harness::new();
     h.start_connected();
-    // Spins CPU silently for 2.5 s with a 1 s no-output timeout: active CPU
-    // resets the silence timer so the step runs to completion.
+    // Spins CPU silently for 5 s, past its time limit of 1 s, with a 4 s
+    // no-output timeout: CPU use shows that it does not hang.
     let offer = h.launch(spec(vec![
-        helper("compile", "spin|2500").no_output_timeout(1),
+        helper("compile", "spin|5000")
+            .timeout(1)
+            .no_output_timeout(4),
     ]));
     let id = offer.attempt.attempt_id.clone();
     let proof = h.ctl.wait_released(&id);
@@ -846,11 +869,12 @@ fn silent_cpu_busy_step_is_not_killed_by_no_output_timeout() {
 }
 
 #[test]
-fn no_output_timeout_zero_disables_silence_timeout() {
+fn no_output_timeout_zero_turns_off_the_warning() {
     let mut h = Harness::new();
     h.start_connected();
     let mut job = spec(vec![helper("quiet", "sleep|2")]);
     job.no_output_timeout_secs = Some(0);
+    job.timeout_secs = 1;
     let offer = h.launch(job);
     let id = offer.attempt.attempt_id.clone();
     let proof = h.ctl.wait_released(&id);
@@ -861,6 +885,8 @@ fn no_output_timeout_zero_disables_silence_timeout() {
         "{}",
         h.ctl.dump()
     );
+    let system = h.ctl.log(&id, "quiet", LogStream::System);
+    assert!(!system.contains("has printed nothing"), "{system}");
     h.assert_no_workspaces();
 }
 
@@ -868,9 +894,12 @@ fn no_output_timeout_zero_disables_silence_timeout() {
 fn output_resets_no_output_timeout() {
     let mut h = Harness::new();
     h.start_connected();
-    // Prints 6 lines spaced 400 ms apart (~2.4 s total) under a 1 s silence timeout.
+    // Prints 13 lines spaced 400 ms apart (~5 s total), past a time limit of
+    // 1 s and under a 4 s silence timeout.
     let offer = h.launch(spec(vec![
-        helper("chatty", "tick|6|400").no_output_timeout(1),
+        helper("chatty", "tick|13|400")
+            .timeout(1)
+            .no_output_timeout(4),
     ]));
     let id = offer.attempt.attempt_id.clone();
     let proof = h.ctl.wait_released(&id);

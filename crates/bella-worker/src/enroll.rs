@@ -8,6 +8,7 @@
 
 use crate::JOURNAL_FILE;
 use bella_core::machine::LocalControl;
+use bella_core::protocol::LocalAttemptState;
 use bella_core::{Clock, SystemClock, UnixMillis};
 use bella_journal::{Enrollment, Journal, JournalError};
 use bella_net::{PrivateFileError, PrivateFileMode};
@@ -128,6 +129,21 @@ impl LocalControlHandle {
     /// Accept no new work and let the machine run empty, or end that.
     pub fn set_draining(&self, draining: bool) -> Result<LocalControl, JournalError> {
         self.update(|control| control.draining = draining)
+    }
+
+    /// Attempts that still run or are cleaned up. One whose cleanup could
+    /// not be proven does not count: waiting does not end it.
+    pub fn running(&self) -> Result<usize, JournalError> {
+        let held = self.journal.active_attempts()?;
+        Ok(held
+            .iter()
+            .filter(|attempt| {
+                !matches!(
+                    attempt.state,
+                    LocalAttemptState::Quarantined | LocalAttemptState::LostAcrossBoot
+                )
+            })
+            .count())
     }
 
     /// Allow managed work the static ceiling until `until`, or end a boost

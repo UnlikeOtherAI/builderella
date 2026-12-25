@@ -16,6 +16,7 @@ use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
+use bella_core::UnixMillis;
 use bella_core::ids::{AttemptId, BootId, CommandId, MachineId};
 use bella_core::job::Outcome;
 use bella_core::machine::{AvailabilityFlag, Inventory};
@@ -385,16 +386,16 @@ async fn write_loop(app: &App, conn: &Arc<Conn>, sink: &mut Sink, mut outbox: Ou
 /// Read frames until the socket ends, goes idle or a message makes the
 /// controller close the connection.
 async fn read_loop(mut session: Session, stream: &mut Stream) {
-    let (ahead, mut queued) = mpsc::channel::<WorkerMsg>(READ_AHEAD);
+    let (ahead, mut queued) = mpsc::channel::<Received>(READ_AHEAD);
     let receiver = receive(session.app.clone(), session.conn.clone(), stream, ahead);
     let conn = session.conn.clone();
     // Handles every frame read so far, in order; true once the connection
     // is closing. Contiguous log chunks already in the channel are batched
     // into one durable flush+commit while preserving exact message order.
     let handler = async move {
-        let mut pending: Option<WorkerMsg> = None;
+        let mut pending: Option<Received> = None;
         loop {
-            let message = match pending.take() {
+            let (at, message) = match pending.take() {
                 Some(m) => m,
                 None => match queued.recv().await {
                     Some(m) => m,
@@ -407,7 +408,7 @@ async fn read_loop(mut session: Session, stream: &mut Stream) {
                     let mut batch = vec![chunk];
                     while batch.len() < 64 {
                         match queued.try_recv() {
-                            Ok(WorkerMsg::Log { chunk }) => batch.push(chunk),
+                            Ok((_, WorkerMsg::Log { chunk })) => batch.push(chunk),
                             Ok(other) => {
                                 pending = Some(other);
                                 break;
@@ -426,7 +427,7 @@ async fn read_loop(mut session: Session, stream: &mut Stream) {
                 }
                 other => {
                     let kind = message_kind(&other);
-                    (kind, session.handle(other).await)
+                    (kind, session.handle(other, at).await)
                 }
             };
             let took = started.elapsed();
@@ -474,8 +475,12 @@ fn message_kind(message: &WorkerMsg) -> &'static str {
         WorkerMsg::Log { .. } => "log",
         WorkerMsg::InventoryChanged { .. } => "inventory_changed",
         WorkerMsg::Pong { .. } => "pong",
+        WorkerMsg::ThreadMessageResult { .. } => "thread_message_result",
     }
 }
+
+/// A worker message and when it arrived.
+type Received = (UnixMillis, WorkerMsg);
 
 /// Read and parse frames, stamping each protocol message as contact, until the
 /// connection ends. Returns why it ended.
@@ -483,7 +488,7 @@ async fn receive(
     app: App,
     conn: Arc<Conn>,
     stream: &mut Stream,
-    ahead: mpsc::Sender<WorkerMsg>,
+    ahead: mpsc::Sender<Received>,
 ) -> String {
     let idle = app.tuning.ws_idle_timeout;
     loop {
@@ -502,12 +507,13 @@ async fn receive(
             Message::Close(_) => return "the worker closed the connection".to_string(),
             Message::Binary(_) => return "binary frames are not part of the protocol".to_string(),
         };
-        conn.touch_frame(app.now());
+        let at = app.now();
+        conn.touch_frame(at);
         let message = match serde_json::from_str::<WorkerMsg>(text.as_str()) {
             Ok(message) => message,
             Err(error) => return format!("a message could not be understood: {error}"),
         };
-        if ahead.send(message).await.is_err() {
+        if ahead.send((at, message)).await.is_err() {
             return "the connection is closing".to_string();
         }
     }
@@ -575,11 +581,11 @@ impl Session {
         ownership
     }
 
-    async fn handle(&mut self, message: WorkerMsg) -> Flow {
+    async fn handle(&mut self, message: WorkerMsg, at: UnixMillis) -> Flow {
         self.frames_since_heartbeat += 1;
         match message {
             WorkerMsg::Hello { .. } => Flow::Close("Hello was already received".into()),
-            WorkerMsg::Heartbeat { heartbeat } => self.heartbeat(*heartbeat).await,
+            WorkerMsg::Heartbeat { heartbeat } => self.heartbeat(*heartbeat, at).await,
             WorkerMsg::OfferReply {
                 attempt, decision, ..
             } => {
@@ -613,10 +619,16 @@ impl Session {
                 Flow::Continue
             }
             WorkerMsg::Pong { .. } => Flow::Continue,
+            WorkerMsg::ThreadMessageResult { id, result } => {
+                crate::threads::answered(&self.app, self.machine(), id, result).await;
+                Flow::Continue
+            }
         }
     }
 
-    async fn heartbeat(&mut self, heartbeat: Heartbeat) -> Flow {
+    /// `at` is when the heartbeat arrived. It may have waited here behind
+    /// other messages, which says nothing about the machine.
+    async fn heartbeat(&mut self, heartbeat: Heartbeat, at: UnixMillis) -> Flow {
         if heartbeat.machine_id != *self.machine() {
             return Flow::Close("a heartbeat names a different machine".into());
         }
@@ -639,15 +651,19 @@ impl Session {
 
         let machine = self.machine().clone();
         let adaptive_update = {
-            let now = self.app.now();
-            lock(&self.app.adaptive).observe_heartbeat(
+            let mut adaptive = lock(&self.app.adaptive);
+            let update = adaptive.observe_heartbeat(
                 &machine,
                 &heartbeat.telemetry,
                 &heartbeat.flags,
                 !heartbeat.attempts.is_empty(),
                 self.app.tuning.telemetry_stale_after,
-                now,
-            )
+                at,
+            );
+            // The later record holds what the earlier one changed.
+            adaptive
+                .observe_pauses(&machine, &heartbeat.flags, &heartbeat.attempts, at)
+                .or(update)
         };
         let was_out_of_contact = lock(&self.app.out_of_contact).contains(&machine);
         let recorded = self
@@ -994,7 +1010,7 @@ impl Session {
                         // that it copes with its load.
                         let updated = match &outcome {
                             Some(outcome) if outcome.is_protective_eviction() => {
-                                Some(lock(&self.app.adaptive).record_eviction(self.machine(), now))
+                                Some(lock(&self.app.adaptive).record_shortage(self.machine(), now))
                             }
                             Some(Outcome::Succeeded | Outcome::Failed { .. }) => {
                                 lock(&self.app.adaptive).record_clean_run(self.machine(), now)

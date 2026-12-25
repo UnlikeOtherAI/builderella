@@ -670,6 +670,36 @@ fn create_rejects_names_outside_the_scope_alphabet() {
 }
 
 #[test]
+fn a_paused_scope_uses_no_cpu_until_it_goes_on() {
+    let mut held = Held::new("pause");
+    // A child that has left the leader's group is paused as well.
+    let script = "perl -e 'setpgrp(0, 0); 1 while 1' & while :; do :; done";
+    let mut busy = held.spawn(&sh(script)).unwrap();
+    let cpu = |held: &Held| held.usage().unwrap().cpu_time_ms;
+    wait_until("both loops to run", WAIT, || {
+        alive(&*held) >= 2 && cpu(&held) >= 200
+    });
+
+    held.pause().unwrap();
+    let before = cpu(&held);
+    std::thread::sleep(Duration::from_millis(500));
+    // The clock ticks of what ran before the stop may arrive late.
+    assert!(cpu(&held) <= before + 20, "{before} -> {}", cpu(&held));
+    assert!(alive(&*held) >= 2);
+
+    held.resume().unwrap();
+    wait_until("the loops to go on", WAIT, || cpu(&held) >= before + 200);
+
+    // A stop reaches it while it is paused.
+    held.pause().unwrap();
+    held.terminate().unwrap();
+    assert!(wait_exit(busy.child.as_mut(), WAIT).signal.is_some());
+    held.pause().unwrap();
+    held.kill().unwrap();
+    assert_eq!(alive(&*held), 0);
+}
+
+#[test]
 fn a24_daemon_that_outlives_its_root_shell_keeps_the_scope_alive() {
     let adapter = ProcessGroups::new();
     let mut held = Held::new("a24");

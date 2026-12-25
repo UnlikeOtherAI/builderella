@@ -78,7 +78,7 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
             WorkerCmd::Run(args) => worker::run(ctx, args),
             WorkerCmd::Pause(args) => worker::local_control(ctx, args, |h| h.set_paused(true)),
             WorkerCmd::Resume(args) => worker::local_control(ctx, args, |h| h.set_paused(false)),
-            WorkerCmd::Drain(args) => worker::local_control(ctx, args, |h| h.set_draining(true)),
+            WorkerCmd::Drain(args) => worker::drain(ctx, args),
             WorkerCmd::Undrain(args) => worker::local_control(ctx, args, |h| h.set_draining(false)),
             WorkerCmd::Boost(args) => worker::boost(ctx, args),
             WorkerCmd::Status(args) => worker::status(ctx, args),

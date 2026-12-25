@@ -39,6 +39,9 @@ fn controller_args(run: &ControllerRunArgs) -> CliResult<Vec<String>> {
     if run.allow_insecure {
         args.push("--allow-insecure".into());
     }
+    if run.no_thread_messages {
+        args.push("--no-thread-messages".into());
+    }
     if let Some(file) = &run.ready_file {
         args.extend(["--ready-file".into(), absolute(file)?]);
     }

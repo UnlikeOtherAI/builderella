@@ -849,6 +849,7 @@ impl Ctl {
                     self.ack_log(&key);
                 }
             }
+            WorkerMsg::ThreadMessageResult { .. } => {}
         }
     }
 
@@ -1676,6 +1677,12 @@ impl bella_contain::Scope for TamperedScope {
         limits: &bella_contain::Limits,
     ) -> Result<(), bella_contain::ContainError> {
         self.inner.set_limits(limits)
+    }
+    fn pause(&mut self) -> Result<(), bella_contain::ContainError> {
+        self.inner.pause()
+    }
+    fn resume(&mut self) -> Result<(), bella_contain::ContainError> {
+        self.inner.resume()
     }
     fn terminate(&mut self) -> Result<(), bella_contain::ContainError> {
         self.inner.terminate()

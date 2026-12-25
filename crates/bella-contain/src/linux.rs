@@ -900,8 +900,7 @@ impl Scope for CgroupScope {
             memory_peak_bytes: peak,
             processes: u32::try_from(processes).unwrap_or(u32::MAX),
             disk_bytes: 0,
-            warm_caches: Vec::new(),
-            cold_caches: Vec::new(),
+            ..UsageSummary::default()
         })
     }
 
@@ -936,7 +935,23 @@ impl Scope for CgroupScope {
         self.apply(limits)
     }
 
-    /// `SIGTERM` to every member, each exactly once.
+    /// The kernel holds the scope and every cgroup below it, including
+    /// processes that are being forked (`cgroup.freeze`, Linux 5.2).
+    fn pause(&mut self) -> Result<(), ContainError> {
+        if self.freeze() {
+            Ok(())
+        } else {
+            Err(ContainError::Unsupported("pausing without cgroup.freeze"))
+        }
+    }
+
+    fn resume(&mut self) -> Result<(), ContainError> {
+        self.thaw();
+        Ok(())
+    }
+
+    /// `SIGTERM` to every member, each exactly once. A paused scope goes on,
+    /// so that its members can act on it.
     ///
     /// A process can be forked by a member that has the signal queued but
     /// has not acted on it yet: shells and `posix_spawn` block signals while
@@ -946,6 +961,7 @@ impl Scope for CgroupScope {
     /// or [`TERMINATE_WINDOW`] has passed. A process created after that by a
     /// member that ignores the signal is not asked; `kill` reaches it.
     fn terminate(&mut self) -> Result<(), ContainError> {
+        self.thaw();
         let start = Instant::now();
         let mut signalled: Vec<u32> = Vec::new();
         let mut quiet = 0;

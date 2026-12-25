@@ -172,6 +172,19 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+/// [`is_link`] for an entry of a listing. It opens nothing: on Windows the
+/// listing carries the attributes and the size of each entry, elsewhere its
+/// type.
+#[cfg(windows)]
+fn is_listed_link(entry: &fs::DirEntry) -> bool {
+    entry.metadata().is_ok_and(|meta| is_link(&meta))
+}
+
+#[cfg(not(windows))]
+fn is_listed_link(entry: &fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|kind| kind.is_symlink())
+}
+
 fn join_rel(rel: &str, name: &str) -> String {
     if rel.is_empty() {
         name.to_string()
@@ -314,36 +327,18 @@ pub(crate) fn tree_bytes_excluding(root: &Path, exclude: &[PathBuf]) -> u64 {
             continue;
         };
         for entry in reader.flatten() {
-            #[cfg(windows)]
-            {
-                let path = entry.path();
-                if exclude.iter().any(|skip| skip == &path) {
-                    continue;
-                }
-                match kind_of(&path) {
-                    Kind::File(size) => total = total.saturating_add(size),
-                    Kind::Dir => pending.push(path),
-                    Kind::Other => {}
-                }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if is_listed_link(&entry) {
+                continue;
             }
-            #[cfg(not(windows))]
+            if file_type.is_dir() {
+                pending.push(entry.path());
+            } else if file_type.is_file()
+                && let Ok(meta) = entry.metadata()
             {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                if ft.is_dir() {
-                    let path = entry.path();
-                    if !exclude.iter().any(|skip| skip == &path) {
-                        pending.push(path);
-                    }
-                } else if ft.is_file()
-                    && let Ok(meta) = entry.metadata()
-                {
-                    total = total.saturating_add(meta.len());
-                }
+                total = total.saturating_add(meta.len());
             }
         }
     }

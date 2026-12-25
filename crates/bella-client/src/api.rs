@@ -6,10 +6,10 @@ use bella_core::api::{
     ArtifactView, CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse,
     EnvironmentView, ExplainResponse, FailureEvidence, FailureNote, FleetOverview,
     IDEMPOTENCY_HEADER, JobView, ListJobsQuery, ListMessagesQuery, ListNotesQuery, LogPage,
-    LogQuery, MachineView, MissingObjectsRequest, MissingObjectsResponse, NoteRequest,
-    PairingCodeResponse, PlanRequest, PlanResponse, PlannedMessage, ProjectPolicy, ProjectView,
-    QueueView, RegisterSnapshotRequest, SnapshotView, SubmitJobRequest, TokenResponse,
-    UpdateMachineRequest, WaitQuery, WaitResponse, WantedNote, WantedNotesQuery, WhoAmI,
+    LogQuery, MachineView, MissingObjectsRequest, MissingObjectsResponse, NoteRequest, Notice,
+    PairingCodeResponse, PlanRequest, PlanResponse, ProjectPolicy, ProjectView, QueueView,
+    RegisterSnapshotRequest, SnapshotView, SubmitJobRequest, TokenResponse, UpdateMachineRequest,
+    WaitQuery, WaitResponse, WantedNote, WantedNotesQuery, WhoAmI,
 };
 use bella_core::{EnvironmentId, JobId, MachineId, SnapshotId};
 use reqwest::Method;
@@ -277,12 +277,9 @@ impl Client {
         self.json(&Call::new(Method::GET, url)).await
     }
 
-    /// `GET /messages`: what the controller would have told threads and
-    /// the owner (admin).
-    pub async fn planned_messages(
-        &self,
-        query: &ListMessagesQuery,
-    ) -> Result<Vec<PlannedMessage>, ClientError> {
+    /// `GET /messages`: what threads were or will be told about their jobs,
+    /// and what was noted for the owner (admin).
+    pub async fn notices(&self, query: &ListMessagesQuery) -> Result<Vec<Notice>, ClientError> {
         let url = self.endpoint(&["messages"])?;
         self.json(&Call::new(Method::GET, url).query(query)?).await
     }

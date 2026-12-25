@@ -188,7 +188,7 @@ fn bench_scheduler() {
                 managed_ceiling: ceiling.clone(),
                 effective_budget: Some(ceiling),
                 reserved,
-                quarantined: ResourceVector::ZERO,
+                staying: ResourceVector::ZERO,
                 held_attempts: if i < 40 { 3 } else { 1 },
                 connected: i % 13 != 0,
                 admitting: true,

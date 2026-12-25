@@ -11,6 +11,9 @@ use bella_ledger::{CancelOutcome, LedgerError, OfferReplyOutcome, ReleaseOutcome
 use std::collections::BTreeSet;
 use std::sync::Barrier;
 
+/// A job may run this long past its time limit, in seconds.
+const DAY: u64 = 24 * 60 * 60;
+
 fn rejected() -> OfferDecision {
     OfferDecision::Rejected {
         code: QueueReasonCode::MemoryPressure,
@@ -674,7 +677,7 @@ fn a_start_needs_an_accepted_unexpired_current_offer() {
     assert_eq!(permit.job_id, job);
     assert_eq!(permit.machine_id, machine);
     assert_eq!(permit.authority.valid_until, f.now().plus_secs(60));
-    assert_eq!(permit.authority.hard_deadline, f.now().plus_secs(600));
+    assert_eq!(permit.authority.hard_deadline, f.now().plus_secs(600 + DAY));
     assert_eq!(permit.authority.disconnected_continuation_secs, 120);
 
     f.advance_secs(5);
@@ -805,7 +808,7 @@ fn authority_is_renewed_in_windows_up_to_the_hard_deadline() {
 
     let renewed = f.ledger.renew_authority(&attempt, epoch).unwrap();
     assert_eq!(renewed.valid_until, f.now().plus_secs(60));
-    assert_eq!(renewed.hard_deadline, started.plus_secs(600));
+    assert_eq!(renewed.hard_deadline, started.plus_secs(600 + DAY));
     assert!(
         f.ledger
             .attempts_needing_renewal(f.now().plus_secs(20))
@@ -829,9 +832,9 @@ fn authority_is_renewed_in_windows_up_to_the_hard_deadline() {
     f.ledger.machine_connected(&machine, 2).unwrap();
 
     // Renewal never passes the hard deadline.
-    f.advance_secs(480);
+    f.advance_secs(480 + DAY);
     let last = f.ledger.renew_authority(&attempt, epoch).unwrap();
-    assert_eq!(last.valid_until, started.plus_secs(600));
+    assert_eq!(last.valid_until, started.plus_secs(600 + DAY));
 
     // A cancelled or released attempt is not renewed.
     f.ledger.request_cancel(&job).unwrap();

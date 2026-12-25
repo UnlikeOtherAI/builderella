@@ -30,7 +30,7 @@
 //! POST   /jobs/{id}/cancel                     JobView
 //! GET    /jobs/{id}/logs                       LogQuery -> LogPage
 //! GET    /jobs/{id}/evidence                   -> FailureEvidence
-//! GET    /messages (admin)                     ListMessagesQuery -> [PlannedMessage]
+//! GET    /messages (admin)                     ListMessagesQuery -> [Notice]
 //! GET    /notes/wanted (developer)             WantedNotesQuery -> [WantedNote]
 //! POST   /jobs/{id}/notes (developer)          NoteRequest -> 204
 //! GET    /notes (admin)                        ListNotesQuery -> [FailureNote]
@@ -69,6 +69,9 @@ use serde::{Deserialize, Serialize};
 
 pub const API_PREFIX: &str = "/api/v1";
 pub const IDEMPOTENCY_HEADER: &str = "idempotency-key";
+/// Names the [`SessionInfo::id`] a request comes from. A session that read
+/// how its job ended is not told about it again.
+pub const SESSION_HEADER: &str = "bella-session";
 
 // ---------------------------------------------------------------- identity
 
@@ -365,6 +368,10 @@ pub enum OptimizationCode {
     ColdCachePrime,
     /// Peak memory was far below the reserved amount.
     OverreservedMemory,
+    /// Peak memory was above the reserved amount.
+    UnderreservedMemory,
+    /// The job ran or runs longer than its time limit.
+    PastTimeLimit,
     /// Average CPU consumption was far below the reserved amount.
     OverreservedCpu,
     /// Pinned to one machine (`--machine`), preventing spillover across idle peers.
@@ -599,29 +606,59 @@ pub struct PassedElsewhere {
     pub machine: String,
 }
 
-/// `GET /messages`: a message the controller would send if sending were
-/// built. It is only recorded, so that people can judge whether such
-/// messages would help before anything interrupts a thread.
+/// `GET /messages`: something the controller told, or wants to tell, a
+/// conversation about the jobs it submitted, or noted for whoever looks
+/// after the fleet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlannedMessage {
+pub struct Notice {
     pub id: u64,
     pub at: UnixMillis,
     pub rule: MessageRule,
     pub audience: Audience,
     pub project_name: String,
-    /// The failure that led to it.
+    /// The job it is about, or the newest of them.
     pub job_id: JobId,
     /// Written by the controller; quotes no build output.
     pub text: String,
+    pub state: NoticeState,
+    /// Why it still waits or was dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<UnixMillis>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeState {
+    /// The thread is busy, or cannot be reached.
+    Waiting,
+    Sent,
+    /// It stopped being true before it was sent.
+    Cleared,
+    /// The thread is closed.
+    Dropped,
+    /// Listed here and sent to nobody.
+    Recorded,
+    /// A state this client does not know yet.
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageRule {
-    /// The same work failed with the same errors three times in one thread.
-    RepeatedInThread,
-    /// Another thread hit the errors this one is still failing with.
-    SharedFailure,
+    /// A job failed and nobody in its thread has read the result.
+    JobFailed,
+    /// A queued job cannot start as it was submitted, or waits for long.
+    Stuck,
+    /// A thread has several unfinished runs of the same work.
+    PilingUp,
+    /// A job does not end: silent, lost, not stopping, not cleaned up, or
+    /// kept as an environment.
+    NotClearing,
+    /// A job uses more memory, disk or time than it asked for. It goes on.
+    OverLimit,
     /// A machine fails work whose exact source passes on other machines.
     MachineSuspect,
     /// A recipe has failed every time it ran.
@@ -1107,6 +1144,8 @@ pub struct ActiveAttemptView {
     pub phase: JobPhase,
     pub reserved: ResourceVector,
     pub uncertain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<UnixMillis>,
 }
 
 /// Learned load-adaptation state for a machine: rolling average live CPU
@@ -1124,11 +1163,11 @@ pub struct AdaptiveLoadView {
     /// Clean attempt completions counted toward the next scale recovery step.
     pub clean_runs: u32,
     /// Share of the machine's memory that work may reserve side by side, in
-    /// basis points. Lowered when the machine had to evict an attempt that
+    /// basis points. Lowered when the machine had to pause an attempt that
     /// was within its own reservation. Earlier controllers omit it.
     #[serde(default = "full_scale")]
     pub memory_scale_bps: u16,
-    /// Such evictions so far.
+    /// Such incidents so far.
     #[serde(default)]
     pub evictions: u32,
     /// Cumulative unresponsiveness or overload distress events observed.

@@ -77,7 +77,8 @@ impl Worker {
             priority: Priority::Normal,
             retry_class: RetryClass::Pure,
             started_at: None,
-            suspended: false,
+            paused: false,
+            working: false,
         });
     }
 

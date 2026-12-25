@@ -1,4 +1,4 @@
-//! Pressure response: hysteresis, CPU limits and the eviction choice.
+//! Pressure response: hysteresis, CPU limits and who is paused.
 
 use crate::admission::{cpu_view, fresh_telemetry, is_offender};
 use crate::format::{gib, secs};
@@ -6,7 +6,7 @@ use crate::{Action, Grant, Input, ProtectConfig};
 use bella_core::job::{Priority, RetryClass};
 use bella_core::machine::{PressureLevel, Telemetry};
 use bella_core::{AttemptId, UnixMillis};
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
@@ -24,6 +24,8 @@ struct Sample {
     pressure: PressureLevel,
     /// Available memory was below the policy floor.
     below_floor: bool,
+    /// Free disk was below the policy floor.
+    disk_low: bool,
     cpu_external_milli: u64,
 }
 
@@ -44,9 +46,8 @@ struct Sample {
 pub struct History {
     samples: VecDeque<Sample>,
     admission_stopped: Option<String>,
-    /// Victims of recorded evictions that still hold resources.
-    evicting: Vec<AttemptId>,
-    last_eviction_at: Option<UnixMillis>,
+    /// When a grant was last paused or resumed.
+    last_pause_change_at: Option<UnixMillis>,
     /// Limits recorded as applied. A started grant with no entry runs at
     /// its reservation.
     cpu_limits: BTreeMap<AttemptId, u64>,
@@ -66,7 +67,6 @@ impl History {
     /// attempts that no longer hold a grant is dropped.
     pub fn observe(&mut self, input: &Input) {
         let held = |id: &AttemptId| input.grants.iter().any(|g| &g.attempt_id == id);
-        self.evicting.retain(&held);
         self.cpu_limits.retain(|id, _| held(id));
 
         let Ok(telemetry) = fresh_telemetry(input) else {
@@ -78,6 +78,8 @@ impl History {
             pressure: telemetry.memory_pressure,
             below_floor: telemetry.memory_available_bytes
                 < input.policy.available_memory_floor_bytes,
+            disk_low: telemetry.disk_free_bytes
+                < input.policy.disk_floor_bytes(telemetry.disk_total_bytes),
             cpu_external_milli: telemetry.cpu_external_milli(),
         };
         match self.samples.back().copied() {
@@ -91,6 +93,7 @@ impl History {
                     slot.at = sample.at;
                     slot.pressure = slot.pressure.max(sample.pressure);
                     slot.below_floor |= sample.below_floor;
+                    slot.disk_low |= sample.disk_low;
                     slot.cpu_external_milli =
                         slot.cpu_external_milli.max(sample.cpu_external_milli);
                 }
@@ -120,7 +123,7 @@ impl History {
     }
 
     /// Record actions the worker has applied. Until a
-    /// [`Action::StopAdmission`], limit or eviction is recorded, [`actions`]
+    /// [`Action::StopAdmission`], limit or pause is recorded, [`actions`]
     /// keeps proposing it.
     pub fn record(&mut self, applied: &[Action], now: UnixMillis) {
         for action in applied {
@@ -135,11 +138,8 @@ impl History {
                 } => {
                     self.cpu_limits.insert(attempt_id.clone(), *cpu_milli);
                 }
-                Action::Evict { attempt_id, .. } => {
-                    if !self.evicting.contains(attempt_id) {
-                        self.evicting.push(attempt_id.clone());
-                    }
-                    self.last_eviction_at = Some(now);
+                Action::Pause { .. } | Action::Resume { .. } => {
+                    self.last_pause_change_at = Some(now);
                 }
             }
         }
@@ -150,11 +150,6 @@ impl History {
     /// While this is `Some` the worker refuses every offer.
     pub fn admission_stopped(&self) -> Option<&str> {
         self.admission_stopped.as_deref()
-    }
-
-    /// An eviction of this attempt was recorded and it still holds a grant.
-    pub fn is_evicting(&self, attempt_id: &AttemptId) -> bool {
-        self.evicting.contains(attempt_id)
     }
 
     /// The CPU limit recorded as applied to this attempt, if any.
@@ -207,17 +202,26 @@ fn below_floor(sample: &Sample) -> bool {
     sample.below_floor
 }
 
+fn disk_low(sample: &Sample) -> bool {
+    sample.disk_low
+}
+
 /// `Unknown` pressure is not elevated: on a host that reports no pressure
 /// level, the available-memory floor is the signal.
 fn calm(sample: &Sample) -> bool {
     !elevated(sample) && !sample.below_floor
 }
 
+/// Work that ends by itself and gives its resources back then.
+fn works(grant: &Grant) -> bool {
+    grant.started && grant.working && !grant.paused
+}
+
 /// What the worker should do now to protect the host. Call after
 /// [`History::observe`]; pass what was applied to [`History::record`].
 ///
-/// Without a fresh sample nothing is proposed: no eviction happens on old
-/// evidence. Otherwise, in this order:
+/// Without a fresh sample only a paused grant that nothing is running beside
+/// is resumed. Otherwise, in this order:
 ///
 /// * [`Action::StopAdmission`] once memory pressure has stayed at `Warning`
 ///   or above for `pressure_warning_grace`, `Critical` for
@@ -231,23 +235,32 @@ fn calm(sample: &Sample) -> bool {
 ///   is also held to `pressure_cpu_percent` of its reservation. Limits drop
 ///   at once and rise only after `cpu_restore_delay` of quieter foreground.
 ///   A boost suspends the foreground reduction, not the pressure one.
-/// * At most one [`Action::Evict`], and none within `eviction_cooldown` of
-///   the previous one, when pressure has been `Critical` or memory below
-///   the floor for its grace period. A grant over its memory reservation is
-///   evicted without a grace period as soon as pressure is `Warning` or
-///   above or memory is below the floor.
+/// * At most one [`Action::Pause`], and none within `pause_cooldown` of the
+///   last pause or resume, when pressure has been `Critical`, or memory or
+///   disk below its floor, for the grace period, and another grant keeps
+///   running.
+/// * At most one [`Action::Resume`]: at once when nothing else is running,
+///   whatever the pressure, and otherwise once the host has been calm for
+///   `recovery_period`.
 /// * [`Action::ResumeAdmission`] once pressure has been normal and memory
-///   above the floor for `recovery_period`.
+///   above the floor for `recovery_period`, and nothing is paused any more.
 ///
-/// The victim is the first of the started grants not already being evicted,
-/// ordered by: over its reservation first, then lowest priority, then
-/// `Pure` before `IsolatedSideEffects`, then most recently started. An
-/// `ExternalSideEffects` grant is never chosen unless it is the only grant
-/// over its reservation. A grant that has not started is never chosen:
-/// it holds no memory to give back.
+/// The one to pause is the first of the running grants ordered by: over its
+/// reservation first, then lowest priority, then `Pure` before
+/// `IsolatedSideEffects`, then most recently started. For a lack of disk
+/// only grants over their disk reservation count, the biggest first. An
+/// `ExternalSideEffects` grant and an environment are never paused: what
+/// they talk to does not wait. Paused grants go on in the opposite order.
 pub fn actions(input: &Input, history: &History) -> Vec<Action> {
     let mut out = Vec::new();
+    // Something has to finish for the host to recover, so this waits for
+    // neither calm nor a sample.
+    let next = next_to_resume(input);
+    let idle = !input.grants.iter().any(works);
     let Ok(telemetry) = fresh_telemetry(input) else {
+        if idle {
+            out.extend(next.map(resume));
+        }
         return out;
     };
     let config = input.config;
@@ -271,8 +284,10 @@ pub fn actions(input: &Input, history: &History) -> Vec<Action> {
     let breach_for = sustained(config.floor_breach_grace, below_floor);
     let warning_for = sustained(config.pressure_warning_grace, elevated);
     let calm_for = sustained(config.recovery_period, calm);
+    let disk_low_for = sustained(config.floor_breach_grace, disk_low);
+    let disk_ok_for = sustained(config.recovery_period, |s| !disk_low(s));
 
-    // Conditions that call for an eviction.
+    // Conditions that call for a pause.
     let relief = if let Some(run) = critical_for {
         Some(format!(
             "memory pressure has been critical for {} (grace {}), available {}",
@@ -308,9 +323,10 @@ pub fn actions(input: &Input, history: &History) -> Vec<Action> {
             reason: reason.clone(),
         });
     }
-    let resume = stopped && distress.is_none() && calm_for.is_some();
+    let recovered = distress.is_none() && calm_for.is_some();
+    let resume_admission = stopped && recovered && next.is_none();
 
-    let throttled = distress.is_some() || (stopped && !resume);
+    let throttled = distress.is_some() || (stopped && !recovered);
     for plan in cpu_plan(input, telemetry, history, synced, throttled) {
         let reserved = plan.grant.reserved.cpu_milli;
         let applied = history
@@ -329,37 +345,64 @@ pub fn actions(input: &Input, history: &History) -> Vec<Action> {
     }
 
     let cooled = history
-        .last_eviction_at
-        .is_none_or(|at| at > input.now || input.now.since(at) >= config.eviction_cooldown);
-    let pressured_now = if telemetry.memory_pressure >= PressureLevel::Warning {
-        Some(format!(
-            "memory pressure is {}, available {}",
-            pressure_name(telemetry.memory_pressure),
-            gib(available)
-        ))
-    } else if available < floor {
-        Some(format!(
-            "available memory {} is below the {} floor",
-            gib(available),
-            gib(floor)
-        ))
-    } else {
-        None
-    };
-    if cooled
-        && let Some(victim) = choose_victim(input, history, relief.is_some())
-        && let Some(cause) = relief.or(pressured_now)
+        .last_pause_change_at
+        .is_none_or(|at| at > input.now || input.now.since(at) >= config.pause_cooldown);
+    let calm_enough = recovered && disk_ok_for.is_some() && cooled;
+    if let Some(next) = next
+        && (idle || calm_enough)
     {
-        out.push(Action::Evict {
-            attempt_id: victim.attempt_id.clone(),
-            reason: format!("{cause}; evicting {}", describe_victim(victim, config)),
+        out.push(resume(next));
+    } else if cooled {
+        let short_of_disk = disk_low_for.map(|run| {
+            format!(
+                "free disk {} has been below its floor for {} (grace {})",
+                gib(telemetry.disk_free_bytes),
+                secs(run),
+                secs(config.floor_breach_grace)
+            )
         });
+        let chosen = match (relief, short_of_disk) {
+            (Some(cause), _) => choose(
+                input,
+                |_| true,
+                |a, b| pause_rank(a, config).cmp(&pause_rank(b, config)),
+            )
+            .map(|grant| (grant, cause)),
+            (None, Some(cause)) => choose(
+                input,
+                |g| g.disk_excess() > 0,
+                |a, b| b.disk_excess().cmp(&a.disk_excess()),
+            )
+            .map(|grant| (grant, cause)),
+            (None, None) => None,
+        };
+        if let Some((grant, cause)) = chosen {
+            out.push(Action::Pause {
+                attempt_id: grant.attempt_id.clone(),
+                reason: format!("{cause}; pausing {}", describe(grant, config)),
+            });
+        }
     }
 
-    if resume {
+    if resume_admission {
         out.push(Action::ResumeAdmission);
     }
     out
+}
+
+fn resume(grant: &Grant) -> Action {
+    Action::Resume {
+        attempt_id: grant.attempt_id.clone(),
+    }
+}
+
+/// The paused grant that goes on first.
+fn next_to_resume<'a>(input: &Input<'a>) -> Option<&'a Grant> {
+    input
+        .grants
+        .iter()
+        .filter(|g| g.started && g.paused)
+        .max_by(|a, b| pause_rank(a, input.config).cmp(&pause_rank(b, input.config)))
 }
 
 /// The name `docs/architecture.md` §6.10 gives [`actions`].
@@ -375,7 +418,7 @@ struct CpuPlan<'a> {
     lowest: u64,
 }
 
-/// The CPU limit each started grant should have.
+/// The CPU limit each running grant should have.
 fn cpu_plan<'a>(
     input: &Input<'a>,
     telemetry: &Telemetry,
@@ -395,7 +438,7 @@ fn cpu_plan<'a>(
     let shares: Vec<(&Grant, u128)> = input
         .grants
         .iter()
-        .filter(|g| g.started)
+        .filter(|g| g.started && !g.paused)
         .map(|g| {
             let reserved = u128::from(g.reserved.cpu_milli);
             let share = if throttled {
@@ -430,29 +473,25 @@ fn cpu_plan<'a>(
         .collect()
 }
 
-/// The grant to evict, if any may be.
-///
-/// With `relief` any eligible started grant can be chosen; without it only
-/// one that is over its own reservation.
-fn choose_victim<'a>(input: &Input<'a>, history: &History, relief: bool) -> Option<&'a Grant> {
-    let config = input.config;
-    let live: Vec<&Grant> = input
-        .grants
-        .iter()
-        .filter(|g| g.started && !history.is_evicting(&g.attempt_id))
-        .collect();
-    let offenders = live.iter().filter(|g| is_offender(g, config)).count();
-    live.into_iter()
-        .filter(|g| {
-            let offender = is_offender(g, config);
-            let external = g.retry_class == RetryClass::ExternalSideEffects;
-            (!external || (offender && offenders == 1)) && (relief || offender)
-        })
-        .min_by(|a, b| victim_rank(a, config).cmp(&victim_rank(b, config)))
+/// The grant to pause, if any may be: the first in `order` of those that
+/// `helps`. One that keeps running must remain.
+fn choose<'a>(
+    input: &Input<'a>,
+    helps: impl Fn(&Grant) -> bool,
+    order: impl Fn(&Grant, &Grant) -> Ordering,
+) -> Option<&'a Grant> {
+    let working: Vec<&Grant> = input.grants.iter().filter(|g| works(g)).collect();
+    if working.len() < 2 {
+        return None;
+    }
+    working
+        .into_iter()
+        .filter(|g| g.retry_class != RetryClass::ExternalSideEffects && helps(g))
+        .min_by(|a, b| order(a, b))
 }
 
-/// Sort key of a candidate victim; the smallest is evicted.
-fn victim_rank<'a>(
+/// Sort key of a grant; the smallest is paused first.
+fn pause_rank<'a>(
     grant: &'a Grant,
     config: &ProtectConfig,
 ) -> (
@@ -477,44 +516,15 @@ fn victim_rank<'a>(
     )
 }
 
-fn describe_victim(grant: &Grant, config: &ProtectConfig) -> String {
-    let priority = match grant.priority {
-        Priority::Maintenance => "maintenance",
-        Priority::Background => "background",
-        Priority::Normal => "normal",
-        Priority::Interactive => "interactive",
-        Priority::Urgent => "urgent",
-    };
-    let retry = match grant.retry_class {
-        RetryClass::Pure => "pure",
-        RetryClass::IsolatedSideEffects => "isolated side effects",
-        RetryClass::ExternalSideEffects => "external side effects",
-    };
+fn describe(grant: &Grant, config: &ProtectConfig) -> String {
+    let (used, reserved) = (gib(grant.memory_in_use()), gib(grant.reserved.memory_bytes));
     let usage = if is_offender(grant, config) {
         format!(
-            "uses {} of memory against a {} reservation ({} over)",
-            gib(grant.memory_in_use()),
-            gib(grant.reserved.memory_bytes),
+            "uses {used} of memory against a {reserved} reservation ({} over)",
             gib(grant.memory_excess())
         )
     } else {
-        format!(
-            "uses {} of memory within a {} reservation",
-            gib(grant.memory_in_use()),
-            gib(grant.reserved.memory_bytes)
-        )
+        format!("uses {used} of memory within a {reserved} reservation")
     };
-    format!(
-        "attempt {} (priority {priority}, {retry}), which {usage}",
-        grant.attempt_id
-    )
-}
-
-fn pressure_name(level: PressureLevel) -> &'static str {
-    match level {
-        PressureLevel::Unknown => "unknown",
-        PressureLevel::Normal => "normal",
-        PressureLevel::Warning => "warning",
-        PressureLevel::Critical => "critical",
-    }
+    format!("attempt {}, which {usage}", grant.attempt_id)
 }

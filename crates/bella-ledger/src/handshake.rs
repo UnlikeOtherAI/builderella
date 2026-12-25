@@ -499,6 +499,9 @@ fn record_offer_reply(
     }
 }
 
+/// How long past its time limit a job may run at most, in seconds.
+const LATE_JOBS_END: u64 = 24 * 60 * 60;
+
 fn authority_for(c: &Ctx<'_>, attempt: &AttemptRecord) -> Result<ExecutionAuthority> {
     let spec = jobs::load_spec(c, &attempt.job_id)?;
     let machine = machines::load(c, &attempt.machine_id)?;
@@ -507,7 +510,9 @@ fn authority_for(c: &Ctx<'_>, attempt: &AttemptRecord) -> Result<ExecutionAuthor
             .map(|lease| lease.max_lifetime_secs)
             .unwrap_or(0),
     );
-    let hard_deadline = c.now.plus_secs(lifetime);
+    // The worker itself decides when a job past its time limit hangs. This
+    // only ends what is still there a day later.
+    let hard_deadline = c.now.plus_secs(lifetime.saturating_add(LATE_JOBS_END));
     Ok(ExecutionAuthority {
         valid_until: c.now.plus(AUTHORITY_WINDOW).min(hard_deadline),
         hard_deadline,

@@ -172,7 +172,7 @@ pub(crate) fn requeue(
     exec(
         c.conn,
         "UPDATE jobs SET phase = 'queued', outcome = NULL, cleanup = 'not_started',
-                queue_reason = ?1, environment_id = NULL,
+                queue_reason = ?1, environment_id = NULL, result_seen_at = NULL,
                 queued_at = CASE WHEN ?2 THEN ?3 ELSE queued_at END
          WHERE id = ?4",
         params![reason_json, retry, ms(c.now), job.id.as_str()],

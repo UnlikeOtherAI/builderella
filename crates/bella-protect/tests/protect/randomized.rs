@@ -248,7 +248,7 @@ fn random_admission_sequences_never_break_capacity_or_immediate_safety() {
                             .max(rng.up_to(grant.reserved.memory_bytes)),
                     );
                 }
-                grant.suspended = rng.chance(10);
+                grant.paused = rng.chance(10);
             }
             if !host.grants.is_empty() && rng.chance(15) {
                 let index = rng.up_to(host.grants.len() as u64 - 1) as usize;

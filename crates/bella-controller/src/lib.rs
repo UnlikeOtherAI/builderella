@@ -76,6 +76,7 @@ mod ratelimit;
 mod server;
 mod state;
 mod sweeps;
+mod threads;
 mod warnings;
 mod worker;
 
@@ -400,6 +401,7 @@ impl Controller {
             tokio::spawn(sweeps::run(app.clone())),
             tokio::spawn(sweeps::run_gc(app.clone())),
             tokio::spawn(sweeps::run_failure_index(app.clone())),
+            tokio::spawn(threads::run(app.clone())),
             tokio::spawn(server::run(app.clone(), listener, tls, router)),
         ];
         if let Some((config, client)) = alerts {

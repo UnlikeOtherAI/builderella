@@ -7,7 +7,7 @@ use crate::ctx::Ctx;
 use crate::error::{CliError, CliResult, Exit};
 use crate::jobs::{download_artifact, newest_artifacts};
 use crate::work::{self, WorkRequest};
-use bella_client::BlockingClient;
+use bella_client::{BlockingClient, Client};
 use bella_core::api::{
     ArtifactView, EnvironmentView, ExplainResponse, FailureEvidence, FleetOverview, JobView,
     LogPage, LogQuery, PlanResponse, SessionInfo, WaitQuery, WaitResponse,
@@ -246,7 +246,6 @@ impl FleetOps for Fleet {
 
 pub fn run(ctx: &Ctx, args: &McpArgs) -> CliResult<Exit> {
     let credentials = ctx.credentials()?;
-    let client = BlockingClient::from_credentials(&credentials)?;
     let roots = if args.roots.is_empty() {
         vec![std::env::current_dir().map_err(|error| {
             CliError::local(format!("cannot read the current directory: {error}"))
@@ -261,6 +260,9 @@ pub fn run(ctx: &Ctx, args: &McpArgs) -> CliResult<Exit> {
         origin_machine: Some(bella_probe::hostname()),
         thread_ref: None,
     });
+    let client = BlockingClient::from_client(
+        Client::from_credentials(&credentials)?.for_session(&session.id),
+    )?;
     let mut options = ServerOptions::new(roots, session);
     options.dashboard_url = Some(credentials.url.to_string());
     if let Some(text) = &args.max_wait {

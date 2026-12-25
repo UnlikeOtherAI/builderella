@@ -165,7 +165,7 @@ fn status(c: &Ctx<'_>, row: MachineRow) -> Result<MachineStatus> {
     let mut held = MachineHeld::default();
     let rows = all_rows(
         c.conn,
-        "SELECT a.id, a.job_id, p.name, j.recipe, a.phase, a.cleanup, a.reserved, a.uncertain
+        "SELECT a.id, a.job_id, p.name, j.recipe, a.phase, a.cleanup, a.reserved, a.uncertain, a.started_at
          FROM attempts a
          CROSS JOIN jobs j ON j.id = a.job_id
          JOIN projects p ON p.id = j.project_id
@@ -184,6 +184,7 @@ fn status(c: &Ctx<'_>, row: MachineRow) -> Result<MachineStatus> {
                     phase: enumeration(r, 4)?,
                     reserved,
                     uncertain: flag(r, 7)?,
+                    started_at: opt_time(r, 8)?,
                 },
                 cleanup == CleanupState::Quarantined,
             ))
@@ -216,7 +217,7 @@ fn statuses_filtered(c: &Ctx<'_>, ready_only: bool) -> Result<Vec<MachineStatus>
     let mut by_machine: HashMap<MachineId, MachineHeld> = HashMap::new();
     let attempt_rows = all_rows(
         c.conn,
-        "SELECT a.machine_id, a.id, a.job_id, p.name, j.recipe, a.phase, a.cleanup, a.reserved, a.uncertain
+        "SELECT a.machine_id, a.id, a.job_id, p.name, j.recipe, a.phase, a.cleanup, a.reserved, a.uncertain, a.started_at
          FROM attempts a
          CROSS JOIN jobs j ON j.id = a.job_id
          JOIN projects p ON p.id = j.project_id
@@ -237,6 +238,7 @@ fn statuses_filtered(c: &Ctx<'_>, ready_only: bool) -> Result<Vec<MachineStatus>
                     phase: enumeration(r, 5)?,
                     reserved,
                     uncertain: flag(r, 8)?,
+                    started_at: opt_time(r, 9)?,
                 },
                 cleanup == CleanupState::Quarantined,
             ))

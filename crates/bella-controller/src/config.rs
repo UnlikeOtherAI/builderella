@@ -154,6 +154,12 @@ pub struct Tuning {
     pub shutdown_grace: Duration,
     /// When queued jobs and silent machines are reported as warnings.
     pub warnings: crate::WarningThresholds,
+    /// How often the jobs of conversations are looked at for something to
+    /// tell them.
+    pub thread_watch_interval: Duration,
+    /// Send conversations what they should know. Without it that is only
+    /// listed by `GET /messages`.
+    pub thread_messages: bool,
     /// How long a queued job that no enrolled machine can ever run
     /// (`no_compatible_machine`) remains queued before the controller
     /// automatically rejects it. `Duration::ZERO` disables auto-rejection.
@@ -198,6 +204,8 @@ impl Default for Tuning {
             ws_ack_queue: 256,
             shutdown_grace: Duration::from_secs(5),
             warnings: crate::WarningThresholds::default(),
+            thread_watch_interval: Duration::from_secs(30),
+            thread_messages: true,
             never_runnable_ttl: defaults::NEVER_RUNNABLE_TTL,
         }
     }

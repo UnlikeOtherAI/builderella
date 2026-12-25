@@ -1234,6 +1234,9 @@ fn recipe(ctx: &mut Ctx<'_>, name: &str, f: &Field<'_, '_>, defaults: &Settings)
         },
         priority: merged.priority.unwrap_or_default(),
         retry_class: merged.retry.unwrap_or_default(),
+        may_repeat: merged
+            .retry
+            .is_some_and(|retry| retry != RetryClass::ExternalSideEffects),
         max_attempts: merged.max_attempts,
         timeout_secs: merged.timeout,
         cleanup_timeout_secs: merged.cleanup_timeout,

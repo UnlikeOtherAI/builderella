@@ -289,7 +289,7 @@ fn gates(input: &Input, telemetry: &Result<&Telemetry, String>) -> Vec<Gate> {
     }
 
     // A grant over its reservation does not close admission: it is charged
-    // at its real use, and the pressure loop evicts it first if the host
+    // at its real use, and the pressure loop pauses it first if the host
     // runs short.
 
     let disk_floor = policy.disk_floor_bytes(sample.disk_total_bytes);

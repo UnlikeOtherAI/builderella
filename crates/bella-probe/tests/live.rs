@@ -3,6 +3,7 @@
 
 use bella_core::BootId;
 use bella_core::platform::{CapabilityState, Platform};
+use bella_core::protocol::T3_CAPABILITY;
 use bella_probe::{
     ProbeOptions, assemble_inventory, boot_id, detect_capabilities, hardware, os_info,
 };
@@ -75,7 +76,8 @@ fn detected_capabilities_are_well_formed() {
     for capability in found {
         assert!(!capability.name.is_empty());
         assert_ne!(capability.state, CapabilityState::Missing, "{capability:?}");
-        if capability.state == CapabilityState::Installed && capability.name != "gui-session" {
+        let versioned = !["gui-session", T3_CAPABILITY].contains(&capability.name.as_str());
+        if capability.state == CapabilityState::Installed && versioned {
             let version = capability.version.as_deref().unwrap_or("");
             assert!(
                 version.starts_with(|c: char| c.is_ascii_digit()),

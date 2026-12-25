@@ -1,6 +1,8 @@
-//! `actions`: grace periods, CPU limits, the eviction choice and recovery.
+//! `actions`: grace periods, CPU limits, who is paused and recovery.
 
-use crate::common::{GIB, Host, T0, cpu_limits, evicted, id, offered, resumes, running, stops};
+use crate::common::{
+    GIB, Host, T0, cpu_limits, id, keeper, offered, paused, resumed, resumes, running, stops,
+};
 use bella_core::job::{Priority, RetryClass};
 use bella_core::machine::PressureLevel;
 use bella_core::{AttemptId, UnixMillis};
@@ -32,7 +34,7 @@ fn warning_stops_admission_after_its_grace_and_recovery_resumes_it() {
     assert_eq!(cpu_limits(&todo), vec![(id(1), 2000), (id(2), 1000)]);
     assert!(history.admission_stopped().is_some());
     assert_eq!(history.cpu_limit(&id(1)), Some(2000));
-    // Warning alone evicts nothing, and nothing is proposed twice.
+    // Warning alone pauses nobody, and nothing is proposed twice.
     assert_eq!(host.tick(&mut history), vec![]);
 
     // Normal from the sample at 8 s; thirty seconds of it end at 38 s.
@@ -61,7 +63,7 @@ fn warning_stops_admission_after_its_grace_and_recovery_resumes_it() {
 }
 
 #[test]
-fn critical_pressure_evicts_one_victim_per_cooldown() {
+fn critical_pressure_pauses_one_after_another_and_leaves_one_running() {
     let mut host = Host::shared_workstation();
     let mut background_old = running(2, 1000, 2 * GIB, GIB);
     background_old.priority = Priority::Background;
@@ -76,38 +78,108 @@ fn critical_pressure_evicts_one_victim_per_cooldown() {
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
 
-    let mut evictions = Vec::new();
+    let mut pauses = Vec::new();
     for _ in 1..=60 {
         let todo = host.tick(&mut history);
-        let victims = evicted(&todo);
-        assert!(victims.len() <= 1, "one victim at a time: {todo:?}");
         if host.elapsed() == 4 {
             assert_eq!(stops(&todo), 1);
             assert!(matches!(
                 todo.last(),
-                Some(Action::Evict { reason, .. })
-                    if reason.starts_with("memory pressure has been critical for 3.0 s (grace 3.0 s), available 30.0 GiB; evicting attempt ")
-                        && reason.ends_with("(priority background, pure), which uses 1.0 GiB of memory within a 2.0 GiB reservation")
+                Some(Action::Pause { reason, .. })
+                    if reason.starts_with("memory pressure has been critical for 3.0 s (grace 3.0 s), available 30.0 GiB; pausing attempt ")
+                        && reason.ends_with(", which uses 1.0 GiB of memory within a 2.0 GiB reservation")
             ));
         }
-        for victim in victims {
-            evictions.push((host.elapsed(), victim));
+        pauses.extend(paused(&todo).into_iter().map(|one| (host.elapsed(), one)));
+    }
+    // Three seconds of critical, then one per 15 s cooldown: lowest
+    // priority and most recently started first. The last one runs on.
+    assert_eq!(pauses, vec![(4, id(3)), (19, id(2))]);
+
+    // Thirty seconds of calm bring them back in the opposite order, and
+    // only then new work.
+    host.set_pressure(PressureLevel::Normal);
+    let mut back = Vec::new();
+    let mut admission = Vec::new();
+    for _ in 61..=140 {
+        let todo = host.tick(&mut history);
+        back.extend(resumed(&todo).into_iter().map(|one| (host.elapsed(), one)));
+        if resumes(&todo) > 0 {
+            admission.push(host.elapsed());
         }
     }
-    // Three seconds of critical, then one eviction per 15 s cooldown:
-    // lowest priority and most recently started first. The victims stay in
-    // the grant list (cleanup is not instant) and are not chosen again.
-    assert_eq!(evictions, vec![(4, id(3)), (19, id(2)), (34, id(1))]);
-    assert!(history.is_evicting(&id(3)));
+    assert_eq!(back, vec![(91, id(2)), (106, id(3))]);
+    assert_eq!(admission, vec![107]);
 }
 
-/// The first attempt evicted under critical pressure, if any within 10 s.
-fn first_victim(grants: Vec<Grant>) -> Option<AttemptId> {
+#[test]
+fn a_paused_attempt_goes_on_at_once_when_the_last_other_one_ends() {
     let mut host = Host::shared_workstation();
+    let mut serving = running(3, 1000, 2 * GIB, GIB);
+    serving.working = false;
+    host.grants = vec![keeper(), running(1, 1000, 2 * GIB, GIB), serving];
+    host.set_pressure(PressureLevel::Critical);
+    let mut history = History::new();
+    let first: Vec<AttemptId> = (0..10)
+        .flat_map(|_| paused(&host.tick(&mut history)))
+        .collect();
+    assert_eq!(first, vec![id(1)]);
+
+    // The environment is no work that will end and give its memory back.
+    host.grants.remove(0);
+    assert_eq!(resumed(&host.tick(&mut history)), vec![id(1)]);
+    // Alone among those that end, it is not paused again.
+    for _ in 0..60 {
+        assert_eq!(paused(&host.tick(&mut history)), vec![]);
+    }
+
+    // That needs no sample either.
+    host.grants[0].paused = true;
+    host.telemetry = None;
+    assert_eq!(
+        host.tick(&mut history),
+        vec![Action::Resume { attempt_id: id(1) }]
+    );
+}
+
+#[test]
+fn a_full_disk_pauses_the_biggest_overrun() {
+    let mut host = Host::shared_workstation();
+    let writes = |n, gib| Grant {
+        disk_used_bytes: Some(gib * GIB),
+        ..running(n, 1000, 2 * GIB, GIB)
+    };
+    host.grants = vec![writes(1, 10), writes(2, 40), writes(3, 5), keeper()];
+    host.grants[1].reserved.disk_bytes = 5 * GIB;
+    host.grants[2].reserved.disk_bytes = 5 * GIB;
+    host.sample().disk_free_bytes = 10 * GIB;
+    let mut history = History::new();
+    let mut pauses = Vec::new();
+    for _ in 1..=60 {
+        pauses.extend(
+            paused(&host.tick(&mut history))
+                .into_iter()
+                .map(|one| (host.elapsed(), one)),
+        );
+    }
+    // The third keeps within what it reserved.
+    assert_eq!(pauses, vec![(3, id(2)), (18, id(1))]);
+
+    host.sample().disk_free_bytes = 300 * GIB;
+    let back: Vec<AttemptId> = (0..60)
+        .flat_map(|_| resumed(&host.tick(&mut history)))
+        .collect();
+    assert_eq!(back.len(), 2);
+}
+
+/// The first attempt paused under critical pressure, if any within 10 s.
+fn first_paused(mut grants: Vec<Grant>) -> Option<AttemptId> {
+    let mut host = Host::shared_workstation();
+    grants.push(keeper());
     host.grants = grants;
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
-    (0..10).find_map(|_| evicted(&host.tick(&mut history)).into_iter().next())
+    (0..10).find_map(|_| paused(&host.tick(&mut history)).into_iter().next())
 }
 
 /// A started 2 GiB grant, 1 GiB over its reservation when `over`.
@@ -120,7 +192,7 @@ fn candidate(n: u32, priority: Priority, retry_class: RetryClass, over: bool) ->
 }
 
 #[test]
-fn victim_order() {
+fn pause_order() {
     use Priority::{Background, Maintenance, Normal, Urgent};
     use RetryClass::{ExternalSideEffects, IsolatedSideEffects, Pure};
 
@@ -181,7 +253,7 @@ fn victim_order() {
             Some(2),
         ),
         (
-            "external side effects are spared whatever their priority",
+            "external side effects are never paused, whatever their priority",
             vec![
                 candidate(1, Maintenance, ExternalSideEffects, false),
                 candidate(2, Urgent, Pure, false),
@@ -189,59 +261,44 @@ fn victim_order() {
             Some(2),
         ),
         (
-            "with only external side effects left nothing is evicted",
+            "an external offender is not paused either",
             vec![
-                candidate(1, Maintenance, ExternalSideEffects, false),
-                candidate(2, Normal, ExternalSideEffects, false),
-            ],
-            None,
-        ),
-        (
-            "external side effects go when they are the only offender",
-            vec![
-                candidate(1, Maintenance, Pure, false),
-                candidate(2, Urgent, ExternalSideEffects, true),
+                candidate(1, Maintenance, ExternalSideEffects, true),
+                candidate(2, Urgent, Pure, false),
             ],
             Some(2),
         ),
         (
-            "with another offender the external one is spared",
+            "nor is an environment",
             vec![
-                candidate(1, Maintenance, ExternalSideEffects, true),
-                candidate(2, Urgent, Pure, true),
-                candidate(3, Maintenance, Pure, false),
+                Grant {
+                    working: false,
+                    ..candidate(1, Maintenance, Pure, true)
+                },
+                candidate(2, Urgent, Pure, false),
             ],
             Some(2),
         ),
         (
-            "two external offenders are both spared; relief comes from the rest",
-            vec![
-                candidate(1, Maintenance, ExternalSideEffects, true),
-                candidate(2, Maintenance, ExternalSideEffects, true),
-                candidate(3, Urgent, Pure, false),
-            ],
-            Some(3),
-        ),
-        (
-            "an attempt that has not started holds no memory to give back",
+            "an attempt that has not started has nothing to pause",
             vec![not_started(1), candidate(2, Urgent, Pure, false)],
             Some(2),
         ),
         (
-            "nothing started, nothing to evict",
+            "the only one running is not paused",
             vec![not_started(1)],
             None,
         ),
     ];
     for (name, grants, expected) in rows {
-        assert_eq!(first_victim(grants), expected.map(id), "{name}");
+        assert_eq!(first_paused(grants), expected.map(id), "{name}");
     }
 }
 
 #[test]
-fn floor_breach_evicts_after_its_grace_on_a_host_without_pressure_levels() {
+fn a_floor_breach_pauses_after_its_grace_on_a_host_without_pressure_levels() {
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 4 * GIB, 2 * GIB)];
+    host.grants = vec![running(1, 1000, 4 * GIB, 2 * GIB), keeper()];
     host.set_pressure(PressureLevel::Unknown);
     host.set_available(GIB);
     let mut history = History::new();
@@ -250,24 +307,25 @@ fn floor_breach_evicts_after_its_grace_on_a_host_without_pressure_levels() {
     assert_eq!(host.tick(&mut history), vec![]);
     let todo = host.tick(&mut history);
     assert_eq!(stops(&todo), 1);
-    assert_eq!(evicted(&todo), vec![id(1)]);
+    assert_eq!(paused(&todo), vec![id(1)]);
     assert!(matches!(
         todo.last(),
-        Some(Action::Evict { reason, .. })
-            if reason.starts_with("available memory 1.0 GiB has been below the 2.0 GiB floor for 2.0 s (grace 2.0 s); evicting attempt ")
+        Some(Action::Pause { reason, .. })
+            if reason.starts_with("available memory 1.0 GiB has been below the 2.0 GiB floor for 2.0 s (grace 2.0 s); pausing attempt ")
     ));
 
-    // Back above the floor from 4 s; admission resumes thirty seconds on.
+    // Back above the floor from 4 s; the paused one goes on thirty seconds
+    // later, and admission resumes behind it.
     host.set_available(10 * GIB);
     let mut resumed_at = Vec::new();
     for _ in 4..=60 {
         let todo = host.tick(&mut history);
-        assert!(evicted(&todo).is_empty());
+        assert!(paused(&todo).is_empty());
         if resumes(&todo) > 0 {
             resumed_at.push(host.elapsed());
         }
     }
-    assert_eq!(resumed_at, vec![34]);
+    assert_eq!(resumed_at, vec![35]);
 }
 
 #[test]
@@ -288,7 +346,7 @@ fn foreground_cpu_beyond_its_entitlement_is_taken_proportionally() {
     host.set_cpu(5000, 3000);
     let todo = host.tick(&mut history);
     assert_eq!(cpu_limits(&todo), vec![(id(1), 3333), (id(2), 1666)]);
-    assert_eq!(todo.len(), 2, "no admission stop, no eviction: {todo:?}");
+    assert_eq!(todo.len(), 2, "no admission stop, no pause: {todo:?}");
 
     // A change smaller than the step is not worth a new limit.
     host.set_cpu(5100, 3000);
@@ -375,7 +433,7 @@ fn cpu_limits_respect_small_reservations_and_skip_unstarted_grants() {
 fn nothing_is_decided_without_fresh_evidence() {
     // No telemetry at all.
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 2 * GIB, GIB)];
+    host.grants = vec![running(1, 1000, 2 * GIB, GIB), keeper()];
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
     for _ in 1..=3 {
@@ -388,17 +446,17 @@ fn nothing_is_decided_without_fresh_evidence() {
     // A hole in the record restarts the grace period: critical again from
     // 23 s, sustained for three seconds at 26 s.
     host.telemetry = saved;
-    let mut evictions = Vec::new();
+    let mut pauses = Vec::new();
     for _ in 23..=30 {
-        if !evicted(&host.tick(&mut history)).is_empty() {
-            evictions.push(host.elapsed());
+        if !paused(&host.tick(&mut history)).is_empty() {
+            pauses.push(host.elapsed());
         }
     }
-    assert_eq!(evictions, vec![26]);
+    assert_eq!(pauses, vec![26]);
 
     // One critical sample seen again and again is still one sample.
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 2 * GIB, GIB)];
+    host.grants = vec![running(1, 1000, 2 * GIB, GIB), keeper()];
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
     for second in 0..=5 {
@@ -411,7 +469,7 @@ fn nothing_is_decided_without_fresh_evidence() {
 #[test]
 fn a_decision_needs_the_current_sample_in_the_record() {
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 2 * GIB, GIB)];
+    host.grants = vec![running(1, 1000, 2 * GIB, GIB), keeper()];
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
     for _ in 1..=3 {
@@ -423,13 +481,13 @@ fn a_decision_needs_the_current_sample_in_the_record() {
     host.sample().sampled_at = host.now;
     assert_eq!(actions(&host.input(), &history), vec![]);
     history.observe(&host.input());
-    assert_eq!(evicted(&actions(&host.input(), &history)), vec![id(1)]);
+    assert_eq!(paused(&actions(&host.input(), &history)), vec![id(1)]);
 }
 
 #[test]
 fn actions_are_proposed_until_they_are_recorded() {
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 2 * GIB, GIB)];
+    host.grants = vec![running(1, 1000, 2 * GIB, GIB), keeper()];
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
     let mut proposals = Vec::new();
@@ -444,8 +502,8 @@ fn actions_are_proposed_until_they_are_recorded() {
     }
     for late in &proposals[3..] {
         assert_eq!(stops(late), 1);
-        assert_eq!(evicted(late), vec![id(1)]);
-        assert_eq!(cpu_limits(late), vec![(id(1), 500)]);
+        assert_eq!(paused(late), vec![id(1)]);
+        assert_eq!(cpu_limits(late), vec![(id(1), 500), (id(99), 500)]);
     }
     // The architecture's name for the same function.
     assert_eq!(pressure_actions(&host.input(), &history), proposals[5]);
@@ -457,47 +515,45 @@ fn actions_are_proposed_until_they_are_recorded() {
 #[test]
 fn a_clock_step_backwards_restarts_the_record() {
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 2 * GIB, GIB)];
+    host.grants = vec![running(1, 1000, 2 * GIB, GIB), keeper()];
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
     host.tick(&mut history);
     host.tick(&mut history);
 
     host.now = UnixMillis(T0.0 - 3_600_000);
-    let mut evictions = Vec::new();
+    let mut pauses = Vec::new();
     for turn in 1..=6 {
-        if !evicted(&host.tick(&mut history)).is_empty() {
-            evictions.push(turn);
+        if !paused(&host.tick(&mut history)).is_empty() {
+            pauses.push(turn);
         }
     }
     // Four samples after the step cover three seconds.
-    assert_eq!(evictions, vec![4]);
+    assert_eq!(pauses, vec![4]);
 }
 
 #[test]
 fn state_for_released_attempts_is_dropped() {
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 2 * GIB, GIB)];
+    host.grants = vec![running(1, 1000, 2 * GIB, GIB), keeper()];
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
     for _ in 1..=4 {
         host.tick(&mut history);
     }
-    assert!(history.is_evicting(&id(1)));
     assert_eq!(history.cpu_limit(&id(1)), Some(500));
     host.grants.clear();
     host.tick(&mut history);
-    assert!(!history.is_evicting(&id(1)));
     assert_eq!(history.cpu_limit(&id(1)), None);
 }
 
 #[test]
 fn sampling_faster_than_the_loop_measures_the_same_durations() {
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 2 * GIB, GIB)];
+    host.grants = vec![running(1, 1000, 2 * GIB, GIB), keeper()];
     host.set_pressure(PressureLevel::Critical);
     let mut history = History::new();
-    let mut evictions = Vec::new();
+    let mut pauses = Vec::new();
     // A sample every 50 ms for five seconds.
     for step in 0..=100u64 {
         host.now = UnixMillis(T0.0 + step * 50);
@@ -505,19 +561,19 @@ fn sampling_faster_than_the_loop_measures_the_same_durations() {
         history.observe(&host.input());
         let todo = actions(&host.input(), &history);
         history.record(&todo, host.now);
-        if !evicted(&todo).is_empty() {
-            evictions.push(step * 50);
+        if !paused(&todo).is_empty() {
+            pauses.push(step * 50);
         }
     }
     // Critical for exactly the three-second grace, then the cooldown.
-    assert_eq!(evictions, vec![3000]);
+    assert_eq!(pauses, vec![3000]);
 
     // One calm reading among fast samples does not hide a critical one
     // taken within the same tenth of a second.
     let mut host = Host::shared_workstation();
-    host.grants = vec![running(1, 1000, 2 * GIB, GIB)];
+    host.grants = vec![running(1, 1000, 2 * GIB, GIB), keeper()];
     let mut history = History::new();
-    let mut evictions = Vec::new();
+    let mut pauses = Vec::new();
     for step in 0..=100u64 {
         host.now = UnixMillis(T0.0 + step * 50);
         host.sample().sampled_at = host.now;
@@ -529,9 +585,9 @@ fn sampling_faster_than_the_loop_measures_the_same_durations() {
         history.observe(&host.input());
         let todo = actions(&host.input(), &history);
         history.record(&todo, host.now);
-        if !evicted(&todo).is_empty() {
-            evictions.push(step * 50);
+        if !paused(&todo).is_empty() {
+            pauses.push(step * 50);
         }
     }
-    assert_eq!(evictions, vec![3000]);
+    assert_eq!(pauses, vec![3000]);
 }

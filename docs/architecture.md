@@ -133,7 +133,23 @@ floor `F` and guard `G`:
   Offered and start-authorised attempts count with `u_i = 0`.
 
 Low observed use never shrinks a promise. Observed excess is charged at
-once and triggers remediation. Suspending a process frees no memory.
+once. Pausing a process frees no memory.
+
+No job is stopped for taking more than it asked for. What it did so far
+would be lost, and it would run again:
+
+* A machine that runs short of memory or disk takes no new work and pauses
+  attempts, the ones over their reservation first, until it has recovered.
+  One attempt always keeps running, so that something ends and gives its
+  memory back. Attempts with external side effects and environments are
+  never paused.
+* The kernel's memory cap on a scope is everything the machine gives to
+  managed work, not the reservation. It protects the owner from a runaway
+  process.
+* A job past its time limit goes on for as long as it prints something or
+  uses CPU. One that does neither hangs, and is stopped.
+* The thread that submitted the job is told what it takes too much of. The
+  next runs of the same work reserve what it was seen to use.
 
 The protected-workstation profile withholds at least 20% of CPU and
 max(20% RAM, 4 GiB) for the foreground, keeps 2 GiB available, runs managed
@@ -300,13 +316,21 @@ warns the next submitter; `failure_evidence` quotes the lines and is
 computed on request. The controller indexes after each release and, at
 start, what it missed.
 
-`plan_messages` then records what threads and the owner would be told about
-the failure: this thread has failed alike three times, another thread hits
-the errors you are still failing with, this machine fails sources that pass
-elsewhere, this recipe has never passed. Each is recorded once
-(`planned_messages`, the newest 1000), and nothing sends them: a message
-interrupts a thread, and one that waits for a person's answer would take it
-for the answer. `GET /messages` lets administrators judge them first.
+`note_for_owner` then notes what a failure says about its machine (it fails
+sources that pass elsewhere) or its recipe (it has never passed).
+`GET /messages` lists that and every notice below; the newest 1000 are kept.
+
+Threads: `watch_threads` looks at the jobs of every session with a thread and
+works out what the thread should be told: a job failed and the session has not
+read the result (`result_seen`), one cannot start or waits for long, three or
+more runs of the same work on the same machines are unfinished, one does not
+end. A notice has one key per problem. It waits until it is sent and is
+cleared if it stops being true first, so a thread hears once and only what
+still holds. The same failing work is reported three times a day at most,
+the third time with the request to stop and tell the user, and a thread gets at
+most ten messages a day. The text consists of ids, names that are plainly
+names, numbers and fixed words: a message arrives as if the user had typed it,
+so build output, reasons quoted from a recipe and model notes stay out.
 
 Notes: `add_note` keeps a model's explanation of a failed job if the job's own
 output supports it (cited lines were quoted, named files occur in them or in
@@ -343,7 +367,13 @@ input.
   sessions and accounts add no weight; bounded aging.
 * Backfill: small jobs may pass a large one unless it has waited past the
   starvation threshold, after which one eligible machine stops admitting
-  other work until the large job fits (`ReservedForOlderJob`).
+  other work until the large job fits (`ReservedForOlderJob`). At most a
+  third of the hosts a job could use are kept free this way at a time (at
+  least one), except that the longest waiting job may always claim one.
+  Urgent jobs may use a machine that is kept free for a job that is not.
+  No machine is kept free if attempts that already run for 45 minutes take
+  the room: 19 in 20 end sooner, and the rest may be servers for tests that
+  stay for hours.
 * Placement honors an explicit platform preference among eligible workers.
   In the urgent band, rank those workers by available CPU, then RAM, after
   protection budgets and reservations. Break ties using ordinary placement:
@@ -356,12 +386,15 @@ input.
   controller backs down its learned adaptive CPU scale (AIMD) and recovers
   it additively across subsequent clean runs. Offers within one call never
   double-book.
-* A machine that evicts a job which was within its reservation gets a
-  learned memory cap in the same way: 15 % less memory to reserve side by
-  side per incident, never below 50 %, regained by clean runs and quiet
+* A machine that has to pause a job which was within its memory reservation
+  gets a learned memory cap in the same way: 15 % less memory to reserve side
+  by side per incident, never below 50 %, regained by clean runs and quiet
   time. An idle machine still takes any single job its ceiling allows.
-  Only runs that reached their own end are clean; an evicted, timed-out or
-  interrupted one is not.
+  Only runs that reached their own end are clean; a timed-out or interrupted
+  one is not.
+* Work that used more memory than it declares in one of its last five runs is
+  reserved that much and a tenth more, within what every machine that could
+  take it has, so that no machine drops out.
 * History (`QueuedJob::history`, from the ledger's profile of the same
   recipe, or of the same command for an ad-hoc job): a machine where the
   last run of the work hit the time limit is the second choice. After two
@@ -388,7 +421,9 @@ input.
 
 The `Containment` and `Scope` traits are defined in `lib.rs`. One module
 per OS implements them. `self_test` must actually exercise descendant
-containment and each limit and downgrade what did not work.
+containment and each limit and downgrade what did not work. `pause` holds
+every process of a scope (cgroup freezer, `NtSuspendProcess`, `SIGSTOP`) and
+`resume` lets them go on; a paused scope can still be stopped.
 
 * Covers: A11 (one tree per scope), A16 (PID reuse), A24 (daemon outlives
   root), A66 (hidden descendants), on each OS with its real guarantee.
@@ -410,8 +445,8 @@ fingerprint)` follows a controller that moved without enrolling again.
 
 Pure: `budget(input) -> Budget`, `admit(input, request)`,
 `actions(input, history)` (also exported as `pressure_actions`).
-Implements §4, power and thermal rules, pause/drain/boost, and eviction
-choice with hysteresis. `Budget.ceiling` always carries every token the
+Implements §4, power and thermal rules, pause/drain/boost, and the choice of
+what to pause, with hysteresis. `Budget.ceiling` always carries every token the
 policy declares at its declared count, which is what the scheduler's
 capacity check relies on.
 
@@ -499,6 +534,11 @@ in-process on port 0.
   stored. With an alert webhook configured, the controller's only outbound
   HTTP connection posts each warning condition when it starts and stops,
   signed with HMAC-SHA256, from an in-memory outbox.
+* Every 30 s what waits for a thread goes to the connected worker whose host
+  name is the session's `origin_machine` and which reports the `t3`
+  capability, as one `ThreadMessage` per thread. A busy thread is asked again
+  after up to 2 min. If the worker's answer is lost, the message is sent again;
+  its closing marker lets the worker see that the thread has it.
 * Covers end to end: A01, A02, A12, A13, A14, A15, A21, A22, A37, A59, A60, A61.
 
 Wire details the client and the controller share:
@@ -522,6 +562,9 @@ Wire details the client and the controller share:
 * **Snapshots.** The controller stores the manifest's canonical bytes as an
   object; its digest is the snapshot id and `manifest_digest`.
 * **Idempotency.** `POST /jobs` reads the `idempotency-key` header.
+* **Session.** Requests of `bella` and its MCP server carry their session's id
+  in `bella-session`. Reading a finished job, its log or its error lines with
+  it marks the result as read. It grants nothing.
 * **Long poll.** `GET /jobs/{id}/wait` holds for at most 60 s.
 * **Events.** `GET /events` is `text/event-stream`. Each event has
   `id: <seq>`, `event: <kind>` and `data: <EventRecord JSON>`. With
@@ -555,10 +598,20 @@ One process per physical machine.
   announced, outcome reported, cleanup steps run, scope stopped and
   verified empty, workspace removed, release proof sent. Anything that
   cannot be verified is quarantined.
+* Messages to T3 Code threads go through the machine's `t3` command, beside the
+  connection loop. A thread that is working, waits for its user, was stopped
+  or is snoozed is left alone; a closed one is given up. For a subagent that
+  has finished, its parent gets the message.
 * Steps get a minimal environment: system essentials, `BELLA_*` variables,
   then the recipe's and the step's. Nothing else from the worker leaks in.
 * Authority: past `valid_until` plus the permitted disconnected time, or
-  past the hard deadline, the worker stops the attempt on its own.
+  past the hard deadline, which is a day after the job's time limit, the
+  worker stops the attempt on its own.
+* Time limits: a step that is past its own or the job's `timeout` is stopped
+  once it has neither printed anything nor used 2 % of a core for its
+  `no_output_timeout`. Before the limit the same silence is only noted in the
+  log and reported with the attempt's usage.
+* A paused attempt starts no process, and its pause does not count as silence.
 * Restart: attempts from an earlier boot are lost and released once their
   workspace is gone. Attempts from this boot are re-adopted by scope and,
   in v0.1, stopped and reported as interrupted, because their output pipes
@@ -629,7 +682,9 @@ manager. `ShutdownSignal` is the stop request, and on Windows
 
 See `bella_core::defaults`. Protection loop 1 s, heartbeat 5 s, stale 15 s,
 unreachable 30 s, offer expiry 15 s, authority window 60 s renewed every
-10 s, terminate grace 10 s, environment idle 15 min / lease 30 min / maximum
+10 s, terminate grace 10 s, pause after 3 s of critical memory pressure or 2 s
+below the memory or disk floor, 15 s between two pauses, resume after 30 s of
+calm, environment idle 15 min / lease 30 min / maximum
 4 h. All are starting values to tune per machine.
 
 ## 8. Acceptance scenarios
