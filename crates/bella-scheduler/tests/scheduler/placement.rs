@@ -1,10 +1,11 @@
 //! Rules 5 and 6: which machine, and never the same capacity twice.
 
 use crate::support::*;
+use bella_core::UnixMillis;
 use bella_core::job::{Priority, QueueReasonCode as Code};
 use bella_core::machine::{MachinePolicy, MachineProfile};
 use bella_core::platform::{CapabilityRequirement, Os, PlacementChoice, PlatformSelector};
-use bella_scheduler::{MachineState, ProjectState, schedule};
+use bella_scheduler::{MachineState, ProjectState, QueuedJob, schedule};
 
 fn mac(name: &str, cpus: u64, memory_gib: u64) -> MachineState {
     let mut m = machine(name, cpus, memory_gib);
@@ -510,4 +511,131 @@ fn cross_os_wsl_guest_is_not_double_counted_or_locked_out_by_host_pressure() {
     host.flags.push(AvailabilityFlag::Overheated);
     let hot_plan = schedule(&fleet(vec![host, guest], vec![p], vec![work]));
     assert!(hot_plan.offers.is_empty());
+}
+
+#[test]
+fn memory_cap_after_evictions_limits_stacking_but_not_the_first_job() {
+    let p = project("app");
+    let mut box_ = machine("box", 16, 64);
+    box_.adaptive_memory_scale_bps = 5_000; // 32 GiB side by side
+
+    let single = job("single", &p, 0, spec(4, 48));
+    let idle = schedule(&fleet(
+        vec![box_.clone()],
+        vec![p.clone()],
+        vec![single.clone()],
+    ));
+    assert_eq!(offered_machine(&idle, &single), box_.id);
+
+    box_.held_attempts = 1;
+    box_.reserved = vector(4, 24);
+    let fits = job("fits", &p, 0, spec(4, 8));
+    let busy = fleet(vec![box_.clone()], vec![p.clone()], vec![fits.clone()]);
+    assert_eq!(offered_machine(&schedule(&busy), &fits), box_.id);
+
+    let over = job("over", &p, 0, spec(4, 9));
+    let busy = schedule(&fleet(vec![box_], vec![p], vec![over.clone()]));
+    assert!(busy.offers.is_empty());
+    let reason = reason_for(&busy, &over);
+    assert_eq!(reason.code, Code::WaitingForCapacity);
+    assert!(
+        reason.message.contains("learned memory cap (50%"),
+        "{}",
+        reason.message
+    );
+}
+
+#[test]
+fn memory_cap_of_a_physical_host_holds_for_its_guests() {
+    let p = project("app");
+    let mut host = machine("maxis", 32, 64);
+    host.platform.os = bella_core::platform::Os::Windows;
+    host.adaptive_memory_scale_bps = 5_000;
+    host.held_attempts = 1;
+    host.reserved = vector(4, 24);
+    let mut guest = machine("maxis-linux", 32, 48);
+    guest.policy.physical_host = Some(host.id.clone());
+
+    let work = job("build", &p, 0, spec(4, 16));
+    let plan = schedule(&fleet(vec![host, guest], vec![p], vec![work.clone()]));
+    assert!(plan.offers.is_empty(), "{plan:?}");
+}
+
+#[test]
+fn a_machine_that_timed_out_once_is_only_the_second_choice() {
+    let p = project("app");
+    let slow = machine("big-but-slow", 32, 64);
+    let proven = machine("small", 8, 16);
+    let mut work = job("typecheck", &p, 0, spec(4, 8));
+    work.history.timed_out_on.insert(slow.id.clone(), 1);
+
+    let both = fleet(
+        vec![slow.clone(), proven.clone()],
+        vec![p.clone()],
+        vec![work.clone()],
+    );
+    assert_eq!(offered_machine(&schedule(&both), &work), proven.id);
+
+    // With nothing else free, it still gets the job.
+    let mut busy = proven;
+    busy.held_attempts = 1;
+    busy.reserved = vector(8, 16);
+    let only = fleet(vec![slow.clone(), busy], vec![p], vec![work.clone()]);
+    assert_eq!(offered_machine(&schedule(&only), &work), slow.id);
+}
+
+#[test]
+fn repeated_timeouts_wait_for_a_machine_that_completed_the_work() {
+    let p = project("app");
+    let slow = machine("minis", 32, 64);
+    let mut proven = machine("server1", 8, 16);
+    proven.held_attempts = 1;
+    proven.reserved = vector(8, 16);
+    let mut work = job("typecheck", &p, 0, spec(4, 8));
+    work.history.timed_out_on.insert(slow.id.clone(), 4);
+    let offer = |machines: Vec<MachineState>, work: &QueuedJob| {
+        schedule(&fleet(machines, vec![p.clone()], vec![work.clone()]))
+    };
+
+    // Nothing has completed it: no better place is known.
+    assert_eq!(
+        offered_machine(&offer(vec![slow.clone(), proven.clone()], &work), &work),
+        slow.id
+    );
+
+    work.history.passed_on.insert(proven.id.clone());
+    let waiting = offer(vec![slow.clone(), proven.clone()], &work);
+    assert!(waiting.offers.is_empty());
+    let reason = reason_for(&waiting, &work);
+    assert_eq!(reason.code, Code::WaitingForCapacity);
+    assert!(
+        reason
+            .blockers
+            .iter()
+            .any(|b| b.machine == "minis" && b.message.contains("last 4 runs")),
+        "{reason:?}"
+    );
+
+    // The wait ends when that machine goes away, when it is too long, and
+    // for a job that asked for this very machine.
+    let mut away = proven.clone();
+    away.connected = false;
+    assert_eq!(
+        offered_machine(&offer(vec![slow.clone(), away], &work), &work),
+        slow.id
+    );
+    let mut old = work.clone();
+    old.queued_at = UnixMillis(NOW - 31 * 60 * 1000);
+    assert_eq!(
+        offered_machine(&offer(vec![slow.clone(), proven.clone()], &old), &old),
+        slow.id
+    );
+    let mut pinned = work.clone();
+    std::sync::Arc::make_mut(&mut pinned.spec).placement = PlacementChoice::Machine {
+        machine: "minis".into(),
+    };
+    assert_eq!(
+        offered_machine(&offer(vec![slow.clone(), proven], &pinned), &pinned),
+        slow.id
+    );
 }

@@ -198,8 +198,15 @@ fn machine_line(machine: &MachineView) -> String {
         }
         _ => String::new(),
     };
+    let memory_cap = match &machine.adaptive {
+        Some(adaptive) if adaptive.memory_scale_bps < 10_000 => format!(
+            " (capped at {}% after evictions)",
+            adaptive.memory_scale_bps / 100
+        ),
+        _ => String::new(),
+    };
     format!(
-        "{:<20} {}  {:<12} {:<10} cpu {}/{}{}  mem {}/{}  {}{}{}",
+        "{:<20} {}  {:<12} {:<10} cpu {}/{}{}  mem {}/{}{memory_cap}  {}{}{}",
         machine.name,
         machine.id,
         state,

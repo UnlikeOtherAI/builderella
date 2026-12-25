@@ -603,7 +603,8 @@ pub(crate) async fn explain(
                     suggestions: Vec::new(),
                 });
             }
-            let state = fleet_state(app, &app.ledger)?;
+            let mut state = fleet_state(app, &app.ledger)?;
+            crate::dispatch::apply_history(&app.ledger, &mut state.queue);
             let position = bella_scheduler::queue_position(&state, &id);
             let reason = bella_scheduler::explain(&state, &id)
                 .or(job.queue_reason)
@@ -666,6 +667,7 @@ fn planning_job(
 ) -> QueuedJob {
     QueuedJob {
         service_ms: Default::default(),
+        history: Default::default(),
         id: JobId::generate(),
         project,
         session: None,

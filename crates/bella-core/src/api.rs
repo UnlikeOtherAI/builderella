@@ -820,12 +820,24 @@ pub struct AdaptiveLoadView {
     pub avg_cpu_percent: u8,
     /// Clean attempt completions counted toward the next scale recovery step.
     pub clean_runs: u32,
+    /// Share of the machine's memory that work may reserve side by side, in
+    /// basis points. Lowered when the machine had to evict an attempt that
+    /// was within its own reservation. Earlier controllers omit it.
+    #[serde(default = "full_scale")]
+    pub memory_scale_bps: u16,
+    /// Such evictions so far.
+    #[serde(default)]
+    pub evictions: u32,
     /// Cumulative unresponsiveness or overload distress events observed.
     pub distress_events: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_distress_at: Option<UnixMillis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_distress_reason: Option<String>,
+}
+
+fn full_scale() -> u16 {
+    10_000
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

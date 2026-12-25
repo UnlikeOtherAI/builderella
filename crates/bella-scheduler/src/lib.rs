@@ -115,7 +115,7 @@ mod units;
 pub use eligibility::effective_capacity;
 pub use model::{
     BandWeights, FleetState, HeldAttempt, MachineState, OfferSetback, PlannedOffer, ProjectState,
-    QueuedJob, Schedule, SchedulerConfig,
+    QueuedJob, RunHistory, Schedule, SchedulerConfig,
 };
 
 use bella_core::job::{MachineBlocker, QueueReason, QueueReasonCode};

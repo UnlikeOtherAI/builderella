@@ -886,7 +886,7 @@ impl Core {
                                     grant.reserved.memory_bytes
                                 )
                             } else {
-                                format!("evicted to protect the machine: {reason}")
+                                format!("{}: {reason}", bella_core::job::PROTECTIVE_EVICTION)
                             };
                             evictions.push((handle.clone(), detail, over));
                             applied.push(action);

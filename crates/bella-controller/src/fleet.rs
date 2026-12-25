@@ -52,11 +52,12 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
         && conn.as_ref().is_some_and(|conn| conn.peer_is_local());
     let logical_cpus = view.inventory.hardware.logical_cpus;
     let fallback_cpu = view.telemetry.as_ref().map(|t| t.cpu_used_milli);
-    let (live_cpu_used_milli, adaptive_cpu_scale_bps) = {
+    let (live_cpu_used_milli, adaptive_cpu_scale_bps, adaptive_memory_scale_bps) = {
         let adaptive = lock(&shared.adaptive);
         (
             adaptive.live_cpu_used_milli(&view.id, fallback_cpu),
             adaptive.cpu_scale_bps(&view.id),
+            adaptive.memory_scale_bps(&view.id),
         )
     };
     MachineState {
@@ -95,6 +96,7 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
         logical_cpus,
         live_cpu_used_milli,
         adaptive_cpu_scale_bps,
+        adaptive_memory_scale_bps,
     }
 }
 
@@ -189,6 +191,7 @@ fn build_fleet_state(
                     per_job_rejections.remove(&job.job_id).unwrap_or_default();
                 QueuedJob {
                     service_ms: Default::default(),
+                    history: Default::default(),
                     recently_rejected_by,
                     id: job.job_id,
                     project: job.project_id,

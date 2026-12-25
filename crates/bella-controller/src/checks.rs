@@ -116,6 +116,7 @@ mod tests {
             logical_cpus: 0,
             live_cpu_used_milli: 0,
             adaptive_cpu_scale_bps: 10_000,
+            adaptive_memory_scale_bps: 10_000,
         }
     }
 

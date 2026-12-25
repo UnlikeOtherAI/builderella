@@ -73,6 +73,15 @@ pub(crate) fn scaled_cpu_milli(cpu_milli: u64, scale_bps: u16) -> u64 {
     scaled.max(cpu_milli.min(1000))
 }
 
+/// Scale a memory capacity by a learned cap in basis points.
+fn scaled_memory(bytes: u64, scale_bps: u16) -> u64 {
+    u64::try_from(u128::from(bytes) * u128::from(normalized_scale_bps(scale_bps)) / 10_000)
+        .unwrap_or(bytes)
+}
+
+/// Repeated timeouts in a row after which a job waits for another machine.
+const TIMEOUTS_TO_AVOID: u32 = 2;
+
 /// Total host CPU capacity in milli-CPUs from `logical_cpus`, falling back to
 /// `managed_ceiling.cpu_milli`.
 pub(crate) fn total_cpu_milli(machine: &MachineState) -> u64 {
@@ -93,6 +102,7 @@ pub(crate) struct MachineLoad {
     pub live_cpu_used_milli: u64,
     pub total_cpu_milli: u64,
     pub adaptive_cpu_scale_bps: u16,
+    pub adaptive_memory_scale_bps: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +115,7 @@ pub(crate) struct PhysicalLoad {
     pub live_cpu_used_milli: u64,
     pub total_cpu_milli: u64,
     pub adaptive_cpu_scale_bps: u16,
+    pub adaptive_memory_scale_bps: u16,
     /// True when this machine is a cross-OS VM guest (e.g. WSL2 Linux on a
     /// Windows host) whose memory/disk are isolated inside its own VM budget.
     pub cross_os_guest: bool,
@@ -135,7 +146,45 @@ impl MachineLoad {
             live_cpu_used_milli: machine.live_cpu_used_milli,
             total_cpu_milli: total_cpu_milli(machine),
             adaptive_cpu_scale_bps: normalized_scale_bps(machine.adaptive_cpu_scale_bps),
+            adaptive_memory_scale_bps: normalized_scale_bps(machine.adaptive_memory_scale_bps),
         }
+    }
+
+    /// The learned memory cap that keeps `want` more bytes from being
+    /// reserved here: the cap in percent, in bytes, and what is reserved
+    /// against it. A machine with nothing running takes one job whatever
+    /// the cap, so that it can show it has recovered.
+    fn learned_memory_block(&self, want: u64) -> Option<(u16, u64, u64)> {
+        if want == 0 {
+            return None;
+        }
+        let over = |scale: u16, capacity: u64, reserved: u64| {
+            let cap = scaled_memory(capacity, scale);
+            (reserved.saturating_add(want) > cap).then_some((scale / 100, cap, reserved))
+        };
+        if let Some(p) = &self.physical
+            && p.attempts > 0
+            && p.adaptive_memory_scale_bps < 10_000
+        {
+            let scale = p.adaptive_memory_scale_bps;
+            let shared = over(scale, p.host_memory_ceiling, p.all_memory_reserved);
+            let live = if p.cross_os_guest {
+                None
+            } else {
+                over(scale, p.capacity.memory_bytes, p.reserved.memory_bytes)
+            };
+            if let Some(found) = shared.or(live) {
+                return Some(found);
+            }
+        }
+        if self.held_attempts > 0 && self.adaptive_memory_scale_bps < 10_000 {
+            return over(
+                self.adaptive_memory_scale_bps,
+                self.capacity.memory_bytes,
+                self.reserved.memory_bytes,
+            );
+        }
+        None
     }
 }
 
@@ -542,6 +591,7 @@ impl<'a> Fleet<'a> {
             live_cpu_used_milli: host.live_cpu_used_milli,
             total_cpu_milli: total_cpu_milli(host),
             adaptive_cpu_scale_bps: normalized_scale_bps(host.adaptive_cpu_scale_bps),
+            adaptive_memory_scale_bps: normalized_scale_bps(host.adaptive_memory_scale_bps),
             cross_os_guest,
             all_memory_reserved: 0,
             all_memory_quarantined: 0,
@@ -833,7 +883,16 @@ impl<'a> Fleet<'a> {
                 return false;
             }
         }
+        if load
+            .learned_memory_block(job.spec.envelope.peak.memory_bytes)
+            .is_some()
+        {
+            return false;
+        }
         if self.is_host_blocked(job, mi) || self.physical_host_blocked(job, machine) {
+            return false;
+        }
+        if self.avoided_after_timeouts(job, mi).is_some() {
             return false;
         }
         for requirement in &job.spec.compatibility.requires {
@@ -863,6 +922,31 @@ impl<'a> Fleet<'a> {
             }
         }
         true
+    }
+
+    /// How many times in a row this work ran out of time on machine `mi`,
+    /// when the job should wait for a machine that has completed it. Such a
+    /// machine must be able to take the job once it has room, the wait is
+    /// bounded, and a job pinned to one machine never waits for another.
+    fn avoided_after_timeouts(&self, job: &QueuedJob, mi: usize) -> Option<u32> {
+        let timeouts = *job.history.timed_out_on.get(&self.machines[mi].id)?;
+        let waited = self.state.now.0.saturating_sub(job.queued_at.0);
+        if timeouts < TIMEOUTS_TO_AVOID
+            || waited >= self.state.config.timeout_avoid_ms
+            || matches!(job.spec.placement, PlacementChoice::Machine { .. })
+        {
+            return None;
+        }
+        self.machines
+            .iter()
+            .enumerate()
+            .any(|(other, machine)| {
+                other != mi
+                    && job.history.passed_on.contains(&machine.id)
+                    && self.machine_idx[other].global_temp.is_none()
+                    && !self.is_permanently_blocked(job, other)
+            })
+            .then_some(timeouts)
     }
 
     /// The first reason `machine` cannot take `job` that does not depend on
@@ -1042,6 +1126,17 @@ impl<'a> Fleet<'a> {
                     ),
                 ));
             }
+        }
+        if let Some(timeouts) = self.avoided_after_timeouts(job, mi) {
+            return Some(blocker_labeled(
+                &idx.label,
+                Code::WaitingForCapacity,
+                false,
+                format!(
+                    "the last {timeouts} runs of this work here hit the time limit; waiting for \
+                     a machine that has completed it"
+                ),
+            ));
         }
 
         None
@@ -1462,6 +1557,20 @@ pub(crate) fn load_blocker_labeled(
                 ),
             ));
         }
+    }
+    if let Some((pct, cap, reserved)) = load.learned_memory_block(peak.memory_bytes) {
+        return Some(blocker_labeled(
+            machine_label,
+            Code::WaitingForCapacity,
+            false,
+            format!(
+                "learned memory cap ({pct}%, after evictions) needs {}; {} free ({} of {} reserved)",
+                units::amount("memory", peak.memory_bytes),
+                units::bare("memory", cap.saturating_sub(reserved)),
+                units::bare("memory", reserved),
+                units::bare("memory", cap),
+            ),
+        ));
     }
     None
 }

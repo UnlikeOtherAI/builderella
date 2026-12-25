@@ -12,12 +12,16 @@ use crate::state::App;
 use bella_core::ids::JobId;
 use bella_core::job::QueueReason;
 use bella_core::protocol::ControllerCommand;
-use bella_ledger::LedgerError;
-use bella_scheduler::{OfferSetback, PlannedOffer};
+use bella_ledger::profile::ad_hoc_command_signature;
+use bella_ledger::{Ledger, LedgerError};
+use bella_scheduler::{OfferSetback, PlannedOffer, QueuedJob, RunHistory};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
+
+/// Distinct kinds of work whose history one pass looks up.
+const MAX_PROFILES: usize = 64;
 
 /// Start-up recovery, then dispatch passes until shutdown.
 pub(crate) async fn run(app: App) {
@@ -84,6 +88,66 @@ async fn recover(app: &App) -> Result<(), LedgerError> {
     Ok(())
 }
 
+/// Give each queued job what earlier runs of the same work show: how long
+/// it takes and where it runs out of time. The reads are bounded, and a job
+/// without history is placed as before.
+pub(crate) fn apply_history(ledger: &Ledger, queue: &mut [QueuedJob]) {
+    let mut profiles = HashMap::new();
+    for job in queue {
+        // Every bare command carries the same recipe name, so its steps tell
+        // it apart.
+        let commands = job
+            .spec
+            .is_ad_hoc()
+            .then(|| ad_hoc_command_signature(&job.spec));
+        let Ok(bytes) = serde_json::to_vec(&(
+            &job.project,
+            &job.spec.recipe,
+            commands,
+            job.origin_platform,
+            job.spec.envelope.peak.memory_bytes,
+            job.spec.envelope.peak.cpu_milli,
+            job.spec.timeout_secs,
+        )) else {
+            continue;
+        };
+        let key = bella_core::Digest::of_bytes(&bytes);
+        if profiles.len() >= MAX_PROFILES && !profiles.contains_key(&key) {
+            continue;
+        }
+        let profile = profiles.entry(key).or_insert_with(|| {
+            ledger
+                .execution_profile(&job.project, &job.spec, job.origin_platform)
+                .unwrap_or_default()
+        });
+        job.service_ms = profile.service_ms.clone();
+        job.history = RunHistory {
+            timed_out_on: profile.timed_out_on.clone(),
+            passed_on: profile.passed_on.clone(),
+        };
+        // Apply historical memory and CPU right-sizing only on first
+        // attempts; retries after a failure, timeout, or eviction always
+        // receive the full declared reservation.
+        if job.attempts_made > 0 {
+            continue;
+        }
+        if let Some(sized_mem) = profile.suggested_memory_bytes
+            && sized_mem < job.spec.envelope.peak.memory_bytes
+        {
+            let spec = std::sync::Arc::make_mut(&mut job.spec);
+            spec.envelope.peak.memory_bytes = sized_mem;
+            spec.envelope.initial.memory_bytes = spec.envelope.initial.memory_bytes.min(sized_mem);
+        }
+        if let Some(sized_cpu) = profile.suggested_cpu_milli
+            && sized_cpu < job.spec.envelope.peak.cpu_milli
+        {
+            let spec = std::sync::Arc::make_mut(&mut job.spec);
+            spec.envelope.peak.cpu_milli = sized_cpu;
+            spec.envelope.initial.cpu_milli = spec.envelope.initial.cpu_milli.min(sized_cpu);
+        }
+    }
+}
+
 async fn pass(
     app: &App,
     written: &mut HashMap<JobId, QueueReason>,
@@ -97,60 +161,7 @@ async fn pass(
             if state.queue.is_empty() {
                 return Ok(state);
             }
-            let mut profiles = HashMap::new();
-            for job in &mut state.queue {
-                // Bound speculative reads. Lack of history cannot block dispatch.
-                let Ok(bytes) = (if !bella_ledger::profile::is_ad_hoc_recipe(&job.spec.recipe) {
-                    serde_json::to_vec(&(
-                        &job.project,
-                        &job.spec.recipe,
-                        job.origin_platform,
-                        job.spec.envelope.peak.memory_bytes,
-                        job.spec.envelope.peak.cpu_milli,
-                    ))
-                } else {
-                    let sig = bella_ledger::profile::ad_hoc_command_signature(&job.spec);
-                    serde_json::to_vec(&(
-                        &job.project,
-                        sig,
-                        job.origin_platform,
-                        job.spec.envelope.peak.memory_bytes,
-                        job.spec.envelope.peak.cpu_milli,
-                    ))
-                }) else {
-                    continue;
-                };
-                let key = bella_core::Digest::of_bytes(&bytes);
-                if profiles.len() < 64 || profiles.contains_key(&key) {
-                    let profile = profiles.entry(key).or_insert_with(|| {
-                        ledger
-                            .execution_profile(&job.project, &job.spec, job.origin_platform)
-                            .unwrap_or_default()
-                    });
-                    job.service_ms = profile.service_ms.clone();
-                    // Apply historical memory and CPU right-sizing only on first
-                    // attempts; retries after a failure, timeout, or eviction
-                    // always receive the full declared reservation.
-                    if job.attempts_made == 0 {
-                        if let Some(sized_mem) = profile.suggested_memory_bytes
-                            && sized_mem < job.spec.envelope.peak.memory_bytes
-                        {
-                            let spec = std::sync::Arc::make_mut(&mut job.spec);
-                            spec.envelope.peak.memory_bytes = sized_mem;
-                            spec.envelope.initial.memory_bytes =
-                                spec.envelope.initial.memory_bytes.min(sized_mem);
-                        }
-                        if let Some(sized_cpu) = profile.suggested_cpu_milli
-                            && sized_cpu < job.spec.envelope.peak.cpu_milli
-                        {
-                            let spec = std::sync::Arc::make_mut(&mut job.spec);
-                            spec.envelope.peak.cpu_milli = sized_cpu;
-                            spec.envelope.initial.cpu_milli =
-                                spec.envelope.initial.cpu_milli.min(sized_cpu);
-                        }
-                    }
-                }
-            }
+            apply_history(ledger, &mut state.queue);
             Ok(state)
         })
         .await?;
