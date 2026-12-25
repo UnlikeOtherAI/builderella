@@ -1602,3 +1602,118 @@ run = "python3 scripts/check.py"
     assert_eq!(requires[2].name, "node");
     assert_eq!(requires[2].version.as_deref(), Some(">=22"));
 }
+
+#[test]
+fn caches_parse_inherit_validate_and_preserve_digest_when_empty() {
+    use bella_core::job::{CacheMount, CacheScope};
+
+    let without_caches = r#"
+[project]
+name = "demo"
+
+[recipes.build]
+cpu = 2
+memory = "2GiB"
+run = "cargo build"
+"#;
+    let with_empty_caches = r#"
+[project]
+name = "demo"
+
+[recipes.build]
+cpu = 2
+memory = "2GiB"
+caches = []
+run = "cargo build"
+"#;
+    let with_caches = r#"
+[project]
+name = "demo"
+
+[defaults]
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
+
+[recipes.build]
+cpu = 2
+memory = "2GiB"
+run = "cargo build"
+
+[recipes.custom]
+cpu = 2
+memory = "2GiB"
+caches = [{ name = "derived", path = ".artifacts/derived", scope = "recipe" }]
+run = "xcodebuild"
+"#;
+
+    let a = spec_of(
+        without_caches
+            .replace("recipes.build", "recipes.test")
+            .as_str(),
+    );
+    let b = spec_of(
+        with_empty_caches
+            .replace("recipes.build", "recipes.test")
+            .as_str(),
+    );
+    assert_eq!(a.recipe_digest, b.recipe_digest);
+    assert!(a.caches.is_empty());
+
+    let file = bella_recipe::parse(with_caches).unwrap();
+    let inherited = resolve(&file, "build", &none(), &free()).unwrap().spec;
+    assert_eq!(
+        inherited.caches,
+        vec![CacheMount {
+            name: "cargo-target".into(),
+            path: "target".into(),
+            scope: CacheScope::Project,
+        }]
+    );
+    assert_ne!(inherited.recipe_digest, a.recipe_digest);
+
+    let custom = resolve(&file, "custom", &none(), &free()).unwrap().spec;
+    assert_eq!(
+        custom.caches,
+        vec![CacheMount {
+            name: "derived".into(),
+            path: ".artifacts/derived".into(),
+            scope: CacheScope::Recipe,
+        }]
+    );
+
+    // Reject overlapping cache paths, duplicate names, and path traversal.
+    for bad in [
+        r#"
+[project]
+name = "demo"
+[recipes.bad]
+caches = [
+  { name = "a", path = "target" },
+  { name = "b", path = "target/debug" }
+]
+run = "cargo build"
+"#,
+        r#"
+[project]
+name = "demo"
+[recipes.bad]
+caches = [
+  { name = "dup", path = "target" },
+  { name = "dup", path = "dist" }
+]
+run = "cargo build"
+"#,
+        r#"
+[project]
+name = "demo"
+[recipes.bad]
+caches = [{ name = "escape", path = "../outside" }]
+run = "cargo build"
+"#,
+    ] {
+        let issues = bella_recipe::parse(bad).unwrap_err();
+        assert!(
+            issues.iter().any(Issue::is_error),
+            "expected error for:\n{bad}"
+        );
+    }
+}

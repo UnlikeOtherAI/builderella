@@ -900,6 +900,8 @@ impl Scope for CgroupScope {
             memory_peak_bytes: peak,
             processes: u32::try_from(processes).unwrap_or(u32::MAX),
             disk_bytes: 0,
+            warm_caches: Vec::new(),
+            cold_caches: Vec::new(),
         })
     }
 

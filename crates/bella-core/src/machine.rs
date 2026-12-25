@@ -783,6 +783,7 @@ mod tests {
             outputs: OutputSpec::default(),
             environment: None,
             env: BTreeMap::new(),
+            caches: Vec::new(),
             disconnected_continuation_secs: 0,
             parallelism: None,
         }

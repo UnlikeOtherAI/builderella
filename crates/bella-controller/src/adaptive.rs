@@ -27,19 +27,19 @@ const MIN_PRESSURE_SCALE_BPS: u16 = 5_000;
 const UNRESPONSIVE_MULTIPLIER_BPS: u32 = 8_500;
 /// Multiplicative step on memory pressure or thermal throttling (`0.95`, -5%).
 const PRESSURE_MULTIPLIER_BPS: u32 = 9_500;
-/// Additive increase after clean runs or quiet recovery (+3%).
-const RECOVERY_STEP_BPS: u16 = 300;
+/// Additive increase after clean runs or quiet recovery (+5%).
+const RECOVERY_STEP_BPS: u16 = 500;
 /// Clean attempt completions required for one additive recovery step.
-const CLEAN_RUNS_PER_STEP: u32 = 3;
+const CLEAN_RUNS_PER_STEP: u32 = 2;
 /// Minimum time between unresponsive penalties for one machine, so a single
 /// stall transitioning lag -> stale -> unreachable only backs off once.
 const UNRESPONSIVE_COOLDOWN: Duration = Duration::from_secs(60);
 /// Minimum time between pressure/thermal penalties for one machine.
 const PRESSURE_COOLDOWN: Duration = Duration::from_secs(120);
 /// Wait this long after the latest distress before stepping back up via clean runs.
-const RECOVERY_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const RECOVERY_COOLDOWN: Duration = Duration::from_secs(2 * 60);
 /// Gentle recovery step when a connected machine stays healthy and quiet.
-const QUIET_RECOVERY_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const QUIET_RECOVERY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Rolling window of recent heartbeat CPU samples (~30-60 s at 2-5 s cadence).
 const CPU_SAMPLE_WINDOW: usize = 12;
 
@@ -404,19 +404,18 @@ mod tests {
         assert_eq!(rec2.cpu_scale_bps, 7225);
         assert_eq!(rec2.distress_events, 2);
 
-        // Clean runs inside the 5-minute cooldown accumulate but do not raise scale yet.
+        // Clean runs inside the 2-minute cooldown accumulate but do not raise scale yet.
         let t_early = t0.plus(Duration::from_secs(120));
         tracker.record_clean_run(&id, t_early);
         tracker.record_clean_run(&id, t_early.plus(Duration::from_secs(5)));
-        tracker.record_clean_run(&id, t_early.plus(Duration::from_secs(10)));
         assert_eq!(tracker.cpu_scale_bps(&id), 7225);
 
-        // Once past the 5-minute post-distress cooldown, the next clean run steps up by +3%.
-        let t_cool = t0.plus(Duration::from_secs(90 + 305));
+        // Once past the 2-minute post-distress cooldown, the next clean run steps up by +5%.
+        let t_cool = t0.plus(Duration::from_secs(90 + 125));
         let recovered = tracker
             .record_clean_run(&id, t_cool)
             .expect("recovery persists");
-        assert_eq!(recovered.cpu_scale_bps, 7525);
+        assert_eq!(recovered.cpu_scale_bps, 7725);
         assert_eq!(recovered.clean_runs, 0);
     }
 

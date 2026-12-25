@@ -27,8 +27,10 @@ pub struct ProbeOptions {
 }
 
 impl ProbeOptions {
-    /// Default per-command timeout.
-    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Default per-command timeout. 15 s keeps slow toolchain queries
+    /// (`rustc -vV`, `xcodebuild -showsdks`, `docker info`) from flapping
+    /// `Unhealthy` while the machine is busy compiling.
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 }
 
 impl Default for ProbeOptions {
@@ -161,6 +163,16 @@ impl Runner {
 
     /// Run `program` with `args` under this runner's timeout.
     pub fn run(&self, program: &Path, args: &[&str]) -> Result<CommandOutput, RunFailure> {
+        self.run_with_timeout(program, args, self.timeout)
+    }
+
+    /// Run `program` with `args` under an explicit timeout.
+    pub fn run_with_timeout(
+        &self,
+        program: &Path,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<CommandOutput, RunFailure> {
         let mut command = Command::new(program);
         command.args(args);
         if let Some(path) = &self.child_path {
@@ -169,7 +181,12 @@ impl Runner {
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
         }
-        run_command(command, self.timeout)
+        run_command(command, timeout)
+    }
+
+    /// This runner's configured per-command timeout.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 }
 

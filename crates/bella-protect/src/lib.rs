@@ -259,7 +259,7 @@ pub struct ProtectConfig {
     /// For this long after an attempt starts, its whole unused reservation
     /// stays promised: it is still loading and has not shown how much it
     /// needs, and several offers can arrive before any of it shows up in
-    /// available memory. Default 120 s.
+    /// available memory. Default 45 s.
     pub promise_warmup: Duration,
     /// After the warm-up, a running attempt keeps only a growth allowance
     /// promised instead of its whole unused reservation: a quarter of its
@@ -297,7 +297,7 @@ impl Default for ProtectConfig {
             pressure_cpu_percent: 50,
             cpu_limit_step_milli: 250,
             cpu_restore_delay: Duration::from_secs(10),
-            promise_warmup: Duration::from_secs(120),
+            promise_warmup: Duration::from_secs(45),
             growth_allowance_min_bytes: 1024 * MIB,
             growth_allowance_max_bytes: 4 * 1024 * MIB,
             idle_entry_bytes: 4 * 1024 * MIB,

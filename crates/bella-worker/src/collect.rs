@@ -295,10 +295,21 @@ pub(crate) fn expand(
 
 /// Bytes of all regular files below `root`, without following links.
 /// Entries that vanish while being measured count as nothing.
+#[cfg(test)]
 pub(crate) fn tree_bytes(root: &Path) -> u64 {
+    tree_bytes_excluding(root, &[])
+}
+
+/// Bytes of all regular files below `root` without following links, skipping
+/// any directory matching `exclude` (used so pre-warmed persistent cache mounts
+/// do not trigger scratch-disk exhaustion).
+pub(crate) fn tree_bytes_excluding(root: &Path, exclude: &[PathBuf]) -> u64 {
     let mut total = 0u64;
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        if exclude.iter().any(|skip| skip == &dir) {
+            continue;
+        }
         let Ok(reader) = fs::read_dir(&dir) else {
             continue;
         };
@@ -306,6 +317,9 @@ pub(crate) fn tree_bytes(root: &Path) -> u64 {
             #[cfg(windows)]
             {
                 let path = entry.path();
+                if exclude.iter().any(|skip| skip == &path) {
+                    continue;
+                }
                 match kind_of(&path) {
                     Kind::File(size) => total = total.saturating_add(size),
                     Kind::Dir => pending.push(path),
@@ -321,7 +335,10 @@ pub(crate) fn tree_bytes(root: &Path) -> u64 {
                     continue;
                 }
                 if ft.is_dir() {
-                    pending.push(entry.path());
+                    let path = entry.path();
+                    if !exclude.iter().any(|skip| skip == &path) {
+                        pending.push(path);
+                    }
                 } else if ft.is_file()
                     && let Ok(meta) = entry.metadata()
                 {

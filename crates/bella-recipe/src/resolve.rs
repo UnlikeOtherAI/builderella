@@ -10,8 +10,8 @@ use bella_core::api::ProjectPolicy;
 use bella_core::defaults;
 use bella_core::ids::Digest;
 use bella_core::job::{
-    CloudMode, CommandSpec, JobSpec, LeaseSpec, OutputSpec, Priority, RetryClass, StepKind,
-    StepSpec,
+    CacheMount, CloudMode, CommandSpec, JobSpec, LeaseSpec, OutputSpec, Priority, RetryClass,
+    StepKind, StepSpec,
 };
 use bella_core::platform::{Compatibility, PlacementChoice};
 use bella_core::resources::{ResourceEnvelope, ResourceVector};
@@ -200,6 +200,7 @@ pub fn resolve(
         },
         environment: found.environment,
         env: found.env.clone(),
+        caches: found.caches.clone(),
         parallelism: found.parallelism,
         warnings: found.warnings.clone(),
     };
@@ -272,6 +273,7 @@ pub fn ad_hoc(
         outputs: OutputSpec::default(),
         environment: None,
         env: BTreeMap::new(),
+        caches: Vec::new(),
         parallelism: None,
         warnings: Vec::new(),
     };
@@ -297,6 +299,7 @@ struct Draft {
     outputs: OutputSpec,
     environment: Option<LeaseSpec>,
     env: BTreeMap<String, String>,
+    caches: Vec<CacheMount>,
     parallelism: Option<u32>,
     warnings: Vec<Issue>,
 }
@@ -528,6 +531,7 @@ fn finalize(
         no_output_timeout_secs,
         environment: environment.as_ref(),
         parallelism,
+        caches: &draft.caches,
     });
     let Some(recipe_digest) = recipe_digest else {
         let message = "the job specification could not be serialized for its digest";
@@ -554,6 +558,7 @@ fn finalize(
             outputs: draft.outputs,
             environment,
             env,
+            caches: draft.caches,
             disconnected_continuation_secs,
             parallelism,
         },
@@ -585,6 +590,8 @@ struct DigestInput<'a> {
     no_output_timeout_secs: Option<u64>,
     environment: Option<&'a LeaseSpec>,
     parallelism: Option<u32>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    caches: &'a [CacheMount],
 }
 
 fn digest(input: &DigestInput<'_>) -> Option<Digest> {

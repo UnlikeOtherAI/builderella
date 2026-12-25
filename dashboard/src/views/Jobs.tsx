@@ -6,6 +6,7 @@ import { Link, useSearchParams } from 'react-router';
 import { useJobs, useNow } from '../api/hooks';
 import type { JobView } from '../api/schemas';
 import { JobLink, JobStatus } from '../components/bits';
+import { CacheBadge, needsOptimization } from '../components/OptimizationBits';
 import { Icon } from '../components/icons';
 import { Ago, Card, Empty, ErrorPanel, Loading, PageHeader, Tabs } from '../components/ui';
 import { formatDuration } from '../lib/format';
@@ -17,7 +18,7 @@ export const ACTIVE_LIMIT = 1000;
 /** Finished jobs come from the most recently changed ones. */
 export const RECENT_LIMIT = 200;
 
-export const JOB_FILTERS = ['all', 'running', 'queued', 'finished', 'failed'] as const;
+export const JOB_FILTERS = ['all', 'running', 'queued', 'finished', 'failed', 'optimize'] as const;
 export type JobFilter = (typeof JOB_FILTERS)[number];
 
 const FILTER_LABEL: Record<JobFilter, string> = {
@@ -26,6 +27,7 @@ const FILTER_LABEL: Record<JobFilter, string> = {
   queued: 'Queued',
   finished: 'Finished',
   failed: 'Failed',
+  optimize: 'Needs optimization',
 };
 
 export function matchesFilter(job: JobView, filter: JobFilter): boolean {
@@ -34,6 +36,8 @@ export function matchesFilter(job: JobView, filter: JobFilter): boolean {
       return true;
     case 'failed':
       return isFailure(job);
+    case 'optimize':
+      return needsOptimization(job);
     default:
       return jobGroup(job) === filter;
   }
@@ -81,11 +85,19 @@ export function JobsView() {
   const all = useMemo(() => mergeJobs(active.data, recent.data), [active.data, recent.data]);
   const searched = useMemo(() => all.filter((job) => matchesSearch(job, search)), [all, search]);
   const counts = useMemo(() => {
-    const out: Record<JobFilter, number> = { all: searched.length, running: 0, queued: 0, finished: 0, failed: 0 };
+    const out: Record<JobFilter, number> = {
+      all: searched.length,
+      running: 0,
+      queued: 0,
+      finished: 0,
+      failed: 0,
+      optimize: 0,
+    };
     for (const job of searched) {
       const group = jobGroup(job);
       if (group === 'running' || group === 'queued' || group === 'finished') out[group] += 1;
       if (isFailure(job)) out.failed += 1;
+      if (needsOptimization(job)) out.optimize += 1;
     }
     return out;
   }, [searched]);
@@ -189,6 +201,7 @@ function JobsEmpty({ filter, search, total }: { filter: JobFilter; search: strin
     queued: 'Nothing is waiting for a machine.',
     finished: 'No job has finished recently.',
     failed: 'No recent job failed.',
+    optimize: 'No job needs cache or resource optimization right now.',
   };
   return <Empty title={text[filter]} icon="jobs" />;
 }
@@ -237,6 +250,7 @@ const JobTable = memo(function JobTable({ jobs }: { jobs: JobView[] }) {
           <tr>
             <th scope="col">Status</th>
             <th scope="col">Job</th>
+            <th scope="col">Cache</th>
             <th scope="col">Project</th>
             <th scope="col">Machine</th>
             <th scope="col">Started</th>
@@ -253,6 +267,9 @@ const JobTable = memo(function JobTable({ jobs }: { jobs: JobView[] }) {
                 </td>
                 <td data-label="Job">
                   <JobLink id={job.id} recipe={job.recipe} />
+                </td>
+                <td data-label="Cache">
+                  <CacheBadge status={job.cache_status} hints={job.optimization_hints} />
                 </td>
                 <td data-label="Project">{job.project_name}</td>
                 <td data-label="Machine">

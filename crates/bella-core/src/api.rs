@@ -321,6 +321,83 @@ pub enum SubmissionKind {
     JoinedRunning,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheStatus {
+    /// Reused a verified identical result without re-executing.
+    ResultHit,
+    /// Joined an identical in-flight cacheable job.
+    SharedRunning,
+    /// Executed with declared persistent workspace caches, at least one warm.
+    WarmCache,
+    /// Executed with declared persistent workspace caches, all slots starting cold.
+    ColdCache,
+    /// Submitted with `cacheable=true` and `cache_context` (future identical runs reuse output),
+    /// without declared workspace cache mounts.
+    ResultCacheable,
+    /// Executed fresh with neither result caching (`cacheable=true`) nor workspace cache mounts.
+    Uncached,
+    /// A status this client does not recognise yet.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationSeverity {
+    Info,
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationCode {
+    /// Ran fresh without result caching (`cacheable=true`) or declared workspace `caches`.
+    UncachedBuild,
+    /// Declared workspace `caches` started cold (first priming run on this machine).
+    ColdCachePrime,
+    /// Peak memory was far below the reserved amount.
+    OverreservedMemory,
+    /// Average CPU consumption was far below the reserved amount.
+    OverreservedCpu,
+    /// Pinned to one machine (`--machine`), preventing spillover across idle peers.
+    SingleHostPin,
+    /// Heavy or long-running ad-hoc command outside a named recipe.
+    AdHocHeavyJob,
+    /// Multiple queued jobs from the same project/recipe; older ones may be superseded.
+    ProjectQueueBacklog,
+    /// A code this client does not recognise yet.
+    #[serde(other)]
+    Other,
+}
+
+/// Deterministic optimization advisory computed from job/fleet telemetry so
+/// humans (dashboards) and coding LLMs (MCP/CLI) can improve caching,
+/// reservations, placement, or prune superseded queued builds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptimizationHint {
+    pub code: OptimizationCode,
+    pub severity: OptimizationSeverity,
+    pub title: String,
+    pub message: String,
+    /// Concrete change a developer or coding LLM can apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    /// Related job IDs (for example older queued jobs in a project backlog).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_jobs: Vec<JobId>,
+}
+
+impl OptimizationHint {
+    /// One line for CLI and MCP consumers: title, message, and concrete action.
+    pub fn line(&self) -> String {
+        match &self.action {
+            Some(action) => format!("[{}] {} Action: {action}", self.title, self.message),
+            None => format!("[{}] {}", self.title, self.message),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobView {
     /// Advisory only. A log hint never changes admission, inventory or outcome.
@@ -329,6 +406,13 @@ pub struct JobView {
     /// Only a submission receipt carries a disposition. Earlier controllers omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<SubmissionKind>,
+    /// Whether this job reused a result, ran with warm/cold workspace caches,
+    /// or ran completely uncached. Earlier controllers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_status: Option<CacheStatus>,
+    /// Deterministic caching, sizing, placement, and backlog hints for humans and LLMs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optimization_hints: Vec<OptimizationHint>,
     pub id: JobId,
     pub project_id: ProjectId,
     pub project_name: String,
@@ -421,6 +505,8 @@ pub enum WarningCode {
     QueuedTooLong,
     /// An enrolled machine has been out of contact longer than the threshold.
     MachineOffline,
+    /// A project has multiple queued jobs (often same recipe) whose older runs may be superseded.
+    ProjectQueueBacklog,
     /// A code this client does not know yet.
     #[serde(other)]
     Other,
@@ -669,6 +755,9 @@ pub enum FindingKind {
     HighCpu,
     HighMemory,
     TelemetryUnavailable,
+    UncachedBuild,
+    OverreservedResources,
+    ProjectQueueBacklog,
 }
 
 // ------------------------------------------------------------ environments
@@ -785,6 +874,9 @@ pub struct FleetOverview {
     /// controllers omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,
+    /// Fleet-wide optimization hints (such as project queue backlogs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optimization_hints: Vec<OptimizationHint>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -831,6 +923,9 @@ pub struct QueueView {
     pub entries: Vec<QueueEntry>,
     /// Why one session's thirty jobs are not monopolising the pool.
     pub shares: Vec<ProjectShare>,
+    /// Queue-level optimization hints (such as superseded project backlogs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optimization_hints: Vec<OptimizationHint>,
 }
 
 // ------------------------------------------------------------------ events

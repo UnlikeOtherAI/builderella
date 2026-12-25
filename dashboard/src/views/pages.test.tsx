@@ -299,3 +299,78 @@ describe('settings', () => {
     await waitFor(() => expect(screen.queryByText('Copy this token now')).toBeNull());
   });
 });
+
+describe('cache and optimization visibility', () => {
+  it('filters uncached jobs in Needs optimization and shows cache badges', async () => {
+    const data = rawFixtures();
+    data.jobs[0].cache_status = 'uncached';
+    data.jobs[0].optimization_hints = [
+      {
+        code: 'uncached_build',
+        severity: 'warning',
+        title: 'Running without a build cache',
+        message: 'No result cache key or declared caches.',
+        action: 'Add caches in builderella.toml or set cacheable: true.',
+        related_jobs: [],
+      },
+    ];
+    data.jobs[1].cache_status = 'warm_cache';
+    renderApp({ path: '/jobs', fixtures: data });
+    expect(await screen.findByText('No cache')).toBeTruthy();
+    expect(screen.getByText('Warm cache')).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: /^Needs optimization/ }));
+    await waitFor(() => expect(screen.getAllByRole('row').slice(1)).toHaveLength(1));
+  });
+
+  it('shows optimization hints, mounted caches, and over-reserved chips on JobDetail', async () => {
+    const data = rawFixtures();
+    const target = data.jobs.find((j: { phase: string; attempts: unknown[] }) => j.phase === 'finished' && j.attempts.length > 0);
+    target.cache_status = 'warm_cache';
+    target.optimization_hints = [
+      {
+        code: 'overreserved_memory',
+        severity: 'warning',
+        title: 'Memory over-reserved',
+        message: 'Used 12% of 16 GiB reserved.',
+        action: 'Lower memory in builderella.toml.',
+        related_jobs: [],
+      },
+    ];
+    target.attempts[0].reserved = { cpu_milli: 8000, memory_bytes: 16 * 1024 ** 3, disk_bytes: 1024 ** 3 };
+    target.attempts[0].started_at = 1_700_000_000_000;
+    target.attempts[0].exited_at = 1_700_000_060_000;
+    target.attempts[0].usage = {
+      cpu_time_ms: 10_000,
+      memory_current_bytes: 0,
+      memory_peak_bytes: 2 * 1024 ** 3,
+      processes: 0,
+      disk_bytes: 1024 ** 2,
+      warm_caches: ['cargo-target'],
+      cold_caches: ['pnpm-store'],
+    };
+    renderApp({ path: `/jobs/${target.id}`, fixtures: data });
+    expect(await screen.findByText('Optimization opportunities')).toBeTruthy();
+    expect(screen.getByText('Memory over-reserved')).toBeTruthy();
+    expect(screen.getByText('warm: cargo-target')).toBeTruthy();
+    expect(screen.getByText('cold: pnpm-store')).toBeTruthy();
+    expect(screen.getAllByText('Over-reserved')).toHaveLength(2);
+  });
+
+  it('shows queue backlog pruning guidance with clickable job links', async () => {
+    const data = rawFixtures();
+    const olderId = data.queue.entries[0].job.id;
+    data.queue.optimization_hints = [
+      {
+        code: 'project_queue_backlog',
+        severity: 'warning',
+        title: '5 queued builds for atlas / ci',
+        message: 'Multiple queued runs exist for the same recipe.',
+        action: 'Review older queued jobs and cancel superseded ones.',
+        related_jobs: [olderId],
+      },
+    ];
+    renderApp({ path: '/queue', fixtures: data });
+    expect(await screen.findByText('Queue optimization and pruning suggestions')).toBeTruthy();
+    expect(screen.getByText('5 queued builds for atlas / ci')).toBeTruthy();
+  });
+});

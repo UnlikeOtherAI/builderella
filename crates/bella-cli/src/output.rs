@@ -167,6 +167,12 @@ pub fn job_detail(job: &JobView) -> String {
     for warning in &job.warnings {
         lines.push(format!("warning   {}", warning.line()));
     }
+    if let Some(cache_status) = job.cache_status {
+        lines.push(format!("cache     {}", wire_name(&cache_status)));
+    }
+    for hint in &job.optimization_hints {
+        lines.push(format!("optimize  {}", hint.line()));
+    }
     if let Some(outcome) = &job.outcome {
         lines.push(format!("outcome   {}", outcome_text(outcome)));
         if let Some(help) = &job.failure_help {

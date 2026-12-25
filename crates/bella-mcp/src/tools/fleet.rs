@@ -1,6 +1,8 @@
 //! `list_fleet`: a compact view of every machine.
 
-use super::render::{bytes, cpus, message, name, tag, yes_no};
+use super::render::{
+    bytes, cpus, message, name, optimization_hint_value, optimization_hints_schema, tag, yes_no,
+};
 use super::{Call, Output, ToolResult};
 use bella_core::api::MachineView;
 use serde_json::{Map, Value, json};
@@ -93,7 +95,8 @@ pub(super) fn output() -> Value {
                 "items": machine
             },
             "machines_omitted": {"type": "integer"},
-            "warnings": {"type": "array", "items": {"type": "string"}, "description": "Queued jobs that cannot make progress and machines out of contact, each with its fix."}
+            "warnings": {"type": "array", "items": {"type": "string"}, "description": "Queued jobs that cannot make progress and machines out of contact, each with its fix."},
+            "optimization_hints": optimization_hints_schema()
         }
     })
 }
@@ -281,6 +284,19 @@ pub(super) fn list(call: &Call<'_>, _arguments: &Map<String, Value>) -> ToolResu
         .map(|warning| message(&warning.line()))
         .collect();
     lines.extend(warnings.iter().map(|warning| format!("warning: {warning}")));
+    let optimization_hints: Vec<Value> = overview
+        .optimization_hints
+        .iter()
+        .take(super::jobs::MAX_WARNINGS)
+        .map(optimization_hint_value)
+        .collect();
+    for hint in overview
+        .optimization_hints
+        .iter()
+        .take(super::jobs::MAX_WARNINGS)
+    {
+        lines.push(format!("optimization: {}", message(&hint.line())));
+    }
 
     let mut fields = Map::new();
     fields.insert(
@@ -295,6 +311,12 @@ pub(super) fn list(call: &Call<'_>, _arguments: &Map<String, Value>) -> ToolResu
     fields.insert("machines".into(), Value::Array(machines));
     fields.insert("machines_omitted".into(), json!(omitted));
     fields.insert("warnings".into(), json!(warnings));
+    if !optimization_hints.is_empty() {
+        fields.insert(
+            "optimization_hints".into(),
+            Value::Array(optimization_hints),
+        );
+    }
     Ok(Output::new(lines, fields))
 }
 

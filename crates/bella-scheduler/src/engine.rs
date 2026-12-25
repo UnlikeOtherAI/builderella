@@ -739,12 +739,16 @@ impl<'a> Pass<'a> {
             .saturating_sub(load.reserved.disk_bytes);
         if let Some(p) = &load.physical {
             free_cpu = free_cpu.min(p.capacity.cpu_milli.saturating_sub(p.reserved.cpu_milli));
-            free_mem = free_mem.min(
-                p.capacity
-                    .memory_bytes
-                    .saturating_sub(p.reserved.memory_bytes),
-            );
-            free_disk = free_disk.min(p.capacity.disk_bytes.saturating_sub(p.reserved.disk_bytes));
+            if !p.cross_os_guest {
+                free_mem = free_mem.min(
+                    p.capacity
+                        .memory_bytes
+                        .saturating_sub(p.reserved.memory_bytes),
+                );
+                free_disk =
+                    free_disk.min(p.capacity.disk_bytes.saturating_sub(p.reserved.disk_bytes));
+            }
+            free_mem = free_mem.min(p.host_memory_ceiling.saturating_sub(p.all_memory_reserved));
         }
         let free_cpu = free_cpu.saturating_sub(peak.cpu_milli);
         let free_mem = free_mem.saturating_sub(peak.memory_bytes);
@@ -761,25 +765,34 @@ impl<'a> Pass<'a> {
         };
         let own_cpu_cap = scaled_cpu_milli(load.capacity.cpu_milli, load.adaptive_cpu_scale_bps);
         let own_total_cpu = scaled_cpu_milli(load.total_cpu_milli, load.adaptive_cpu_scale_bps);
-        let mut current_cpu_bps = ratio_bps(load.reserved.cpu_milli, own_cpu_cap)
-            .max(ratio_bps(load.live_cpu_used_milli, own_total_cpu));
+        let mut current_load_bps = ratio_bps(load.reserved.cpu_milli, own_cpu_cap)
+            .max(ratio_bps(load.live_cpu_used_milli, own_total_cpu))
+            .max(ratio_bps(
+                load.reserved.memory_bytes,
+                load.capacity.memory_bytes,
+            ));
         if let Some(p) = &load.physical {
             let p_cap = scaled_cpu_milli(p.capacity.cpu_milli, p.adaptive_cpu_scale_bps);
             let p_total = scaled_cpu_milli(p.total_cpu_milli, p.adaptive_cpu_scale_bps);
-            current_cpu_bps = current_cpu_bps
+            current_load_bps = current_load_bps
                 .max(ratio_bps(p.reserved.cpu_milli, p_cap))
-                .max(ratio_bps(p.live_cpu_used_milli, p_total));
+                .max(ratio_bps(p.live_cpu_used_milli, p_total))
+                .max(ratio_bps(p.all_memory_reserved, p.host_memory_ceiling));
+            if !p.cross_os_guest {
+                current_load_bps = current_load_bps
+                    .max(ratio_bps(p.reserved.memory_bytes, p.capacity.memory_bytes));
+            }
         }
         let spillover_bps = u64::from(fleet.state.config.cpu_spillover_bps);
-        let over_spillover = spillover_bps > 0 && current_cpu_bps >= spillover_bps;
-        let saturated_cpu_bps = if over_spillover { current_cpu_bps } else { 0 };
+        let over_spillover = spillover_bps > 0 && current_load_bps >= spillover_bps;
+        let saturated_load_bps = if over_spillover { current_load_bps } else { 0 };
         (
             misses_preference,
             urgent.then_some(Reverse((free_cpu, free_mem))),
             depended_on,
             over_spillover,
             protected,
-            saturated_cpu_bps,
+            saturated_load_bps,
             service_ms,
             Reverse(headroom),
             mi,
@@ -815,20 +828,40 @@ impl<'a> Pass<'a> {
         let mut best: Option<(MachineRankKey, usize)> = None;
         if !urgent && !job.service_ms.is_empty() {
             let mut open = Vec::new();
+            let mut any_open_measured = false;
             for mi in 0..machine_count {
                 if !self.holds.contains_key(&mi) && fleet.can_accept_now(job, mi, &self.loads[mi]) {
                     open.push(mi);
+                    if job.service_ms.contains_key(&fleet.machines[mi].id) {
+                        any_open_measured = true;
+                    }
                 }
             }
-            // Compare forecasts only with like-for-like evidence on every
-            // available candidate. Cold starts retain the existing ordering.
-            let measured = open
-                .iter()
-                .all(|&mi| job.service_ms.contains_key(&fleet.machines[mi].id));
+            // Use measured speed forecasts whenever at least one open candidate
+            // has history; cold candidates inherit the fleet median forecast
+            // across `job.service_ms` so a newly enrolled machine never discards
+            // history for the rest of the fleet and still beats demonstrably
+            // slower machines even while the fastest peer is busy.
+            let fallback_ms = if !any_open_measured {
+                None
+            } else {
+                let mut all_times: Vec<u64> = job.service_ms.values().copied().collect();
+                all_times.sort_unstable();
+                let mid = all_times.len() / 2;
+                let median = if all_times.len() % 2 == 1 {
+                    all_times[mid]
+                } else {
+                    all_times[mid - 1].midpoint(all_times[mid])
+                };
+                Some(median)
+            };
             for mi in open {
-                let svc = measured
-                    .then(|| job.service_ms.get(&fleet.machines[mi].id).copied())
-                    .flatten();
+                let svc = fallback_ms.map(|med| {
+                    job.service_ms
+                        .get(&fleet.machines[mi].id)
+                        .copied()
+                        .unwrap_or(med)
+                });
                 let key = self.machine_rank_key(idx, job, mi, urgent, svc);
                 if best.as_ref().is_none_or(|(b, _)| key < *b) {
                     best = Some((key, mi));
@@ -922,7 +955,17 @@ impl<'a> Pass<'a> {
                 if member.host() == machine.host()
                     && let Some(p) = &mut sibling.physical
                 {
-                    p.reserved.add_assign_saturating(peak);
+                    p.reserved.cpu_milli = p.reserved.cpu_milli.saturating_add(peak.cpu_milli);
+                    for (name, count) in &peak.tokens {
+                        *p.reserved.tokens.entry(name.clone()).or_insert(0) += *count;
+                    }
+                    if !p.cross_os_guest && member.platform.os == machine.platform.os {
+                        p.reserved.memory_bytes =
+                            p.reserved.memory_bytes.saturating_add(peak.memory_bytes);
+                        p.reserved.disk_bytes =
+                            p.reserved.disk_bytes.saturating_add(peak.disk_bytes);
+                    }
+                    p.all_memory_reserved = p.all_memory_reserved.saturating_add(peak.memory_bytes);
                     p.attempts = p.attempts.saturating_add(1);
                 }
             }
@@ -974,10 +1017,22 @@ impl<'a> Pass<'a> {
                 peak.fits_within_sub(
                     &self.loads[mi].capacity,
                     &self.fleet.machines[mi].quarantined,
-                ) && self.loads[mi]
-                    .physical
-                    .as_ref()
-                    .is_none_or(|p| peak.fits_within_sub(&p.capacity, &p.quarantined))
+                ) && self.loads[mi].physical.as_ref().is_none_or(|p| {
+                    let shared_peak = if p.cross_os_guest {
+                        ResourceVector {
+                            cpu_milli: peak.cpu_milli,
+                            memory_bytes: 0,
+                            disk_bytes: 0,
+                            tokens: peak.tokens.clone(),
+                        }
+                    } else {
+                        peak.clone()
+                    };
+                    shared_peak.fits_within_sub(&p.capacity, &p.quarantined)
+                        && peak.memory_bytes
+                            <= p.host_memory_ceiling
+                                .saturating_sub(p.all_memory_quarantined)
+                })
             })
             .min_by_key(|&mi| {
                 let load = &self.loads[mi];

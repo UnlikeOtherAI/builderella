@@ -12,7 +12,7 @@ use crate::{
 };
 use bella_core::UnixMillis;
 use bella_core::api::{
-    AttemptView, EntityKind, JobView, ListJobsQuery, Role, StepView, SubmissionKind,
+    AttemptView, CacheStatus, EntityKind, JobView, ListJobsQuery, Role, StepView, SubmissionKind,
     SubmitJobRequest,
 };
 use bella_core::ids::{Digest, JobId, PrincipalId, ProjectId, SessionId, SnapshotId};
@@ -193,26 +193,48 @@ pub(crate) fn requeue(
 const JOB_VIEW_NO_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
      j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
-     j.environment_id, j.last_event, j.dependency_warnings \
+     j.environment_id, j.last_event, j.dependency_warnings, \
+     (j.result_cache_key IS NOT NULL) AS result_cacheable, \
+     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
      j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
-     j.environment_id, j.last_event, j.dependency_warnings, j.spec \
+     j.environment_id, j.last_event, j.dependency_warnings, \
+     (j.result_cache_key IS NOT NULL) AS result_cacheable, \
+     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
+     j.spec \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 const JOB_VIEW_QUEUED: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
      j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
-     j.environment_id, j.last_event, j.dependency_warnings, j.queued_at \
+     j.environment_id, j.last_event, j.dependency_warnings, \
+     (j.result_cache_key IS NOT NULL) AS result_cacheable, \
+     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
+     j.queued_at \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
+
+fn initial_cache_status(result_cacheable: bool, has_caches: bool) -> CacheStatus {
+    if has_caches {
+        CacheStatus::ColdCache
+    } else if result_cacheable {
+        CacheStatus::ResultCacheable
+    } else {
+        CacheStatus::Uncached
+    }
+}
 
 fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let phase: JobPhase = enumeration(row, 8)?;
+    let result_cacheable = flag(row, 19)?;
+    let has_caches = flag(row, 20)?;
     Ok(JobView {
         failure_help: None,
         submission: None,
+        cache_status: Some(initial_cache_status(result_cacheable, has_caches)),
+        optimization_hints: Vec::new(),
         id: id(row, 0)?,
         project_id: id(row, 1)?,
         project_name: text(row, 2)?,
@@ -239,7 +261,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         dependency_warnings: json(row, 18)?,
         warnings: Vec::new(),
         spec: if with_spec {
-            Some(json(row, 19)?)
+            Some(json(row, 21)?)
         } else {
             None
         },
@@ -361,6 +383,17 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
             quarantine_reason(c, &job_id, &attempt_str)?;
     }
 
+    // Refine cache_status from the latest attempt's actual mounted cache telemetry.
+    for view in views.iter_mut() {
+        if let Some(usage) = view.current_attempt().and_then(|a| a.usage.as_ref()) {
+            if !usage.warm_caches.is_empty() {
+                view.cache_status = Some(CacheStatus::WarmCache);
+            } else if !usage.cold_caches.is_empty() {
+                view.cache_status = Some(CacheStatus::ColdCache);
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -384,7 +417,7 @@ pub(crate) fn queued_views(c: &Ctx<'_>) -> Result<Vec<(bella_core::UnixMillis, J
         c.conn,
         &format!("{JOB_VIEW_QUEUED} WHERE j.phase = 'queued' ORDER BY j.seq"),
         params![],
-        |row| Ok((time(row, 19)?, view_from(row, false)?)),
+        |row| Ok((time(row, 21)?, view_from(row, false)?)),
     )?;
     let mut queued_at = Vec::with_capacity(rows.len());
     let mut views = Vec::with_capacity(rows.len());
@@ -665,6 +698,11 @@ fn submit(
     }
     Ok(JobView {
         submission: Some(SubmissionKind::Created),
+        cache_status: Some(initial_cache_status(
+            cache_key.is_some(),
+            !spec.caches.is_empty(),
+        )),
+        optimization_hints: Vec::new(),
         id: job,
         project_id: project.id,
         project_name: project.name,

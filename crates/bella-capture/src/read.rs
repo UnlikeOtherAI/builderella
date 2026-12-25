@@ -13,13 +13,13 @@ use std::time::SystemTime;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Sig {
     pub len: u64,
-    modified: Option<SystemTime>,
+    pub(crate) modified: Option<SystemTime>,
     /// Device, inode, mode, status-change time: a rename over the path, a
     /// `chmod` or a rewrite that restores the mtime all show up here.
     #[cfg(unix)]
-    inode: (u64, u64, u32, i64, i64),
+    pub(crate) inode: (u64, u64, u32, i64, i64),
     #[cfg(windows)]
-    created: Option<SystemTime>,
+    pub(crate) created: Option<SystemTime>,
 }
 
 impl Sig {

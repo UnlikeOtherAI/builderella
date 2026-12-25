@@ -395,21 +395,84 @@ pub fn submit(
 struct PinnedCapture {
     source: CaptureResult,
     local: bella_store::FsStore,
-    _spool: tempfile::TempDir,
+    _spool: Option<tempfile::TempDir>,
+}
+
+/// Persistent local directory for accelerating repeated captures on this host.
+/// Stores local content-addressed objects (avoiding rewriting tens of thousands
+/// of temp files on every submit) and the stat-to-digest cache.
+fn persistent_capture_cache_dir() -> Option<PathBuf> {
+    if std::env::var_os("BELLA_DISABLE_CAPTURE_CACHE")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".cache")));
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library").join("Caches"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")));
+    #[cfg(not(any(unix, windows)))]
+    let base: Option<PathBuf> = None;
+
+    base.map(|dir| dir.join("builderella").join("capture-cache"))
+}
+
+fn maybe_gc_capture_cache(cache_root: &Path, store: &bella_store::FsStore) {
+    let stamp = cache_root.join("last-gc");
+    let due = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_none_or(|age| age >= std::time::Duration::from_secs(24 * 60 * 60));
+    if !due {
+        return;
+    }
+    let _ = std::fs::write(&stamp, b"");
+    let _ = store.gc(
+        &|_| false,
+        std::time::Duration::from_secs(14 * 24 * 60 * 60),
+    );
 }
 
 fn capture(prepared: &Prepared) -> Result<PinnedCapture, WorkError> {
-    let spool = tempfile::Builder::new()
-        .prefix("bella-capture-")
-        .tempdir()
-        .map_err(|error| WorkError::Local(format!("cannot create a capture spool: {error}")))?;
-    // The spool is deleted once the snapshot is uploaded, so nothing in it
-    // needs to survive a crash; flushing every captured file made submits
-    // of large trees take an hour on Windows.
+    // Flushing every captured file made submits of large trees take an hour on Windows;
+    // objects are content-addressed and re-verified on upload.
     let options = bella_store::StoreOptions {
         durable: false,
         ..bella_store::StoreOptions::default()
     };
+    if let Some(cache_root) = persistent_capture_cache_dir()
+        && let Ok(local) =
+            bella_store::FsStore::open_with(cache_root.join("objects"), options.clone())
+    {
+        let stat_path = cache_root.join("stat-cache-v1.tsv");
+        let captured = bella_capture::capture_with_stat_cache(
+            &prepared.roots,
+            &prepared.capture_policy,
+            &local,
+            None,
+            Some(&stat_path),
+        )
+        .map_err(|error| WorkError::Local(format!("capture failed: {error}")))?;
+        maybe_gc_capture_cache(&cache_root, &local);
+        return Ok(PinnedCapture {
+            source: captured,
+            local,
+            _spool: None,
+        });
+    }
+
+    let spool = tempfile::Builder::new()
+        .prefix("bella-capture-")
+        .tempdir()
+        .map_err(|error| WorkError::Local(format!("cannot create a capture spool: {error}")))?;
     let local = bella_store::FsStore::open_with(spool.path().join("objects"), options)
         .map_err(|error| WorkError::Local(format!("cannot open the capture spool: {error}")))?;
     let captured = bella_capture::capture(&prepared.roots, &prepared.capture_policy, &local, None)
@@ -418,7 +481,7 @@ fn capture(prepared: &Prepared) -> Result<PinnedCapture, WorkError> {
     Ok(PinnedCapture {
         source: captured,
         local,
-        _spool: spool,
+        _spool: Some(spool),
     })
 }
 
@@ -635,6 +698,11 @@ fn publish(
         )
     }));
     warnings.extend(job.warnings.iter().map(bella_core::api::Warning::line));
+    warnings.extend(
+        job.optimization_hints
+            .iter()
+            .map(|h| format!("optimize: {}", h.line())),
+    );
     warnings.extend(
         captured
             .warnings

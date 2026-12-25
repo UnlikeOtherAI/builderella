@@ -11,8 +11,8 @@ use crate::model::{CaptureSection, ProjectSection, Recipe, RecipeFile};
 use crate::text::{self, closest};
 use crate::units;
 use bella_core::job::{
-    CloudMode, CommandSpec, LeaseSpec, Priority, Readiness, ReadinessProbe, RetryClass, StepKind,
-    StepSpec,
+    CacheMount, CacheScope, CloudMode, CommandSpec, LeaseSpec, Priority, Readiness, ReadinessProbe,
+    RetryClass, StepKind, StepSpec,
 };
 use bella_core::platform::{
     CapabilityRequirement, Compatibility, IsolationLevel, PlatformSelector,
@@ -28,6 +28,9 @@ pub const MAIN_STEP: &str = "main";
 
 /// More steps than this in one recipe is refused.
 pub const MAX_STEPS: usize = 256;
+
+/// More workspace cache mounts than this in one recipe is refused.
+pub const MAX_CACHES: usize = 32;
 
 /// How long a service may take to become ready when `ready.timeout` is not set.
 pub const DEFAULT_READY_TIMEOUT_SECS: u64 = 60;
@@ -599,6 +602,7 @@ struct Settings {
     artifacts: Option<Vec<String>>,
     test_reports: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
+    caches: Option<Vec<CacheMount>>,
     shell: Option<Vec<String>>,
     cwd: Option<String>,
 }
@@ -639,6 +643,7 @@ impl Settings {
             lan_only,
             artifacts,
             test_reports,
+            caches,
             shell,
             cwd,
         );
@@ -683,6 +688,11 @@ const STEP_KINDS: [(&str, StepKind); 4] = [
     ("service", StepKind::Service),
     ("test", StepKind::Test),
     ("cleanup", StepKind::Cleanup),
+];
+
+const CACHE_SCOPES: [(&str, CacheScope); 2] = [
+    ("project", CacheScope::Project),
+    ("recipe", CacheScope::Recipe),
 ];
 
 fn settings(ctx: &mut Ctx<'_>, table: &mut Table<'_, '_>) -> Settings {
@@ -731,6 +741,7 @@ fn settings(ctx: &mut Ctx<'_>, table: &mut Table<'_, '_>) -> Settings {
             text::check_glob
         )),
         env: key!("env", env),
+        caches: key!("caches", caches),
         shell: key!("shell", shell),
         cwd: key!("cwd", cwd).flatten(),
     }
@@ -883,6 +894,98 @@ fn env(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<BTreeMap<String, String>>
         text::check_env_name,
         text::check_env_value,
     )
+}
+
+fn cache_paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn caches(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CacheMount>> {
+    let items = elements(ctx, f, "an array of cache mount tables")?;
+    if items.len() > MAX_CACHES {
+        ctx.error(
+            &f.path,
+            format!(
+                "{} cache mounts is more than the {MAX_CACHES} a recipe may declare",
+                items.len()
+            ),
+        );
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut ok = true;
+    for item in &items {
+        let Some(mut table) = as_table(ctx, item) else {
+            ok = false;
+            continue;
+        };
+        let errors = ctx.error_count();
+        let name = match table.take(ctx, "name") {
+            Some(field) => as_str(ctx, &field).and_then(|s| {
+                let res = text::check_name(s, "cache").map(|()| s.to_string());
+                checked(ctx, &field, res)
+            }),
+            None => {
+                ctx.error(&item.path, "missing `name`: logical key for the cache");
+                None
+            }
+        };
+        let path = match table.take(ctx, "path") {
+            Some(field) => as_str(ctx, &field).and_then(|s| {
+                let trimmed = s.strip_suffix('/').unwrap_or(s);
+                let res = text::check_mount(trimmed).and_then(|()| {
+                    if trimmed.contains(':') {
+                        return Err(format!("cache path `{s}` must not contain `:`"));
+                    }
+                    Ok(trimmed.to_string())
+                });
+                checked(ctx, &field, res)
+            }),
+            None => {
+                ctx.error(
+                    &item.path,
+                    "missing `path`: relative workspace directory to persist, such as `target`",
+                );
+                None
+            }
+        };
+        let scope = table
+            .take(ctx, "scope")
+            .and_then(|field| as_choice(ctx, &field, &CACHE_SCOPES))
+            .unwrap_or_default();
+        table.finish(ctx);
+        if ctx.error_count() != errors {
+            ok = false;
+            continue;
+        }
+        let (Some(name), Some(path)) = (name, path) else {
+            ok = false;
+            continue;
+        };
+        if out.iter().any(|other: &CacheMount| other.name == name) {
+            ctx.error(&item.path, format!("cache `{name}` is declared twice"));
+            ok = false;
+            continue;
+        }
+        if let Some(other) = out
+            .iter()
+            .find(|other: &&CacheMount| cache_paths_overlap(&other.path, &path))
+        {
+            ctx.error(
+                &item.path,
+                format!(
+                    "cache path `{path}` overlaps with cache `{}` at `{}`",
+                    other.name, other.path
+                ),
+            );
+            ok = false;
+            continue;
+        }
+        out.push(CacheMount { name, path, scope });
+    }
+    ok.then_some(out)
 }
 
 fn shell(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<String>> {
@@ -1141,6 +1244,7 @@ fn recipe(ctx: &mut Ctx<'_>, name: &str, f: &Field<'_, '_>, defaults: &Settings)
         artifacts: merged.artifacts.unwrap_or_default(),
         test_reports: merged.test_reports.unwrap_or_default(),
         env: merged.env.unwrap_or_default(),
+        caches: merged.caches.unwrap_or_default(),
         environment,
         parallelism: merged.parallelism,
         warnings,

@@ -560,6 +560,9 @@ fn finish_wait(
         if let Some(help) = &job.failure_help {
             ctx.out.note(format!("{} — {}", help.machine, help.message));
         }
+        for hint in &job.optimization_hints {
+            ctx.out.note(format!("optimize: {}", hint.line()));
+        }
     }
     Ok(exit)
 }

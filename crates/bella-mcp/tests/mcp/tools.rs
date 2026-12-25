@@ -1274,3 +1274,63 @@ fn list_fleet_shows_capacity_flags_and_enforcement_strength() {
     assert!(text.contains("NOT connected"), "{text}");
     assert!(text.contains("flags: on_battery, draining"), "{text}");
 }
+
+#[test]
+fn get_job_and_list_fleet_surface_cache_status_and_optimization_hints() {
+    use bella_core::api::{CacheStatus, OptimizationCode, OptimizationHint, OptimizationSeverity};
+
+    let mut f = fixture();
+    let mut job = job_view(&JobId::generate(), JobPhase::Finished);
+    job.outcome = Some(Outcome::Succeeded);
+    job.cache_status = Some(CacheStatus::Uncached);
+    job.optimization_hints = vec![OptimizationHint {
+        code: OptimizationCode::UncachedBuild,
+        severity: OptimizationSeverity::Warning,
+        title: "Running without a build cache".into(),
+        message: "Recipe `test` has no result cache key and no declared `caches` mounts.".into(),
+        action: Some("Add `caches = [...]` in builderella.toml or pass `cacheable: true`.".into()),
+        related_jobs: Vec::new(),
+    }];
+    let id = f.fleet.add_job(job);
+
+    let res = f.client.call_ok("get_job", json!({"job_id": id.as_str()}));
+    let data = structured(&res);
+    assert_eq!(data["cache_status"], "uncached");
+    assert_eq!(data["optimization_hints"][0]["code"], "uncached_build");
+    let body = text(&res);
+    assert!(body.contains("cache: uncached"), "{body}");
+    assert!(
+        body.contains("optimization: [Running without a build cache]"),
+        "{body}"
+    );
+
+    let mut overview = fleet_overview(vec![machine_view("mini", "linux-x86_64")]);
+    overview.optimization_hints = vec![OptimizationHint {
+        code: OptimizationCode::ProjectQueueBacklog,
+        severity: OptimizationSeverity::Warning,
+        title: "3 queued builds for `demo` / `test`".into(),
+        message: format!("Multiple queued runs exist for the same recipe ({id})."),
+        action: Some(
+            "Inspect older queued jobs and cancel superseded runs with `cancel_job`.".into(),
+        ),
+        related_jobs: vec![id.clone()],
+    }];
+    f.fleet.set_fleet(overview);
+
+    let fleet_res = f.client.call_ok("list_fleet", json!({}));
+    let fleet_data = structured(&fleet_res);
+    assert_eq!(
+        fleet_data["optimization_hints"][0]["code"],
+        "project_queue_backlog"
+    );
+    assert_eq!(
+        fleet_data["optimization_hints"][0]["related_jobs"][0],
+        id.as_str()
+    );
+    let fleet_text = text(&fleet_res);
+    assert!(
+        fleet_text.contains("optimization: [3 queued builds for `demo` / `test`]"),
+        "{fleet_text}"
+    );
+    assert!(fleet_text.contains(id.as_str()), "{fleet_text}");
+}

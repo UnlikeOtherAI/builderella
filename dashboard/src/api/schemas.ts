@@ -213,6 +213,71 @@ export const LeaseSpec = z.object({
 });
 export type LeaseSpec = z.infer<typeof LeaseSpec>;
 
+export const CacheScope = openEnum(['recipe', 'project']);
+export type CacheScope = z.infer<typeof CacheScope>;
+
+export const CacheMount = z.object({
+  name: z.string(),
+  path: z.string(),
+  scope: CacheScope.default('recipe'),
+});
+export type CacheMount = z.infer<typeof CacheMount>;
+
+export const CacheStatus = openEnum([
+  'result_hit',
+  'shared_running',
+  'warm_cache',
+  'cold_cache',
+  'result_cacheable',
+  'uncached',
+]);
+export type CacheStatus = z.infer<typeof CacheStatus>;
+
+export const OptimizationSeverity = openEnum(['info', 'warning']);
+export type OptimizationSeverity = z.infer<typeof OptimizationSeverity>;
+
+export const OptimizationCode = openEnum([
+  'uncached_build',
+  'cold_cache_prime',
+  'overreserved_memory',
+  'overreserved_cpu',
+  'single_host_pin',
+  'ad_hoc_heavy_job',
+  'project_queue_backlog',
+]);
+export type OptimizationCode = z.infer<typeof OptimizationCode>;
+
+export const OptimizationHint = z.object({
+  code: OptimizationCode,
+  severity: OptimizationSeverity,
+  title: z.string(),
+  message: z.string(),
+  action: opt(z.string()),
+  related_jobs: list(JobId),
+});
+export type OptimizationHint = z.infer<typeof OptimizationHint>;
+
+export const WarningCode = openEnum([
+  'never_runnable',
+  'no_machine_online',
+  'queued_too_long',
+  'machine_offline',
+  'project_queue_backlog',
+  'other',
+]);
+export type WarningCode = z.infer<typeof WarningCode>;
+
+export const Warning = z.object({
+  code: WarningCode,
+  scope: opt(z.string()),
+  message: z.string(),
+  fix: opt(z.string()),
+  jobs: list(JobId),
+  machines: list(z.string()),
+  since: opt(millis),
+});
+export type Warning = z.infer<typeof Warning>;
+
 export const JobSpec = z.object({
   recipe: z.string(),
   recipe_digest: Digest,
@@ -234,6 +299,7 @@ export const JobSpec = z.object({
   outputs: opt(OutputSpec),
   environment: opt(LeaseSpec),
   env: opt(z.record(z.string(), z.string())),
+  caches: list(CacheMount),
   disconnected_continuation_secs: u64.default(0),
   parallelism: opt(u32),
 });
@@ -354,6 +420,8 @@ export const UsageSummary = z.object({
   memory_peak_bytes: u64,
   processes: u32,
   disk_bytes: u64,
+  warm_caches: list(z.string()),
+  cold_caches: list(z.string()),
 });
 export type UsageSummary = z.infer<typeof UsageSummary>;
 
@@ -410,6 +478,9 @@ export const JobView = z.object({
   outcome: opt(Outcome),
   cleanup: CleanupState,
   cancel_requested: z.boolean(),
+  warnings: list(Warning),
+  cache_status: opt(CacheStatus),
+  optimization_hints: list(OptimizationHint),
   queue_reason: opt(QueueReason),
   envelope: ResourceEnvelope,
   created_at: millis,
@@ -673,6 +744,8 @@ export const FleetOverview = z.object({
   queued: u32,
   running: u32,
   environments: u32,
+  warnings: list(Warning),
+  optimization_hints: list(OptimizationHint),
 });
 export type FleetOverview = z.infer<typeof FleetOverview>;
 
@@ -708,6 +781,7 @@ export type ProjectShare = z.infer<typeof ProjectShare>;
 export const QueueView = z.object({
   entries: z.array(QueueEntry),
   shares: z.array(ProjectShare),
+  optimization_hints: list(OptimizationHint),
 });
 export type QueueView = z.infer<typeof QueueView>;
 

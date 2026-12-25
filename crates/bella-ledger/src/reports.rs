@@ -181,6 +181,80 @@ impl Ledger {
                 attempt_findings(row, c.now.0)
             })?;
             findings.extend(attempts.into_iter().flatten());
+
+            // Flag long-running (>= 15 min) active builds that have neither result caching
+            // nor declared workspace caches so operators and agents can add caching.
+            const UNCACHED_REPORT_MS: i64 = 15 * 60 * 1000;
+            let uncached_running = all_rows(
+                c.conn,
+                "SELECT j.id, p.name AS project, j.recipe, m.name AS machine, a.id AS attempt_id
+                 FROM attempts a
+                 JOIN jobs j ON j.id = a.job_id
+                 JOIN projects p ON p.id = j.project_id
+                 JOIN machines m ON m.id = a.machine_id
+                 WHERE a.held = 1 AND j.environment_id IS NULL AND j.cancel_requested = 0
+                   AND a.started_at IS NOT NULL AND (?1 - a.started_at) >= ?2
+                   AND j.result_cache_key IS NULL
+                   AND (json_type(j.spec, '$.caches') IS NULL OR COALESCE(json_array_length(j.spec, '$.caches'), 0) = 0)
+                 ORDER BY j.seq LIMIT 20",
+                params![c.now.0 as i64, UNCACHED_REPORT_MS],
+                |row| {
+                    Ok(JobFinding {
+                        job_id: id(row, 0)?,
+                        project: text(row, 1)?,
+                        recipe: text(row, 2)?,
+                        machine: text(row, 3)?,
+                        attempt_id: Some(id(row, 4)?),
+                        kind: FindingKind::UncachedBuild,
+                        message: "Running >=15m without result caching (`cacheable=true`) or persistent workspace `caches` in builderella.toml.".into(),
+                    })
+                },
+            )?;
+            findings.extend(uncached_running);
+
+            // Detect queued backlogs of >= 2 jobs for the same (project, recipe) so callers
+            // can decide whether older queued builds are superseded and prunable.
+            let queued_groups = all_rows(
+                c.conn,
+                "SELECT p.name AS project, j.recipe, COUNT(*) AS cnt
+                 FROM jobs j JOIN projects p ON p.id = j.project_id
+                 WHERE j.phase = 'queued' AND j.cancel_requested = 0
+                 GROUP BY j.project_id, j.recipe
+                 HAVING COUNT(*) >= 2
+                 ORDER BY cnt DESC, p.name, j.recipe",
+                params![],
+                |row| Ok((text(row, 0)?, text(row, 1)?, row.get::<_, i64>(2)?)),
+            )?;
+            for (project, recipe, cnt) in queued_groups {
+                let ids = all_rows(
+                    c.conn,
+                    "SELECT j.id FROM jobs j JOIN projects p ON p.id = j.project_id
+                     WHERE j.phase = 'queued' AND j.cancel_requested = 0
+                       AND p.name = ?1 AND j.recipe = ?2
+                     ORDER BY j.created_at ASC, j.seq ASC",
+                    params![&project, &recipe],
+                    |row| id::<bella_core::JobId, _>(row, 0),
+                )?;
+                if let Some(oldest) = ids.first() {
+                    let older: Vec<&str> = ids[..ids.len().saturating_sub(1)]
+                        .iter()
+                        .take(5)
+                        .map(bella_core::JobId::as_str)
+                        .collect();
+                    findings.push(JobFinding {
+                        job_id: oldest.clone(),
+                        project: project.clone(),
+                        recipe: recipe.clone(),
+                        machine: "queue".into(),
+                        attempt_id: None,
+                        kind: FindingKind::ProjectQueueBacklog,
+                        message: format!(
+                            "Project `{project}` has {cnt} queued `{recipe}` jobs. Review whether older jobs ({}) are superseded and cancel obsolete ones with cancel_job.",
+                            older.join(", ")
+                        ),
+                    });
+                }
+            }
             Ok(FleetReports { findings })
         })
     }

@@ -433,6 +433,7 @@ pub fn spec(steps: Vec<StepSpec>) -> JobSpec {
         outputs: OutputSpec::default(),
         environment: None,
         env: BTreeMap::new(),
+        caches: Vec::new(),
         disconnected_continuation_secs: 0,
         parallelism: None,
     }
@@ -1510,10 +1511,16 @@ impl Harness {
         );
     }
 
-    /// Nothing is left in the work root.
+    /// Nothing is left in the work root (excluding the persistent `_caches` root).
     pub fn assert_no_workspaces(&self) {
         let left: Vec<PathBuf> = std::fs::read_dir(self.work_root())
-            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.file_name().and_then(|n| n.to_str()) != Some("_caches"))
+                    .collect()
+            })
             .unwrap_or_default();
         assert!(left.is_empty(), "workspaces left behind: {left:?}");
     }

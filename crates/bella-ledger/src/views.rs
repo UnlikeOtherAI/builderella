@@ -104,6 +104,7 @@ fn queue(c: &Ctx<'_>) -> Result<QueueView> {
     Ok(QueueView {
         entries,
         shares: shares(c)?,
+        optimization_hints: Vec::new(),
     })
 }
 
@@ -165,6 +166,7 @@ impl Ledger {
                 running: u32::try_from(running).unwrap_or(u32::MAX),
                 environments: u32::try_from(environments::live_count(c)?).unwrap_or(u32::MAX),
                 warnings: Vec::new(),
+                optimization_hints: Vec::new(),
             })
         })
     }

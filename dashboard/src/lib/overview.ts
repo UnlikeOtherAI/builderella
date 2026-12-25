@@ -175,6 +175,19 @@ export function attentionItems(fleet: FleetOverview | undefined, queue: QueueVie
       });
     }
   }
+  const seenHints = new Set<string>();
+  for (const hint of [...(fleet?.optimization_hints ?? []), ...(queue?.optimization_hints ?? [])]) {
+    if (hint.severity !== 'warning') continue;
+    const key = `opt/${hint.code}/${hint.title}`;
+    if (seenHints.has(key)) continue;
+    seenHints.add(key);
+    items.push({
+      key,
+      tone: 'warn',
+      text: `${hint.title}: ${hint.message}`,
+      to: hint.code === 'project_queue_backlog' ? '/queue' : '/jobs?show=optimize',
+    });
+  }
   // What only a person can fix comes first; the sort keeps the order within each tone.
   return items.sort((a, b) => (a.tone === 'bad' ? 0 : 1) - (b.tone === 'bad' ? 0 : 1));
 }

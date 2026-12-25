@@ -6,6 +6,7 @@ use crate::cache::ObjectCache;
 use crate::lock::InstanceLock;
 use crate::runner;
 use crate::spool::LogHub;
+use crate::workspace_cache::WorkspaceCachePool;
 use crate::{CACHE_DIR, JOURNAL_FILE, SPOOL_DIR, Tuning, WorkerConfig};
 use bella_contain::{ContainError, Containment, Limits, Scope};
 use bella_core::job::{Outcome, QueueReasonCode};
@@ -171,6 +172,8 @@ pub(crate) struct AttemptHandle {
     /// Why the last cleanup pass could not release the attempt.
     quarantine: Mutex<Option<String>>,
     last_cleanup_try: Mutex<Option<Instant>>,
+    /// Declared workspace cache names (warm, cold) and mounted paths excluded from scratch disk checks.
+    cache_state: Mutex<(Vec<String>, Vec<String>, Vec<PathBuf>)>,
 }
 
 impl AttemptHandle {
@@ -189,7 +192,28 @@ impl AttemptHandle {
             busy: AtomicBool::new(false),
             quarantine: Mutex::new(None),
             last_cleanup_try: Mutex::new(None),
+            cache_state: Mutex::new((Vec::new(), Vec::new(), Vec::new())),
         })
+    }
+
+    pub(crate) fn set_cache_state(
+        &self,
+        warm: Vec<String>,
+        cold: Vec<String>,
+        mounted_paths: Vec<PathBuf>,
+    ) {
+        *self
+            .cache_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (warm, cold, mounted_paths);
+    }
+
+    pub(crate) fn mounted_cache_paths(&self) -> Vec<PathBuf> {
+        self.cache_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .2
+            .clone()
     }
 
     pub(crate) fn id(&self) -> &AttemptId {
@@ -295,6 +319,12 @@ impl AttemptHandle {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         usage.disk_bytes = self.disk_bytes.load(Ordering::SeqCst);
+        let cache_state = self
+            .cache_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        usage.warm_caches = cache_state.0.clone();
+        usage.cold_caches = cache_state.1.clone();
         (usage, sampled_at)
     }
 
@@ -419,6 +449,7 @@ pub(crate) struct Core {
     pub journal: Journal,
     pub containment: Box<dyn Containment>,
     pub cache: Arc<ObjectCache>,
+    pub workspace_caches: Arc<WorkspaceCachePool>,
     pub logs: LogHub,
     /// Events or log bytes are waiting for the connection.
     pub wake: Arc<Notify>,
@@ -490,6 +521,7 @@ impl Core {
             None => bella_contain::native()?,
         };
         let cache = Arc::new(ObjectCache::open(&data_dir.join(CACHE_DIR), remote)?);
+        let workspace_caches = Arc::new(WorkspaceCachePool::new(&work_root));
         let inventory = match hooks.inventory {
             Some(inventory) => inventory,
             None => crate::inventory::build(&data_dir, containment.as_ref(), &worker_version),
@@ -509,6 +541,7 @@ impl Core {
             journal,
             containment,
             cache,
+            workspace_caches,
             logs,
             wake,
             heartbeat_wake: Arc::new(Notify::new()),
@@ -1042,6 +1075,7 @@ impl Core {
                 .is_ok()
         {
             let cache = self.cache.clone();
+            let workspace_caches = self.workspace_caches.clone();
             let retention = self.tuning.cache_retention;
             let running = self.cache_gc_running.clone();
             let spawned = std::thread::Builder::new()
@@ -1050,6 +1084,7 @@ impl Core {
                     if let Err(error) = cache.gc(retention) {
                         tracing::warn!(%error, "object cache collection failed");
                     }
+                    workspace_caches.gc(retention);
                     running.store(false, Ordering::Release);
                 });
             if spawned.is_err() {
@@ -1057,6 +1092,7 @@ impl Core {
                 if let Err(error) = self.cache.gc(self.tuning.cache_retention) {
                     tracing::warn!(%error, "object cache collection failed");
                 }
+                self.workspace_caches.gc(self.tuning.cache_retention);
             }
         }
     }
@@ -2086,6 +2122,7 @@ pub(crate) mod tests_support {
                 outputs: OutputSpec::default(),
                 environment: None,
                 env: BTreeMap::new(),
+                caches: vec![],
                 disconnected_continuation_secs: 0,
                 parallelism: None,
             },

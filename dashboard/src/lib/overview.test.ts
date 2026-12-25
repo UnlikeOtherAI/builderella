@@ -106,7 +106,7 @@ describe('attentionItems', () => {
 describe('headline numbers', () => {
   it('finds the longest wait', () => {
     expect(longestWait(data().queue)!.job.recipe).toBe('lint');
-    expect(longestWait({ entries: [], shares: [] })).toBeUndefined();
+    expect(longestWait({ entries: [], shares: [], optimization_hints: [] })).toBeUndefined();
   });
 
   it('counts failures since a time, and says when the list may not reach back far enough', () => {

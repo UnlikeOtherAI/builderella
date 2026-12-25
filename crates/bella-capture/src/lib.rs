@@ -61,6 +61,7 @@ mod error;
 mod git;
 mod pattern;
 mod read;
+mod stat_cache;
 #[cfg(test)]
 mod tests;
 
@@ -72,7 +73,7 @@ use bella_core::snapshot::{Consistency, Manifest, SnapshotMeta};
 use bella_core::store::ObjectStore;
 use bella_core::time::{Clock, SystemClock};
 use std::any::Any;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One local directory and where it is materialized in the source set.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,4 +256,22 @@ pub fn capture_with_clock(
         clock,
         &engine::Tuning::default(),
     )
+}
+
+/// [`capture`] accelerated by a persistent local stat-to-digest cache at
+/// `stat_cache_path` (when `Some`). Unchanged files whose signature matches
+/// and whose object already exists in `store` skip re-reading and re-hashing
+/// while preserving full end-of-pass tree verification.
+pub fn capture_with_stat_cache(
+    roots: &[RootSpec],
+    policy: &CapturePolicy,
+    store: &dyn ObjectStore,
+    barrier: Option<&dyn CaptureBarrier>,
+    stat_cache_path: Option<&Path>,
+) -> Result<CaptureResult, CaptureError> {
+    let tuning = engine::Tuning {
+        stat_cache_path,
+        ..engine::Tuning::default()
+    };
+    engine::run(roots, policy, store, barrier, &SystemClock, &tuning)
 }
