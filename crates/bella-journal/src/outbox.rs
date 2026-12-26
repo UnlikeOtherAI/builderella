@@ -150,6 +150,16 @@ impl JournalTx<'_> {
         Ok(inserted == 1)
     }
 
+    /// Fast read-only pre-check for [`Self::prune`] using `commands_by_age`.
+    pub(crate) fn has_prunable_commands(&self, now: UnixMillis, keep: Duration) -> Result<bool> {
+        let found = self.one(
+            "SELECT 1 FROM commands WHERE recorded_at < ?1 LIMIT 1",
+            params![time_to_db(now.minus(keep))],
+            |_| Ok(()),
+        )?;
+        Ok(found.is_some())
+    }
+
     /// Forgets command results recorded more than `keep` before `now` and
     /// returns how many were removed. `keep` has to outlast the longest
     /// time the controller may still retransmit a command.

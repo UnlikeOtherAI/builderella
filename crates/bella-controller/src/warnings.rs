@@ -12,7 +12,7 @@ use bella_core::ids::JobId;
 use bella_core::job::{JobPhase, QueueReason, QueueReasonCode as Code};
 use bella_core::machine::{AvailabilityFlag, MachineLifecycle, MachineProfile};
 use bella_core::platform::CapabilityState;
-use bella_ledger::{Ledger, LedgerError};
+use bella_ledger::QueuedWarningSummary;
 use std::time::Duration;
 
 /// When waiting turns into a warning.
@@ -140,18 +140,18 @@ fn only_offline(reason: &QueueReason) -> Option<Vec<String>> {
     (!offline.is_empty()).then_some(offline)
 }
 
-/// Warnings about one job. `reason` overrides the job's stored queue
-/// reason, for a receipt written before the first scheduling pass.
-pub(crate) fn for_job(
-    job: &JobView,
+fn for_queued_fields(
+    id: &JobId,
+    is_queued: bool,
+    cancel_requested: bool,
+    created_at: UnixMillis,
     reason: Option<&QueueReason>,
     now: UnixMillis,
     thresholds: &WarningThresholds,
 ) -> Vec<Warning> {
-    if job.phase != JobPhase::Queued || job.cancel_requested {
+    if !is_queued || cancel_requested {
         return Vec::new();
     }
-    let reason = reason.or(job.queue_reason.as_ref());
     if let Some(reason) = reason {
         if reason.code == Code::NoCompatibleMachine {
             // The scheduler's reason opens with "none of the N enrolled
@@ -164,8 +164,8 @@ pub(crate) fn for_job(
             return vec![job_warning(
                 WarningCode::NeverRunnable,
                 format!("no machine can ever run this job as submitted: {detail}"),
-                never_runnable_fix(reason, &job.id),
-                job.created_at,
+                never_runnable_fix(reason, id),
+                created_at,
             )];
         }
         if let Some(offline) = only_offline(reason) {
@@ -179,13 +179,13 @@ pub(crate) fn for_job(
                     "start the worker on {}, or resubmit the job so another machine may take it",
                     offline.join(" or ")
                 ),
-                job.created_at,
+                created_at,
             );
             warning.machines = offline;
             return vec![warning];
         }
     }
-    let waited = now.since(job.created_at);
+    let waited = now.since(created_at);
     if waited < thresholds.queued {
         return Vec::new();
     }
@@ -196,34 +196,52 @@ pub(crate) fn for_job(
         WarningCode::QueuedTooLong,
         format!("queued for {}: {why}", duration(waited)),
         format!(
-            "read every machine's blocker with `bella explain {}` (explain_queue over MCP); \
+            "read every machine's blocker with `bella explain {id}` (explain_queue over MCP); \
              free or add capacity, or lower the job's request",
-            job.id
         ),
-        job.created_at,
+        created_at,
     )]
+}
+
+/// Warnings about one job. `reason` overrides the job's stored queue
+/// reason, for a receipt written before the first scheduling pass.
+pub(crate) fn for_job(
+    job: &JobView,
+    reason: Option<&QueueReason>,
+    now: UnixMillis,
+    thresholds: &WarningThresholds,
+) -> Vec<Warning> {
+    for_queued_fields(
+        &job.id,
+        job.phase == JobPhase::Queued,
+        job.cancel_requested,
+        job.created_at,
+        reason.or(job.queue_reason.as_ref()),
+        now,
+        thresholds,
+    )
+}
+
+/// Warnings about one lightweight queued-job summary.
+pub(crate) fn for_summary(
+    job: &QueuedWarningSummary,
+    now: UnixMillis,
+    thresholds: &WarningThresholds,
+) -> Vec<Warning> {
+    for_queued_fields(
+        &job.id,
+        true,
+        job.cancel_requested,
+        job.created_at,
+        job.queue_reason.as_ref(),
+        now,
+        thresholds,
+    )
 }
 
 /// Replace a job view's warnings with the current ones.
 pub(crate) fn annotate(job: &mut JobView, now: UnixMillis, thresholds: &WarningThresholds) {
     job.warnings = for_job(job, None, now, thresholds);
-}
-
-/// Fleet warnings from the ledger as it is now.
-pub(crate) fn fleet(
-    ledger: &Ledger,
-    skip: Option<&JobId>,
-    now: UnixMillis,
-    thresholds: &WarningThresholds,
-) -> Result<Vec<Warning>, LedgerError> {
-    let queued: Vec<JobView> = ledger
-        .queue_view()?
-        .entries
-        .into_iter()
-        .map(|entry| entry.job)
-        .collect();
-    let machines = ledger.machine_views()?;
-    Ok(for_fleet(&queued, &machines, skip, now, thresholds))
 }
 
 /// A machine that should be connected and has not been heard from for at
@@ -271,6 +289,7 @@ fn listed(names: &[String]) -> String {
 /// Fleet warnings: queued jobs grouped by what holds them, then machines
 /// out of contact. `skip` leaves one job out, for a receipt that already
 /// carries that job's own warnings.
+#[cfg(test)]
 pub(crate) fn for_fleet(
     queued: &[JobView],
     machines: &[MachineView],
@@ -278,10 +297,38 @@ pub(crate) fn for_fleet(
     now: UnixMillis,
     thresholds: &WarningThresholds,
 ) -> Vec<Warning> {
-    let mut groups: Vec<(WarningCode, Vec<&JobView>, UnixMillis)> = Vec::new();
-    for job in queued.iter().filter(|job| Some(&job.id) != skip) {
-        for warning in for_job(job, None, now, thresholds) {
-            let since = warning.since.unwrap_or(job.created_at);
+    let (warnings, _) = for_fleet_inner(queued, machines, skip, now, thresholds, |job| {
+        for_job(job, None, now, thresholds)
+    });
+    warnings
+}
+
+/// Fleet warnings plus queue-backlog optimization hints computed from
+/// lightweight `QueuedWarningSummary` rows in one pass.
+pub(crate) fn for_fleet_summaries(
+    queued: &[QueuedWarningSummary],
+    machines: &[MachineView],
+    skip: Option<&JobId>,
+    now: UnixMillis,
+    thresholds: &WarningThresholds,
+) -> (Vec<Warning>, Vec<bella_core::api::OptimizationHint>) {
+    for_fleet_inner(queued, machines, skip, now, thresholds, |job| {
+        for_summary(job, now, thresholds)
+    })
+}
+
+fn for_fleet_inner<T: crate::optimize::QueuedSummary>(
+    queued: &[T],
+    machines: &[MachineView],
+    skip: Option<&JobId>,
+    now: UnixMillis,
+    thresholds: &WarningThresholds,
+    job_warnings: impl Fn(&T) -> Vec<Warning>,
+) -> (Vec<Warning>, Vec<bella_core::api::OptimizationHint>) {
+    let mut groups: Vec<(WarningCode, Vec<&T>, UnixMillis)> = Vec::new();
+    for job in queued.iter().filter(|job| Some(job.job_id()) != skip) {
+        for warning in job_warnings(job) {
+            let since = warning.since.unwrap_or(job.created_at());
             match groups.iter_mut().find(|(code, ..)| *code == warning.code) {
                 Some((_, jobs, oldest)) => {
                     jobs.push(job);
@@ -299,9 +346,9 @@ pub(crate) fn for_fleet(
             .map(|job| {
                 format!(
                     "{} ({}, {})",
-                    job.id,
-                    job.project_name,
-                    duration(now.since(job.created_at))
+                    job.job_id(),
+                    job.project_name(),
+                    duration(now.since(job.created_at()))
                 )
             })
             .collect();
@@ -322,7 +369,7 @@ pub(crate) fn for_fleet(
             fix: Some(
                 "each job's own warning (`bella job <id>` or get_job) says what to change".into(),
             ),
-            jobs: jobs.iter().map(|job| job.id.clone()).collect(),
+            jobs: jobs.iter().map(|job| job.job_id().clone()).collect(),
             machines: Vec::new(),
             since: Some(since),
         });
@@ -365,7 +412,7 @@ pub(crate) fn for_fleet(
             since: offline.iter().filter_map(|(m, _)| m.last_seen_at).min(),
         });
     }
-    let (_, backlog_warnings) = crate::optimize::queue_backlog(queued, now);
+    let (backlog_hints, backlog_warnings) = crate::optimize::queue_backlog_items(queued, now);
     warnings.extend(backlog_warnings);
 
     if let Some(drift) = version_drift_warning(machines, crate::http::CONTROLLER_VERSION) {
@@ -374,7 +421,7 @@ pub(crate) fn for_fleet(
     if let Some(unhealthy) = unhealthy_capabilities_warning(machines) {
         warnings.push(unhealthy);
     }
-    warnings
+    (warnings, backlog_hints)
 }
 
 /// True when a connected worker reports a different release/build version than

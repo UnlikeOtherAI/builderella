@@ -3,7 +3,7 @@
 
 import { memo, useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router';
-import { useJobs, useNow } from '../api/hooks';
+import { useAdaptiveNow, useJobs, useNow } from '../api/hooks';
 import type { JobView } from '../api/schemas';
 import { JobLink, JobStatus } from '../components/bits';
 import { CacheBadge, needsOptimization } from '../components/OptimizationBits';
@@ -212,7 +212,7 @@ function LiveWaiting({ since }: { since: number }) {
 }
 
 function LiveAgo({ at }: { at: number }) {
-  const now = useNow(1000);
+  const now = useAdaptiveNow(at);
   return <Ago at={at} now={now} />;
 }
 
@@ -242,6 +242,37 @@ function durationCell(job: JobView) {
   return <span>{formatDuration(Math.max(end - started, 0))}</span>;
 }
 
+const JobRow = memo(function JobRow({ job }: { job: JobView }) {
+  const attempt = currentAttempt(job);
+  return (
+    <tr>
+      <td data-label="Status">
+        <JobStatus job={job} />
+      </td>
+      <td data-label="Job">
+        <JobLink id={job.id} recipe={job.recipe} />
+      </td>
+      <td data-label="Cache">
+        <CacheBadge status={job.cache_status} hints={job.optimization_hints} />
+      </td>
+      <td data-label="Project">{job.project_name}</td>
+      <td data-label="Machine">
+        {attempt ? (
+          <Link to={`/machines/${attempt.machine_id}`}>{attempt.machine_name}</Link>
+        ) : (
+          <span className="muted">—</span>
+        )}
+      </td>
+      <td data-label="Started" className="nowrap">
+        {startedCell(job)}
+      </td>
+      <td data-label="Duration" className="nowrap">
+        {durationCell(job)}
+      </td>
+    </tr>
+  );
+});
+
 const JobTable = memo(function JobTable({ jobs }: { jobs: JobView[] }) {
   return (
     <div className="table-wrap">
@@ -258,36 +289,9 @@ const JobTable = memo(function JobTable({ jobs }: { jobs: JobView[] }) {
           </tr>
         </thead>
         <tbody>
-          {jobs.map((job) => {
-            const attempt = currentAttempt(job);
-            return (
-              <tr key={job.id}>
-                <td data-label="Status">
-                  <JobStatus job={job} />
-                </td>
-                <td data-label="Job">
-                  <JobLink id={job.id} recipe={job.recipe} />
-                </td>
-                <td data-label="Cache">
-                  <CacheBadge status={job.cache_status} hints={job.optimization_hints} />
-                </td>
-                <td data-label="Project">{job.project_name}</td>
-                <td data-label="Machine">
-                  {attempt ? (
-                    <Link to={`/machines/${attempt.machine_id}`}>{attempt.machine_name}</Link>
-                  ) : (
-                    <span className="muted">—</span>
-                  )}
-                </td>
-                <td data-label="Started" className="nowrap">
-                  {startedCell(job)}
-                </td>
-                <td data-label="Duration" className="nowrap">
-                  {durationCell(job)}
-                </td>
-              </tr>
-            );
-          })}
+          {jobs.map((job) => (
+            <JobRow key={job.id} job={job} />
+          ))}
         </tbody>
       </table>
     </div>

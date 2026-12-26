@@ -6,10 +6,11 @@
 //! canonical manifest: identical trees share an id regardless of branch,
 //! machine or capture time, which live in [`SnapshotMeta`] instead.
 
-use crate::ids::{Digest, SnapshotId};
+use crate::ids::{Digest, DigestWriter, SnapshotId};
 use crate::time::UnixMillis;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use unicode_normalization::UnicodeNormalization;
 
@@ -227,6 +228,13 @@ pub fn resolve_symlinks(
     {
         return Ok(Vec::new());
     }
+    let strictly_sorted = root
+        .entries
+        .windows(2)
+        .all(|w| w[0].path().as_bytes() < w[1].path().as_bytes());
+    if strictly_sorted {
+        return resolve_symlinks_sorted(root, budget);
+    }
     let index: BTreeMap<&str, &Entry> = root
         .entries
         .iter()
@@ -249,6 +257,108 @@ pub fn resolve_symlinks(
         }
     }
     Ok(destinations)
+}
+
+fn resolve_symlinks_sorted(
+    root: &RootManifest,
+    budget: &mut u64,
+) -> Result<Vec<LinkDestination>, SymlinkFault> {
+    let mut destinations = Vec::new();
+    for entry in &root.entries {
+        let Entry::Symlink { path, target } = entry else {
+            continue;
+        };
+        match follow_sorted(&root.entries, path, target, budget) {
+            Followed::To(destination) => destinations.push(destination),
+            Followed::Escapes => {
+                return Err(SymlinkFault::Escapes {
+                    path: path.clone(),
+                    target: target.clone(),
+                });
+            }
+            Followed::OutOfBudget => return Err(SymlinkFault::TooComplex { path: path.clone() }),
+        }
+    }
+    Ok(destinations)
+}
+
+fn find_sorted<'a>(entries: &'a [Entry], path: &mut String) -> Option<Found<'a>> {
+    if let Ok(idx) = entries.binary_search_by(|e| e.path().as_bytes().cmp(path.as_bytes())) {
+        return match &entries[idx] {
+            Entry::Dir { .. } => Some(Found::Dir),
+            Entry::File { .. } => Some(Found::File),
+            Entry::Symlink { target, .. } => Some(Found::Link(target)),
+        };
+    }
+    path.push('/');
+    let pos = entries.partition_point(|e| e.path().as_bytes() < path.as_bytes());
+    let implied = entries
+        .get(pos)
+        .is_some_and(|below| below.path().starts_with(path.as_str()));
+    path.pop();
+    implied.then_some(Found::Dir)
+}
+
+fn follow_sorted(entries: &[Entry], link: &str, target: &str, budget: &mut u64) -> Followed {
+    let mut current = match link.rfind('/') {
+        Some(end) => link[..end].to_string(),
+        None => String::new(),
+    };
+    let mut pending = vec![target.split('/')];
+    let mut hops = 0;
+    loop {
+        let Some(components) = pending.last_mut() else {
+            return Followed::To(LinkDestination::Dir);
+        };
+        let Some(component) = components.next() else {
+            pending.pop();
+            continue;
+        };
+        let cost = 1 + (current.len() + component.len()) as u64 / STEP_BYTES;
+        if *budget < cost {
+            *budget = 0;
+            return Followed::OutOfBudget;
+        }
+        *budget -= cost;
+        match component {
+            "" | "." => {}
+            ".." => {
+                if current.is_empty() {
+                    return Followed::Escapes;
+                }
+                current.truncate(current.rfind('/').unwrap_or(0));
+            }
+            name => {
+                let parent_len = current.len();
+                if !current.is_empty() {
+                    current.push('/');
+                }
+                current.push_str(name);
+                match find_sorted(entries, &mut current) {
+                    None => return Followed::To(LinkDestination::Missing),
+                    Some(Found::Dir) => {}
+                    Some(Found::File) => {
+                        let ends_here = pending
+                            .iter()
+                            .all(|rest| rest.clone().all(|part| matches!(part, "" | ".")));
+                        return Followed::To(if ends_here {
+                            LinkDestination::File
+                        } else {
+                            LinkDestination::Missing
+                        });
+                    }
+                    Some(Found::Link(target)) => {
+                        hops += 1;
+                        if hops > MAX_LINK_HOPS {
+                            return Followed::To(LinkDestination::Loop);
+                        }
+                        current.truncate(parent_len);
+                        pending.push(target.split('/'));
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum Followed {
@@ -361,11 +471,13 @@ fn follow(index: &BTreeMap<&str, &Entry>, link: &str, target: &str, budget: &mut
 /// superscript digits `¹`, `²`, `³`.
 pub fn windows_incompatibility(path: &str) -> Option<String> {
     for component in path.split('/') {
-        let illegal = |c: &char| {
-            matches!(*c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\') || (*c as u32) < 32
-        };
-        if let Some(bad) = component.chars().find(illegal) {
-            return Some(format!("`{component}` contains `{}`", bad.escape_default()));
+        if let Some(&bad) = component.as_bytes().iter().find(|&&b| {
+            matches!(b, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*' | b'\\') || b < 32
+        }) {
+            return Some(format!(
+                "`{component}` contains `{}`",
+                char::from(bad).escape_default()
+            ));
         }
         if component.ends_with('.') || component.ends_with(' ') {
             return Some(format!("`{component}` ends with a dot or space"));
@@ -383,42 +495,94 @@ fn is_windows_device_name(component: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or("")
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    match stem.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
-        other => ["COM", "LPT"].iter().any(|port| {
-            other.strip_prefix(port).is_some_and(|number| {
-                let mut chars = number.chars();
-                matches!(
-                    (chars.next(), chars.next()),
-                    (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
-                )
-            })
-        }),
+        .trim_end_matches(' ');
+    let b = stem.as_bytes();
+    match b.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+                && b[3].is_ascii_digit()
+        }
+        5 => {
+            (b[..3].eq_ignore_ascii_case(b"COM") || b[..3].eq_ignore_ascii_case(b"LPT"))
+                && b[3] == 0xC2
+                && matches!(b[4], 0xB9 | 0xB2 | 0xB3)
+        }
+        6 => stem.eq_ignore_ascii_case("CONIN$"),
+        7 => stem.eq_ignore_ascii_case("CONOUT$"),
+        _ => false,
+    }
+}
+
+/// Borrowed or owned collision key without allocating for lowercase ASCII paths.
+#[inline]
+pub fn collision_key_cow(path: &str) -> Cow<'_, str> {
+    if path.is_ascii() {
+        if path.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(path.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(path)
+        }
+    } else {
+        Cow::Owned(path.nfc().collect::<String>().to_lowercase())
     }
 }
 
 /// Key under which two paths collide on a case-insensitive or
 /// normalization-insensitive filesystem (default macOS and Windows volumes).
 pub fn collision_key(path: &str) -> String {
-    path.nfc().collect::<String>().to_lowercase()
+    collision_key_cow(path).into_owned()
 }
 
 /// Pairs of distinct paths that would be the same file on a
 /// case-insensitive or Unicode-normalizing filesystem.
 pub fn find_collisions<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
-    let mut seen: BTreeMap<String, &'a str> = BTreeMap::new();
+    let iter = paths.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut seen: HashMap<Cow<'a, str>, &'a str> = HashMap::with_capacity(lower);
     let mut collisions = Vec::new();
-    for path in paths {
-        if let Some(first) = seen.insert(collision_key(path), path)
-            && first != path
-        {
-            collisions.push((first.to_string(), path.to_string()));
-            seen.insert(collision_key(path), first);
+    for path in iter {
+        let key = collision_key_cow(path);
+        match seen.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(path);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let first = *slot.get();
+                if first != path {
+                    collisions.push((first.to_string(), path.to_string()));
+                }
+            }
         }
     }
     collisions
+}
+
+/// Whether any two distinct paths in `paths` collide on a case-insensitive or
+/// Unicode-normalizing filesystem. Short-circuits on the first collision.
+pub fn has_collisions<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    let iter = paths.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut seen: HashMap<Cow<'a, str>, &'a str> = HashMap::with_capacity(lower);
+    for path in iter {
+        let key = collision_key_cow(path);
+        match seen.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(path);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                if *slot.get() != path {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 impl RootManifest {
@@ -447,7 +611,51 @@ impl Manifest {
     }
 
     pub fn id(&self) -> SnapshotId {
-        SnapshotId(Digest::of_bytes(&self.canonical_bytes()))
+        /// Stack-buffered adapter so `serde_json::to_writer` feeds full chunks
+        /// into SHA-256 instead of invoking `Sha256::update` on 1-byte punctuation
+        /// slices, while keeping heap allocation at zero.
+        struct BufferedDigest {
+            inner: DigestWriter,
+            buf: [u8; 4096],
+            len: usize,
+        }
+        impl std::io::Write for BufferedDigest {
+            #[inline]
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if data.len() > self.buf.len() - self.len {
+                    if self.len > 0 {
+                        self.inner.update(&self.buf[..self.len]);
+                        self.len = 0;
+                    }
+                    if data.len() >= self.buf.len() {
+                        self.inner.update(data);
+                        return Ok(data.len());
+                    }
+                }
+                self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+                self.len += data.len();
+                Ok(data.len())
+            }
+
+            #[inline]
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.len > 0 {
+                    self.inner.update(&self.buf[..self.len]);
+                    self.len = 0;
+                }
+                Ok(())
+            }
+        }
+        let mut writer = BufferedDigest {
+            inner: DigestWriter::new(),
+            buf: [0u8; 4096],
+            len: 0,
+        };
+        serde_json::to_writer(&mut writer, self).expect("a manifest always serializes");
+        if writer.len > 0 {
+            writer.inner.update(&writer.buf[..writer.len]);
+        }
+        SnapshotId(writer.inner.finish().0)
     }
 
     pub fn file_count(&self) -> u64 {
@@ -471,14 +679,28 @@ impl Manifest {
 
     /// Every distinct content digest the manifest references.
     pub fn digests(&self) -> BTreeSet<Digest> {
+        self.digest_refs().cloned().collect()
+    }
+
+    /// Borrowed iterator over every file digest in entry order (may contain duplicates).
+    pub fn digest_refs(&self) -> impl Iterator<Item = &Digest> {
         self.roots
             .iter()
             .flat_map(|r| &r.entries)
             .filter_map(|e| match e {
-                Entry::File { digest, .. } => Some(digest.clone()),
+                Entry::File { digest, .. } => Some(digest),
                 _ => None,
             })
-            .collect()
+    }
+
+    /// Distinct borrowed content digests using a hash set instead of a B-tree.
+    pub fn unique_digest_refs(&self) -> HashSet<&Digest> {
+        let cap = self.roots.iter().map(|r| r.entries.len()).sum();
+        let mut set = HashSet::with_capacity(cap);
+        for d in self.digest_refs() {
+            set.insert(d);
+        }
+        set
     }
 
     /// The step budget [`validate`](Self::validate) grants for following this
@@ -536,23 +758,28 @@ impl Manifest {
                 return Err(mount_err("mounts are not sorted and unique".into()));
             }
             for other in &self.roots {
-                if other.mount != root.mount && root.mount.starts_with(&format!("{}/", other.mount))
+                if other.mount != root.mount
+                    && root
+                        .mount
+                        .strip_prefix(other.mount.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
                 {
                     return Err(mount_err(format!("nested inside mount `{}`", other.mount)));
                 }
             }
             root.validate_entries()?;
-            let followed = resolve_symlinks(root, &mut budget).map_err(|fault| match fault {
-                SymlinkFault::Escapes { path, target } => ManifestError::SymlinkEscapes {
-                    mount: root.mount.clone(),
-                    path,
-                    target,
-                },
-                SymlinkFault::TooComplex { path } => ManifestError::SymlinksTooComplex {
-                    mount: root.mount.clone(),
-                    path,
-                },
-            })?;
+            let followed =
+                resolve_symlinks_sorted(root, &mut budget).map_err(|fault| match fault {
+                    SymlinkFault::Escapes { path, target } => ManifestError::SymlinkEscapes {
+                        mount: root.mount.clone(),
+                        path,
+                        target,
+                    },
+                    SymlinkFault::TooComplex { path } => ManifestError::SymlinksTooComplex {
+                        mount: root.mount.clone(),
+                        path,
+                    },
+                })?;
             destinations.push(followed);
         }
         Ok(destinations)
@@ -562,8 +789,11 @@ impl Manifest {
 impl RootManifest {
     fn validate_entries(&self) -> Result<(), ManifestError> {
         let mut previous: Option<&str> = None;
-        // Paths that are files or links and therefore cannot contain children.
-        let mut leaves: BTreeSet<&str> = BTreeSet::new();
+        // Stack of active file/symlink ancestors in strict byte-sorted order.
+        // Because entries are validated to be strictly increasing by bytes,
+        // any leaf `L` stays on the stack until an entry no longer starts with
+        // `L` (which can only occur after all `L/...` entries).
+        let mut open_leaves: Vec<&str> = Vec::with_capacity(16);
         for entry in &self.entries {
             let path = entry.path();
             validate_rel_path(path).map_err(|reason| ManifestError::Path {
@@ -574,6 +804,18 @@ impl RootManifest {
                 return Err(ManifestError::Unsorted(path.to_string()));
             }
             previous = Some(path);
+            while let Some(&top) = open_leaves.last() {
+                if path.starts_with(top) {
+                    if path.as_bytes().get(top.len()) == Some(&b'/') {
+                        return Err(ManifestError::FileUsedAsDirectory {
+                            file: top.to_string(),
+                            child: path.to_string(),
+                        });
+                    }
+                    break;
+                }
+                open_leaves.pop();
+            }
             match entry {
                 Entry::Symlink { target, .. } => {
                     validate_symlink(path, target).map_err(|reason| ManifestError::Symlink {
@@ -581,26 +823,12 @@ impl RootManifest {
                         target: target.clone(),
                         reason,
                     })?;
-                    leaves.insert(path);
+                    open_leaves.push(path);
                 }
                 Entry::File { .. } => {
-                    leaves.insert(path);
+                    open_leaves.push(path);
                 }
                 Entry::Dir { .. } => {}
-            }
-        }
-        for entry in &self.entries {
-            let path = entry.path();
-            let mut end = 0;
-            while let Some(offset) = path[end..].find('/') {
-                end += offset;
-                if leaves.contains(&path[..end]) {
-                    return Err(ManifestError::FileUsedAsDirectory {
-                        file: path[..end].to_string(),
-                        child: path.to_string(),
-                    });
-                }
-                end += 1;
             }
         }
         Ok(())

@@ -346,15 +346,13 @@ impl AttemptLogs {
     /// bytes discarded after log truncation, and excluding `[builderella]` system notes).
     pub(crate) fn step_output_bytes(&self, step: &str) -> u64 {
         let inner = self.lock();
-        let stdout = inner
-            .streams
-            .get(&(step.to_string(), LogStream::Stdout))
-            .map_or(0, |stream| stream.received);
-        let stderr = inner
-            .streams
-            .get(&(step.to_string(), LogStream::Stderr))
-            .map_or(0, |stream| stream.received);
-        stdout.saturating_add(stderr)
+        let mut total = 0u64;
+        for ((name, kind), stream) in &inner.streams {
+            if name == step && matches!(kind, LogStream::Stdout | LogStream::Stderr) {
+                total = total.saturating_add(stream.received);
+            }
+        }
+        total
     }
 
     /// Stop accepting output and close the segment files.
@@ -456,6 +454,190 @@ impl AttemptLogs {
         let mut data = vec![0u8; len];
         file.read_exact(&mut data).ok()?;
         Some(data)
+    }
+
+    /// Collect streams in this attempt that have unsent bytes and need their
+    /// produced/truncated state committed to the journal before reading chunks.
+    fn collect_pending_journal(&self, out: &mut Vec<(AttemptId, StreamKey, Option<u64>, bool)>) {
+        let inner = self.lock();
+        for (key, stream) in &inner.streams {
+            if !stream.has_unsent() {
+                continue;
+            }
+            let need_produced =
+                (stream.journal_produced < stream.produced).then_some(stream.produced);
+            let need_truncated = stream.truncated && !stream.journal_truncated;
+            if need_produced.is_some() || need_truncated {
+                out.push((
+                    self.attempt.attempt_id.clone(),
+                    key.clone(),
+                    need_produced,
+                    need_truncated,
+                ));
+            }
+        }
+    }
+
+    fn apply_journaled(&self, key: &StreamKey, produced: Option<u64>, truncated: bool) {
+        let mut inner = self.lock();
+        if let Some(stream) = inner.streams.get_mut(key) {
+            if let Some(p) = produced {
+                stream.journal_produced = stream.journal_produced.max(p);
+            }
+            if truncated {
+                stream.journal_truncated = true;
+            }
+        }
+    }
+
+    /// Read the next chunk from an already-journaled stream without touching SQLite.
+    fn next_chunk_prepared(&self, max: usize, now: UnixMillis) -> Option<(LogChunk, u64)> {
+        let id = &self.attempt.attempt_id;
+        let (key, offset, data, last) = {
+            let mut inner = self.lock();
+            let key = {
+                let turn = inner.turn.as_ref();
+                let later = inner.streams.iter().filter(|(key, stream)| {
+                    turn.is_some_and(|turn| *key > turn) && stream.has_unsent()
+                });
+                let wrapped = inner
+                    .streams
+                    .iter()
+                    .filter(|(_, stream)| stream.has_unsent());
+                later.chain(wrapped).next().map(|(key, _)| key.clone())?
+            };
+            inner.turn = Some(key.clone());
+            let stream = inner.streams.get_mut(&key)?;
+            let readable_end = stream.journal_produced.min(stream.produced);
+            let offset = stream.sent;
+            let data = if offset < readable_end {
+                let avail = usize::try_from(readable_end - offset).unwrap_or(usize::MAX);
+                let want = max.min(avail);
+                match Self::read_at(stream, offset, want) {
+                    Some(data) => data,
+                    None => {
+                        tracing::warn!(attempt = %id, step = %key.0, offset, "log spool segment is unreadable");
+                        stream.unavailable = true;
+                        drop(inner);
+                        self.wake.notify_one();
+                        return None;
+                    }
+                }
+            } else if stream.truncated && !stream.truncation_sent && stream.journal_truncated {
+                Vec::new()
+            } else {
+                return None;
+            };
+            let len = data.len() as u64;
+            stream.sent += len;
+            let last = stream.truncated && stream.sent == stream.produced;
+            if last {
+                stream.truncation_sent = true;
+            }
+            if stream.sent > stream.acked && stream.in_flight_since.is_none() {
+                stream.in_flight_since = Some(now);
+            }
+            (key, offset, data, last)
+        };
+
+        let len = data.len() as u64;
+        let chunk = LogChunk {
+            attempt: self.attempt.clone(),
+            step: key.0,
+            stream: key.1,
+            offset,
+            data_b64: b64::encode(&data),
+            truncated: last,
+        };
+        Some((chunk, len))
+    }
+
+    /// Inspect an ack in memory: handle rewind-on-gap immediately, or return
+    /// `(through, need_produced)` when the journal needs advancing.
+    fn prepare_ack(
+        &self,
+        step: &str,
+        stream: LogStream,
+        through: u64,
+        now: UnixMillis,
+        stall_timeout: Duration,
+    ) -> Option<(u64, Option<u64>)> {
+        let id = &self.attempt.attempt_id;
+        let key = (step.to_string(), stream);
+        let mut inner = self.lock();
+        let entry = inner.streams.get_mut(&key)?;
+        let through = through.min(entry.produced);
+        if through <= entry.acked {
+            if entry.sent > entry.acked {
+                let recently_rewound = entry.last_rewind.is_some_and(|(at_acked, at_time)| {
+                    at_acked == entry.acked && now.since(at_time) < stall_timeout
+                });
+                if !recently_rewound {
+                    tracing::warn!(
+                        attempt = %id,
+                        step,
+                        ?stream,
+                        acked = entry.acked,
+                        sent = entry.sent,
+                        through,
+                        "rewinding log stream after gap acknowledgement"
+                    );
+                    entry.sent = entry.acked;
+                    entry.truncation_sent = false;
+                    entry.in_flight_since = None;
+                    entry.last_rewind = Some((entry.acked, now));
+                }
+            }
+            return None;
+        }
+        let need_produced = (entry.journal_produced < through).then_some(entry.produced);
+        Some((through, need_produced))
+    }
+
+    fn apply_ack(
+        &self,
+        step: &str,
+        stream: LogStream,
+        through: u64,
+        need_produced: Option<u64>,
+        now: UnixMillis,
+    ) {
+        let key = (step.to_string(), stream);
+        let mut to_remove = Vec::new();
+        {
+            let mut inner = self.lock();
+            let closed = inner.closed;
+            let Some(entry) = inner.streams.get_mut(&key) else {
+                return;
+            };
+            if let Some(produced) = need_produced {
+                entry.journal_produced = entry.journal_produced.max(produced);
+            }
+            entry.acked = entry.acked.max(through);
+            entry.sent = entry.sent.max(entry.acked);
+            entry.last_rewind = None;
+            entry.in_flight_since = (entry.sent > entry.acked).then_some(now);
+            while let Some(first) = entry.segments.front() {
+                let end = first.start + first.len;
+                let active = entry.segments.len() == 1 && entry.writer.is_some() && !closed;
+                if end > entry.acked || active {
+                    break;
+                }
+                if entry
+                    .reader
+                    .as_ref()
+                    .is_some_and(|(start, _)| *start == first.start)
+                {
+                    entry.reader = None;
+                }
+                if let Some(seg) = entry.segments.pop_front() {
+                    to_remove.push(seg.path);
+                }
+            }
+        }
+        for path in to_remove {
+            let _ = fs::remove_file(&path);
+        }
     }
 
     /// The next chunk to send, at most `max` bytes, from the stream after
@@ -783,6 +965,11 @@ impl LogHub {
         }
     }
 
+    /// Whether any attempt currently has an active spool handle.
+    pub(crate) fn has_any(&self) -> bool {
+        !self.attempts().is_empty()
+    }
+
     /// A new connection starts: everything unacknowledged is sent again.
     pub(crate) fn reset_sent(&self) {
         for logs in self.attempts().values() {
@@ -821,6 +1008,47 @@ impl LogHub {
             return Vec::new();
         }
         let mut outstanding: u64 = attempts.iter().map(|logs| logs.outstanding()).sum();
+        if outstanding >= window {
+            return Vec::new();
+        }
+        // Batch all pending produced/truncated journal updates across active
+        // streams into a single durable commit before reading chunks.
+        let mut pending_journal = Vec::new();
+        for logs in &attempts {
+            logs.collect_pending_journal(&mut pending_journal);
+        }
+        let mut batch_ok = true;
+        if !pending_journal.is_empty() {
+            let res = journal.with_transaction(|tx| {
+                let produced_entries: Vec<(&AttemptId, &str, LogStream, u64)> = pending_journal
+                    .iter()
+                    .filter_map(|(id, key, prod, _)| prod.map(|p| (id, key.0.as_str(), key.1, p)))
+                    .collect();
+                if !produced_entries.is_empty() {
+                    tx.record_log_produced_batch(&produced_entries)?;
+                }
+                for (id, key, _, trunc) in &pending_journal {
+                    if *trunc {
+                        tx.mark_log_truncated(id, &key.0, key.1)?;
+                    }
+                }
+                Ok(())
+            });
+            match res {
+                Ok(()) => {
+                    for (id, key, prod, trunc) in &pending_journal {
+                        if let Some(logs) = attempts.iter().find(|l| l.attempt.attempt_id == *id) {
+                            logs.apply_journaled(key, *prod, *trunc);
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Fall back to per-stream journaling so a fault on one
+                    // attempt does not block healthy sibling attempts.
+                    batch_ok = false;
+                }
+            }
+        }
         let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut chunks = Vec::new();
         let mut idle = 0usize;
@@ -829,7 +1057,12 @@ impl LogHub {
             let max = LOG_CHUNK_BYTES.min(usize::try_from(room).unwrap_or(usize::MAX));
             let logs = &attempts[*turn % attempts.len()];
             *turn = (*turn % attempts.len()) + 1;
-            match logs.next_chunk(journal, max, now) {
+            let next = if batch_ok {
+                logs.next_chunk_prepared(max, now)
+            } else {
+                logs.next_chunk(journal, max, now)
+            };
+            match next {
                 Some((chunk, len)) => {
                     outstanding = outstanding.saturating_add(len);
                     chunks.push(chunk);
@@ -839,6 +1072,93 @@ impl LogHub {
             }
         }
         chunks
+    }
+
+    /// The controller confirmed a batch of log offsets. Coalesces duplicate
+    /// acks for the same stream and commits all advancing streams in one
+    /// journal transaction.
+    pub(crate) fn ack_batch(
+        &self,
+        journal: &Journal,
+        acks: &[(AttemptId, String, LogStream, u64)],
+        now: UnixMillis,
+        stall_timeout: Duration,
+    ) {
+        if acks.is_empty() {
+            return;
+        }
+        // Coalesce multiple acks for the same `(attempt, step, stream)` keeping
+        // the highest `through_offset`, while still passing any non-advancing
+        // gap acks through `prepare_ack`.
+        let mut coalesced: BTreeMap<(&AttemptId, &str, LogStream), u64> = BTreeMap::new();
+        for (attempt, step, stream, through) in acks {
+            let entry = coalesced
+                .entry((attempt, step.as_str(), *stream))
+                .or_insert(*through);
+            if *through > *entry {
+                *entry = *through;
+            }
+        }
+        struct AckCommit<'a> {
+            logs: Arc<AttemptLogs>,
+            attempt: &'a AttemptId,
+            step: &'a str,
+            stream: LogStream,
+            through: u64,
+            need_produced: Option<u64>,
+        }
+        let mut to_commit: Vec<AckCommit<'_>> = Vec::new();
+        for ((attempt, step, stream), through) in coalesced {
+            let Some(logs) = self.get(attempt) else {
+                continue;
+            };
+            if let Some((clamped, need_produced)) =
+                logs.prepare_ack(step, stream, through, now, stall_timeout)
+            {
+                to_commit.push(AckCommit {
+                    logs,
+                    attempt,
+                    step,
+                    stream,
+                    through: clamped,
+                    need_produced,
+                });
+            }
+        }
+        if !to_commit.is_empty() {
+            let res = journal.with_transaction(|tx| {
+                let produced_entries: Vec<(&AttemptId, &str, LogStream, u64)> = to_commit
+                    .iter()
+                    .filter_map(|c| c.need_produced.map(|p| (c.attempt, c.step, c.stream, p)))
+                    .collect();
+                if !produced_entries.is_empty() {
+                    tx.record_log_produced_batch(&produced_entries)?;
+                }
+                let ack_entries: Vec<(&AttemptId, &str, LogStream, u64)> = to_commit
+                    .iter()
+                    .map(|c| (c.attempt, c.step, c.stream, c.through))
+                    .collect();
+                tx.ack_log_batch(&ack_entries)?;
+                Ok(())
+            });
+            match res {
+                Ok(()) => {
+                    for c in to_commit {
+                        c.logs
+                            .apply_ack(c.step, c.stream, c.through, c.need_produced, now);
+                    }
+                }
+                Err(_) => {
+                    // Fall back individually so one invalid attempt doesn't
+                    // drop acknowledgements for healthy attempts.
+                    for c in to_commit {
+                        c.logs
+                            .ack(journal, c.step, c.stream, c.through, now, stall_timeout);
+                    }
+                }
+            }
+        }
+        self.wake.notify_one();
     }
 
     /// The controller confirmed a stream up to `through`.

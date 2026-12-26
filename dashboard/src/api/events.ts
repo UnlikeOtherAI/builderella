@@ -233,13 +233,24 @@ export function fetchEventStream(prefix: string, token: string | null) {
 // ------------------------------------------------------------ what changed
 
 /**
- * Query keys an event makes stale. Deliberately broad: a wasted re-read is
- * cheap, a stale view is not.
+ * Query keys an event makes stale. Narrowed for high-frequency events
+ * (`attempt.step_changed`, `attempt.artifact_published`) so bursts do not
+ * refetch fleet-wide tables needlessly.
  */
 export function staleKeys(event: EventRecord): string[][] {
   const keys: string[][] = [];
   const job = event.job_id ?? (event.entity === 'job' ? event.entity_id : null);
-  if (job) keys.push(['job', job], ['artifacts', job]);
+  const touchesArtifacts =
+    event.kind === 'attempt.artifact_published' ||
+    event.kind === 'job.collecting' ||
+    event.kind === 'job.finished';
+  if (job) {
+    keys.push(['job', job]);
+    if (touchesArtifacts) keys.push(['artifacts', job]);
+  }
+  if (event.kind === 'attempt.step_changed' || event.kind === 'attempt.artifact_published') {
+    return keys;
+  }
   switch (event.entity) {
     case 'machine':
       keys.push(['fleet'], ['queue']);

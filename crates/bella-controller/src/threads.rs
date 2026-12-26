@@ -37,8 +37,14 @@ pub(crate) enum Delivery {
     Held { until: Instant, pause: Duration },
 }
 
-/// Deliveries by the thread they are for.
-pub(crate) type Deliveries = HashMap<(String, Option<String>), Delivery>;
+/// Deliveries by the thread they are for, paired with a monotonic settlement
+/// generation so an in-flight `watch_threads()` read never re-sends a notice
+/// that settled concurrently.
+#[derive(Default)]
+pub(crate) struct Deliveries {
+    by_thread: HashMap<(String, Option<String>), Delivery>,
+    settled_gen: u64,
+}
 
 pub(crate) async fn run(app: App) {
     let period = app.tuning.thread_watch_interval;
@@ -60,21 +66,24 @@ pub(crate) async fn run(app: App) {
 }
 
 async fn pass(app: &App) -> Result<(), Failure> {
+    let gen_before = lock(&app.deliveries).settled_gen;
     let patience = app.tuning.warnings.queued;
     let mail = app.db(move |ledger| ledger.watch_threads(patience)).await?;
     let now = Instant::now();
-    lock(&app.deliveries).retain(|thread, delivery| match delivery {
-        Delivery::Sent { until, .. } => *until > now,
-        Delivery::Held { .. } => mail
-            .iter()
-            .any(|m| (&m.thread_ref, &m.origin_machine) == (&thread.0, &thread.1)),
-    });
+    lock(&app.deliveries)
+        .by_thread
+        .retain(|thread, delivery| match delivery {
+            Delivery::Sent { until, .. } => *until > now,
+            Delivery::Held { .. } => mail
+                .iter()
+                .any(|m| (&m.thread_ref, &m.origin_machine) == (&thread.0, &thread.1)),
+        });
     if mail.is_empty() || !app.tuning.thread_messages {
         return Ok(());
     }
     let hosts = Arc::new(hosts(app).await?);
     for message in mail {
-        deliver(app, &hosts, message).await?;
+        deliver(app, &hosts, message, gen_before).await?;
     }
     Ok(())
 }
@@ -99,14 +108,21 @@ async fn deliver(
     app: &App,
     hosts: &[(String, MachineId)],
     mail: ThreadMail,
+    gen_before: u64,
 ) -> Result<(), Failure> {
     let thread = (mail.thread_ref.clone(), mail.origin_machine.clone());
     let now = Instant::now();
-    let pause = match lock(&app.deliveries).get(&thread) {
-        Some(Delivery::Sent { .. }) => return Ok(()),
-        Some(Delivery::Held { until, .. }) if *until > now => return Ok(()),
-        Some(Delivery::Held { pause, .. }) => *pause,
-        None => Duration::ZERO,
+    let pause = {
+        let deliveries = lock(&app.deliveries);
+        if deliveries.settled_gen != gen_before {
+            return Ok(());
+        }
+        match deliveries.by_thread.get(&thread) {
+            Some(Delivery::Sent { .. }) => return Ok(()),
+            Some(Delivery::Held { until, .. }) if *until > now => return Ok(()),
+            Some(Delivery::Held { pause, .. }) => *pause,
+            None => Duration::ZERO,
+        }
     };
     let host = mail.origin_machine.as_deref().unwrap_or_default();
     let conn = hosts
@@ -125,16 +141,27 @@ async fn deliver(
         .await;
     };
     // Noted first: the answer can arrive before this task runs again.
-    lock(&app.deliveries).insert(
-        thread.clone(),
-        Delivery::Sent {
-            id: mail.id,
-            machine: conn.machine.clone(),
-            notices: mail.notices.clone(),
-            until: now + ANSWER,
-            pause,
-        },
-    );
+    {
+        let mut deliveries = lock(&app.deliveries);
+        if deliveries.settled_gen != gen_before
+            || matches!(
+                deliveries.by_thread.get(&thread),
+                Some(Delivery::Sent { .. })
+            )
+        {
+            return Ok(());
+        }
+        deliveries.by_thread.insert(
+            thread.clone(),
+            Delivery::Sent {
+                id: mail.id,
+                machine: conn.machine.clone(),
+                notices: mail.notices.clone(),
+                until: now + ANSWER,
+                pause,
+            },
+        );
+    }
     let sent = conn.send_control(ControllerMsg::ThreadMessage {
         id: mail.id,
         thread_ref: mail.thread_ref,
@@ -162,6 +189,7 @@ pub(crate) async fn answered(app: &App, machine: &MachineId, id: u64, result: Th
     let found = {
         let deliveries = lock(&app.deliveries);
         deliveries
+            .by_thread
             .iter()
             .find_map(|(thread, delivery)| match delivery {
                 Delivery::Sent {
@@ -219,11 +247,12 @@ async fn settle(
         .db(move |ledger| ledger.mail_result(&notices, state, detail.as_deref()))
         .await;
     let mut deliveries = lock(&app.deliveries);
+    deliveries.settled_gen = deliveries.settled_gen.wrapping_add(1);
     if state == NoticeState::Waiting || recorded.is_err() {
         let pause = (pause * 2)
             .min(LONGEST_PAUSE)
             .max(app.tuning.thread_watch_interval);
-        deliveries.insert(
+        deliveries.by_thread.insert(
             thread,
             Delivery::Held {
                 until: Instant::now() + pause,
@@ -231,7 +260,7 @@ async fn settle(
             },
         );
     } else {
-        deliveries.remove(&thread);
+        deliveries.by_thread.remove(&thread);
     }
     Ok(recorded?)
 }

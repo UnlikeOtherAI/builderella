@@ -8,7 +8,8 @@ use rusqlite::{Connection, OptionalExtension};
 
 /// Schema migrations in order. Entry `n` takes the schema from version `n`
 /// to `n + 1`. Published entries are never edited; changes are appended.
-pub const MIGRATIONS: &[&str] = &[r#"
+pub const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE cloud_allowances (
     scope_kind          TEXT NOT NULL CHECK (scope_kind IN ('fleet', 'project')),
     scope_id            TEXT NOT NULL,
@@ -135,7 +136,20 @@ CREATE TABLE cloud_events (
     detail              TEXT NOT NULL
 );
 CREATE INDEX cloud_events_intent ON cloud_events (intent, seq);
-"#];
+"#,
+    r#"
+CREATE INDEX IF NOT EXISTS cloud_intents_provider_unsettled
+    ON cloud_intents (provider) WHERE settled_at IS NULL;
+CREATE INDEX IF NOT EXISTS cloud_intents_provider_create_at
+    ON cloud_intents (provider, last_create_at) WHERE last_create_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS cloud_money_unreleased
+    ON cloud_money (intent) WHERE released_at IS NULL;
+CREATE INDEX IF NOT EXISTS cloud_money_released_at
+    ON cloud_money (released_at) WHERE released_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS cloud_orphans_open
+    ON cloud_orphans (provider, resource_id) WHERE deleted_at IS NULL;
+"#,
+];
 
 /// Brings the cloud tables on `conn` up to date.
 ///

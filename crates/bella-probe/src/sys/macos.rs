@@ -10,8 +10,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Limit for the `pmset` calls made on the sampling path.
 const PMSET_TIMEOUT: Duration = Duration::from_secs(2);
@@ -187,17 +187,25 @@ pub(crate) fn logical_cpus() -> u32 {
 }
 
 fn page_size() -> u64 {
-    sysctl_int(c"hw.pagesize")
-        .and_then(|n| u64::try_from(n).ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(4096)
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        sysctl_int(c"hw.pagesize")
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(4096)
+    })
+}
+
+fn mem_total() -> Option<u64> {
+    static MEM_TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *MEM_TOTAL.get_or_init(|| sysctl_int(c"hw.memsize").and_then(|n| u64::try_from(n).ok()))
 }
 
 /// Memory from `host_statistics64`. The kernel may answer third-party
 /// processes from a snapshot up to a second old; that is accurate enough
 /// for memory, which is why only the CPU counters avoid this call.
 pub(crate) fn memory() -> Option<MemoryReading> {
-    let total = u64::try_from(sysctl_int(c"hw.memsize")?).ok()?;
+    let total = mem_total()?;
     // SAFETY: all-zero bytes are a valid `vm_statistics64`, which is plain
     // integers.
     let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
@@ -282,8 +290,29 @@ fn pmset(argument: &str) -> Option<String> {
     output.success.then_some(output.stdout)
 }
 
+/// Desktop Macs without an internal battery re-check `pmset -g batt` every
+/// 5 minutes (for example if a USB UPS is attached) rather than spawning a
+/// subprocess every 10 seconds.
+const DESKTOP_POWER_RECHECK: Duration = Duration::from_secs(5 * 60);
+
 pub(crate) fn power() -> Option<PowerState> {
-    osparse::pmset_batt(&pmset("batt")?)
+    static NO_BATTERY_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    let cache = NO_BATTERY_UNTIL.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(until) = *guard
+        && Instant::now() < until
+    {
+        return Some(PowerState::default());
+    }
+    let state = osparse::pmset_batt(&pmset("batt")?)?;
+    if state == PowerState::default() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(Instant::now() + DESKTOP_POWER_RECHECK);
+        }
+    } else if let Ok(mut guard) = cache.lock() {
+        *guard = None;
+    }
+    Some(state)
 }
 
 /// The thermal pressure level the OS publishes for

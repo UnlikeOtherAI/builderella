@@ -3,6 +3,8 @@
 // the cursor, hide text or smuggle markup. The result is rendered as a text
 // node only; nothing in it becomes HTML or a link.
 
+// Fast check for any ESC, CR, C0 control (except TAB/LF), DEL, or C1 control.
+const NEEDS_SANITIZE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
 // OSC: ESC ] ... terminated by BEL or ESC \
 const OSC = /\u001b\][\s\S]*?(?:\u0007|\u001b\\)/g;
 // CSI: ESC [ parameters intermediates final
@@ -18,11 +20,13 @@ const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
  * line, so no output is lost.
  */
 export function sanitizeLogText(text: string): string {
-  return text
-    .replace(OSC, '')
-    .replace(CSI, '')
-    .replace(OTHER_ESCAPE, '')
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .replace(CONTROL, '');
+  if (!NEEDS_SANITIZE.test(text)) return text;
+  let out = text;
+  if (out.includes('\u001b')) {
+    out = out.replace(OSC, '').replace(CSI, '').replace(OTHER_ESCAPE, '');
+  }
+  if (out.includes('\r')) {
+    out = out.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  }
+  return out.replace(CONTROL, '');
 }

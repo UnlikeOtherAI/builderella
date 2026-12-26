@@ -2,7 +2,7 @@
 // "environment" in the API), reachable at their endpoints until their lease
 // runs out or someone finishes them.
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { useEnvironment, useEnvironmentAction, useEnvironments, useJobs, useNow, useWhoAmI } from '../api/hooks';
 import type { EnvironmentView } from '../api/schemas';
@@ -90,11 +90,16 @@ export function TimeLeft({ environment, now }: { environment: EnvironmentView; n
 
 export function ServicesView() {
   const environments = useEnvironments();
-  const active = useJobs({ active: true, limit: 1000 });
-  const now = useNow(1000);
+  const hasEnvs = (environments.data?.length ?? 0) > 0;
+  const hasLive = (environments.data ?? []).some((e) => LIVE_STATES.has(e.state));
+  const active = useJobs({ active: true, limit: 1000 }, hasEnvs);
+  const now = useNow(1000, hasLive);
   const who = useWhoAmI();
   const [tab, setTab] = useState('live');
-  const recipes = new Map((active.data ?? []).map((job) => [job.id, job.recipe]));
+  const recipes = useMemo(
+    () => new Map((active.data ?? []).map((job) => [job.id, job.recipe])),
+    [active.data],
+  );
   return (
     <>
       <PageHeader
@@ -282,13 +287,13 @@ export function ServiceDetailView() {
 }
 
 function ServiceBody({ environment }: { environment: EnvironmentView }) {
-  const now = useNow(1000);
+  const live = LIVE_STATES.has(environment.state);
+  const now = useNow(1000, live);
   const who = useWhoAmI();
   const renew = useEnvironmentAction(environment.id, 'renew');
   const finish = useEnvironmentAction(environment.id, 'finish');
   const [askFinish, setAskFinish] = useState(false);
 
-  const live = LIVE_STATES.has(environment.state);
   const status = leaseStatus(environment.lease, now, environment.effective_deadline);
   const renewal = live ? deadlineAfterRenewal(environment.lease, now) : null;
   const gain = renewal ? renewal.deadline - status.deadline : 0;

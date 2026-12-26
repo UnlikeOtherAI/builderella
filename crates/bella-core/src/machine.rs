@@ -111,13 +111,11 @@ impl DedicationRule {
                 .as_deref()
                 .is_some_and(|actual| target_matches(actual, target)),
             Self::Capability { capability } => {
-                let wanted = CapabilityRequirement::named(capability.trim())
-                    .canonical()
-                    .name;
+                let wanted = crate::platform::canonical_capability_name(capability.trim());
                 spec.compatibility
                     .requires
                     .iter()
-                    .any(|req| req.clone().canonical().name == wanted)
+                    .any(|req| crate::platform::canonical_capability_name(&req.name) == wanted)
             }
             Self::Pool { pool } => {
                 matches!(&spec.placement, PlacementChoice::Pool { pool: p } if p == pool)
@@ -298,31 +296,37 @@ fn spec_requires_platform(spec: &JobSpec, required: &PlatformSelector) -> bool {
 }
 
 fn target_matches(actual: &str, rule: &str) -> bool {
-    let actual = actual.trim().to_ascii_lowercase();
-    let rule = rule.trim().to_ascii_lowercase();
+    let actual = actual.trim();
+    let rule = rule.trim();
     if rule.is_empty() || actual.is_empty() {
         return false;
     }
     if rule.contains(['-', '_', '/', ' ', '.']) {
-        return actual == rule;
+        return actual.eq_ignore_ascii_case(rule);
     }
     actual
         .split(['-', '_', '/', ' ', '.'])
-        .any(|token| target_token_matches(token, &rule))
+        .any(|token| target_token_matches(token, rule))
 }
 
 fn target_token_matches(token: &str, rule: &str) -> bool {
-    if token == rule {
+    if token.eq_ignore_ascii_case(rule) {
         return true;
     }
-    match rule {
-        "ios" => matches!(token, "iphoneos" | "iphonesimulator"),
-        "macos" => matches!(token, "darwin" | "macosx"),
-        "tvos" => matches!(token, "appletvos" | "appletvsimulator"),
-        "watchos" => matches!(token, "watchsimulator"),
-        "visionos" => matches!(token, "xros" | "xrsimulator"),
-        "android" => matches!(token, "androideabi"),
-        _ => false,
+    if rule.eq_ignore_ascii_case("ios") {
+        token.eq_ignore_ascii_case("iphoneos") || token.eq_ignore_ascii_case("iphonesimulator")
+    } else if rule.eq_ignore_ascii_case("macos") {
+        token.eq_ignore_ascii_case("darwin") || token.eq_ignore_ascii_case("macosx")
+    } else if rule.eq_ignore_ascii_case("tvos") {
+        token.eq_ignore_ascii_case("appletvos") || token.eq_ignore_ascii_case("appletvsimulator")
+    } else if rule.eq_ignore_ascii_case("watchos") {
+        token.eq_ignore_ascii_case("watchsimulator")
+    } else if rule.eq_ignore_ascii_case("visionos") {
+        token.eq_ignore_ascii_case("xros") || token.eq_ignore_ascii_case("xrsimulator")
+    } else if rule.eq_ignore_ascii_case("android") {
+        token.eq_ignore_ascii_case("androideabi")
+    } else {
+        false
     }
 }
 

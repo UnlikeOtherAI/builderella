@@ -147,6 +147,7 @@ impl ClientError {
     }
 
     /// Classifies an I/O failure of a connection this crate made itself.
+    #[cfg(any(feature = "worker-socket", test))]
     pub(crate) fn from_io(error: &io::Error) -> Self {
         if let Some(tls) = find_tls_error(error) {
             return Self::from_rustls(tls);

@@ -4,16 +4,16 @@ use super::{ApiJson, ApiPath, parse_id, validate_project_name};
 use crate::auth::{Developer, Reader};
 use crate::error::{ApiResult, Failure};
 use crate::state::{App, Shared, lock};
-use crate::sweeps::missing_objects;
 use axum::Json;
 use axum::extract::State;
 use bella_core::api::{RegisterSnapshotRequest, SnapshotView};
 use bella_core::snapshot::{
-    Entry, Manifest, SnapshotMeta, find_collisions, windows_incompatibility,
+    Entry, Manifest, SnapshotMeta, has_collisions, windows_incompatibility,
 };
 use bella_core::store::{ObjectStore, StoreError, get_bytes};
 use bella_core::{Digest, ErrorCode, SnapshotId};
 use bella_ledger::NewSnapshot;
+use std::sync::atomic::Ordering;
 use tracing::info;
 
 /// Missing digests listed in a `snapshot_incomplete` error.
@@ -31,24 +31,42 @@ fn incomplete(message: String, missing: &[Digest]) -> Failure {
 /// itself shows. A client can under-report by mistake; the scheduler relies
 /// on these facts to keep a snapshot away from machines that cannot hold it.
 fn harden(meta: &mut SnapshotMeta, manifest: &Manifest) {
-    let mut paths = Vec::new();
+    let single_dot_root = manifest.roots.len() == 1 && manifest.roots[0].mount == ".";
+    if single_dot_root {
+        let entries = &manifest.roots[0].entries;
+        for entry in entries {
+            if matches!(entry, Entry::Symlink { .. }) {
+                meta.has_symlinks = true;
+            }
+            if meta.windows_incompatible.is_none() {
+                meta.windows_incompatible = windows_incompatibility(entry.path());
+            }
+        }
+        if !meta.case_sensitive_only {
+            meta.case_sensitive_only = has_collisions(entries.iter().map(Entry::path));
+        }
+        return;
+    }
+    let total: usize = manifest.roots.iter().map(|r| r.entries.len()).sum();
+    let mut paths = Vec::with_capacity(total);
     for root in &manifest.roots {
         for entry in &root.entries {
             if matches!(entry, Entry::Symlink { .. }) {
                 meta.has_symlinks = true;
             }
-            paths.push(if root.mount == "." {
+            let path = if root.mount == "." {
                 entry.path().to_string()
             } else {
                 format!("{}/{}", root.mount, entry.path())
-            });
+            };
+            if meta.windows_incompatible.is_none() {
+                meta.windows_incompatible = windows_incompatibility(&path);
+            }
+            paths.push(path);
         }
     }
-    if meta.windows_incompatible.is_none() {
-        meta.windows_incompatible = paths.iter().find_map(|path| windows_incompatibility(path));
-    }
     if !meta.case_sensitive_only {
-        meta.case_sensitive_only = !find_collisions(paths.iter().map(String::as_str)).is_empty();
+        meta.case_sensitive_only = has_collisions(paths.iter().map(String::as_str));
     }
 }
 
@@ -74,7 +92,8 @@ pub(crate) async fn register(
             manifest
                 .validate()
                 .map_err(|error| Failure::bad_request(format!("invalid manifest: {error}")))?;
-            let missing = missing_objects(app.store.as_ref(), manifest.digests())?;
+            let digests: Vec<Digest> = manifest.unique_digest_refs().into_iter().cloned().collect();
+            let missing = app.store.contains_many(&digests)?;
             if !missing.is_empty() {
                 return Err(incomplete(
                     format!(
@@ -96,7 +115,11 @@ pub(crate) async fn register(
                 total_bytes: manifest.total_bytes(),
                 meta: &meta,
             })?;
-            lock(&app.complete_snapshots).insert(id);
+            let mut complete = lock(&app.complete_snapshots);
+            if complete.len() >= 16_384 {
+                complete.clear();
+            }
+            complete.insert(id);
             Ok(view)
         })
         .await?;
@@ -149,18 +172,38 @@ pub(crate) fn ensure_complete(app: &Shared, id: &SnapshotId) -> ApiResult<()> {
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| {
         Failure::internal(format!("stored manifest {id} is unreadable: {error}"))
     })?;
-    let missing = missing_objects(app.store.as_ref(), manifest.digests())?;
+    let digests: Vec<Digest> = manifest.unique_digest_refs().into_iter().cloned().collect();
+    let missing = app.store.contains_many(&digests)?;
     if !missing.is_empty() {
         return Err(gone(&missing));
     }
-    lock(&app.complete_snapshots).insert(id.clone());
+    let mut complete = lock(&app.complete_snapshots);
+    if complete.len() >= 16_384 {
+        complete.clear();
+    }
+    complete.insert(id.clone());
     Ok(())
 }
 
 /// A running controller can recover a pending join without the submitting
 /// client. Keep object I/O outside the reservation transaction.
 pub(crate) async fn advance_builds(app: &App) -> Result<(), bella_ledger::LedgerError> {
-    let work = app.db(bella_ledger::Ledger::pending_inputs).await?;
+    let target = app.pending_builds_epoch.load(Ordering::Acquire);
+    if app.pending_builds_checked.load(Ordering::Acquire) == target {
+        return Ok(());
+    }
+    let (has_any, work) = app
+        .db(|ledger| {
+            if !ledger.has_pending_build_inputs()? {
+                return Ok((false, Vec::new()));
+            }
+            Ok((true, ledger.pending_inputs()?))
+        })
+        .await?;
+    if !has_any {
+        app.pending_builds_checked.store(target, Ordering::Release);
+        return Ok(());
+    }
     if work.is_empty() {
         return Ok(());
     }
@@ -248,11 +291,9 @@ fn derive_snapshot(
         return Ok(Err(format!("Conflicting build inputs: {error}")));
     }
     harden(&mut meta, &manifest);
-    let id = manifest.id();
-    app.store.put(
-        &mut manifest.canonical_bytes().as_slice(),
-        Some(id.digest()),
-    )?;
+    let bytes = manifest.canonical_bytes();
+    let id = SnapshotId(Digest::of_bytes(&bytes));
+    app.store.put(&mut bytes.as_slice(), Some(id.digest()))?;
     app.ledger.register_snapshot(&NewSnapshot {
         id: &id,
         project: &item.project,

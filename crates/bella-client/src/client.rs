@@ -142,7 +142,7 @@ impl Client {
         token: Option<String>,
         options: ClientOptions,
     ) -> Result<Client, ClientError> {
-        let tls_config = match tls::pinned_config(url, fingerprint)? {
+        let tls_config = match tls::pinned_config_http(url, fingerprint)? {
             Some(pinned) => (*pinned).clone(),
             None => tls::refusing_config()?,
         };
@@ -157,6 +157,11 @@ impl Client {
             .connect_timeout(options.connect_timeout)
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(512 * 1024)
+            .http2_initial_connection_window_size(2 * 1024 * 1024)
             .user_agent(USER_AGENT)
             .build()
             .map_err(|e| ClientError::invalid(format!("could not build the HTTP client: {e}")))?;
@@ -520,7 +525,45 @@ pub(crate) fn error_from_response(status: u16, body: &[u8]) -> ClientError {
 
 /// Reads a response body, refusing one longer than `limit`.
 async fn read_body(response: &mut Response, limit: usize) -> Result<Bytes, ClientError> {
-    let mut body: Vec<u8> = Vec::new();
+    let hint = response
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok());
+    if let Some(len) = hint
+        && len > limit
+    {
+        return Err(ClientError::decode(format!(
+            "the response is longer than {limit} bytes"
+        )));
+    }
+    let first = match response.chunk().await {
+        Ok(Some(chunk)) => {
+            if chunk.len() > limit {
+                return Err(ClientError::decode(format!(
+                    "the response is longer than {limit} bytes"
+                )));
+            }
+            chunk
+        }
+        Ok(None) => return Ok(Bytes::new()),
+        Err(e) => return Err(ClientError::from_reqwest(e)),
+    };
+    let second = match response.chunk().await {
+        Ok(Some(chunk)) => chunk,
+        Ok(None) => return Ok(first),
+        Err(e) => return Err(ClientError::from_reqwest(e)),
+    };
+    if first.len() + second.len() > limit {
+        return Err(ClientError::decode(format!(
+            "the response is longer than {limit} bytes"
+        )));
+    }
+    let cap = hint
+        .unwrap_or(first.len() + second.len())
+        .min(limit.min(16 * 1024 * 1024))
+        .max(first.len() + second.len());
+    let mut body = Vec::with_capacity(cap);
+    body.extend_from_slice(&first);
+    body.extend_from_slice(&second);
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {

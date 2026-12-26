@@ -181,8 +181,8 @@ fn is_listed_link(entry: &fs::DirEntry) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_listed_link(entry: &fs::DirEntry) -> bool {
-    entry.file_type().is_ok_and(|kind| kind.is_symlink())
+fn is_listed_link(_entry: &fs::DirEntry, file_type: fs::FileType) -> bool {
+    file_type.is_symlink()
 }
 
 fn join_rel(rel: &str, name: &str) -> String {
@@ -330,7 +330,12 @@ pub(crate) fn tree_bytes_excluding(root: &Path, exclude: &[PathBuf]) -> u64 {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
+            #[cfg(windows)]
             if is_listed_link(&entry) {
+                continue;
+            }
+            #[cfg(not(windows))]
+            if is_listed_link(&entry, file_type) {
                 continue;
             }
             if file_type.is_dir() {

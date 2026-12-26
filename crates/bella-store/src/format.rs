@@ -29,23 +29,115 @@
 use bella_core::Digest;
 use bella_core::ids::DigestWriter;
 use bella_core::store::{StoreError, VerifyingReader};
-use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use zstd::stream::raw::{DParameter, Decoder, InBuffer, Operation, OutBuffer};
+use std::sync::{Mutex, PoisonError};
+use zstd::stream::raw::{
+    DParameter, Decoder, Encoder as RawEncoder, InBuffer, Operation, OutBuffer,
+};
 
-thread_local! {
-    /// Reusable 64 KiB scratch buffer for `encode`.
-    static ENCODE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    /// Reusable zstd bulk compressor + output buffer for single-shot encoding of
-    /// small objects (`< 64 KiB`), avoiding per-file `ZSTD_createCCtx` allocations.
-    static BULK_ENCODER: RefCell<Option<(zstd::bulk::Compressor<'static>, Vec<u8>)>> =
-        const { RefCell::new(None) };
-    /// Pool of reusable zstd decoders + 16 KiB input buffers for `BodyReader`.
-    static DECODER_POOL: RefCell<Vec<(Decoder<'static>, Box<[u8]>)>> = const { RefCell::new(Vec::new()) };
+const MAX_POOLED: usize = 16;
+
+/// Global pools so contexts survive across `std::thread::scope` worker pools
+/// and Tokio blocking threads instead of allocating/freeing zstd contexts on
+/// every capture or materialize batch, while staying small enough to keep
+/// idle RSS minimal.
+static COPY_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static BULK_ENCODER_POOL: Mutex<Vec<(zstd::bulk::Compressor<'static>, Vec<u8>)>> =
+    Mutex::new(Vec::new());
+static STREAM_ENCODER_POOL: Mutex<Vec<(RawEncoder<'static>, Vec<u8>)>> = Mutex::new(Vec::new());
+static DECODER_POOL: Mutex<Vec<(Decoder<'static>, Box<[u8]>)>> = Mutex::new(Vec::new());
+
+/// Release pooled compression/decompression contexts and copy buffers back to
+/// the allocator. Call when a worker or controller transitions to idle so
+/// dormant processes hold minimal RSS.
+pub fn shrink_pools() {
+    COPY_BUF_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    BULK_ENCODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    STREAM_ENCODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    DECODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+pub(crate) fn checkout_copy_buf() -> Vec<u8> {
+    COPY_BUF_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop()
+        .unwrap_or_else(|| vec![0u8; CHUNK])
+}
+
+pub(crate) fn checkin_copy_buf(mut buf: Vec<u8>) {
+    if buf.capacity() <= CHUNK * 2 {
+        buf.resize(CHUNK, 0);
+        let mut pool = COPY_BUF_POOL.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_POOLED {
+            pool.push(buf);
+        }
+    }
+}
+
+fn checkout_bulk_encoder() -> io::Result<(zstd::bulk::Compressor<'static>, Vec<u8>)> {
+    let cached = BULK_ENCODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop();
+    match cached {
+        Some(pair) => Ok(pair),
+        None => Ok((
+            zstd::bulk::Compressor::new(COMPRESSION_LEVEL)?,
+            Vec::with_capacity(CHUNK + 4096),
+        )),
+    }
+}
+
+fn checkin_bulk_encoder(comp: zstd::bulk::Compressor<'static>, buf: Vec<u8>) {
+    let mut pool = BULK_ENCODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if pool.len() < MAX_POOLED {
+        pool.push((comp, buf));
+    }
+}
+
+fn checkout_stream_encoder() -> io::Result<(RawEncoder<'static>, Vec<u8>)> {
+    let cached = STREAM_ENCODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop();
+    match cached {
+        Some((mut enc, buf)) => {
+            enc.reinit()?;
+            Ok((enc, buf))
+        }
+        None => Ok((RawEncoder::new(COMPRESSION_LEVEL)?, vec![0u8; CHUNK + 4096])),
+    }
+}
+
+fn checkin_stream_encoder(enc: RawEncoder<'static>, buf: Vec<u8>) {
+    let mut pool = STREAM_ENCODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if pool.len() < MAX_POOLED {
+        pool.push((enc, buf));
+    }
 }
 
 fn checkout_decoder() -> io::Result<(Decoder<'static>, Box<[u8]>)> {
-    let cached = DECODER_POOL.with(|pool| pool.borrow_mut().pop());
+    let cached = DECODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pop();
     match cached {
         Some((mut decoder, input)) => {
             decoder.reinit()?;
@@ -61,12 +153,10 @@ fn checkout_decoder() -> io::Result<(Decoder<'static>, Box<[u8]>)> {
 }
 
 fn checkin_decoder(decoder: Decoder<'static>, input: Box<[u8]>) {
-    let _ = DECODER_POOL.try_with(|pool| {
-        let mut guard = pool.borrow_mut();
-        if guard.len() < 4 {
-            guard.push((decoder, input));
-        }
-    });
+    let mut pool = DECODER_POOL.lock().unwrap_or_else(PoisonError::into_inner);
+    if pool.len() < MAX_POOLED {
+        pool.push((decoder, input));
+    }
 }
 
 /// First four bytes of every stored object.
@@ -76,15 +166,15 @@ pub const VERSION: u8 = 1;
 /// Size of the fixed header in front of the zstd frame.
 pub const HEADER_LEN: usize = 16;
 /// zstd level used when this crate compresses.
-pub const COMPRESSION_LEVEL: i32 = 3;
+pub const COMPRESSION_LEVEL: i32 = 1;
 /// Largest zstd window a reader accepts, as a power of two (8 MiB). Level
-/// [`COMPRESSION_LEVEL`] uses 2 MiB. The bound keeps the memory one reader
-/// can be made to allocate independent of what the stream claims.
+/// [`COMPRESSION_LEVEL`] uses at most 512 KiB. The bound keeps the memory one
+/// reader can be made to allocate independent of what the stream claims.
 pub const WINDOW_LOG_MAX: u32 = 23;
 
 const LEN_OFFSET: u64 = 8;
-const CHUNK: usize = 64 * 1024;
-const DECODE_INPUT: usize = 16 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
+const DECODE_INPUT: usize = 64 * 1024;
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -165,7 +255,7 @@ pub struct Encoded {
 }
 
 /// Fills `buf` from `reader`, stopping early only at end of stream.
-fn read_full(reader: &mut (impl Read + ?Sized), buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_full(reader: &mut (impl Read + ?Sized), buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
@@ -176,6 +266,26 @@ fn read_full(reader: &mut (impl Read + ?Sized), buf: &mut [u8]) -> io::Result<us
         }
     }
     Ok(filled)
+}
+
+/// Compresses an already-buffered small slice (`plain`) into a single stored
+/// object written to `out` in one `write_all` call using a pooled bulk encoder.
+pub(crate) fn encode_small_slice<W: Write>(plain: &[u8], out: &mut W) -> Result<u64, StoreError> {
+    let len = plain.len() as u64;
+    let bound = max_stored_len(len) as usize;
+    let (mut compressor, mut out_buf) = checkout_bulk_encoder()?;
+    if out_buf.len() < bound {
+        out_buf.resize(bound, 0);
+    }
+    out_buf[..HEADER_LEN].copy_from_slice(&Header { len }.encode());
+    let res = (|| -> Result<u64, StoreError> {
+        let compressed = compressor.compress_to_buffer(plain, &mut out_buf[HEADER_LEN..])?;
+        let total = HEADER_LEN + compressed;
+        out.write_all(&out_buf[..total])?;
+        Ok(total as u64)
+    })();
+    checkin_bulk_encoder(compressor, out_buf);
+    res
 }
 
 /// Reads `reader` to its end and writes it to `out` as one stored object,
@@ -191,86 +301,69 @@ pub fn encode<W: Write + Seek>(
     out: &mut W,
     max_len: u64,
 ) -> Result<Encoded, StoreError> {
-    let mut buf = ENCODE_BUF.with(|cell| {
-        let mut b = cell.borrow_mut();
-        if b.len() < CHUNK {
-            b.resize(CHUNK, 0);
-        }
-        std::mem::take(&mut *b)
-    });
+    let mut buf = checkout_copy_buf();
     let result = encode_with_buf(reader, out, max_len, &mut buf);
-    let _ = ENCODE_BUF.try_with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_empty() {
-            *slot = buf;
-        }
-    });
+    checkin_copy_buf(buf);
     result
 }
 
-fn encode_with_buf<W: Write + Seek>(
+pub(crate) fn encode_stream_from_first_chunk<W: Write + Seek>(
+    first: &[u8],
     reader: &mut dyn Read,
     out: &mut W,
     max_len: u64,
     buf: &mut [u8],
 ) -> Result<Encoded, StoreError> {
-    let mut filled = read_full(reader, buf)?;
-    if filled as u64 > max_len {
-        return Err(StoreError::TooLarge { limit: max_len });
-    }
-
-    // Fast path for files under 64 KiB (the vast majority of source files):
-    // reuse a thread-local zstd bulk compressor, write header + frame in a
-    // single `write_all` call with zero seeks and zero `ZSTD_createCCtx` allocs.
-    if filled < CHUNK {
-        let plain = &buf[..filled];
-        let digest = Digest::of_bytes(plain);
-        let len = filled as u64;
-        let bound = max_stored_len(len) as usize;
-        let stored_len = BULK_ENCODER.with(|cell| -> Result<u64, StoreError> {
-            let mut slot = cell.borrow_mut();
-            let (compressor, out_buf) = match slot.as_mut() {
-                Some(pair) => pair,
-                None => {
-                    let comp = zstd::bulk::Compressor::new(COMPRESSION_LEVEL)?;
-                    *slot = Some((comp, Vec::with_capacity(CHUNK + 4096)));
-                    slot.as_mut().expect("bulk encoder initialized")
-                }
-            };
-            if out_buf.len() < bound {
-                out_buf.resize(bound, 0);
-            }
-            out_buf[..HEADER_LEN].copy_from_slice(&Header { len }.encode());
-            let compressed = compressor.compress_to_buffer(plain, &mut out_buf[HEADER_LEN..])?;
-            let total = HEADER_LEN + compressed;
-            out.write_all(&out_buf[..total])?;
-            Ok(total as u64)
-        })?;
-        return Ok(Encoded {
-            digest,
-            len,
-            stored_len,
-        });
-    }
-
     let start = out.stream_position()?;
     // The length is not known yet; the header is rewritten once it is.
     out.write_all(&Header { len: 0 }.encode())?;
 
     let mut hasher = DigestWriter::new();
-    let mut encoder = zstd::stream::write::Encoder::new(&mut *out, COMPRESSION_LEVEL)?;
-    loop {
-        hasher.update(&buf[..filled]);
-        encoder.write_all(&buf[..filled])?;
-        if filled < CHUNK {
-            break;
+    let (mut encoder, mut out_buf) = checkout_stream_encoder()?;
+    let encode_res = (|| -> Result<(), StoreError> {
+        let mut compress_chunk = |chunk: &[u8]| -> io::Result<()> {
+            let mut input = InBuffer::around(chunk);
+            while input.pos() < input.src.len() {
+                let mut output = OutBuffer::around(out_buf.as_mut_slice());
+                encoder.run(&mut input, &mut output)?;
+                let produced = output.pos();
+                if produced > 0 {
+                    out.write_all(&out_buf[..produced])?;
+                }
+            }
+            Ok(())
+        };
+        hasher.update(first);
+        compress_chunk(first)?;
+        loop {
+            let filled = read_full(reader, buf)?;
+            if filled == 0 {
+                break;
+            }
+            if hasher.len().saturating_add(filled as u64) > max_len {
+                return Err(StoreError::TooLarge { limit: max_len });
+            }
+            hasher.update(&buf[..filled]);
+            compress_chunk(&buf[..filled])?;
+            if filled < buf.len() {
+                break;
+            }
         }
-        filled = read_full(reader, buf)?;
-        if hasher.len().saturating_add(filled as u64) > max_len {
-            return Err(StoreError::TooLarge { limit: max_len });
+        loop {
+            let mut output = OutBuffer::around(out_buf.as_mut_slice());
+            let remaining = encoder.finish(&mut output, true)?;
+            let produced = output.pos();
+            if produced > 0 {
+                out.write_all(&out_buf[..produced])?;
+            }
+            if remaining == 0 {
+                break;
+            }
         }
-    }
-    encoder.finish()?;
+        Ok(())
+    })();
+    checkin_stream_encoder(encoder, out_buf);
+    encode_res?;
 
     let (digest, len) = hasher.finish();
     let end = out.stream_position()?;
@@ -282,6 +375,40 @@ fn encode_with_buf<W: Write + Seek>(
         len,
         stored_len: end - start,
     })
+}
+
+fn encode_with_buf<W: Write + Seek>(
+    reader: &mut dyn Read,
+    out: &mut W,
+    max_len: u64,
+    buf: &mut [u8],
+) -> Result<Encoded, StoreError> {
+    let filled = read_full(reader, buf)?;
+    if filled as u64 > max_len {
+        return Err(StoreError::TooLarge { limit: max_len });
+    }
+
+    // Fast path for files under 64 KiB (the vast majority of source files):
+    // reuse a pooled zstd bulk compressor, write header + frame in a single
+    // `write_all` call with zero seeks and zero `ZSTD_createCCtx` allocs.
+    if filled < CHUNK {
+        let plain = &buf[..filled];
+        let digest = Digest::of_bytes(plain);
+        let len = filled as u64;
+        let stored_len = encode_small_slice(plain, out)?;
+        return Ok(Encoded {
+            digest,
+            len,
+            stored_len,
+        });
+    }
+
+    // Copy the first full chunk so `buf` can be reused for subsequent reads.
+    let mut first = checkout_copy_buf();
+    first[..filled].copy_from_slice(&buf[..filled]);
+    let res = encode_stream_from_first_chunk(&first[..filled], reader, out, max_len, buf);
+    checkin_copy_buf(first);
+    res
 }
 
 /// Reads a stored object from `reader` and returns its content reader and

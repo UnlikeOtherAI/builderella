@@ -80,18 +80,41 @@ export function LiveProvider({ token, children }: { token: string | null; childr
 
   useEffect(() => {
     const controller = new AbortController();
-    const pending = new Map<string, string[]>();
+    const pendingFast = new Map<string, string[]>();
+    const pendingFleet = new Map<string, string[]>();
     const received: EventRecord[] = [];
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let fastTimer: ReturnType<typeof setTimeout> | undefined;
+    let fleetTimer: ReturnType<typeof setTimeout> | undefined;
     let wasOpen = false;
 
-    // Events arrive in bursts; one refresh per burst is enough.
-    const flush = () => {
-      timer = undefined;
-      log.add(received.splice(0));
-      for (const queryKey of pending.values()) void queryClient.invalidateQueries({ queryKey });
-      pending.clear();
+    const isHidden = () => typeof document !== 'undefined' && document.hidden;
+
+    // Single-entity updates flush promptly; fleet-wide tables coalesce over
+    // a slightly wider window so bursts do not hammer /fleet, /queue and /jobs.
+    const flushFast = () => {
+      fastTimer = undefined;
+      if (received.length > 0) log.add(received.splice(0));
+      if (isHidden()) return;
+      for (const queryKey of pendingFast.values()) void queryClient.invalidateQueries({ queryKey });
+      pendingFast.clear();
     };
+
+    const flushFleet = () => {
+      fleetTimer = undefined;
+      if (isHidden()) return;
+      for (const queryKey of pendingFleet.values()) void queryClient.invalidateQueries({ queryKey });
+      pendingFleet.clear();
+    };
+
+    const onVisibility = () => {
+      if (isHidden()) return;
+      if (pendingFast.size > 0 || received.length > 0) flushFast();
+      if (pendingFleet.size > 0) flushFleet();
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
 
     const stream = (after: number | null) =>
       runEventStream({
@@ -100,8 +123,13 @@ export function LiveProvider({ token, children }: { token: string | null; childr
         signal: controller.signal,
         onEvent: (event) => {
           received.push(event);
-          for (const key of staleKeys(event)) pending.set(key.join('/'), key);
-          timer ??= setTimeout(flush, 300);
+          for (const key of staleKeys(event)) {
+            const id = key.join('/');
+            if (key.length > 1) pendingFast.set(id, key);
+            else pendingFleet.set(id, key);
+          }
+          fastTimer ??= setTimeout(flushFast, 300);
+          if (pendingFleet.size > 0) fleetTimer ??= setTimeout(flushFleet, 1000);
         },
         onStatus: (status, detail) => {
           if (controller.signal.aborted) return;
@@ -126,7 +154,11 @@ export function LiveProvider({ token, children }: { token: string | null; childr
 
     return () => {
       controller.abort();
-      if (timer !== undefined) clearTimeout(timer);
+      if (fastTimer !== undefined) clearTimeout(fastTimer);
+      if (fleetTimer !== undefined) clearTimeout(fleetTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
     };
   }, [token, queryClient, log]);
 

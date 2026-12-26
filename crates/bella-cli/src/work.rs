@@ -21,7 +21,7 @@ use bella_core::resources::ResourceVector;
 use bella_core::snapshot::Entry;
 use bella_core::{ApiError, Digest, ErrorCode};
 use bella_recipe::{Issue, LoadError, Overrides, PolicyLimits, RecipeFile};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Reservation of a bare command when the caller names none.
@@ -145,25 +145,62 @@ fn load_recipe_file(workspace: &Path) -> Result<Option<(PathBuf, RecipeFile)>, W
     }
 }
 
+/// Reusable workspace recipe file and project policy table so multi-component
+/// planning and submission read `builderella.toml` and `GET /projects` once.
+pub(crate) struct PrepareCache {
+    workspace: PathBuf,
+    found: Option<(PathBuf, RecipeFile)>,
+    policies: HashMap<String, ProjectPolicy>,
+}
+
+impl PrepareCache {
+    pub(crate) fn load(client: &BlockingClient, workspace: &Path) -> Result<Self, WorkError> {
+        let workspace = std::path::absolute(workspace).map_err(|error| {
+            WorkError::Local(format!(
+                "cannot use {} as the workspace: {error}",
+                workspace.display()
+            ))
+        })?;
+        if !workspace.is_dir() {
+            return Err(WorkError::Local(format!(
+                "{} is not a directory",
+                workspace.display()
+            )));
+        }
+        let found = load_recipe_file(&workspace)?;
+        let policies = client
+            .projects()?
+            .into_iter()
+            .map(|view| (view.name, view.policy))
+            .collect();
+        Ok(Self {
+            workspace,
+            found,
+            policies,
+        })
+    }
+
+    pub(crate) fn policy(&self, project: &str) -> ProjectPolicy {
+        self.policies.get(project).cloned().unwrap_or_default()
+    }
+}
+
 /// Resolve the recipe or command against the project's policy. Reads the
 /// recipe file and asks the controller for the project's policy; uploads
 /// nothing.
 pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepared, WorkError> {
-    let workspace = std::path::absolute(&request.workspace).map_err(|error| {
-        WorkError::Local(format!(
-            "cannot use {} as the workspace: {error}",
-            request.workspace.display()
-        ))
-    })?;
-    if !workspace.is_dir() {
-        return Err(WorkError::Local(format!(
-            "{} is not a directory",
-            workspace.display()
-        )));
-    }
-    let found = load_recipe_file(&workspace)?;
+    let cache = PrepareCache::load(client, &request.workspace)?;
+    prepare_cached(&cache, request)
+}
 
-    let recipe = match (&request.recipe, &request.command, &found) {
+pub(crate) fn prepare_cached(
+    cache: &PrepareCache,
+    request: &WorkRequest,
+) -> Result<Prepared, WorkError> {
+    let workspace = &cache.workspace;
+    let found = &cache.found;
+
+    let recipe = match (&request.recipe, &request.command, found) {
         (Some(_), Some(_), _) => {
             return Err(WorkError::Local(
                 "give either a recipe name or a command after `--`, not both".into(),
@@ -206,7 +243,7 @@ pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepare
         }
     };
 
-    let project = match (&request.project, &found) {
+    let project = match (&request.project, found) {
         (Some(project), _) => project.clone(),
         (None, Some((_, file))) => file.project.name.clone(),
         (None, None) => workspace
@@ -221,12 +258,7 @@ pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepare
             })?,
     };
 
-    let policy = client
-        .projects()?
-        .into_iter()
-        .find(|view| view.name == project)
-        .map(|view| view.policy)
-        .unwrap_or_else(ProjectPolicy::default);
+    let policy = cache.policy(&project);
     let limits = PolicyLimits::for_project(&policy);
 
     let recipe_file = found.as_ref().map(|(path, _)| path.clone());
@@ -238,7 +270,7 @@ pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepare
                      the recipe, or run a command instead of a recipe to choose cpu and memory"
                 )));
             }
-            let Some((_, file)) = &found else {
+            let Some((_, file)) = found else {
                 return Err(WorkError::Local("no recipe file".into()));
             };
             bella_recipe::resolve(file, name, &request.overrides, &limits)
@@ -269,7 +301,7 @@ pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepare
         .iter()
         .map(|issue| format!("{prefix}{issue}"))
         .collect();
-    if let Some((_, file)) = &found {
+    if let Some((_, file)) = found {
         for issue in &file.warnings {
             let text = format!("{prefix}{issue}");
             if !warnings.contains(&text) {
@@ -286,7 +318,7 @@ pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepare
         .unwrap_or_else(|| workspace.clone());
     let mut roots = vec![RootSpec::single(base.clone())];
     let mut capture_policy = CapturePolicy::default();
-    if let Some((_, file)) = &found {
+    if let Some((_, file)) = found {
         let capture = &file.capture;
         for (mount, dir) in &capture.roots {
             roots.push(RootSpec::mounted(base.join(dir), mount.clone()));
@@ -386,6 +418,8 @@ pub fn submit(
             session,
             source: full_snapshot,
             already_uploaded: false,
+            registered_snapshot: None,
+            active_jobs: None,
         },
         &pinned.local,
         captured,
@@ -485,11 +519,12 @@ fn capture(prepared: &Prepared) -> Result<PinnedCapture, WorkError> {
     })
 }
 
-const UPLOAD_CONCURRENCY: usize = 16;
+const UPLOAD_CONCURRENCY: usize = 24;
 
 fn scope(captured: &mut CaptureResult, inputs: &[String]) -> Result<(), WorkError> {
     if !inputs.is_empty() {
         crate::components::scope(&mut captured.manifest, inputs)?;
+        captured.snapshot_id = captured.manifest.id();
         refresh_scoped_metadata(captured, inputs);
     }
     Ok(())
@@ -518,7 +553,6 @@ fn scope_from_capture(
 }
 
 fn refresh_scoped_metadata(captured: &mut CaptureResult, inputs: &[String]) {
-    captured.snapshot_id = captured.manifest.id();
     captured
         .meta
         .roots
@@ -563,14 +597,13 @@ fn refresh_scoped_metadata(captured: &mut CaptureResult, inputs: &[String]) {
     captured.meta.case_sensitive_only = if !recheck_collisions {
         false
     } else if has_only_dot {
-        !bella_core::snapshot::find_collisions(
+        bella_core::snapshot::has_collisions(
             captured
                 .manifest
                 .roots
                 .iter()
                 .flat_map(|r| r.entries.iter().map(Entry::path)),
         )
-        .is_empty()
     } else {
         let paths: Vec<String> = captured
             .manifest
@@ -586,16 +619,18 @@ fn refresh_scoped_metadata(captured: &mut CaptureResult, inputs: &[String]) {
                 })
             })
             .collect();
-        !bella_core::snapshot::find_collisions(paths.iter().map(String::as_str)).is_empty()
+        bella_core::snapshot::has_collisions(paths.iter().map(String::as_str))
     };
     captured.stats.files = files;
     captured.stats.bytes = bytes;
     captured.stats.symlinks = symlinks;
     captured.meta.has_symlinks = symlinks > 0;
-    let matcher = crate::components::InputMatcher::new(inputs);
-    captured
-        .excluded_secrets
-        .retain(|path| matcher.matches(path));
+    if !captured.excluded_secrets.is_empty() {
+        let matcher = crate::components::InputMatcher::new(inputs);
+        captured
+            .excluded_secrets
+            .retain(|path| matcher.matches(path));
+    }
 }
 
 struct Submission<'a> {
@@ -607,6 +642,11 @@ struct Submission<'a> {
     /// When `true`, objects for this component were already uploaded in a
     /// combined batch across the build selection.
     already_uploaded: bool,
+    /// Pre-registered snapshot when multiple units in a build share inputs.
+    registered_snapshot: Option<SnapshotView>,
+    /// Pre-fetched active jobs for the project (when complete), avoiding
+    /// one `GET /jobs` per component/shard in a multi-unit build.
+    active_jobs: Option<Result<&'a [JobView], ()>>,
 }
 
 fn collect_digests(
@@ -657,11 +697,14 @@ fn publish(
         "snapshot captured and uploaded"
     );
 
-    let snapshot = client.register_snapshot(&RegisterSnapshotRequest {
-        project: prepared.project.clone(),
-        manifest: captured.manifest.clone(),
-        meta: captured.meta.clone(),
-    })?;
+    let snapshot = match submission.registered_snapshot {
+        Some(snapshot) => snapshot,
+        None => client.register_snapshot(&RegisterSnapshotRequest {
+            project: prepared.project.clone(),
+            manifest: captured.manifest.clone(),
+            meta: captured.meta.clone(),
+        })?,
+    };
     let job = client.submit_job(
         &SubmitJobRequest {
             build: submission.build,
@@ -684,13 +727,26 @@ fn publish(
             job.id
         ));
     }
-    warnings.extend(crate::components::related(
-        client,
-        &prepared.project,
-        &prepared.spec,
-        Some(&job),
-        submission.session.as_ref(),
-    ));
+    let related = match submission.active_jobs {
+        Some(Ok(jobs)) => crate::components::related_from_jobs(
+            jobs,
+            &prepared.spec,
+            Some(&job),
+            submission.session.as_ref(),
+        ),
+        Some(Err(())) if prepared.spec.recipe != "(ad-hoc)" => {
+            vec!["Active job comparison unavailable.".into()]
+        }
+        Some(Err(())) => Vec::new(),
+        None => crate::components::related(
+            client,
+            &prepared.project,
+            &prepared.spec,
+            Some(&job),
+            submission.session.as_ref(),
+        ),
+    };
+    warnings.extend(related);
     warnings.extend(job.dependency_warnings.iter().map(|warning| {
         format!(
             "{} skipped: {}. Bella keeps this job on its eligible hosts.",
@@ -793,12 +849,15 @@ pub fn submit_build(
     session: Option<SessionInfo>,
 ) -> Result<bella_mcp::BuildReceipt, WorkError> {
     validate_key(&build)?;
-    require_component_support(client)?;
+    let version = client.version()?;
+    if version["component_builds_v1"].as_bool() != Some(true) {
+        return Err(WorkError::Local("upgrade the controller to use component builds, result reuse and ownership-checked agent cancellation".into()));
+    }
     let selection_bytes =
         serde_json::to_vec(&build).map_err(|e| WorkError::Local(e.to_string()))?;
     let jobs = crate::distribute::units(client, workspace, &build)?;
     if jobs.iter().any(|j| j.share || !j.imports.is_empty())
-        && client.version()?["distributed_builds_v1"].as_bool() != Some(true)
+        && version["distributed_builds_v1"].as_bool() != Some(true)
     {
         return Err(WorkError::Local(
             "upgrade the controller before using artifact imports or in-flight sharing".into(),
@@ -824,13 +883,15 @@ pub fn submit_build(
         .manifest
         .roots
         .iter()
-        .filter(|r| r.mount == ".")
-        .flat_map(|r| &r.entries)
-        .find_map(|e| match e {
-            Entry::File { path, digest, .. } if path == bella_recipe::RECIPE_FILE_NAME => {
-                Some(digest)
-            }
-            _ => None,
+        .find(|r| r.mount == ".")
+        .and_then(|r| {
+            r.entries
+                .binary_search_by(|e| e.path().cmp(bella_recipe::RECIPE_FILE_NAME))
+                .ok()
+                .and_then(|idx| match &r.entries[idx] {
+                    Entry::File { digest, .. } => Some(digest),
+                    _ => None,
+                })
         });
     if config_entry != first.config_digest.as_ref() {
         return Err(WorkError::Local(
@@ -854,14 +915,25 @@ pub fn submit_build(
         error: None,
         warnings: Vec::new(),
     };
-    // Validate AND materialize each unit's scoped capture in ONE pass (no double clone/scope).
-    let mut scoped_jobs = Vec::with_capacity(jobs.len());
+    // Deduplicate scoping and snapshot registration across units sharing the
+    // exact same `inputs` (for example, sharded test suites).
+    let mut unique_scopes: Vec<(CaptureResult, Option<SnapshotView>)> = Vec::new();
+    let mut scope_by_inputs: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut unit_scopes: Vec<(crate::distribute::Unit, usize)> = Vec::with_capacity(jobs.len());
     let mut all_digests = Vec::new();
     let mut seen_digests = BTreeSet::new();
     for unit in jobs {
-        let scoped = scope_from_capture(&pinned.source, &unit.prepared.inputs)?;
-        collect_digests(&scoped.manifest, &mut all_digests, &mut seen_digests);
-        scoped_jobs.push((unit, scoped));
+        let scope_idx = if let Some(&idx) = scope_by_inputs.get(&unit.prepared.inputs) {
+            idx
+        } else {
+            let scoped = scope_from_capture(&pinned.source, &unit.prepared.inputs)?;
+            collect_digests(&scoped.manifest, &mut all_digests, &mut seen_digests);
+            let idx = unique_scopes.len();
+            scope_by_inputs.insert(unit.prepared.inputs.clone(), idx);
+            unique_scopes.push((scoped, None));
+            idx
+        };
+        unit_scopes.push((unit, scope_idx));
     }
     // Single combined missing check + single concurrent compressed upload across all units.
     let remote = client.object_store();
@@ -874,6 +946,26 @@ pub fn submit_build(
             .map_err(store_error)?;
     }
 
+    // Pre-fetch active jobs for this project once instead of one `GET /jobs` per unit.
+    const ACTIVE_PREFETCH_LIMIT: u32 = 200;
+    let prefetched_active = if unit_scopes
+        .iter()
+        .any(|(u, _)| u.prepared.spec.recipe != "(ad-hoc)")
+    {
+        match client.jobs(&bella_core::api::ListJobsQuery {
+            project: Some(unit_scopes[0].0.prepared.project.clone()),
+            active: Some(true),
+            limit: Some(ACTIVE_PREFETCH_LIMIT),
+            ..Default::default()
+        }) {
+            Ok(list) if list.len() < ACTIVE_PREFETCH_LIMIT as usize => Some(Ok(list)),
+            Ok(_) => None, // Truncated: fall back to per-recipe query.
+            Err(_) => Some(Err(())),
+        }
+    } else {
+        None
+    };
+
     let mut published = std::collections::BTreeMap::new();
     for (
         crate::distribute::Unit {
@@ -882,8 +974,8 @@ pub fn submit_build(
             share,
             imports,
         },
-        captured,
-    ) in scoped_jobs
+        scope_idx,
+    ) in unit_scopes
     {
         let mut selected = claim.clone();
         selected.share = share;
@@ -904,6 +996,13 @@ pub fn submit_build(
                 format!("{}:{}:{recipe}", prepared.project, build.build_key).as_bytes()
             )
         );
+        let registered = unique_scopes[scope_idx].1.clone();
+        let captured = unique_scopes[scope_idx].0.clone();
+        let active_jobs = match &prefetched_active {
+            Some(Ok(list)) => Some(Ok(list.as_slice())),
+            Some(Err(())) => Some(Err(())),
+            None => None,
+        };
         let params = Submission {
             build: Some(selected),
             cache_context: context,
@@ -911,9 +1010,14 @@ pub fn submit_build(
             session: session.clone(),
             source: source.clone(),
             already_uploaded: true,
+            registered_snapshot: registered,
+            active_jobs,
         };
         match publish(client, prepared, params, &pinned.local, captured) {
             Ok(submitted) => {
+                if unique_scopes[scope_idx].1.is_none() {
+                    unique_scopes[scope_idx].1 = Some(submitted.snapshot.clone());
+                }
                 published.insert(recipe.clone(), submitted.job.id.clone());
                 for line in submitted
                     .job

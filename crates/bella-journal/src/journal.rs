@@ -19,7 +19,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 /// How long a transaction waits for another process (the CLI setting
@@ -44,6 +44,12 @@ struct Inner {
 /// runs several as one.
 pub struct Journal {
     inner: Mutex<Inner>,
+    /// Dedicated read-only WAL connection for file-backed journals so periodic
+    /// reads (`reports`, `has_expirable`, `held_resources`, `local_control`)
+    /// never queue behind `synchronous=FULL` fsyncs on the writer connection.
+    reader: Option<Mutex<Connection>>,
+    /// Mirror of `Inner::boot` readable without taking the writer lock.
+    boot_cache: RwLock<Option<BootId>>,
     clock: Arc<dyn Clock>,
     path: Option<PathBuf>,
     reserve: Option<ReserveFile>,
@@ -66,7 +72,16 @@ impl fmt::Debug for Journal {
 fn prepare(conn: &mut Connection, file_backed: bool, upgrade: Upgrade) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(JournalError::sqlite)?;
+    conn.set_prepared_statement_cache_capacity(32);
     schema::inspect(conn, upgrade)?;
+    if file_backed {
+        let page_count: i64 = conn
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .unwrap_or(1);
+        if page_count == 0 {
+            let _ = conn.pragma_update(None, "auto_vacuum", "INCREMENTAL");
+        }
+    }
     let mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .map_err(JournalError::sqlite)?;
@@ -76,11 +91,30 @@ fn prepare(conn: &mut Connection, file_backed: bool, upgrade: Upgrade) -> Result
     conn.execute_batch(
         "PRAGMA synchronous = FULL; \
          PRAGMA foreign_keys = ON; \
-         PRAGMA cache_size = -8192; \
+         PRAGMA cache_size = -512; \
+         PRAGMA temp_store = MEMORY; \
+         PRAGMA journal_size_limit = 4194304;",
+    )
+    .map_err(JournalError::sqlite)?;
+    schema::migrate(conn, upgrade)?;
+    let _ = conn.execute_batch("PRAGMA optimize;");
+    Ok(())
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).map_err(JournalError::sqlite)?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(JournalError::sqlite)?;
+    conn.set_prepared_statement_cache_capacity(32);
+    conn.execute_batch(
+        "PRAGMA query_only = ON; \
+         PRAGMA foreign_keys = ON; \
+         PRAGMA cache_size = -256; \
          PRAGMA temp_store = MEMORY;",
     )
     .map_err(JournalError::sqlite)?;
-    schema::migrate(conn, upgrade)
+    Ok(conn)
 }
 
 impl Journal {
@@ -104,8 +138,10 @@ impl Journal {
         // A full disk must not keep the worker from recovering; the caller
         // sees the missing reserve through `reserve_present`.
         let _ = reserve.ensure();
+        let reader = open_reader(path)?;
         Ok(Self::assemble(
             conn,
+            Some(reader),
             clock,
             Some(path.to_owned()),
             Some(reserve),
@@ -137,7 +173,14 @@ impl Journal {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut conn = Connection::open_with_flags(path, flags).map_err(JournalError::sqlite)?;
         prepare(&mut conn, true, upgrade)?;
-        Ok(Self::assemble(conn, clock, Some(path.to_owned()), None))
+        let reader = open_reader(path)?;
+        Ok(Self::assemble(
+            conn,
+            Some(reader),
+            clock,
+            Some(path.to_owned()),
+            None,
+        ))
     }
 
     /// A journal that lives in memory and is gone when dropped. It has no
@@ -145,17 +188,20 @@ impl Journal {
     pub fn open_in_memory(clock: Arc<dyn Clock>) -> Result<Self> {
         let mut conn = Connection::open_in_memory().map_err(JournalError::sqlite)?;
         prepare(&mut conn, false, Upgrade::Apply)?;
-        Ok(Self::assemble(conn, clock, None, None))
+        Ok(Self::assemble(conn, None, clock, None, None))
     }
 
     fn assemble(
         conn: Connection,
+        reader: Option<Connection>,
         clock: Arc<dyn Clock>,
         path: Option<PathBuf>,
         reserve: Option<ReserveFile>,
     ) -> Self {
         Self {
             inner: Mutex::new(Inner { conn, boot: None }),
+            reader: reader.map(Mutex::new),
+            boot_cache: RwLock::new(None),
             clock,
             path,
             reserve,
@@ -209,13 +255,37 @@ impl Journal {
             return Err(JournalError::Aborted(failure));
         }
         transaction.commit().map_err(JournalError::sqlite)?;
-        *boot = established.into_inner();
+        let next_boot = established.into_inner();
+        if *boot != next_boot {
+            *boot = next_boot.clone();
+            *self
+                .boot_cache
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = next_boot;
+        }
         Ok(value)
     }
 
+    fn current_boot(&self) -> Option<BootId> {
+        self.boot_cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Runs a read-only single-statement operation without starting a write
-    /// transaction.
+    /// transaction or waiting on writer fsyncs (for file-backed WAL journals).
     fn with_read_single<T>(&self, work: impl FnOnce(&JournalTx<'_>) -> Result<T>) -> Result<T> {
+        if let Some(reader) = &self.reader {
+            let conn = reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = JournalTx {
+                conn: &conn,
+                now: self.clock.now(),
+                boot: RefCell::new(self.current_boot()),
+                failure: RefCell::new(None),
+            };
+            return work(&tx);
+        }
         let inner = self.lock();
         let tx = JournalTx {
             conn: &inner.conn,
@@ -228,6 +298,19 @@ impl Journal {
 
     /// Runs a multi-statement read-only operation in a deferred read snapshot.
     fn with_read_tx<T>(&self, work: impl FnOnce(&JournalTx<'_>) -> Result<T>) -> Result<T> {
+        if let Some(reader) = &self.reader {
+            let mut conn = reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let transaction = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(JournalError::sqlite)?;
+            let tx = JournalTx {
+                conn: &transaction,
+                now: self.clock.now(),
+                boot: RefCell::new(self.current_boot()),
+                failure: RefCell::new(None),
+            };
+            return work(&tx);
+        }
         let mut inner = self.lock();
         let Inner { conn, boot } = &mut *inner;
         let transaction = conn
@@ -251,6 +334,30 @@ impl Journal {
         self.with_transaction(|tx| tx.expire(now))
     }
 
+    /// Runs [`JournalTx::prune`] without opening a write transaction when no
+    /// expired command records exist.
+    pub fn prune(&self, now: UnixMillis, keep: Duration) -> Result<usize> {
+        if !self.with_read_single(|tx| tx.has_prunable_commands(now, keep))? {
+            return Ok(0);
+        }
+        self.with_transaction(|tx| tx.prune(now, keep))
+    }
+
+    /// Runs [`JournalTx::garbage_collect`] without opening a write transaction
+    /// when no released attempt is eligible for removal, and incrementally
+    /// reclaims freed pages after deletions.
+    pub fn garbage_collect(&self, now: UnixMillis, keep: Duration) -> Result<Vec<AttemptId>> {
+        if !self.with_read_single(|tx| tx.has_garbage(now, keep))? {
+            return Ok(Vec::new());
+        }
+        let removed = self.with_transaction(|tx| tx.garbage_collect(now, keep))?;
+        if !removed.is_empty() && self.path.is_some() {
+            let inner = self.lock();
+            let _ = inner.conn.pragma_update(None, "incremental_vacuum", 32i64);
+        }
+        Ok(removed)
+    }
+
     /// Records multiple produced log offsets in one durable commit.
     pub fn record_log_produced_batch(
         &self,
@@ -265,6 +372,18 @@ impl Journal {
         entries: &[(&AttemptId, &str, LogStream, u64)],
     ) -> Result<Vec<LogOffsets>> {
         self.with_transaction(|tx| tx.ack_log_batch(entries))
+    }
+
+    /// Ask SQLite to release unused page-cache memory back to the OS on both
+    /// writer and reader connections. Safe to call whenever the worker is idle.
+    pub fn shrink_memory(&self) {
+        let inner = self.lock();
+        let _ = inner.conn.execute_batch("PRAGMA shrink_memory;");
+        drop(inner);
+        if let Some(reader) = &self.reader {
+            let conn = reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
     }
 
     /// The reserve file of this journal, or `None` when this handle does
@@ -399,14 +518,12 @@ in_own_transaction! {
     fn append_event(attempt: &AttemptRef, event: AttemptEvent) -> AttemptEventMsg;
     fn ack_events(attempt: &AttemptId, through_seq: u64) -> ();
     fn record_command(command: &CommandId, result: &CommandResult) -> bool;
-    fn prune(now: UnixMillis, keep: Duration) -> usize;
 
     fn record_log_produced(attempt: &AttemptId, step: &str, stream: LogStream, produced: u64) -> LogOffsets;
     fn ack_log(attempt: &AttemptId, step: &str, stream: LogStream, through_offset: u64) -> LogOffsets;
     fn mark_log_truncated(attempt: &AttemptId, step: &str, stream: LogStream) -> LogOffsets;
 
     fn recover(current_boot: &BootId) -> Vec<RecoveredAttempt>;
-    fn garbage_collect(now: UnixMillis, keep: Duration) -> Vec<AttemptId>;
     fn forget_attempt(attempt: &AttemptId) -> ();
 }
 
@@ -455,9 +572,18 @@ mod tests {
         control.draining = true;
         journal.set_local_control(control).unwrap();
         drop(journal);
-        rusqlite::Connection::open(&path).unwrap().execute_batch(
-            "DROP INDEX attempts_active_state; DROP INDEX attempts_reportable; PRAGMA user_version=1;"
-        ).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP INDEX attempts_gc; \
+             DROP TABLE attempt_offers; \
+             ALTER TABLE attempts DROP COLUMN authority_valid_until; \
+             ALTER TABLE attempts DROP COLUMN authority_hard_deadline; \
+             DROP INDEX attempts_active_state; \
+             DROP INDEX attempts_reportable; \
+             PRAGMA user_version=1;",
+            )
+            .unwrap();
         assert!(Journal::open_existing(&path, clock()).is_err());
         let owner = Journal::open_for_startup(&path, clock()).unwrap();
         assert!(owner.local_control().unwrap().draining);

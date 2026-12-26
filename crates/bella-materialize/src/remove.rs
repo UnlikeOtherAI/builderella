@@ -49,10 +49,10 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 }
 
 /// Threads that empty directories side by side. Windows opens every file to
-/// delete it and virus scanners look at each one, so one thread alone takes
-/// many minutes for a large `node_modules`.
+/// delete it and virus scanners look at each one, and Unix trees with
+/// thousands of files also benefit from parallel directory traversal/unlink.
 fn threads() -> usize {
-    if cfg!(windows) { 8 } else { 1 }
+    if cfg!(windows) { 8 } else { 4 }
 }
 
 /// The directories of a tree that is being removed.
@@ -94,16 +94,21 @@ impl Work {
             let result = empty(&dir);
             progress = self.lock();
             progress.busy -= 1;
-            match result {
+            let should_notify = match result {
                 Ok(inside) => {
+                    let added = !inside.is_empty();
                     progress.open.extend(inside);
                     progress.emptied.push(dir);
+                    added || progress.busy == 0
                 }
                 Err(error) => {
                     progress.error.get_or_insert(error);
+                    true
                 }
+            };
+            if should_notify {
+                self.1.notify_all();
             }
-            self.1.notify_all();
         }
     }
 }
@@ -111,12 +116,20 @@ impl Work {
 /// Remove everything in `dir` but the directories, and return those.
 fn empty(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut inside = Vec::new();
-    make_accessible(dir);
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_accessible(dir);
+            match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if gone(&error, dir) => return Ok(inside),
+                Err(error) => return Err(error),
+            }
+        }
         Err(error) if gone(&error, dir) => return Ok(inside),
         Err(error) => return Err(error),
     };
+    let mut dir_unlocked = false;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -132,8 +145,14 @@ fn empty(dir: &Path) -> io::Result<Vec<PathBuf>> {
         };
         if file_type.is_dir() {
             inside.push(entry.path());
-        } else {
-            remove_leaf(&entry.path(), &file_type)?;
+        } else if let Err(error) = remove_leaf(&entry.path(), &file_type) {
+            if error.kind() == io::ErrorKind::PermissionDenied && !dir_unlocked {
+                make_accessible(dir);
+                dir_unlocked = true;
+                remove_leaf(&entry.path(), &file_type)?;
+            } else {
+                return Err(error);
+            }
         }
     }
     Ok(inside)
@@ -162,6 +181,9 @@ fn tolerate_missing(result: io::Result<()>, path: &Path) -> io::Result<()> {
 fn remove_dir(dir: &Path) -> io::Result<()> {
     match fs::remove_dir(dir) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            if let Some(parent) = dir.parent() {
+                make_accessible(parent);
+            }
             clear_read_only(dir);
             tolerate_missing(fs::remove_dir(dir), dir)
         }
