@@ -583,14 +583,18 @@ fn a11_session_replacement_checks_ownership_order_and_consumers() {
 fn a11_session_replacement_allows_matching_adhoc_and_rejects_unrelated_command() {
     use bella_core::SessionId;
     use bella_core::api::{SessionCancellation, SessionInfo};
+    use bella_core::job::CommandSpec;
+    use bella_core::resources::ResourceEnvelope;
     let f = fixture();
     let session = SessionId::generate();
-    let make_req = |cmd: &str, mem_bytes: u64| {
+    let make_req = |cmd: &str, mem_gib: u64| {
         let mut s = spec();
-        s.steps[0].command = vec![cmd.into()];
-        s.resources.memory_bytes = mem_bytes;
+        s.recipe = "(ad-hoc)".into();
+        s.steps[0].command = CommandSpec::Argv {
+            argv: vec![cmd.into()],
+        };
+        s.envelope = ResourceEnvelope::fixed(vector(2000, mem_gib));
         let mut r = f.request("app", s);
-        r.recipe = "(ad-hoc)".into();
         r.session = Some(SessionInfo {
             id: session.clone(),
             label: None,
@@ -602,9 +606,9 @@ fn a11_session_replacement_allows_matching_adhoc_and_rejects_unrelated_command()
     };
     let send =
         |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap().id;
-    let old = send(&make_req("pnpm check", 6 << 30));
-    let unrelated = send(&make_req("pnpm e2e", 6 << 30));
-    let newer_resized = send(&make_req("pnpm check", 4 << 30));
+    let old = send(&make_req("pnpm check", 6));
+    let unrelated = send(&make_req("pnpm e2e", 6));
+    let newer_resized = send(&make_req("pnpm check", 4));
 
     let cancel = |job: &JobId, replacement: &JobId, confirmed: bool| {
         let guard = SessionCancellation {
