@@ -537,6 +537,7 @@ pub fn test_tuning() -> Tuning {
         log_drain_grace: Duration::from_millis(500),
         disk_check_interval: Duration::from_millis(100),
         quarantine_retry_interval: Duration::from_millis(200),
+        journal_gc_interval: Duration::from_millis(200),
         // Neither a slow machine nor a test that moves the clock may look
         // like a stalled controller; the test of the stall sets its own.
         delivery_stall_timeout: Duration::MAX,

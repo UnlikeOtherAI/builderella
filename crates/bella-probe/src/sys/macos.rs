@@ -11,10 +11,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Limit for the `pmset` calls made on the sampling path.
 const PMSET_TIMEOUT: Duration = Duration::from_secs(2);
+/// Desktop Macs without an internal battery re-check power hardware at this
+/// interval instead of spawning `/usr/bin/pmset -g batt` every 10 seconds.
+const NO_BATTERY_RECHECK: Duration = Duration::from_secs(10 * 60);
 
 // The notify API of libSystem (`<notify.h>`), which the `libc` crate does
 // not bind. It publishes the thermal pressure level without a subprocess.
@@ -36,6 +39,11 @@ pub(crate) struct SamplerState {
     last_ticks: Option<[u32; 4]>,
     busy: u64,
     total: u64,
+    /// When a prior `pmset -g batt` proved this Mac has no internal battery,
+    /// skip spawning `pmset` until this deadline.
+    no_battery_until: Option<Instant>,
+    /// Cached NUL-terminated ancestor path for `statfs`.
+    cached_disk_path: Option<CString>,
 }
 
 impl SamplerState {
@@ -49,6 +57,8 @@ impl SamplerState {
             last_ticks: None,
             busy: 0,
             total: 0,
+            no_battery_until: None,
+            cached_disk_path: None,
         }
     }
 }
@@ -187,17 +197,29 @@ pub(crate) fn logical_cpus() -> u32 {
 }
 
 fn page_size() -> u64 {
-    sysctl_int(c"hw.pagesize")
-        .and_then(|n| u64::try_from(n).ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(4096)
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        sysctl_int(c"hw.pagesize")
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(4096)
+    })
+}
+
+fn mem_size() -> Option<u64> {
+    static MEM_SIZE: OnceLock<Option<u64>> = OnceLock::new();
+    *MEM_SIZE.get_or_init(|| sysctl_int(c"hw.memsize").and_then(|n| u64::try_from(n).ok()))
+}
+
+pub(crate) fn memory_cached(_state: &mut SamplerState, _now: Instant) -> Option<MemoryReading> {
+    memory()
 }
 
 /// Memory from `host_statistics64`. The kernel may answer third-party
 /// processes from a snapshot up to a second old; that is accurate enough
 /// for memory, which is why only the CPU counters avoid this call.
 pub(crate) fn memory() -> Option<MemoryReading> {
-    let total = u64::try_from(sysctl_int(c"hw.memsize")?).ok()?;
+    let total = mem_size()?;
     // SAFETY: all-zero bytes are a valid `vm_statistics64`, which is plain
     // integers.
     let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
@@ -254,8 +276,7 @@ pub(crate) fn pressure(
     }
 }
 
-fn statfs(path: &Path) -> Option<libc::statfs> {
-    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+fn statfs_cstr(path: &CStr) -> Option<libc::statfs> {
     // SAFETY: all-zero bytes are a valid `statfs`: integers and byte arrays.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: `path` is NUL-terminated and `stat` is a live, writable `statfs`.
@@ -263,16 +284,33 @@ fn statfs(path: &Path) -> Option<libc::statfs> {
     (rc == 0).then_some(stat)
 }
 
-/// Size of the volume holding `path` and the space an unprivileged process
-/// may still use on it. Purgeable space that APFS could reclaim is not
-/// counted as free.
-pub(crate) fn disk_usage(path: &Path) -> Option<(u64, u64)> {
-    let stat = statfs(path)?;
+fn statfs_bytes(stat: libc::statfs) -> (u64, u64) {
     let unit = u64::from(stat.f_bsize);
-    Some((
+    (
         stat.f_blocks.saturating_mul(unit),
         stat.f_bavail.saturating_mul(unit),
-    ))
+    )
+}
+
+/// Size of the volume holding `work_dir` (or its nearest existing ancestor),
+/// caching the NUL-terminated path in `state`.
+pub(crate) fn disk_usage_for_dir(state: &mut SamplerState, work_dir: &Path) -> Option<(u64, u64)> {
+    if let Some(cached) = &state.cached_disk_path
+        && let Some(stat) = statfs_cstr(cached)
+    {
+        return Some(statfs_bytes(stat));
+    }
+    state.cached_disk_path = None;
+    for ancestor in work_dir.ancestors() {
+        let Ok(cstr) = CString::new(ancestor.as_os_str().as_bytes()) else {
+            continue;
+        };
+        if let Some(stat) = statfs_cstr(&cstr) {
+            state.cached_disk_path = Some(cstr);
+            return Some(statfs_bytes(stat));
+        }
+    }
+    None
 }
 
 fn pmset(argument: &str) -> Option<String> {
@@ -282,8 +320,17 @@ fn pmset(argument: &str) -> Option<String> {
     output.success.then_some(output.stdout)
 }
 
-pub(crate) fn power() -> Option<PowerState> {
-    osparse::pmset_batt(&pmset("batt")?)
+pub(crate) fn power(state: &mut SamplerState, now: Instant) -> Option<PowerState> {
+    if state.no_battery_until.is_some_and(|until| now < until) {
+        return Some(PowerState::default());
+    }
+    let reading = osparse::pmset_batt(&pmset("batt")?)?;
+    if reading.on_ac.is_none() && reading.battery_percent.is_none() {
+        state.no_battery_until = Some(now + NO_BATTERY_RECHECK);
+    } else {
+        state.no_battery_until = None;
+    }
+    Some(reading)
 }
 
 /// The thermal pressure level the OS publishes for

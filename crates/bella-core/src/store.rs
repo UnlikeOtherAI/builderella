@@ -49,6 +49,16 @@ pub trait ObjectStore: Send + Sync {
     fn verifies_on_open(&self) -> bool {
         false
     }
+
+    /// Open an object in the stored compressed wire encoding (header + zstd
+    /// frame), when this store speaks it natively. Returns `Ok(None)` when the
+    /// store only serves decoded bytes via [`ObjectStore::open`].
+    fn open_compressed(
+        &self,
+        _digest: &Digest,
+    ) -> Result<Option<Box<dyn Read + Send>>, StoreError> {
+        Ok(None)
+    }
 }
 
 pub fn put_bytes(store: &dyn ObjectStore, bytes: &[u8]) -> Result<Digest, StoreError> {

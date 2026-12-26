@@ -92,48 +92,76 @@ const MACOS_DEVELOPER_STUBS: &[&str] = &[
 
 type Detector = fn(&Context) -> Vec<Capability>;
 
-const DETECTORS: &[Detector] = &[
-    detect_git,
-    detect_git_lfs,
-    detect_tar,
-    detect_rust,
-    detect_cargo,
-    detect_rustfmt,
-    detect_clippy,
-    detect_sccache,
-    detect_nextest,
-    detect_node,
-    detect_npm,
-    detect_pnpm,
-    detect_playwright_chromium,
-    detect_yarn,
-    detect_bun,
-    detect_python,
-    detect_go,
-    detect_jdk,
-    detect_gradle,
-    detect_kotlin,
-    detect_swift,
-    detect_xcode,
-    detect_msvc,
-    detect_dotnet,
-    detect_cmake,
-    detect_ninja,
-    detect_make,
-    detect_clang,
-    detect_gcc,
-    detect_docker,
-    detect_android_sdk,
-    detect_gui_session,
-    detect_t3,
+/// Each detector paired with the capability name(s) it can emit, so periodic
+/// retries of suspect or dynamic capabilities only run matching detectors.
+const NAMED_DETECTORS: &[(&[&str], Detector)] = &[
+    (&["git"], detect_git),
+    (&["git-lfs"], detect_git_lfs),
+    (&["tar"], detect_tar),
+    (&["rust"], detect_rust),
+    (&["cargo"], detect_cargo),
+    (&["rustfmt"], detect_rustfmt),
+    (&["clippy"], detect_clippy),
+    (&["sccache"], detect_sccache),
+    (&["cargo-nextest"], detect_nextest),
+    (&["node"], detect_node),
+    (&["npm"], detect_npm),
+    (&["pnpm"], detect_pnpm),
+    (&["playwright-chromium"], detect_playwright_chromium),
+    (&["yarn"], detect_yarn),
+    (&["bun"], detect_bun),
+    (&["python"], detect_python),
+    (&["go"], detect_go),
+    (&["jdk"], detect_jdk),
+    (&["gradle"], detect_gradle),
+    (&["kotlin"], detect_kotlin),
+    (&["swift"], detect_swift),
+    (&["xcode", "ios-simulator"], detect_xcode),
+    (&["msvc"], detect_msvc),
+    (&["dotnet"], detect_dotnet),
+    (&["cmake"], detect_cmake),
+    (&["ninja"], detect_ninja),
+    (&["make"], detect_make),
+    (&["clang"], detect_clang),
+    (&["gcc"], detect_gcc),
+    (&["docker"], detect_docker),
+    (&["android-sdk"], detect_android_sdk),
+    (&["gui-session"], detect_gui_session),
+    (&[T3_CAPABILITY], detect_t3),
 ];
 
 /// Run every detector and return the capabilities in a stable order.
 pub(crate) fn detect(options: &ProbeOptions) -> Vec<Capability> {
     let context = Context::new(Runner::new(options));
-    let mut found = run_detectors(&context, DETECTORS);
+    let detectors: Vec<Detector> = NAMED_DETECTORS.iter().map(|(_, d)| *d).collect();
+    let mut found = run_detectors(&context, &detectors);
     sort(&mut found);
     found
+}
+
+/// Run only the detectors that produce any capability in `names`, returning
+/// both the detected capabilities and the full set of capability names covered
+/// by those detectors (for example, re-probing `xcode` also refreshes
+/// `ios-simulator`).
+pub(crate) fn detect_named(
+    options: &ProbeOptions,
+    names: &[&str],
+) -> (Vec<Capability>, Vec<&'static str>) {
+    let mut detectors = Vec::new();
+    let mut covered = Vec::new();
+    for &(cap_names, detector) in NAMED_DETECTORS {
+        if cap_names.iter().any(|n| names.contains(n)) {
+            detectors.push(detector);
+            covered.extend_from_slice(cap_names);
+        }
+    }
+    if detectors.is_empty() {
+        return (Vec::new(), covered);
+    }
+    let context = Context::new(Runner::new(options));
+    let mut found = run_detectors(&context, &detectors);
+    sort(&mut found);
+    (found, covered)
 }
 
 /// Run `detectors` on a small pool of threads. A detector that panics
@@ -180,7 +208,7 @@ fn run_detectors(context: &Context, detectors: &[Detector]) -> Vec<Capability> {
 }
 
 /// Order by name, then version (newest last), then install path.
-fn sort(capabilities: &mut [Capability]) {
+pub(crate) fn sort(capabilities: &mut [Capability]) {
     capabilities.sort_by(|a, b| {
         let version = |c: &Capability| c.version.clone().unwrap_or_default();
         let path = |c: &Capability| c.attributes.get("path").cloned().unwrap_or_default();

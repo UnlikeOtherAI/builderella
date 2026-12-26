@@ -278,8 +278,9 @@ fn public_url(
 }
 
 /// Read new events from the ledger and hand them to event streams and long
-/// polls. It also looks on a timer, so an event written without a wake-up
-/// is delayed, never lost.
+/// polls. It also looks on a timer when subscribers exist, so an event written
+/// without a wake-up is delayed, never lost. When no client is listening, it
+/// sleeps without polling.
 async fn pump_events(app: App) {
     let mut position = match app.db(|ledger| ledger.last_event_seq()).await {
         Ok(seq) => seq,
@@ -289,10 +290,35 @@ async fn pump_events(app: App) {
         }
     };
     loop {
-        tokio::select! {
-            () = app.shutdown.cancelled() => return,
-            () = app.events.wait_for_touch() => {}
-            () = tokio::time::sleep(app.tuning.event_poll_interval) => {}
+        if app.events.has_subscribers() {
+            tokio::select! {
+                () = app.shutdown.cancelled() => return,
+                () = app.events.wait_for_touch() => {}
+                () = tokio::time::sleep(app.tuning.event_poll_interval) => {}
+            }
+        } else {
+            tokio::select! {
+                () = app.shutdown.cancelled() => return,
+                () = app.events.wait_for_touch() => {}
+            }
+            if !app.events.has_subscribers() {
+                // Read the current tip first, then re-check subscriber count:
+                // if there are still zero subscribers after the read, any
+                // future subscriber's ledger read happens strictly after `seq`,
+                // so fast-forwarding `position` cannot skip an event.
+                match app.db(|ledger| ledger.last_event_seq()).await {
+                    Ok(seq) => {
+                        if !app.events.has_subscribers() {
+                            position = seq;
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, "could not read the event position");
+                        continue;
+                    }
+                }
+            }
         }
         loop {
             let after = position;

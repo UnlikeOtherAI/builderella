@@ -15,11 +15,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HEADER: &str = "bella-stat-cache-v1";
-/// Maximum entries kept on disk so the cache stays fast and bounded across many workspaces.
-const MAX_ENTRIES: usize = 250_000;
+/// Maximum entries kept on disk per workspace stat cache.
+const MAX_ENTRIES: usize = 100_000;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Files modified within this window before capture start are always re-read (racy-mtime guard).
 pub(crate) const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
 
@@ -102,7 +104,8 @@ impl StatCache {
         {
             return;
         }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         let write_ok = (|| -> std::io::Result<()> {
             let file = fs::File::create(&tmp)?;
             let mut out = BufWriter::new(file);

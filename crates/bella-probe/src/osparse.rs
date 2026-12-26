@@ -59,17 +59,17 @@ pub fn managed_cpu_milli(
 /// time by the kernel and is not added again.
 pub fn proc_stat_cpu(text: &str) -> Option<CpuTimes> {
     let line = text.lines().find(|line| line.starts_with("cpu "))?;
-    let fields: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .take(8)
-        .map(|field| field.parse().ok())
-        .collect::<Option<_>>()?;
-    if fields.len() < 4 {
+    let mut fields = [0u64; 8];
+    let mut len = 0usize;
+    for field in line.split_whitespace().skip(1).take(8) {
+        fields[len] = field.parse().ok()?;
+        len += 1;
+    }
+    if len < 4 {
         return None;
     }
-    let total: u64 = fields.iter().sum();
-    let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+    let total: u64 = fields[..len].iter().sum();
+    let idle = fields[3] + if len > 4 { fields[4] } else { 0 };
     Some(CpuTimes {
         busy: total - idle,
         total,
@@ -121,28 +121,60 @@ impl MemInfo {
     }
 }
 
-/// Parse Linux `/proc/meminfo`. `None` without a `MemTotal` line.
+/// Parse Linux `/proc/meminfo` in a single pass. `None` without a `MemTotal` line.
 pub fn meminfo(text: &str) -> Option<MemInfo> {
-    let field = |name: &str| -> Option<u64> {
-        text.lines().find_map(|line| {
-            let rest = line.strip_prefix(name)?.strip_prefix(':')?;
-            let mut parts = rest.split_whitespace();
-            let value: u64 = parts.next()?.parse().ok()?;
-            // Values are in kibibytes; a line without a unit is in bytes.
-            Some(match parts.next() {
-                Some("kB") => value * 1024,
-                _ => value,
-            })
+    let mut total = None;
+    let mut available = None;
+    let mut free = None;
+    let mut buffers = None;
+    let mut cached = None;
+    let mut swap_total = None;
+    let mut swap_free = None;
+    let mut found = 0u8;
+
+    let parse_bytes = |rest: &str| -> Option<u64> {
+        let mut parts = rest.split_whitespace();
+        let value: u64 = parts.next()?.parse().ok()?;
+        // Values are in kibibytes; a line without a unit is in bytes.
+        Some(match parts.next() {
+            Some("kB") => value * 1024,
+            _ => value,
         })
     };
+
+    for line in text.lines() {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let slot = match name {
+            "MemTotal" => &mut total,
+            "MemAvailable" => &mut available,
+            "MemFree" => &mut free,
+            "Buffers" => &mut buffers,
+            "Cached" => &mut cached,
+            "SwapTotal" => &mut swap_total,
+            "SwapFree" => &mut swap_free,
+            _ => continue,
+        };
+        if slot.is_none()
+            && let Some(bytes) = parse_bytes(rest)
+        {
+            *slot = Some(bytes);
+            found += 1;
+            if found == 7 {
+                break;
+            }
+        }
+    }
+
     Some(MemInfo {
-        total: field("MemTotal")?,
-        available: field("MemAvailable"),
-        free: field("MemFree").unwrap_or(0),
-        buffers: field("Buffers").unwrap_or(0),
-        cached: field("Cached").unwrap_or(0),
-        swap_total: field("SwapTotal").unwrap_or(0),
-        swap_free: field("SwapFree").unwrap_or(0),
+        total: total?,
+        available,
+        free: free.unwrap_or(0),
+        buffers: buffers.unwrap_or(0),
+        cached: cached.unwrap_or(0),
+        swap_total: swap_total.unwrap_or(0),
+        swap_free: swap_free.unwrap_or(0),
     })
 }
 

@@ -18,6 +18,16 @@ use tracing::info;
 
 /// Missing digests listed in a `snapshot_incomplete` error.
 const MAX_LISTED_MISSING: usize = 20;
+/// Cap on the in-memory set of snapshots verified complete since the last GC.
+const MAX_COMPLETE_SNAPSHOTS: usize = 4096;
+
+fn note_complete(app: &Shared, id: SnapshotId) {
+    let mut set = lock(&app.complete_snapshots);
+    if set.len() >= MAX_COMPLETE_SNAPSHOTS && !set.contains(&id) {
+        set.clear();
+    }
+    set.insert(id);
+}
 
 fn incomplete(message: String, missing: &[Digest]) -> Failure {
     let listed: Vec<&Digest> = missing.iter().take(MAX_LISTED_MISSING).collect();
@@ -96,7 +106,7 @@ pub(crate) async fn register(
                 total_bytes: manifest.total_bytes(),
                 meta: &meta,
             })?;
-            lock(&app.complete_snapshots).insert(id);
+            note_complete(app, id);
             Ok(view)
         })
         .await?;
@@ -153,7 +163,7 @@ pub(crate) fn ensure_complete(app: &Shared, id: &SnapshotId) -> ApiResult<()> {
     if !missing.is_empty() {
         return Err(gone(&missing));
     }
-    lock(&app.complete_snapshots).insert(id.clone());
+    note_complete(app, id.clone());
     Ok(())
 }
 
@@ -162,6 +172,13 @@ pub(crate) fn ensure_complete(app: &Shared, id: &SnapshotId) -> ApiResult<()> {
 pub(crate) async fn advance_builds(app: &App) -> Result<(), bella_ledger::LedgerError> {
     let work = app.db(bella_ledger::Ledger::pending_inputs).await?;
     if work.is_empty() {
+        if !app
+            .db(bella_ledger::Ledger::has_unresolved_build_inputs)
+            .await?
+        {
+            app.has_pending_builds
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         return Ok(());
     }
     let _gate = app.gc_gate.read().await;
@@ -177,8 +194,16 @@ pub(crate) async fn advance_builds(app: &App) -> Result<(), bella_ledger::Ledger
         if let Err(error) = result {
             tracing::warn!(%job, ?error, "could not prepare build inputs, will retry");
         } else {
+            app.mark_work_queued();
             app.events.touch();
         }
+    }
+    if !app
+        .db(bella_ledger::Ledger::has_unresolved_build_inputs)
+        .await?
+    {
+        app.has_pending_builds
+            .store(false, std::sync::atomic::Ordering::Release);
     }
     Ok(())
 }

@@ -968,17 +968,15 @@ impl<'a> Pass<'a> {
                 units::duration_ms(waited_ms),
                 fleet.machine_idx[mi].label
             ));
-            for (index, member) in fleet.machines.iter().enumerate() {
-                if member.host() == fleet.machines[mi].host() {
-                    self.holds.insert(
-                        index,
-                        Hold {
-                            job: job.id.clone(),
-                            waited_ms,
-                            urgent,
-                        },
-                    );
-                }
+            for &index in fleet.host_members_of(fleet.machines[mi].host()) {
+                self.holds.insert(
+                    index,
+                    Hold {
+                        job: job.id.clone(),
+                        waited_ms,
+                        urgent,
+                    },
+                );
             }
             self.reason_cache.clear();
         } else if let Some(shape) = cacheable_shape {
@@ -1000,10 +998,9 @@ impl<'a> Pass<'a> {
         self.reason_cache.clear();
 
         if load.physical.is_some() {
-            for (member, sibling) in self.fleet.machines.iter().zip(&mut self.loads) {
-                if member.host() == machine.host()
-                    && let Some(p) = &mut sibling.physical
-                {
+            for &member_idx in self.fleet.host_members_of(machine.host()) {
+                let member = self.fleet.machines[member_idx];
+                if let Some(p) = &mut self.loads[member_idx].physical {
                     p.reserved.cpu_milli = p.reserved.cpu_milli.saturating_add(peak.cpu_milli);
                     for (name, count) in &peak.tokens {
                         *p.reserved.tokens.entry(name.clone()).or_insert(0) += *count;

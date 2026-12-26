@@ -174,6 +174,24 @@ pub fn detect_capabilities(options: &ProbeOptions) -> Vec<Capability> {
     capabilities::detect(options)
 }
 
+/// Re-probe only the detectors that emit any capability in `names` and merge
+/// their fresh results into `previous`, keeping untouched capabilities intact.
+pub fn refresh_capabilities_named(
+    options: &ProbeOptions,
+    previous: &[Capability],
+    names: &[&str],
+) -> Vec<Capability> {
+    let (fresh, covered) = capabilities::detect_named(options, names);
+    let mut merged: Vec<Capability> = previous
+        .iter()
+        .filter(|cap| !covered.contains(&cap.name.as_str()))
+        .cloned()
+        .collect();
+    merged.extend(fresh);
+    capabilities::sort(&mut merged);
+    merged
+}
+
 /// Probe this machine and build its inventory with default options.
 ///
 /// `revision` is `previous.revision + 1` when anything differs from

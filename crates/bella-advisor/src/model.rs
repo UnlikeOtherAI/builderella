@@ -4,7 +4,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, StatusCode, Url};
 use serde_json::{Map, Value, json};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -71,20 +71,12 @@ pub(crate) struct HttpModel {
     options: Map<String, Value>,
 }
 
-impl HttpModel {
-    /// `url` is the full address of the completions endpoint. `nearby` is a
-    /// service on the local network, which is reached without a proxy.
-    pub fn new(
-        url: Url,
-        model: String,
-        key: Option<&str>,
-        options: &Map<String, Value>,
-        nearby: bool,
-    ) -> Result<Self, String> {
+fn shared_http_client(nearby: bool) -> Result<Client, String> {
+    static NEARBY: OnceLock<Result<Client, String>> = OnceLock::new();
+    static REMOTE: OnceLock<Result<Client, String>> = OnceLock::new();
+    let slot = if nearby { &NEARBY } else { &REMOTE };
+    slot.get_or_init(|| {
         use rustls_platform_verifier::BuilderVerifierExt;
-        if key.is_some_and(|key| HeaderValue::from_str(key).is_err() || key.is_empty()) {
-            return Err("the key is empty or contains characters a key cannot have".into());
-        }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -96,12 +88,32 @@ impl HttpModel {
             .tls_backend_preconfigured(tls)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
             .user_agent(concat!("bella/", env!("CARGO_PKG_VERSION")));
         if nearby {
             builder = builder.no_proxy();
         }
+        builder.build().map_err(|error| error.to_string())
+    })
+    .clone()
+}
+
+impl HttpModel {
+    /// `url` is the full address of the completions endpoint. `nearby` is a
+    /// service on the local network, which is reached without a proxy.
+    pub fn new(
+        url: Url,
+        model: String,
+        key: Option<&str>,
+        options: &Map<String, Value>,
+        nearby: bool,
+    ) -> Result<Self, String> {
+        if key.is_some_and(|key| HeaderValue::from_str(key).is_err() || key.is_empty()) {
+            return Err("the key is empty or contains characters a key cannot have".into());
+        }
         Ok(Self {
-            client: builder.build().map_err(|error| error.to_string())?,
+            client: shared_http_client(nearby)?,
             url,
             model,
             key: key.map(str::to_owned),

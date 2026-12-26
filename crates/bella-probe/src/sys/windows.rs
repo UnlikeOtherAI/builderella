@@ -7,6 +7,7 @@ use bella_core::platform::CapabilityState;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemTimeOfDayInformation,
 };
@@ -42,14 +43,20 @@ use windows_sys::core::{BOOL, PCWSTR};
 
 const CURRENT_VERSION_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
-/// Handles one sampler keeps open.
+const SWAP_REFRESH: Duration = Duration::from_secs(5);
+
+/// Handles and caches one sampler keeps open.
 pub(crate) struct SamplerState {
     /// The system's low-memory resource notification, or null.
     low_memory: HANDLE,
+    /// Cached UTF-16 ancestor path for `GetDiskFreeSpaceExW`.
+    cached_disk_path: Option<Vec<u16>>,
+    /// Cached `K32EnumPageFilesW` result to avoid kernel page-file enumeration every 1s.
+    last_swap: Option<(Instant, Option<u64>)>,
 }
 
-// SAFETY: the only field is a kernel handle to a notification object, which
-// may be queried and closed from any thread.
+// SAFETY: `low_memory` is a kernel handle to a notification object, which may
+// be queried and closed from any thread; the remaining fields are plain data.
 unsafe impl Send for SamplerState {}
 
 impl SamplerState {
@@ -57,7 +64,11 @@ impl SamplerState {
         // SAFETY: the call takes a plain enumeration value and returns a
         // handle or null.
         let low_memory = unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) };
-        Self { low_memory }
+        Self {
+            low_memory,
+            cached_disk_path: None,
+            last_swap: None,
+        }
     }
 
     /// Whether Windows itself currently signals low physical memory.
@@ -209,6 +220,40 @@ fn page_file_bytes_in_use(page_size: u64) -> Option<u64> {
     (ok != 0).then(|| pages.saturating_mul(page_size))
 }
 
+pub(crate) fn memory_cached(state: &mut SamplerState, now: Instant) -> Option<MemoryReading> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is a live MEMORYSTATUSEX with `dwLength` set.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    let performance = performance_info();
+    let page_size = performance.map_or(4096, |info| info.PageSize as u64);
+    let swap_used = match state.last_swap {
+        Some((taken, cached)) if now.saturating_duration_since(taken) < SWAP_REFRESH => cached,
+        _ => {
+            let fresh = page_file_bytes_in_use(page_size);
+            state.last_swap = Some((now, fresh));
+            fresh
+        }
+    };
+    Some(MemoryReading {
+        total: status.ullTotalPhys,
+        available: status.ullAvailPhys.min(status.ullTotalPhys),
+        available_exact: true,
+        swap_used,
+        commit: performance.map(|info| {
+            (
+                (info.CommitTotal as u64).saturating_mul(page_size),
+                (info.CommitLimit as u64).saturating_mul(page_size),
+            )
+        }),
+    })
+}
+
 pub(crate) fn memory() -> Option<MemoryReading> {
     let mut status = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -255,14 +300,7 @@ pub(crate) fn pressure(
     (level, Origin::Estimated)
 }
 
-/// Size of the volume holding `path` and the space this account may still
-/// use on it (quotas included).
-pub(crate) fn disk_usage(path: &Path) -> Option<(u64, u64)> {
-    let path: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+fn disk_usage_wide(path: &[u16]) -> Option<(u64, u64)> {
     let (mut free, mut total) = (0u64, 0u64);
     // SAFETY: `path` is NUL-terminated and the out-parameters are live; the
     // third out-parameter is optional.
@@ -271,7 +309,39 @@ pub(crate) fn disk_usage(path: &Path) -> Option<(u64, u64)> {
     (ok != 0).then_some((total, free))
 }
 
-pub(crate) fn power() -> Option<PowerState> {
+/// Size of the volume holding `path` and the space this account may still
+/// use on it (quotas included).
+pub(crate) fn disk_usage(path: &Path) -> Option<(u64, u64)> {
+    let path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    disk_usage_wide(&path)
+}
+
+pub(crate) fn disk_usage_for_dir(state: &mut SamplerState, work_dir: &Path) -> Option<(u64, u64)> {
+    if let Some(cached) = &state.cached_disk_path
+        && let Some(usage) = disk_usage_wide(cached)
+    {
+        return Some(usage);
+    }
+    state.cached_disk_path = None;
+    for ancestor in work_dir.ancestors() {
+        let wide: Vec<u16> = ancestor
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        if let Some(usage) = disk_usage_wide(&wide) {
+            state.cached_disk_path = Some(wide);
+            return Some(usage);
+        }
+    }
+    None
+}
+
+pub(crate) fn power(_state: &mut SamplerState, _now: Instant) -> Option<PowerState> {
     let mut status = SYSTEM_POWER_STATUS::default();
     // SAFETY: `status` is a live SYSTEM_POWER_STATUS.
     let ok = unsafe { GetSystemPowerStatus(&mut status) };

@@ -1,7 +1,7 @@
 //! Stable identifiers. Paths, hostnames and account names are labels and
 //! never stand in for these.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use std::fmt;
 use std::io;
@@ -20,8 +20,7 @@ pub enum IdError {
 macro_rules! id_type {
     ($(#[$meta:meta])* $name:ident, $prefix:literal) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-        #[serde(try_from = "String", into = "String")]
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name(String);
 
         impl $name {
@@ -39,17 +38,35 @@ macro_rules! id_type {
                 Self(format!("{}_{}", $prefix, &hash[..32]))
             }
 
-            pub fn parse(s: &str) -> Result<Self, IdError> {
+            fn validate_str(s: &str) -> Result<(), IdError> {
                 let rest = s
                     .strip_prefix(concat!($prefix, "_"))
                     .ok_or_else(|| IdError::WrongPrefix { expected: $prefix, got: s.to_string() })?;
                 let ok = rest.len() == 32
                     && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-                if ok { Ok(Self(s.to_string())) } else { Err(IdError::Malformed(s.to_string())) }
+                if ok { Ok(()) } else { Err(IdError::Malformed(s.to_string())) }
+            }
+
+            pub fn parse(s: &str) -> Result<Self, IdError> {
+                Self::validate_str(s)?;
+                Ok(Self(s.to_string()))
             }
 
             pub fn as_str(&self) -> &str {
                 &self.0
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(deserializer)?;
+                Self::try_from(s).map_err(serde::de::Error::custom)
             }
         }
 
@@ -69,7 +86,8 @@ macro_rules! id_type {
         impl TryFrom<String> for $name {
             type Error = IdError;
             fn try_from(s: String) -> Result<Self, IdError> {
-                Self::parse(&s)
+                Self::validate_str(&s)?;
+                Ok(Self(s))
             }
         }
 
@@ -148,16 +166,18 @@ id_type!(
 );
 
 /// SHA-256 content digest, lowercase hex.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Digest(String);
 
 impl Digest {
-    pub fn parse(s: &str) -> Result<Self, IdError> {
-        let ok = s.len() == 64
+    fn is_valid_hex(s: &str) -> bool {
+        s.len() == 64
             && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if ok {
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    pub fn parse(s: &str) -> Result<Self, IdError> {
+        if Self::is_valid_hex(s) {
             Ok(Self(s.to_string()))
         } else {
             Err(IdError::BadDigest(s.to_string()))
@@ -183,6 +203,19 @@ impl Digest {
     }
 }
 
+impl Serialize for Digest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Digest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::try_from(s).map_err(serde::de::Error::custom)
+    }
+}
+
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -199,7 +232,11 @@ impl FromStr for Digest {
 impl TryFrom<String> for Digest {
     type Error = IdError;
     fn try_from(s: String) -> Result<Self, IdError> {
-        Self::parse(&s)
+        if Self::is_valid_hex(&s) {
+            Ok(Self(s))
+        } else {
+            Err(IdError::BadDigest(s))
+        }
     }
 }
 

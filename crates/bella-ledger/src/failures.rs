@@ -609,13 +609,12 @@ impl Ledger {
     /// first: those that finished under an earlier version, or while the
     /// controller was stopping.
     pub fn unindexed_failures(&self, limit: u32) -> Result<Vec<JobId>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 "SELECT j.id FROM jobs j
                  WHERE j.phase = 'finished' AND j.generation > 0 AND j.updated_at >= ?1
-                   AND json_extract(j.outcome, '$.type')
-                       IN ('failed', 'timed_out', 'resource_exhausted')
+                   AND j.outcome_kind IN ('failed', 'timed_out', 'resource_exhausted')
                    AND NOT EXISTS (SELECT 1 FROM job_failures f WHERE f.job_id = j.id)
                  ORDER BY j.seq DESC LIMIT ?2",
                 params![oldest_compared(c), limit],
@@ -780,7 +779,7 @@ fn same_source_failed(
         "SELECT f.job_id, m.name FROM job_failures f JOIN machines m ON m.id = f.machine_id
          JOIN jobs j ON j.id = f.job_id
          WHERE f.project_id = ?1 AND f.work_key = ?2 AND f.snapshot_id = ?3
-           AND f.finished_at >= ?4 AND json_extract(j.outcome, '$.type') = 'failed'
+           AND f.finished_at >= ?4 AND j.outcome_kind = 'failed'
          ORDER BY f.finished_seq DESC LIMIT 1",
         params![
             project,

@@ -3,7 +3,7 @@
 use crate::error::MaterializeError;
 use crate::plan::{Node, Tree, join_rel};
 use crate::platform::{base_len, collision_problems, current_os, name_and_length_problems};
-use crate::probe::is_case_sensitive;
+use crate::probe::probe_dir;
 use crate::remove::remove_tree;
 use bella_core::ids::{Digest, DigestWriter};
 use bella_core::snapshot::{Entry, LinkDestination, Manifest, ManifestError};
@@ -159,11 +159,6 @@ pub fn materialize(
                 to_dir: directory_links.contains(rel.as_str()),
             }),
         }
-    }
-
-    let collisions = collision_problems(manifest, os, true);
-    if !collisions.is_empty() {
-        return Err(MaterializeError::Incompatible(collisions));
     }
 
     let created_dest = prepare_destination(dest)?;
@@ -324,16 +319,14 @@ fn write_tree(
     files: &[PlannedFile<'_>],
     links: &[PlannedLink<'_>],
 ) -> Result<(), MaterializeError> {
-    let case_sensitive = is_case_sensitive(dest).map_err(|source| MaterializeError::Io {
+    let probe = probe_dir(dest).map_err(|source| MaterializeError::Io {
         op: "probe case sensitivity of",
         path: dest.to_path_buf(),
         source,
     })?;
-    if !case_sensitive {
-        let collisions = collision_problems(manifest, current_os(), false);
-        if !collisions.is_empty() {
-            return Err(MaterializeError::Incompatible(collisions));
-        }
+    let collisions = collision_problems(manifest, current_os(), probe.case_sensitive);
+    if !collisions.is_empty() {
+        return Err(MaterializeError::Incompatible(collisions));
     }
 
     // Parents sort before their children, and `create_dir` fails on anything
@@ -341,14 +334,14 @@ fn write_tree(
     // silently share a directory.
     for rel in dirs {
         let path = target_path(dest, rel)?;
-        create_directory(&path).map_err(|source| MaterializeError::Io {
+        create_directory(&path, probe.needs_chmod).map_err(|source| MaterializeError::Io {
             op: "create directory",
             path,
             source,
         })?;
     }
 
-    write_files(store, dest, files, options.threads)?;
+    write_files(store, dest, files, options.threads, probe.needs_chmod)?;
 
     // Links last: until here the tree holds only directories and files this
     // call made, so no earlier write could have gone through a link.
@@ -379,15 +372,19 @@ fn target_path(dest: &Path, rel: &str) -> Result<std::path::PathBuf, Materialize
 }
 
 #[cfg(unix)]
-fn create_directory(path: &Path) -> io::Result<()> {
+fn create_directory(path: &Path, needs_chmod: bool) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     fs::DirBuilder::new().mode(0o755).create(path)?;
-    // The mode given at creation is filtered by the umask; set it outright.
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    if needs_chmod {
+        // The mode given at creation was filtered by a restrictive umask; set
+        // it outright.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn create_directory(path: &Path) -> io::Result<()> {
+fn create_directory(path: &Path, _needs_chmod: bool) -> io::Result<()> {
     fs::create_dir(path)
 }
 
@@ -441,6 +438,7 @@ fn write_files(
     dest: &Path,
     files: &[PlannedFile<'_>],
     threads: usize,
+    needs_chmod: bool,
 ) -> Result<(), MaterializeError> {
     // Index of the earliest file known to have failed.
     let first_failed = AtomicUsize::new(usize::MAX);
@@ -459,7 +457,14 @@ fn write_files(
                 break;
             }
             let abandoned = || first_failed.load(Ordering::Relaxed) < index;
-            match write_file(store, dest, &files[index], &mut buffer, &abandoned) {
+            match write_file(
+                store,
+                dest,
+                &files[index],
+                &mut buffer,
+                &abandoned,
+                needs_chmod,
+            ) {
                 Ok(()) | Err(WriteFailure::Abandoned) => {}
                 Err(WriteFailure::Failed(error)) => {
                     first_failed.fetch_min(index, Ordering::Relaxed);
@@ -499,6 +504,7 @@ fn write_file(
     planned: &PlannedFile<'_>,
     buffer: &mut [u8],
     abandoned: &dyn Fn() -> bool,
+    needs_chmod: bool,
 ) -> Result<(), WriteFailure> {
     let fail = |error: MaterializeError| WriteFailure::Failed(error);
     let path = target_path(dest, planned.rel).map_err(fail)?;
@@ -587,7 +593,9 @@ fn write_file(
             return Err(digest_mismatch());
         }
     }
-    finish_file(&file, planned.executable).map_err(io_error("set the mode of"))?;
+    if needs_chmod {
+        finish_file(&file, planned.executable).map_err(io_error("set the mode of"))?;
+    }
     Ok(())
 }
 

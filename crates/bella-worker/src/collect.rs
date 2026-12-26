@@ -172,14 +172,8 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// [`is_link`] for an entry of a listing. It opens nothing: on Windows the
-/// listing carries the attributes and the size of each entry, elsewhere its
-/// type.
-#[cfg(windows)]
-fn is_listed_link(entry: &fs::DirEntry) -> bool {
-    entry.metadata().is_ok_and(|meta| is_link(&meta))
-}
-
+/// [`is_link`] for an entry of a listing on non-Windows targets (on Windows
+/// `tree_bytes_excluding_bounded` reads `DirEntry::metadata` directly).
 #[cfg(not(windows))]
 fn is_listed_link(entry: &fs::DirEntry) -> bool {
     entry.file_type().is_ok_and(|kind| kind.is_symlink())
@@ -316,10 +310,26 @@ pub(crate) fn tree_bytes(root: &Path) -> u64 {
 /// Bytes of all regular files below `root` without following links, skipping
 /// any directory matching `exclude` (used so pre-warmed persistent cache mounts
 /// do not trigger scratch-disk exhaustion).
+#[cfg(test)]
 pub(crate) fn tree_bytes_excluding(root: &Path, exclude: &[PathBuf]) -> u64 {
+    tree_bytes_excluding_bounded(root, exclude, u64::MAX, || false).unwrap_or(0)
+}
+
+/// Like [`tree_bytes_excluding`], but stops early and returns `Some(total)` as
+/// soon as `total > limit`, or returns `None` immediately when `stop()` turns
+/// true.
+pub(crate) fn tree_bytes_excluding_bounded(
+    root: &Path,
+    exclude: &[PathBuf],
+    limit: u64,
+    stop: impl Fn() -> bool,
+) -> Option<u64> {
     let mut total = 0u64;
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        if stop() {
+            return None;
+        }
         if exclude.iter().any(|skip| skip == &dir) {
             continue;
         }
@@ -327,22 +337,57 @@ pub(crate) fn tree_bytes_excluding(root: &Path, exclude: &[PathBuf]) -> u64 {
             continue;
         };
         for entry in reader.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if is_listed_link(&entry) {
-                continue;
+            if stop() {
+                return None;
             }
-            if file_type.is_dir() {
-                pending.push(entry.path());
-            } else if file_type.is_file()
-                && let Ok(meta) = entry.metadata()
+            #[cfg(windows)]
             {
-                total = total.saturating_add(meta.len());
+                // `DirEntry::metadata` uses data already fetched by
+                // `FindNextFileW` without following symlinks or extra
+                // `CreateFileW` syscalls per file.
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if is_link(&meta) {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let path = entry.path();
+                    if !exclude.iter().any(|skip| skip == &path) {
+                        pending.push(path);
+                    }
+                } else if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                    if total > limit {
+                        return Some(total);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if is_listed_link(&entry) {
+                    continue;
+                }
+                if file_type.is_dir() {
+                    let path = entry.path();
+                    if !exclude.iter().any(|skip| skip == &path) {
+                        pending.push(path);
+                    }
+                } else if file_type.is_file()
+                    && let Ok(meta) = entry.metadata()
+                {
+                    total = total.saturating_add(meta.len());
+                    if total > limit {
+                        return Some(total);
+                    }
+                }
             }
         }
     }
-    total
+    Some(total)
 }
 
 #[cfg(test)]

@@ -21,7 +21,6 @@ use bella_core::resources::ResourceVector;
 use bella_core::snapshot::Entry;
 use bella_core::{ApiError, Digest, ErrorCode};
 use bella_recipe::{Issue, LoadError, Overrides, PolicyLimits, RecipeFile};
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Reservation of a bare command when the caller names none.
@@ -147,21 +146,56 @@ fn load_recipe_file(workspace: &Path) -> Result<Option<(PathBuf, RecipeFile)>, W
 
 /// Resolve the recipe or command against the project's policy. Reads the
 /// recipe file and asks the controller for the project's policy; uploads
+pub(crate) struct PrepareCache {
+    workspace: PathBuf,
+    found: Option<(PathBuf, bella_recipe::RecipeFile)>,
+    projects: Vec<bella_core::api::ProjectView>,
+}
+
+impl PrepareCache {
+    pub(crate) fn load(client: &BlockingClient, workspace: &Path) -> Result<Self, WorkError> {
+        let workspace = std::path::absolute(workspace).map_err(|error| {
+            WorkError::Local(format!(
+                "cannot use {} as the workspace: {error}",
+                workspace.display()
+            ))
+        })?;
+        if !workspace.is_dir() {
+            return Err(WorkError::Local(format!(
+                "{} is not a directory",
+                workspace.display()
+            )));
+        }
+        let found = load_recipe_file(&workspace)?;
+        let projects = client.projects()?;
+        Ok(Self {
+            workspace,
+            found,
+            projects,
+        })
+    }
+
+    pub(crate) fn project_policy(&self, project: &str) -> ProjectPolicy {
+        self.projects
+            .iter()
+            .find(|view| view.name == project)
+            .map(|view| view.policy.clone())
+            .unwrap_or_else(ProjectPolicy::default)
+    }
+}
+
 /// nothing.
 pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepared, WorkError> {
-    let workspace = std::path::absolute(&request.workspace).map_err(|error| {
-        WorkError::Local(format!(
-            "cannot use {} as the workspace: {error}",
-            request.workspace.display()
-        ))
-    })?;
-    if !workspace.is_dir() {
-        return Err(WorkError::Local(format!(
-            "{} is not a directory",
-            workspace.display()
-        )));
-    }
-    let found = load_recipe_file(&workspace)?;
+    let cache = PrepareCache::load(client, &request.workspace)?;
+    prepare_with_cache(&cache, request)
+}
+
+pub(crate) fn prepare_with_cache(
+    cache: &PrepareCache,
+    request: &WorkRequest,
+) -> Result<Prepared, WorkError> {
+    let workspace = &cache.workspace;
+    let found = &cache.found;
 
     let recipe = match (&request.recipe, &request.command, &found) {
         (Some(_), Some(_), _) => {
@@ -221,12 +255,7 @@ pub fn prepare(client: &BlockingClient, request: &WorkRequest) -> Result<Prepare
             })?,
     };
 
-    let policy = client
-        .projects()?
-        .into_iter()
-        .find(|view| view.name == project)
-        .map(|view| view.policy)
-        .unwrap_or_else(ProjectPolicy::default);
+    let policy = cache.project_policy(&project);
     let limits = PolicyLimits::for_project(&policy);
 
     let recipe_file = found.as_ref().map(|(path, _)| path.clone());
@@ -452,7 +481,17 @@ fn capture(prepared: &Prepared) -> Result<PinnedCapture, WorkError> {
         && let Ok(local) =
             bella_store::FsStore::open_with(cache_root.join("objects"), options.clone())
     {
-        let stat_path = cache_root.join("stat-cache-v1.tsv");
+        // Partition the stat cache per workspace root set so small repos never
+        // load 100k+ entries from unrelated monorepos into memory.
+        let mut root_key = String::new();
+        for root in &prepared.roots {
+            root_key.push_str(&root.mount);
+            root_key.push('\0');
+            root_key.push_str(&root.path.to_string_lossy());
+            root_key.push('\0');
+        }
+        let root_hash = Digest::of_bytes(root_key.as_bytes());
+        let stat_path = cache_root.join(format!("stat-cache-{}.tsv", &root_hash.as_str()[..16]));
         let captured = bella_capture::capture_with_stat_cache(
             &prepared.roots,
             &prepared.capture_policy,
@@ -609,15 +648,15 @@ struct Submission<'a> {
     already_uploaded: bool,
 }
 
-fn collect_digests(
-    manifest: &bella_core::snapshot::Manifest,
+fn collect_digests<'a>(
+    manifest: &'a bella_core::snapshot::Manifest,
     out: &mut Vec<Digest>,
-    seen: &mut BTreeSet<Digest>,
+    seen: &mut std::collections::HashSet<&'a Digest>,
 ) {
     for root in &manifest.roots {
         for entry in &root.entries {
             if let Entry::File { digest, .. } = entry
-                && seen.insert(digest.clone())
+                && seen.insert(digest)
             {
                 out.push(digest.clone());
             }
@@ -630,7 +669,7 @@ fn publish(
     prepared: Prepared,
     submission: Submission<'_>,
     local: &bella_store::FsStore,
-    captured: CaptureResult,
+    mut captured: CaptureResult,
 ) -> Result<Submitted, WorkError> {
     let full_snapshot = submission.source;
     let origin = origin_platform()?;
@@ -638,7 +677,7 @@ fn publish(
         (0, 0)
     } else {
         let mut digests = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::HashSet::new();
         collect_digests(&captured.manifest, &mut digests, &mut seen);
         let remote = client.object_store();
         let missing = remote.missing(&digests).map_err(store_error)?;
@@ -657,11 +696,17 @@ fn publish(
         "snapshot captured and uploaded"
     );
 
-    let snapshot = client.register_snapshot(&RegisterSnapshotRequest {
+    let manifest = std::mem::replace(
+        &mut captured.manifest,
+        bella_core::snapshot::Manifest::new(Vec::new()),
+    );
+    let register_req = RegisterSnapshotRequest {
         project: prepared.project.clone(),
-        manifest: captured.manifest.clone(),
+        manifest,
         meta: captured.meta.clone(),
-    })?;
+    };
+    let snapshot = client.register_snapshot(&register_req)?;
+    captured.manifest = register_req.manifest;
     let job = client.submit_job(
         &SubmitJobRequest {
             build: submission.build,
@@ -856,12 +901,16 @@ pub fn submit_build(
     };
     // Validate AND materialize each unit's scoped capture in ONE pass (no double clone/scope).
     let mut scoped_jobs = Vec::with_capacity(jobs.len());
-    let mut all_digests = Vec::new();
-    let mut seen_digests = BTreeSet::new();
     for unit in jobs {
         let scoped = scope_from_capture(&pinned.source, &unit.prepared.inputs)?;
-        collect_digests(&scoped.manifest, &mut all_digests, &mut seen_digests);
         scoped_jobs.push((unit, scoped));
+    }
+    let mut all_digests = Vec::new();
+    {
+        let mut seen_digests = std::collections::HashSet::new();
+        for (_, scoped) in &scoped_jobs {
+            collect_digests(&scoped.manifest, &mut all_digests, &mut seen_digests);
+        }
     }
     // Single combined missing check + single concurrent compressed upload across all units.
     let remote = client.object_store();

@@ -6,10 +6,11 @@
 //! canonical manifest: identical trees share an id regardless of branch,
 //! machine or capture time, which live in [`SnapshotMeta`] instead.
 
-use crate::ids::{Digest, SnapshotId};
+use crate::ids::{Digest, DigestWriter, SnapshotId};
 use crate::time::UnixMillis;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use unicode_normalization::UnicodeNormalization;
 
@@ -216,6 +217,62 @@ pub enum SymlinkFault {
 /// Only the entries are consulted, never the disk. Targets are followed as
 /// written: the per-link rules (relative, no NUL) are [`validate_symlink`]'s.
 /// With duplicate paths the later entry is the one looked up.
+enum EntryLookup<'a> {
+    Sorted(&'a [Entry]),
+    Map(BTreeMap<&'a str, &'a Entry>),
+}
+
+impl<'a> EntryLookup<'a> {
+    fn build(entries: &'a [Entry]) -> Self {
+        let strictly_sorted = entries
+            .windows(2)
+            .all(|w| w[0].path().as_bytes() < w[1].path().as_bytes());
+        if strictly_sorted {
+            Self::Sorted(entries)
+        } else {
+            Self::Map(entries.iter().map(|e| (e.path(), e)).collect())
+        }
+    }
+
+    fn find(&self, path: &mut String) -> Option<Found<'a>> {
+        match self {
+            Self::Sorted(entries) => {
+                if let Ok(idx) =
+                    entries.binary_search_by(|e| e.path().as_bytes().cmp(path.as_bytes()))
+                {
+                    return Some(match &entries[idx] {
+                        Entry::Dir { .. } => Found::Dir,
+                        Entry::File { .. } => Found::File,
+                        Entry::Symlink { target, .. } => Found::Link(target),
+                    });
+                }
+                path.push('/');
+                let idx = entries.partition_point(|e| e.path().as_bytes() < path.as_bytes());
+                let implied = entries
+                    .get(idx)
+                    .is_some_and(|e| e.path().as_bytes().starts_with(path.as_bytes()));
+                path.pop();
+                implied.then_some(Found::Dir)
+            }
+            Self::Map(index) => {
+                match index.get(path.as_str()) {
+                    Some(Entry::Dir { .. }) => return Some(Found::Dir),
+                    Some(Entry::File { .. }) => return Some(Found::File),
+                    Some(Entry::Symlink { target, .. }) => return Some(Found::Link(target)),
+                    None => {}
+                }
+                path.push('/');
+                let implied = index
+                    .range::<str, _>((Bound::Included(path.as_str()), Bound::Unbounded))
+                    .next()
+                    .is_some_and(|(below, _)| below.starts_with(path.as_str()));
+                path.pop();
+                implied.then_some(Found::Dir)
+            }
+        }
+    }
+}
+
 pub fn resolve_symlinks(
     root: &RootManifest,
     budget: &mut u64,
@@ -227,11 +284,7 @@ pub fn resolve_symlinks(
     {
         return Ok(Vec::new());
     }
-    let index: BTreeMap<&str, &Entry> = root
-        .entries
-        .iter()
-        .map(|entry| (entry.path(), entry))
-        .collect();
+    let index = EntryLookup::build(&root.entries);
     let mut destinations = Vec::new();
     for entry in &root.entries {
         let Entry::Symlink { path, target } = entry else {
@@ -264,26 +317,7 @@ enum Found<'a> {
     Link(&'a str),
 }
 
-/// Look `path` up among the entries. A path that is no entry but has
-/// entries below it is a directory. `path` is borrowed mutably only to
-/// append a separator for that search; it is unchanged on return.
-fn find<'a>(index: &BTreeMap<&'a str, &'a Entry>, path: &mut String) -> Option<Found<'a>> {
-    match index.get(path.as_str()) {
-        Some(Entry::Dir { .. }) => return Some(Found::Dir),
-        Some(Entry::File { .. }) => return Some(Found::File),
-        Some(Entry::Symlink { target, .. }) => return Some(Found::Link(target)),
-        None => {}
-    }
-    path.push('/');
-    let implied = index
-        .range::<str, _>((Bound::Included(path.as_str()), Bound::Unbounded))
-        .next()
-        .is_some_and(|(below, _)| below.starts_with(path.as_str()));
-    path.pop();
-    implied.then_some(Found::Dir)
-}
-
-fn follow(index: &BTreeMap<&str, &Entry>, link: &str, target: &str, budget: &mut u64) -> Followed {
+fn follow(index: &EntryLookup<'_>, link: &str, target: &str, budget: &mut u64) -> Followed {
     // The directory being looked in, as a path of the root; empty for the
     // root itself.
     let mut current = match link.rfind('/') {
@@ -322,7 +356,7 @@ fn follow(index: &BTreeMap<&str, &Entry>, link: &str, target: &str, budget: &mut
                     current.push('/');
                 }
                 current.push_str(name);
-                match find(index, &mut current) {
+                match index.find(&mut current) {
                     None => return Followed::To(LinkDestination::Missing),
                     Some(Found::Dir) => {}
                     Some(Found::File) => {
@@ -383,39 +417,66 @@ fn is_windows_device_name(component: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or("")
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    match stem.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
-        other => ["COM", "LPT"].iter().any(|port| {
-            other.strip_prefix(port).is_some_and(|number| {
-                let mut chars = number.chars();
-                matches!(
-                    (chars.next(), chars.next()),
-                    (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
-                )
-            })
-        }),
+        .trim_end_matches(' ');
+    // Longest reserved device name is `CONOUT$` (7 bytes) or `COM¹` (5 bytes).
+    if stem.len() < 3 || stem.len() > 7 {
+        return false;
+    }
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+        || stem.eq_ignore_ascii_case("CONIN$")
+        || stem.eq_ignore_ascii_case("CONOUT$")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+    {
+        let mut chars = stem[3..].chars();
+        return matches!(
+            (chars.next(), chars.next()),
+            (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+        );
+    }
+    false
+}
+
+fn collision_key_cow(path: &str) -> Cow<'_, str> {
+    if path.is_ascii() {
+        if path.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(path.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(path)
+        }
+    } else {
+        Cow::Owned(path.nfc().collect::<String>().to_lowercase())
     }
 }
 
 /// Key under which two paths collide on a case-insensitive or
 /// normalization-insensitive filesystem (default macOS and Windows volumes).
 pub fn collision_key(path: &str) -> String {
-    path.nfc().collect::<String>().to_lowercase()
+    collision_key_cow(path).into_owned()
 }
 
 /// Pairs of distinct paths that would be the same file on a
 /// case-insensitive or Unicode-normalizing filesystem.
 pub fn find_collisions<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
-    let mut seen: BTreeMap<String, &'a str> = BTreeMap::new();
+    let iter = paths.into_iter();
+    let (lower, _) = iter.size_hint();
+    let mut seen: HashMap<Cow<'a, str>, &'a str> = HashMap::with_capacity(lower);
     let mut collisions = Vec::new();
-    for path in paths {
-        if let Some(first) = seen.insert(collision_key(path), path)
-            && first != path
-        {
-            collisions.push((first.to_string(), path.to_string()));
-            seen.insert(collision_key(path), first);
+    for path in iter {
+        let key = collision_key_cow(path);
+        if let Some(&first) = seen.get(&key) {
+            if first != path {
+                collisions.push((first.to_string(), path.to_string()));
+            }
+        } else {
+            seen.insert(key, path);
         }
     }
     collisions
@@ -447,7 +508,47 @@ impl Manifest {
     }
 
     pub fn id(&self) -> SnapshotId {
-        SnapshotId(Digest::of_bytes(&self.canonical_bytes()))
+        struct BufferedDigestWriter {
+            writer: DigestWriter,
+            buf: [u8; 4096],
+            len: usize,
+        }
+        impl std::io::Write for BufferedDigestWriter {
+            fn write(&mut self, src: &[u8]) -> std::io::Result<usize> {
+                if src.len() >= self.buf.len() - self.len {
+                    if self.len > 0 {
+                        self.writer.update(&self.buf[..self.len]);
+                        self.len = 0;
+                    }
+                    if src.len() >= self.buf.len() {
+                        self.writer.update(src);
+                        return Ok(src.len());
+                    }
+                }
+                let end = self.len + src.len();
+                self.buf[self.len..end].copy_from_slice(src);
+                self.len = end;
+                Ok(src.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.len > 0 {
+                    self.writer.update(&self.buf[..self.len]);
+                    self.len = 0;
+                }
+                Ok(())
+            }
+        }
+        let mut writer = BufferedDigestWriter {
+            writer: DigestWriter::new(),
+            buf: [0u8; 4096],
+            len: 0,
+        };
+        serde_json::to_writer(&mut writer, self).expect("a manifest always serializes");
+        if writer.len > 0 {
+            writer.writer.update(&writer.buf[..writer.len]);
+        }
+        SnapshotId(writer.writer.finish().0)
     }
 
     pub fn file_count(&self) -> u64 {
@@ -536,7 +637,11 @@ impl Manifest {
                 return Err(mount_err("mounts are not sorted and unique".into()));
             }
             for other in &self.roots {
-                if other.mount != root.mount && root.mount.starts_with(&format!("{}/", other.mount))
+                if other.mount != root.mount
+                    && root
+                        .mount
+                        .strip_prefix(other.mount.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
                 {
                     return Err(mount_err(format!("nested inside mount `{}`", other.mount)));
                 }
@@ -562,8 +667,6 @@ impl Manifest {
 impl RootManifest {
     fn validate_entries(&self) -> Result<(), ManifestError> {
         let mut previous: Option<&str> = None;
-        // Paths that are files or links and therefore cannot contain children.
-        let mut leaves: BTreeSet<&str> = BTreeSet::new();
         for entry in &self.entries {
             let path = entry.path();
             validate_rel_path(path).map_err(|reason| ManifestError::Path {
@@ -574,29 +677,29 @@ impl RootManifest {
                 return Err(ManifestError::Unsorted(path.to_string()));
             }
             previous = Some(path);
-            match entry {
-                Entry::Symlink { target, .. } => {
-                    validate_symlink(path, target).map_err(|reason| ManifestError::Symlink {
-                        path: path.to_string(),
-                        target: target.clone(),
-                        reason,
-                    })?;
-                    leaves.insert(path);
-                }
-                Entry::File { .. } => {
-                    leaves.insert(path);
-                }
-                Entry::Dir { .. } => {}
+            if let Entry::Symlink { target, .. } = entry {
+                validate_symlink(path, target).map_err(|reason| ManifestError::Symlink {
+                    path: path.to_string(),
+                    target: target.clone(),
+                    reason,
+                })?;
             }
         }
+        // Entries are verified strictly sorted by UTF-8 bytes, so ancestor
+        // prefixes can be checked in place with binary search (zero alloc).
         for entry in &self.entries {
             let path = entry.path();
             let mut end = 0;
             while let Some(offset) = path[end..].find('/') {
                 end += offset;
-                if leaves.contains(&path[..end]) {
+                let prefix = &path[..end];
+                if let Ok(idx) = self
+                    .entries
+                    .binary_search_by(|e| e.path().as_bytes().cmp(prefix.as_bytes()))
+                    && !matches!(self.entries[idx], Entry::Dir { .. })
+                {
                     return Err(ManifestError::FileUsedAsDirectory {
-                        file: path[..end].to_string(),
+                        file: prefix.to_string(),
                         child: path.to_string(),
                     });
                 }

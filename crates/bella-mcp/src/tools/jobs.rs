@@ -864,22 +864,58 @@ pub(super) fn wait(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
     let after_event = count_arg(arguments, "after_event");
     let deadline = Instant::now() + limit;
 
-    // Long-poll in slices so that a withdrawn request stops promptly. A
-    // slice that ends is only that: nothing here ever cancels the job.
+    // Prefer a single cancellable long-poll (up to 60s per controller call)
+    // when the backend supports in-flight cancellation, avoiding 25x HTTP
+    // churn on every 50s wait. Fall back to short slices for backends that
+    // only implement plain `wait`.
+    const MAX_CONTROLLER_WAIT: Duration = Duration::from_secs(60);
+    let mut use_cancellable = true;
     let response = loop {
         if call.abandoned() {
             return Err(Failure::Abandoned);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let slice = remaining.min(call.config.wait_slice);
+        let slice = if use_cancellable {
+            remaining.min(MAX_CONTROLLER_WAIT)
+        } else {
+            remaining.min(call.config.wait_slice)
+        };
         let started = Instant::now();
-        let response = call.fleet.wait(
-            &id,
-            WaitQuery {
-                timeout_ms: Some(slice.as_millis().min(u128::from(u64::MAX)) as u64),
-                after_event,
-            },
-        )?;
+        let query = WaitQuery {
+            timeout_ms: Some(slice.as_millis().min(u128::from(u64::MAX)) as u64),
+            after_event,
+        };
+        let response = if use_cancellable {
+            match call
+                .fleet
+                .wait_cancellable(&id, query.clone(), &|| call.abandoned())
+            {
+                Some(Ok(Some(response))) => response,
+                Some(Ok(None)) => return Err(Failure::Abandoned),
+                Some(Err(err)) => return Err(err.into()),
+                None => {
+                    use_cancellable = false;
+                    let fallback_slice = remaining.min(call.config.wait_slice);
+                    let fallback_query = WaitQuery {
+                        timeout_ms: Some(
+                            fallback_slice.as_millis().min(u128::from(u64::MAX)) as u64
+                        ),
+                        after_event,
+                    };
+                    let resp = call.fleet.wait(&id, fallback_query)?;
+                    if !resp.timed_out || remaining <= fallback_slice {
+                        break resp;
+                    }
+                    let unused = fallback_slice.saturating_sub(started.elapsed());
+                    if unused > Duration::from_millis(5) {
+                        std::thread::sleep(unused.min(Duration::from_millis(50)));
+                    }
+                    continue;
+                }
+            }
+        } else {
+            call.fleet.wait(&id, query)?
+        };
         if !response.timed_out || remaining <= slice {
             break response;
         }

@@ -239,14 +239,12 @@ impl Sampler {
         self.previous_managed_ms = Some(managed.cpu_time_ms_total);
         self.previous_at = now;
 
-        let memory = sys::os::memory();
+        let memory = sys::os::memory_cached(&mut self.state, now);
         let (pressure, pressure_origin) = sys::os::pressure(&self.state, memory.as_ref());
         let disk = self.disk_usage();
-        let slow = self.slow_readings(now);
-        let thermal = [sys::os::thermal_fast(&self.state), slow.thermal]
-            .into_iter()
-            .flatten()
-            .max();
+        let fast_thermal = sys::os::thermal_fast(&self.state);
+        let slow = self.slow_readings(now, fast_thermal.is_none());
+        let thermal = [fast_thermal, slow.thermal].into_iter().flatten().max();
 
         let measured_if = |present: bool| {
             if present {
@@ -290,11 +288,11 @@ impl Sampler {
 
     /// Total and free bytes of the volume holding the work directory, or
     /// its nearest ancestor that exists.
-    fn disk_usage(&self) -> Option<(u64, u64)> {
-        self.work_dir.ancestors().find_map(sys::os::disk_usage)
+    fn disk_usage(&mut self) -> Option<(u64, u64)> {
+        sys::os::disk_usage_for_dir(&mut self.state, &self.work_dir)
     }
 
-    fn slow_readings(&mut self, now: Instant) -> SlowReadings {
+    fn slow_readings(&mut self, now: Instant, need_slow_thermal: bool) -> SlowReadings {
         match self.slow {
             Some(cached) if now.saturating_duration_since(cached.taken) < Self::SLOW_REFRESH => {
                 cached
@@ -302,8 +300,12 @@ impl Sampler {
             _ => {
                 let fresh = SlowReadings {
                     taken: now,
-                    power: sys::os::power(),
-                    thermal: sys::os::thermal_slow(),
+                    power: sys::os::power(&mut self.state, now),
+                    thermal: if need_slow_thermal {
+                        sys::os::thermal_slow()
+                    } else {
+                        None
+                    },
                 };
                 self.slow = Some(fresh);
                 fresh

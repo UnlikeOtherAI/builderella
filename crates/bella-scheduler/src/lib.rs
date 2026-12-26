@@ -218,6 +218,15 @@ pub fn evaluate(
     eligibility::evaluate(state, job)
 }
 
+/// Evaluate multiple jobs against `state` while indexing the fleet and
+/// machine loads only once.
+pub fn evaluate_batch(
+    state: &FleetState,
+    jobs: &[QueuedJob],
+) -> Vec<Vec<(MachineId, Result<(), MachineBlocker>)>> {
+    eligibility::evaluate_batch(state, jobs)
+}
+
 /// Why no machine could take `job` right now, judged on the machines alone
 /// as [`evaluate`] judges them, summarised as the queue would explain it:
 /// `NoCompatibleMachine` when every machine has a permanent blocker.

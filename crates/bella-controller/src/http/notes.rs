@@ -34,6 +34,8 @@ pub(crate) async fn add(
     app.db(move |ledger| ledger.add_note(&principal.id, &id, &request))
         .await?;
     // The work may have passed while the model was thinking.
+    app.has_failure_notes
+        .store(true, std::sync::atomic::Ordering::Release);
     app.job_results.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }

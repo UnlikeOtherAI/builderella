@@ -16,19 +16,23 @@ pub(crate) struct Answer {
 /// The last JSON object in `text` that has the shape of an answer. Models
 /// put prose, code fences or drafts around it.
 pub(crate) fn parse(text: &str) -> Option<Answer> {
-    let mut found = None;
-    let mut from = 0;
-    while let Some(at) = text[from..].find('{').map(|at| from + at) {
+    let last_class = text.rfind("\"class\"")?;
+    let mut end = last_class;
+    // Scan right-to-left so the first valid Answer we decode is the last one
+    // in `text`, avoiding O(N^2) reparsing of `{` characters in long prose.
+    let mut attempts = 0usize;
+    while let Some(at) = text[..end].rfind('{') {
         let mut values = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Answer>();
-        match values.next() {
-            Some(Ok(answer)) => {
-                found = Some(answer);
-                from = at + values.byte_offset();
-            }
-            _ => from = at + 1,
+        if let Some(Ok(answer)) = values.next() {
+            return Some(answer);
         }
+        attempts += 1;
+        if attempts >= 256 {
+            break;
+        }
+        end = at;
     }
-    found
+    None
 }
 
 #[cfg(test)]

@@ -344,6 +344,23 @@ impl JournalTx<'_> {
         Ok(())
     }
 
+    /// Read-only pre-check for [`Self::garbage_collect`].
+    pub(crate) fn has_garbage(&self, now: UnixMillis, keep: Duration) -> Result<bool> {
+        let released = to_text(&LocalAttemptState::Released, "attempt state")?;
+        let exists: i64 = self
+            .one(
+                "SELECT EXISTS(SELECT 1 FROM attempts AS a \
+                 WHERE a.state = ?1 AND a.released_at IS NOT NULL AND a.released_at <= ?2 \
+                 AND a.acked_event_seq >= a.last_event_seq \
+                 AND NOT EXISTS (SELECT 1 FROM log_offsets AS l \
+                 WHERE l.attempt_id = a.attempt_id AND l.acked < l.produced))",
+                params![released, time_to_db(now.minus(keep))],
+                |row| row.get(0),
+            )?
+            .unwrap_or(0);
+        Ok(exists != 0)
+    }
+
     /// Removes attempts that are finished in every respect: released more
     /// than `keep` before `now`, every event acknowledged, and every log
     /// stream acknowledged up to what was produced.

@@ -70,24 +70,36 @@ impl SseParser {
         chunk: &[u8],
         out: &mut Vec<SseEvent>,
     ) -> Result<(), SseTooLarge> {
-        for &byte in chunk {
+        let mut rest = chunk;
+        while !rest.is_empty() {
             if self.after_cr {
                 self.after_cr = false;
-                if byte == b'\n' {
+                if rest[0] == b'\n' {
+                    rest = &rest[1..];
                     continue;
                 }
             }
-            match byte {
-                b'\n' => self.end_line(out)?,
-                b'\r' => {
-                    self.after_cr = true;
+            match rest.iter().position(|&b| b == b'\n' || b == b'\r') {
+                Some(idx) => {
+                    let delim = rest[idx];
+                    if idx > 0 {
+                        if self.line.len() + idx > MAX_LINE_BYTES {
+                            return Err(SseTooLarge("a line of the event stream is too long"));
+                        }
+                        self.line.extend_from_slice(&rest[..idx]);
+                    }
+                    if delim == b'\r' {
+                        self.after_cr = true;
+                    }
                     self.end_line(out)?;
+                    rest = &rest[idx + 1..];
                 }
-                _ => {
-                    if self.line.len() >= MAX_LINE_BYTES {
+                None => {
+                    if self.line.len() + rest.len() > MAX_LINE_BYTES {
                         return Err(SseTooLarge("a line of the event stream is too long"));
                     }
-                    self.line.push(byte);
+                    self.line.extend_from_slice(rest);
+                    break;
                 }
             }
         }
@@ -95,8 +107,16 @@ impl SseParser {
     }
 
     fn end_line(&mut self, out: &mut Vec<SseEvent>) -> Result<(), SseTooLarge> {
-        let raw = std::mem::take(&mut self.line);
-        let mut bytes = raw.as_slice();
+        let result = self.parse_current_line(out);
+        self.line.clear();
+        if self.line.capacity() > 64 * 1024 {
+            self.line.shrink_to(64 * 1024);
+        }
+        result
+    }
+
+    fn parse_current_line(&mut self, out: &mut Vec<SseEvent>) -> Result<(), SseTooLarge> {
+        let mut bytes = self.line.as_slice();
         if self.at_start {
             self.at_start = false;
             bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);

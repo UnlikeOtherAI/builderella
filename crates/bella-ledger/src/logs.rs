@@ -8,8 +8,8 @@
 //! crash in between leaves only unreferenced bytes at the end of a file.
 
 use crate::db::{
-    Ctx, all_rows, count, enum_text, enumeration, exec, flag, id, int, opt_row, opt_uint, text,
-    uint, uint32,
+    Ctx, all_rows, enum_text, enumeration, exec, flag, id, int, opt_row, opt_uint, text, uint,
+    uint32,
 };
 use crate::events::emit;
 use crate::evidence::Line;
@@ -30,6 +30,8 @@ const DEFAULT_PAGE_BYTES: u64 = 64 * 1024;
 const MAX_PAGE_BYTES: u64 = 1024 * 1024;
 /// Index rows fetched per query while assembling a page.
 const INDEX_BATCH: i64 = 256;
+/// Maximum bytes coalesced into one `log_chunks` row within a single batch.
+const MAX_COALESCED_CHUNK_BYTES: usize = 256 * 1024;
 /// Maximum cached open append handles for active attempt log files.
 const MAX_OPEN_LOG_FILES: usize = 64;
 
@@ -110,6 +112,10 @@ impl LogFilePool {
             flush(&entry.file)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn close(&mut self, attempt: &str) {
+        self.files.remove(attempt);
     }
 }
 
@@ -402,6 +408,203 @@ fn append_decoded(
     })
 }
 
+/// Append a contiguous run of 2+ chunks for the same `(attempt, step, stream)`
+/// as a single `log_chunks` row and single SQLite metadata update when the run
+/// starts at the stream's expected `next_offset`. Falls back to per-chunk
+/// handling on gaps or duplicates.
+#[allow(clippy::too_many_arguments)]
+fn append_coalesced_run(
+    c: &Ctx<'_>,
+    pool: &mut LogFilePool,
+    run: &[LogChunk],
+    decoded_run: &[Option<Vec<u8>>],
+    results: &mut Vec<Result<LogAppend>>,
+    touched: &mut HashSet<String>,
+) -> Result<()> {
+    let first = &run[0];
+    let attempt_str = first.attempt.attempt_id.as_str();
+    let meta = match load_attempt_log_meta(c, attempt_str) {
+        Ok(meta) => meta,
+        Err(err) => {
+            for chunk in run {
+                let err_for_chunk = match &err {
+                    LedgerError::NotFound(msg) => LedgerError::NotFound(msg.clone()),
+                    _ => return Err(err),
+                };
+                let _ = chunk;
+                results.push(Err(err_for_chunk));
+            }
+            return Ok(());
+        }
+    };
+    if first.attempt.generation != meta.generation {
+        for chunk in run {
+            results.push(Err(LedgerError::StaleGeneration {
+                attempt: chunk.attempt.attempt_id.clone(),
+                got: chunk.attempt.generation,
+                current: meta.generation,
+            }));
+        }
+        return Ok(());
+    }
+    if first.step.is_empty() {
+        for _ in run {
+            results.push(Err(LedgerError::Invalid(
+                "a log chunk needs a step name".into(),
+            )));
+        }
+        return Ok(());
+    }
+    let stream = enum_text(&first.stream)?;
+    let (next_offset, stream_truncated) = opt_row(
+        c.conn,
+        "SELECT next_offset, truncated FROM log_streams
+         WHERE attempt_id = ?1 AND step = ?2 AND stream = ?3",
+        params![attempt_str, first.step, stream],
+        |row| Ok((uint(row, 0)?, flag(row, 1)?)),
+    )?
+    .unwrap_or((0, false));
+
+    if !meta.held {
+        for _ in run {
+            results.push(Ok(LogAppend {
+                through_offset: next_offset,
+                status: LogAppendStatus::Sealed,
+            }));
+        }
+        return Ok(());
+    }
+
+    // Gap or duplicate at the start of the run: handle per chunk so exact
+    // duplicate/gap responses are preserved for every element.
+    if first.offset != next_offset {
+        for (chunk, bytes) in run.iter().zip(decoded_run) {
+            if let Some(bytes) = bytes {
+                let res = append_decoded(c, pool, chunk, bytes, false);
+                if res.is_ok() && !bytes.is_empty() {
+                    touched.insert(attempt_str.to_string());
+                }
+                results.push(res);
+            }
+        }
+        return Ok(());
+    }
+
+    let total_len: u64 = decoded_run
+        .iter()
+        .filter_map(|b| b.as_ref().map(|v| v.len() as u64))
+        .sum();
+    let end = next_offset
+        .checked_add(total_len)
+        .ok_or_else(|| LedgerError::Invalid("log offset overflow".into()))?;
+
+    let mut allowance = meta.max_log_bytes.saturating_sub(meta.log_bytes);
+    let keep_total = total_len.min(allowance) as usize;
+    let mut kept = Vec::with_capacity(keep_total);
+    let mut cursor = next_offset;
+    let mut any_child_output = false;
+    let mut any_over_allowance = false;
+    let mut any_truncated_flag = false;
+    let mut first_trunc_by_producer: Option<bool> = None;
+    let is_child_stream = matches!(first.stream, LogStream::Stdout | LogStream::Stderr);
+
+    let mut run_outcomes: Vec<LogAppend> = Vec::with_capacity(run.len());
+    for (chunk, bytes_opt) in run.iter().zip(decoded_run) {
+        let bytes = bytes_opt.as_deref().unwrap_or(&[]);
+        let len = bytes.len() as u64;
+        cursor += len;
+        let keep = len.min(allowance);
+        if keep > 0 {
+            kept.extend_from_slice(&bytes[..keep as usize]);
+            allowance -= keep;
+        }
+        if len > 0 && is_child_stream {
+            any_child_output = true;
+        }
+        let over = keep < len;
+        any_over_allowance |= over;
+        any_truncated_flag |= chunk.truncated;
+        if (over || chunk.truncated) && first_trunc_by_producer.is_none() {
+            first_trunc_by_producer = Some(chunk.truncated);
+        }
+        run_outcomes.push(LogAppend {
+            through_offset: cursor,
+            status: if over {
+                LogAppendStatus::Truncated
+            } else {
+                LogAppendStatus::Appended
+            },
+        });
+    }
+
+    if !kept.is_empty() {
+        store(
+            c,
+            pool,
+            &meta.job_id,
+            attempt_str,
+            &first.step,
+            &stream,
+            next_offset,
+            &kept,
+            false,
+        )?;
+        touched.insert(attempt_str.to_string());
+    }
+
+    let newly_truncated = (any_over_allowance || any_truncated_flag) && !meta.log_truncated;
+    if !kept.is_empty() || any_child_output || newly_truncated {
+        exec(
+            c.conn,
+            "UPDATE attempts
+             SET log_bytes = log_bytes + ?1,
+                 last_child_output_at = CASE WHEN ?2 THEN ?3 ELSE last_child_output_at END,
+                 log_truncated = CASE WHEN ?4 THEN 1 ELSE log_truncated END
+             WHERE id = ?5",
+            params![
+                int(kept.len() as u64)?,
+                any_child_output,
+                crate::db::ms(c.now),
+                newly_truncated,
+                attempt_str
+            ],
+        )?;
+    }
+    if newly_truncated {
+        emit(
+            c,
+            EntityKind::Attempt,
+            attempt_str,
+            Some(&meta.job_id),
+            "attempt.log_truncated",
+            json!({
+                "step": first.step,
+                "stream": first.stream,
+                "max_log_bytes": meta.max_log_bytes,
+                "by_producer": first_trunc_by_producer.unwrap_or(false),
+            }),
+        )?;
+    }
+    exec(
+        c.conn,
+        "INSERT INTO log_streams (attempt_id, step, stream, next_offset, truncated)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (attempt_id, step, stream)
+         DO UPDATE SET next_offset = excluded.next_offset, truncated = excluded.truncated",
+        params![
+            attempt_str,
+            first.step,
+            stream,
+            int(end)?,
+            stream_truncated || any_truncated_flag || any_over_allowance
+        ],
+    )?;
+    for outcome in run_outcomes {
+        results.push(Ok(outcome));
+    }
+    Ok(())
+}
+
 /// Where a page starts: the first index row to read, and how many of its
 /// bytes earlier pages already returned.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -642,11 +845,13 @@ fn read(c: &Ctx<'_>, job: &JobId, query: &LogQuery) -> Result<LogPage> {
     }
     entries.retain(|(_, _, buffer)| !buffer.is_empty());
 
-    let truncated = count(
+    let truncated = opt_row(
         c.conn,
-        "SELECT COUNT(*) FROM attempts WHERE job_id = ?1 AND log_truncated = 1",
+        "SELECT 1 FROM attempts WHERE job_id = ?1 AND log_truncated = 1 LIMIT 1",
         params![job.as_str()],
-    )? > 0;
+        |_| Ok(()),
+    )?
+    .is_some();
     Ok(LogPage {
         entries: entries
             .into_iter()
@@ -707,20 +912,54 @@ impl Ledger {
                 .unwrap_or_else(PoisonError::into_inner);
             let mut results = Vec::with_capacity(chunks.len());
             let mut touched: HashSet<String> = HashSet::new();
-            for (chunk, bytes) in chunks.iter().zip(&decoded) {
-                let outcome = match bytes {
-                    Some(bytes) => {
-                        let res = append_decoded(c, &mut pool, chunk, bytes, false);
-                        if res.is_ok() && !bytes.is_empty() {
-                            touched.insert(chunk.attempt.attempt_id.as_str().to_string());
-                        }
-                        res
-                    }
-                    None => Err(LedgerError::Invalid(
+            let mut i = 0;
+            while i < chunks.len() {
+                let Some(first_bytes) = &decoded[i] else {
+                    results.push(Err(LedgerError::Invalid(
                         "log chunk data is not valid base64".into(),
-                    )),
+                    )));
+                    i += 1;
+                    continue;
                 };
-                results.push(outcome);
+                // Coalesce consecutive contiguous chunks for the same
+                // `(attempt, step, stream)` up to `MAX_COALESCED_CHUNK_BYTES`
+                // into a single `log_chunks` row and index update.
+                let mut end = i + 1;
+                let mut run_bytes = first_bytes.len();
+                let mut expected_offset = chunks[i].offset.saturating_add(first_bytes.len() as u64);
+                while end < chunks.len() && !chunks[end - 1].truncated {
+                    let Some(next_bytes) = &decoded[end] else {
+                        break;
+                    };
+                    if chunks[end].attempt != chunks[i].attempt
+                        || chunks[end].step != chunks[i].step
+                        || chunks[end].stream != chunks[i].stream
+                        || chunks[end].offset != expected_offset
+                        || run_bytes.saturating_add(next_bytes.len()) > MAX_COALESCED_CHUNK_BYTES
+                    {
+                        break;
+                    }
+                    run_bytes += next_bytes.len();
+                    expected_offset = expected_offset.saturating_add(next_bytes.len() as u64);
+                    end += 1;
+                }
+                if end == i + 1 {
+                    let res = append_decoded(c, &mut pool, &chunks[i], first_bytes, false);
+                    if res.is_ok() && !first_bytes.is_empty() {
+                        touched.insert(chunks[i].attempt.attempt_id.as_str().to_string());
+                    }
+                    results.push(res);
+                } else {
+                    append_coalesced_run(
+                        c,
+                        &mut pool,
+                        &chunks[i..end],
+                        &decoded[i..end],
+                        &mut results,
+                        &mut touched,
+                    )?;
+                }
+                i = end;
             }
             if c.log_dir.is_some() {
                 for attempt in &touched {

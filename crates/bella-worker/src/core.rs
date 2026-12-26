@@ -16,8 +16,9 @@ use bella_core::machine::{
 use bella_core::platform::Os;
 use bella_core::protocol::{
     AttemptEvent, AttemptRef, CommandEnvelope, CommandResult, ControllerCommand, ControllerMsg,
-    ExecutionAuthority, Heartbeat, LocalAttemptState, Offer, OfferDecision, PROTOCOL_VERSION,
-    ReconcileAction, ReconcileVerdict, RejectCode, StepState, UsageSummary, WorkerMsg,
+    ExecutionAuthority, Heartbeat, LocalAttemptState, LogStream, Offer, OfferDecision,
+    PROTOCOL_VERSION, ReconcileAction, ReconcileVerdict, RejectCode, StepState, UsageSummary,
+    WorkerMsg,
 };
 use bella_core::resources::ResourceVector;
 use bella_core::snapshot::Manifest;
@@ -142,7 +143,7 @@ pub(crate) struct AttemptHandle {
     stop_changed: Condvar,
     /// The scope that owns the attempt's processes, once created.
     pub scope: Mutex<Option<Box<dyn Scope>>>,
-    usage: Mutex<(UsageSummary, Option<UnixMillis>)>,
+    usage: Mutex<(UsageSummary, Option<UnixMillis>, Option<Instant>)>,
     pub disk_bytes: AtomicU64,
     /// The protection loop holds the processes where they are. Changed only
     /// under the lock of `scope`.
@@ -170,7 +171,7 @@ impl AttemptHandle {
             stop: Mutex::new(StopState::default()),
             stop_changed: Condvar::new(),
             scope: Mutex::new(None),
-            usage: Mutex::new((UsageSummary::default(), None)),
+            usage: Mutex::new((UsageSummary::default(), None, None)),
             disk_bytes: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             idle_ms: AtomicU64::new(0),
@@ -301,11 +302,10 @@ impl AttemptHandle {
     }
 
     fn sampled_usage(&self) -> (UsageSummary, Option<UnixMillis>) {
-        let (mut usage, sampled_at) = self
-            .usage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let (mut usage, sampled_at) = {
+            let guard = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
+            (guard.0.clone(), guard.1)
+        };
         usage.disk_bytes = self.disk_bytes.load(Ordering::SeqCst);
         usage.paused = self.is_paused();
         usage.idle_ms = self.idle_ms.load(Ordering::SeqCst);
@@ -318,6 +318,14 @@ impl AttemptHandle {
         (usage, sampled_at)
     }
 
+    /// The last sampled cumulative CPU time of this attempt if the protection
+    /// loop refreshed it within `max_age`.
+    pub(crate) fn recent_cpu_ms(&self, max_age: Duration) -> Option<u64> {
+        let guard = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
+        let sampled_inst = guard.2?;
+        (sampled_inst.elapsed() <= max_age).then_some(guard.0.cpu_time_ms)
+    }
+
     /// Remember a measurement, keeping the highest peak seen.
     pub(crate) fn record_usage(&self, mut measured: UsageSummary, now: UnixMillis) {
         let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
@@ -326,7 +334,7 @@ impl AttemptHandle {
             .max(measured.memory_current_bytes)
             .max(usage.0.memory_peak_bytes);
         measured.cpu_time_ms = measured.cpu_time_ms.max(usage.0.cpu_time_ms);
-        *usage = (measured, Some(now));
+        *usage = (measured, Some(now), Some(Instant::now()));
     }
 
     /// Measure the scope if nobody else is using it right now.
@@ -431,6 +439,7 @@ impl AttemptHandle {
 struct State {
     policy: MachinePolicy,
     control: LocalControl,
+    local_control_token: (i64, u64),
     /// Drain requested by the controller, on top of the owner's own.
     controller_drain: bool,
     attempts: BTreeMap<AttemptId, Arc<AttemptHandle>>,
@@ -495,6 +504,9 @@ pub(crate) struct Core {
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// CPU time of scopes that are gone, so the managed total only grows.
     finished_cpu_ms: AtomicU64,
+    /// Highest controller epoch persisted in the journal, avoiding a write
+    /// transaction on commands whose epoch matches the already-known epoch.
+    known_epoch: AtomicU64,
     /// Prevents overlapping background cache GC passes.
     cache_gc_running: Arc<AtomicBool>,
     stopping: Mutex<bool>,
@@ -554,7 +566,11 @@ impl Core {
         };
         let wake = Arc::new(Notify::new());
         let logs = LogHub::new(spool_root, tuning.spool_segment_bytes, wake.clone());
-        let control = journal.local_control()?;
+        let mut local_control_token = (0, 0);
+        let control = journal
+            .local_control_if_changed(&mut local_control_token)?
+            .unwrap_or_default();
+        let known_epoch = journal.known_epoch()?;
 
         let core = Arc::new(Self {
             work_root,
@@ -575,6 +591,7 @@ impl Core {
             state: Mutex::new(State {
                 policy: enrollment.policy,
                 control,
+                local_control_token,
                 controller_drain: false,
                 attempts: BTreeMap::new(),
                 history: History::new(),
@@ -594,6 +611,7 @@ impl Core {
             pending_events: Mutex::new(BTreeSet::new()),
             threads: Mutex::new(Vec::new()),
             finished_cpu_ms: AtomicU64::new(0),
+            known_epoch: AtomicU64::new(known_epoch),
             cache_gc_running: Arc::new(AtomicBool::new(false)),
             stopping: Mutex::new(false),
             stopping_changed: Condvar::new(),
@@ -626,6 +644,24 @@ impl Core {
     /// The operating system this daemon runs on, for platform checks.
     pub(crate) fn os(&self) -> Os {
         self.inventory.borrow().os.platform.os
+    }
+
+    /// Check `epoch` against the cached known controller epoch and write to the
+    /// journal only when `epoch` advances.
+    fn observe_epoch(&self, epoch: u64) -> Result<(), JournalError> {
+        let known = self.known_epoch.load(Ordering::Acquire);
+        if epoch == known {
+            return Ok(());
+        }
+        if epoch < known {
+            return Err(JournalError::StaleEpoch {
+                known,
+                offered: epoch,
+            });
+        }
+        self.journal.observe_epoch(epoch)?;
+        self.known_epoch.fetch_max(epoch, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Run journal operations as one transaction. When the volume is full
@@ -747,6 +783,7 @@ impl Core {
         self.cache.unpin(handle.id());
         if let Some(logs) = self.logs.get(handle.id()) {
             logs.close();
+            self.logs.prune_if_drained(handle.id());
         }
         handle.set_state(LocalAttemptState::Released);
         handle.mark_done();
@@ -831,10 +868,17 @@ impl Core {
     /// One pass of the local protection loop. It needs no controller.
     pub(crate) fn tick(self: &Arc<Self>) {
         let now = self.clock.now();
-        self.enforce_authority(now);
-        let control = self.journal.local_control().ok();
-
         let handles = self.handles();
+        if !handles.is_empty() {
+            self.enforce_authority(now);
+        }
+        let mut token = self.state().local_control_token;
+        let control = self
+            .journal
+            .local_control_if_changed(&mut token)
+            .ok()
+            .flatten();
+
         let mut managed = ManagedUsage {
             cpu_time_ms_total: self.finished_cpu_ms.load(Ordering::SeqCst),
             memory_bytes: 0,
@@ -853,6 +897,7 @@ impl Core {
         let changed = {
             let mut guard = self.state();
             let state = &mut *guard;
+            state.local_control_token = token;
             if let Some(control) = control {
                 state.control = control;
             }
@@ -963,6 +1008,16 @@ impl Core {
     /// chunk, gap, or transient controller refusal self-heals on the live
     /// connection without manual intervention.
     fn recover_stalled_delivery(&self, now: UnixMillis) {
+        if self.logs.is_empty()
+            && self.conn().event_in_flight_since.is_empty()
+            && self
+                .pending_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        {
+            return;
+        }
         let _outbound = self
             .outbound_lock
             .lock()
@@ -983,25 +1038,25 @@ impl Core {
         };
         let mut wake = false;
         for id in stalled_events {
-            let Ok(record) = self.journal.attempt(&id) else {
+            let Ok(seqs) = self.journal.event_seqs(&id) else {
                 continue;
             };
             let mut conn = self.conn();
-            match record {
-                Some(record) if record.acked_event_seq < record.last_event_seq => {
+            match seqs {
+                Some((acked_event_seq, last_event_seq)) if acked_event_seq < last_event_seq => {
                     let sent = conn.event_sent.get(&id).copied().unwrap_or(0);
-                    if sent > record.acked_event_seq {
+                    if sent > acked_event_seq {
                         tracing::warn!(
                             attempt = %id,
-                            acked = record.acked_event_seq,
+                            acked = acked_event_seq,
                             sent,
-                            last = record.last_event_seq,
+                            last = last_event_seq,
                             "resending unacknowledged attempt events after acknowledgement timeout"
                         );
-                        conn.event_sent.insert(id.clone(), record.acked_event_seq);
+                        conn.event_sent.insert(id.clone(), acked_event_seq);
                         conn.event_in_flight_since.remove(&id);
                         conn.event_last_rewind
-                            .insert(id.clone(), (record.acked_event_seq, now));
+                            .insert(id.clone(), (acked_event_seq, now));
                         self.pending_events
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -1054,8 +1109,7 @@ impl Core {
             if cache_due {
                 state.last_cache_gc = Instant::now();
             }
-            let journal_due =
-                state.last_journal_gc.elapsed() >= self.tuning.quarantine_retry_interval;
+            let journal_due = state.last_journal_gc.elapsed() >= self.tuning.journal_gc_interval;
             if journal_due {
                 state.last_journal_gc = Instant::now();
             }
@@ -1075,6 +1129,10 @@ impl Core {
             self.heartbeat_wake.notify_one();
         }
         if journal_due {
+            self.threads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|thread| !thread.is_finished());
             match self
                 .journal
                 .garbage_collect(now, self.tuning.released_retention)
@@ -1205,8 +1263,7 @@ impl Core {
                 self.fleet_id
             ));
         }
-        self.journal
-            .observe_epoch(controller_epoch)
+        self.observe_epoch(controller_epoch)
             .map_err(|error| error.to_string())?;
         self.adopt_policy(policy);
         let unacked: Vec<AttemptId> = self
@@ -1405,15 +1462,14 @@ impl Core {
                 through_seq,
             } => {
                 let acked = self.journal.with_transaction(|tx| {
-                    let prev = tx
-                        .attempt(&attempt_id)?
-                        .map(|record| record.acked_event_seq);
+                    let prev = tx.acked_event_seq(&attempt_id)?;
                     tx.ack_events(&attempt_id, through_seq)?;
                     Ok(prev)
                 });
                 match acked {
                     Ok(Some(prev_acked)) => {
                         let now = self.clock.now();
+                        let active = self.handle(&attempt_id).is_some();
                         let _outbound = self
                             .outbound_lock
                             .lock()
@@ -1429,6 +1485,9 @@ impl Core {
                                 conn.event_in_flight_since.insert(attempt_id, now);
                             } else {
                                 conn.event_in_flight_since.remove(&attempt_id);
+                                if !active {
+                                    conn.event_sent.remove(&attempt_id);
+                                }
                             }
                         } else if sent > through_seq.saturating_add(1) {
                             // The controller answered a SequenceGap with the
@@ -1479,27 +1538,40 @@ impl Core {
                 stream,
                 through_offset,
             } => {
-                let now = self.clock.now();
-                let _outbound = self
-                    .outbound_lock
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if self.conn().generation != generation {
-                    return Ok(Vec::new());
-                }
-                self.logs.ack(
-                    &self.journal,
-                    &attempt_id,
-                    &step,
-                    stream,
-                    through_offset,
-                    now,
-                    self.tuning.delivery_stall_timeout,
+                self.on_logs_acked_batch(
+                    generation,
+                    vec![(attempt_id, step, stream, through_offset)],
                 );
                 Ok(Vec::new())
             }
             ControllerMsg::Command { envelope } => Ok(self.on_command(envelope)),
         }
+    }
+
+    /// Apply a coalesced batch of `LogsAcked` messages from `generation` in
+    /// one journal transaction.
+    pub(crate) fn on_logs_acked_batch(
+        &self,
+        generation: u64,
+        acks: Vec<(AttemptId, String, LogStream, u64)>,
+    ) {
+        if acks.is_empty() {
+            return;
+        }
+        let now = self.clock.now();
+        let _outbound = self
+            .outbound_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.conn().generation != generation {
+            return;
+        }
+        self.logs.ack_batch(
+            &self.journal,
+            &acks,
+            now,
+            self.tuning.delivery_stall_timeout,
+        );
     }
 
     fn on_command(self: &Arc<Self>, envelope: CommandEnvelope) -> Vec<WorkerMsg> {
@@ -1513,7 +1585,7 @@ impl Core {
         self.enforce_authority(self.clock.now());
 
         // A command from an older controller epoch is never applied.
-        if let Err(error) = self.journal.observe_epoch(envelope.controller_epoch) {
+        if let Err(error) = self.observe_epoch(envelope.controller_epoch) {
             return match error.command_result() {
                 Some(result) => vec![ack(result)],
                 None => {

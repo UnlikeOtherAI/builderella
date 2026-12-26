@@ -138,6 +138,19 @@ impl FleetOps for Fleet {
             .map_err(|e| e.into_api_error())
     }
 
+    fn wait_cancellable(
+        &self,
+        id: &JobId,
+        query: WaitQuery,
+        abandoned: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Option<Result<Option<WaitResponse>, ApiError>> {
+        Some(
+            self.client
+                .wait_job_cancellable(id, &query, abandoned)
+                .map_err(|e| e.into_api_error()),
+        )
+    }
+
     fn logs(&self, id: &JobId, query: LogQuery) -> Result<LogPage, ApiError> {
         self.client
             .job_logs(id, &query)

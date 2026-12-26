@@ -120,7 +120,7 @@ impl Ledger {
     }
 
     pub fn project(&self, project: &ProjectId) -> Result<ProjectView> {
-        self.read(|c| {
+        self.read_single(|c| {
             opt_row(
                 c.conn,
                 &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1"),
@@ -133,7 +133,7 @@ impl Ledger {
 
     /// Every project, by name.
     pub fn projects(&self) -> Result<Vec<ProjectView>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 &format!("SELECT {PROJECT_COLUMNS} FROM projects ORDER BY name"),
@@ -234,6 +234,6 @@ impl Ledger {
     }
 
     pub fn snapshot(&self, id: &SnapshotId) -> Result<SnapshotView> {
-        self.read(|c| snapshot(c, id))
+        self.read_single(|c| snapshot(c, id))
     }
 }

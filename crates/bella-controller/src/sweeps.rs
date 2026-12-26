@@ -19,6 +19,7 @@ use bella_ledger::notes::NoteComparison;
 use bella_ledger::{AttemptTarget, LedgerError, notes};
 use bella_store::GcReport;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -45,14 +46,22 @@ async fn run_renewals(app: &App) {
 
 async fn run_sweeps(app: &App) {
     let mut sweep = interval(app.tuning.sweep_interval);
+    let slow_idle_env = app.tuning.sweep_interval >= Duration::from_secs(1);
+    let mut tick_count: u32 = 0;
     loop {
         tokio::select! {
             () = app.shutdown.cancelled() => return,
             _ = sweep.tick() => {
+                tick_count = tick_count.wrapping_add(1);
                 report("offer expiry", expire_offers(app).await);
                 report("liveness", liveness(app).await);
                 report("cancellation", cancellations(app).await);
-                report("environment leases", environment_leases(app).await);
+                if !slow_idle_env
+                    || app.has_live_environments.load(Ordering::Acquire)
+                    || tick_count.is_multiple_of(30)
+                {
+                    report("environment leases", environment_leases(app).await);
+                }
             }
         }
     }
@@ -104,9 +113,20 @@ pub(crate) async fn run_failure_index(app: App) {
 /// Compare the source of each new pass with the source that failed before
 /// it, for failures a model has explained.
 async fn compare_notes(app: &App) -> Result<(), Failure> {
+    if !app.has_failure_notes.load(Ordering::Acquire) {
+        return Ok(());
+    }
     loop {
         let due = app.db(|ledger| ledger.notes_to_compare()).await?;
         if due.is_empty() || app.shutdown.is_cancelled() {
+            if due.is_empty()
+                && !app
+                    .db(|ledger| ledger.has_open_failure_notes())
+                    .await
+                    .unwrap_or(true)
+            {
+                app.has_failure_notes.store(false, Ordering::Release);
+            }
             return Ok(());
         }
         compare_each(app, due).await?;
@@ -146,6 +166,34 @@ pub(crate) async fn run_gc(app: App) {
             _ = due.tick() => {
                 if let Err(failure) = collect_garbage(&app).await {
                     warn!(?failure, "object garbage collection failed");
+                }
+                let log_retention = app.tuning.log_retention;
+                let key_retention = app.tuning.idempotency_key_retention;
+                match app
+                    .db(move |ledger| {
+                        let report = ledger.prune_history(log_retention, key_retention)?;
+                        let _ = ledger.optimize();
+                        Ok(report)
+                    })
+                    .await
+                {
+                    Ok(report)
+                        if report.log_chunks_deleted > 0
+                            || report.log_files_deleted > 0
+                            || report.idempotency_keys_deleted > 0
+                            || report.pairing_codes_deleted > 0 =>
+                    {
+                        info!(
+                            jobs_logs_pruned = report.jobs_logs_pruned,
+                            log_chunks_deleted = report.log_chunks_deleted,
+                            log_files_deleted = report.log_files_deleted,
+                            idempotency_keys_deleted = report.idempotency_keys_deleted,
+                            pairing_codes_deleted = report.pairing_codes_deleted,
+                            "ledger history pruned"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "ledger history pruning failed"),
                 }
             }
         }
@@ -205,6 +253,7 @@ async fn expire_offers(app: &App) -> Result<(), LedgerError> {
         // A machine that is gone learns of it when it reconciles.
         let _ = app.hub.send(&target.machine_id, revoke, app.epoch, now);
     }
+    app.mark_work_queued();
     app.changed();
     Ok(())
 }
@@ -257,13 +306,7 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
     let unreachable_after = app.tuning.unreachable_after;
     let started_at = app.started_at;
     let shared = app.clone();
-    let mut frames = lock(&app.last_frame).clone();
-    for (id, at) in app.hub.last_frames() {
-        frames
-            .entry(id)
-            .and_modify(|prev| *prev = (*prev).max(at))
-            .or_insert(at);
-    }
+    let frames = app.hub.last_frames();
     let changed = app
         .db(move |ledger| {
             let mut changed = false;
@@ -393,18 +436,43 @@ pub(crate) async fn send_cancel(app: &App, target: &AttemptTarget, reason: &str)
 /// or its reservation is released. A worker that reconnects in between is
 /// also told to abort by its reconcile verdict.
 async fn cancellations(app: &App) -> Result<(), LedgerError> {
-    let pending: Vec<PendingCommand> = lock(&app.pending_cancels).values().cloned().collect();
+    let pending: Vec<PendingCommand> = {
+        let guard = lock(&app.pending_cancels);
+        if guard.is_empty() {
+            return Ok(());
+        }
+        guard.values().cloned().collect()
+    };
+    let attempt_ids: Vec<AttemptId> = pending
+        .iter()
+        .map(|command| command.target.attempt.attempt_id.clone())
+        .collect();
+    let settled_ids: Vec<AttemptId> = app
+        .db(move |ledger| {
+            let mut settled = Vec::new();
+            for id in attempt_ids {
+                let done = match ledger.attempt(&id) {
+                    Ok(record) => !record.held || record.cleanup > CleanupState::Requested,
+                    Err(LedgerError::NotFound(_)) => true,
+                    Err(error) => return Err(error),
+                };
+                if done {
+                    settled.push(id);
+                }
+            }
+            Ok(settled)
+        })
+        .await?;
+    let settled_set: HashSet<&AttemptId> = settled_ids.iter().collect();
+    if !settled_ids.is_empty() {
+        let mut guard = lock(&app.pending_cancels);
+        for id in &settled_ids {
+            guard.remove(id);
+        }
+    }
     let now = app.now();
     for command in pending {
-        let attempt_id = command.target.attempt.attempt_id.clone();
-        let id = attempt_id.clone();
-        let settled = match app.db(move |ledger| ledger.attempt(&id)).await {
-            Ok(record) => !record.held || record.cleanup > CleanupState::Requested,
-            Err(LedgerError::NotFound(_)) => true,
-            Err(error) => return Err(error),
-        };
-        if settled {
-            lock(&app.pending_cancels).remove(&attempt_id);
+        if settled_set.contains(&command.target.attempt.attempt_id) {
             continue;
         }
         let due = command
@@ -472,11 +540,19 @@ async fn environment_leases(app: &App) -> Result<(), LedgerError> {
     let expired = app
         .db(move |ledger| ledger.expired_environments(now))
         .await?;
-    for due in expired {
+    for due in &expired {
         finish_environment(app, &due.environment.id, lease_end_reason(due.reason)).await?;
     }
 
     let live = app.db(|ledger| ledger.environments(false)).await?;
+    if live.is_empty() {
+        app.has_live_environments.store(false, Ordering::Release);
+        let mut finish_sent = lock(&app.finish_sent);
+        if !finish_sent.is_empty() {
+            finish_sent.clear();
+        }
+        return Ok(());
+    }
     let finishing: Vec<&EnvironmentView> = live
         .iter()
         .filter(|environment| environment.state == EnvironmentState::Finishing)

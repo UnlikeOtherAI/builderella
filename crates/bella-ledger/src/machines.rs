@@ -15,7 +15,7 @@ use crate::{
 };
 use bella_core::UnixMillis;
 use bella_core::api::{ActiveAttemptView, EntityKind, MachineView, Role};
-use bella_core::ids::{BootId, MachineId, PrincipalId};
+use bella_core::ids::{BootId, Digest, JobId, MachineId, PrincipalId};
 use bella_core::job::CleanupState;
 use bella_core::machine::{
     AvailabilityFlag, Inventory, LocalControl, MachineLifecycle, MachinePolicy, Telemetry,
@@ -200,14 +200,8 @@ fn status(c: &Ctx<'_>, row: MachineRow) -> Result<MachineStatus> {
     Ok(assemble_status(c, row, held))
 }
 
-fn statuses_filtered(c: &Ctx<'_>, ready_only: bool) -> Result<Vec<MachineStatus>> {
-    let sql = if ready_only {
-        format!(
-            "SELECT {MACHINE_COLUMNS} FROM machines WHERE lifecycle = 'ready' ORDER BY enrolled_at, id"
-        )
-    } else {
-        format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY enrolled_at, id")
-    };
+fn statuses(c: &Ctx<'_>) -> Result<Vec<MachineStatus>> {
+    let sql = format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY enrolled_at, id");
     let rows = all_rows(c.conn, &sql, params![], machine_from)?;
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -262,10 +256,6 @@ fn statuses_filtered(c: &Ctx<'_>, ready_only: bool) -> Result<Vec<MachineStatus>
         .collect())
 }
 
-fn statuses(c: &Ctx<'_>) -> Result<Vec<MachineStatus>> {
-    statuses_filtered(c, false)
-}
-
 /// A display name no other live machine uses, derived from `wanted`.
 fn unique_name(c: &Ctx<'_>, wanted: &str, except: Option<&MachineId>) -> Result<String> {
     let base = if wanted.trim().is_empty() {
@@ -297,17 +287,20 @@ pub(crate) fn enroll(c: &Ctx<'_>, new: &NewMachine<'_>) -> Result<EnrolledMachin
     let policy = MachinePolicy::defaults_for(new.profile);
     let mut inventory = new.inventory.clone();
     inventory.revision = inventory.revision.max(1);
+    let inventory_json = to_json(&inventory)?;
+    let inventory_hash = Digest::of_bytes(inventory_json.as_bytes());
     exec(
         c.conn,
         "INSERT INTO machines
-             (id, name, token_hash, lifecycle, inventory, policy, boot_id, local_control, enrolled_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, name, token_hash, lifecycle, inventory, inventory_hash, policy, boot_id, local_control, enrolled_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             machine_id.as_str(),
             name,
             new.token_hash,
             enum_text(&MachineLifecycle::Ready)?,
-            to_json(&inventory)?,
+            inventory_json,
+            inventory_hash.as_str(),
             to_json(&policy)?,
             new.boot_id.as_str(),
             to_json(&LocalControl::default())?,
@@ -455,10 +448,12 @@ impl Ledger {
                 return Ok(row.inventory.revision);
             }
             incoming.revision = row.inventory.revision + 1;
+            let inventory_json = to_json(&incoming)?;
+            let inventory_hash = Digest::of_bytes(inventory_json.as_bytes());
             exec(
                 c.conn,
-                "UPDATE machines SET inventory = ?1 WHERE id = ?2",
-                params![to_json(&incoming)?, machine.as_str()],
+                "UPDATE machines SET inventory = ?1, inventory_hash = ?2 WHERE id = ?3",
+                params![inventory_json, inventory_hash.as_str(), machine.as_str()],
             )?;
             emit(
                 c,
@@ -575,7 +570,7 @@ impl Ledger {
     }
 
     pub fn machine_policy(&self, machine: &MachineId) -> Result<MachinePolicy> {
-        self.read(|c| Ok(load(c, machine)?.policy))
+        self.read_single(|c| Ok(load(c, machine)?.policy))
     }
 
     /// Change a machine's display name. A name used by another live machine
@@ -964,7 +959,7 @@ impl Ledger {
 
     /// Load every persisted per-machine adaptive load state.
     pub fn load_machine_adaptations(&self) -> Result<Vec<AdaptiveRecord>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 "SELECT machine_id, cpu_scale_bps, clean_runs, distress_events,
@@ -1035,45 +1030,150 @@ impl Ledger {
     /// Pass `queue_limit = None` for planning or warning checks that do not
     /// inspect queued jobs.
     pub fn scheduler_snapshot(&self, queue_limit: Option<u32>) -> Result<SchedulerSnapshot> {
+        self.read(|c| self.load_scheduler_snapshot(c, queue_limit))
+    }
+
+    /// Like [`Self::scheduler_snapshot`], but checks whether any job is queued
+    /// first and returns `Ok(None)` immediately when the queue is empty without
+    /// loading machines, inventories, policies, projects, or held attempts.
+    pub fn scheduler_snapshot_if_queued(&self, limit: u32) -> Result<Option<SchedulerSnapshot>> {
         self.read(|c| {
-            let machines = statuses_filtered(c, true)?;
-            let held_attempts = all_rows(
+            let has_queued = opt_row(
                 c.conn,
-                "SELECT a.machine_id, a.job_id, j.project_id, j.session_id, j.priority, a.phase, a.reserved
-                 FROM attempts a
-                 CROSS JOIN jobs j ON j.id = a.job_id
-                 WHERE a.held = 1",
+                "SELECT 1 FROM jobs WHERE phase = 'queued' LIMIT 1",
                 params![],
-                |r| {
-                    Ok(HeldAttemptSummary {
-                        machine_id: id(r, 0)?,
-                        job_id: id(r, 1)?,
-                        project_id: id(r, 2)?,
-                        session_id: opt_id(r, 3)?,
-                        priority: enumeration(r, 4)?,
-                        phase: enumeration(r, 5)?,
-                        reserved: json(r, 6)?,
-                    })
-                },
-            )?;
-            let projects = projects::list(c)?;
-            let live_environments = environments::live_counts_by_project(c)?;
-            let queued = match queue_limit {
-                Some(limit) => jobs::queued_snapshots_in_tx(
-                    c,
-                    limit,
-                    &self.spec_cache,
-                    &self.snapshot_meta_cache,
-                )?,
-                None => Vec::new(),
-            };
-            Ok(SchedulerSnapshot {
-                machines,
-                held_attempts,
-                projects,
-                live_environments,
-                queued,
+                |_| Ok(()),
+            )?
+            .is_some();
+            if !has_queued {
+                return Ok(None);
+            }
+            self.load_scheduler_snapshot(c, Some(limit)).map(Some)
+        })
+    }
+
+    fn load_scheduler_snapshot(
+        &self,
+        c: &Ctx<'_>,
+        queue_limit: Option<u32>,
+    ) -> Result<SchedulerSnapshot> {
+        let machine_rows = all_rows(
+            c.conn,
+            &format!(
+                "SELECT {MACHINE_COLUMNS} FROM machines WHERE lifecycle = 'ready' ORDER BY enrolled_at, id"
+            ),
+            params![],
+            machine_from,
+        )?;
+
+        // Load every held attempt once and populate both per-machine active
+        // views and the flat `held_attempts` summary vector in a single pass.
+        let mut by_machine: HashMap<MachineId, MachineHeld> = HashMap::new();
+        let mut held_attempts: Vec<HeldAttemptSummary> = Vec::new();
+        let attempt_rows = all_rows(
+            c.conn,
+            "SELECT a.machine_id, a.id, a.job_id, j.project_id, p.name, j.session_id,
+                    j.priority, j.recipe, a.phase, a.cleanup, a.reserved, a.uncertain,
+                    a.started_at
+             FROM attempts a
+             CROSS JOIN jobs j ON j.id = a.job_id
+             JOIN projects p ON p.id = j.project_id
+             WHERE a.held = 1
+             ORDER BY a.offered_at, a.id",
+            params![],
+            |r| {
+                let machine_id: MachineId = id(r, 0)?;
+                let attempt_id = id(r, 1)?;
+                let job_id: JobId = id(r, 2)?;
+                let project_id = id(r, 3)?;
+                let project_name = text(r, 4)?;
+                let session_id = opt_id(r, 5)?;
+                let priority = enumeration(r, 6)?;
+                let recipe = text(r, 7)?;
+                let phase = enumeration(r, 8)?;
+                let cleanup: CleanupState = enumeration(r, 9)?;
+                let reserved: ResourceVector = json(r, 10)?;
+                let uncertain = flag(r, 11)?;
+                let started_at = opt_time(r, 12)?;
+                Ok((
+                    machine_id,
+                    attempt_id,
+                    job_id,
+                    project_id,
+                    project_name,
+                    session_id,
+                    priority,
+                    recipe,
+                    phase,
+                    cleanup == CleanupState::Quarantined,
+                    reserved,
+                    uncertain,
+                    started_at,
+                ))
+            },
+        )?;
+        for (
+            machine_id,
+            attempt_id,
+            job_id,
+            project_id,
+            project_name,
+            session_id,
+            priority,
+            recipe,
+            phase,
+            is_quarantined,
+            reserved,
+            uncertain,
+            started_at,
+        ) in attempt_rows
+        {
+            held_attempts.push(HeldAttemptSummary {
+                machine_id: machine_id.clone(),
+                job_id: job_id.clone(),
+                project_id,
+                session_id,
+                priority,
+                phase,
+                reserved: reserved.clone(),
+            });
+            let entry = by_machine.entry(machine_id).or_default();
+            if is_quarantined {
+                entry.has_quarantined = true;
+            }
+            entry.reserved.add_assign_saturating(&reserved);
+            entry.active.push(ActiveAttemptView {
+                attempt_id,
+                job_id,
+                project_name,
+                recipe,
+                phase,
+                reserved,
+                uncertain,
+                started_at,
+            });
+        }
+        let machines = machine_rows
+            .into_iter()
+            .map(|row| {
+                let held = by_machine.remove(&row.id).unwrap_or_default();
+                assemble_status(c, row, held)
             })
+            .collect();
+        let projects = projects::list(c)?;
+        let live_environments = environments::live_counts_by_project(c)?;
+        let queued = match queue_limit {
+            Some(limit) => {
+                jobs::queued_snapshots_in_tx(c, limit, &self.spec_cache, &self.snapshot_meta_cache)?
+            }
+            None => Vec::new(),
+        };
+        Ok(SchedulerSnapshot {
+            machines,
+            held_attempts,
+            projects,
+            live_environments,
+            queued,
         })
     }
 }

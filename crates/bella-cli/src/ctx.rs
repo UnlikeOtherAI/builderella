@@ -72,13 +72,47 @@ impl Ctx {
     }
 }
 
-/// A multi-threaded runtime for the commands that run async code. It is
-/// only ever entered through `block_on`, so code outside that call is not on
-/// a runtime thread and may use the blocking client.
-pub fn runtime() -> CliResult<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
+/// A single-threaded runtime for short-lived or waiting CLI commands
+/// (`wait`, `logs`, `submit --wait`, `worker enroll`, `advisor`). Spawns no
+/// extra worker threads, keeping process memory and OS thread count minimal.
+pub fn single_thread_runtime() -> CliResult<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .thread_name("bella")
+        .build()
+        .map_err(|error| CliError::local(format!("could not start the async runtime: {error}")))
+}
+
+/// A bounded multi-threaded runtime for the worker daemon.
+///
+/// Build commands execute in external child processes, so the worker's async
+/// runtime only handles one WebSocket control connection, periodic telemetry,
+/// and object HTTP transfers. Capping worker threads at 2–4 avoids spawning
+/// 32+ idle threads and glibc malloc arenas on high-core-count machines.
+pub fn worker_runtime() -> CliResult<tokio::runtime::Runtime> {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cpus.clamp(2, 4))
+        .max_blocking_threads(16)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .enable_all()
+        .thread_name("bella-worker")
+        .build()
+        .map_err(|error| CliError::local(format!("could not start the async runtime: {error}")))
+}
+
+/// A bounded multi-threaded runtime for the fleet controller daemon.
+pub fn controller_runtime() -> CliResult<tokio::runtime::Runtime> {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cpus.clamp(2, 4))
+        .max_blocking_threads(24)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .enable_all()
+        .thread_name("bella-ctrl")
         .build()
         .map_err(|error| CliError::local(format!("could not start the async runtime: {error}")))
 }

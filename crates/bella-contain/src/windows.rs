@@ -129,7 +129,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle,
@@ -267,17 +267,24 @@ fn wide_path(path: &Path) -> Result<Vec<u16>, ContainError> {
 }
 
 fn system_directory() -> Result<PathBuf, ContainError> {
-    let mut buffer = vec![0u16; 260];
-    loop {
-        // SAFETY: the buffer is writable for `buffer.len()` UTF-16 units.
-        let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-        if len == 0 {
-            return Err(win_err("GetSystemDirectoryW"));
+    static SYSTEM_DIR: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    match SYSTEM_DIR.get_or_init(|| {
+        let mut buffer = vec![0u16; 260];
+        loop {
+            // SAFETY: the buffer is writable for `buffer.len()` UTF-16 units.
+            let len =
+                unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+            if len == 0 {
+                return Err(win_err("GetSystemDirectoryW").to_string());
+            }
+            if len < buffer.len() {
+                return Ok(PathBuf::from(OsString::from_wide(&buffer[..len])));
+            }
+            buffer = vec![0; len + 1];
         }
-        if len < buffer.len() {
-            return Ok(PathBuf::from(OsString::from_wide(&buffer[..len])));
-        }
-        buffer = vec![0; len + 1];
+    }) {
+        Ok(path) => Ok(path.clone()),
+        Err(message) => Err(ContainError::Other(message.clone())),
     }
 }
 
@@ -1737,6 +1744,24 @@ impl Scope for JobScope {
             )));
         }
 
+        // Keep exited roots bounded so long-running scopes (such as readiness
+        // probe loops) do not accumulate leaked Win32 process handles, while
+        // preserving recent exited roots for `send_ctrl_break`.
+        const MAX_EXITED_ROOTS: usize = 64;
+        if self.roots.len() >= MAX_EXITED_ROOTS {
+            let mut exited_kept = 0usize;
+            for idx in (0..self.roots.len()).rev() {
+                // SAFETY: the root's process handle is open.
+                let exited = unsafe { WaitForSingleObject(raw(&self.roots[idx].process), 0) }
+                    == WAIT_OBJECT_0;
+                if exited {
+                    exited_kept += 1;
+                    if exited_kept > MAX_EXITED_ROOTS {
+                        self.roots.remove(idx);
+                    }
+                }
+            }
+        }
         self.roots.push(Root {
             pid: info.dwProcessId,
             process: Arc::clone(&process),

@@ -7,9 +7,9 @@ use crate::error::Failure;
 use crate::hub::Hub;
 use crate::ratelimit::EnrollLimiter;
 use bella_core::api::EventRecord;
-use bella_core::ids::{AttemptId, FleetId, JobId, MachineId, SnapshotId};
+use bella_core::ids::{AttemptId, Digest, FleetId, JobId, MachineId, SnapshotId};
 use bella_core::{Clock, UnixMillis};
-use bella_ledger::{AttemptTarget, Authenticated, Ledger, LedgerError};
+use bella_ledger::{AttemptTarget, Authenticated, Ledger, LedgerError, Profile};
 use bella_net::{ControllerUrl, Fingerprint};
 use bella_scheduler::OfferSetback;
 use bytes::Bytes;
@@ -21,6 +21,7 @@ use bella_store::FsStore;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 use tokio::sync::{Notify, RwLock, broadcast};
 use tokio_util::sync::CancellationToken;
 
@@ -74,7 +75,15 @@ impl EventBus {
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<PublishedEvent>> {
-        self.sender.subscribe()
+        let rx = self.sender.subscribe();
+        // Wake the event pump if it was sleeping with no subscribers so it
+        // enters the active poll loop immediately.
+        self.wake.notify_one();
+        rx
+    }
+
+    pub(crate) fn has_subscribers(&self) -> bool {
+        self.sender.receiver_count() > 0
     }
 
     pub(crate) async fn wait_for_touch(&self) {
@@ -118,6 +127,15 @@ pub(crate) struct Shared {
     pub started_at: UnixMillis,
     /// True until start-up recovery has finished; nothing is offered before.
     pub reconciling: AtomicBool,
+    /// Hint that at least one queued job may exist. Cleared when a dispatch
+    /// pass observes an empty queue; set whenever work is queued or requeued.
+    pub has_queued_jobs: AtomicBool,
+    /// Hint that unresolved `build_inputs` rows may exist.
+    pub has_pending_builds: AtomicBool,
+    /// Hint that live or finishing environments may exist.
+    pub has_live_environments: AtomicBool,
+    /// Hint that recent failure notes may need comparison on job success.
+    pub has_failure_notes: AtomicBool,
     pub hub: Hub,
     dispatch_wake: Notify,
     pub events: EventBus,
@@ -134,10 +152,6 @@ pub(crate) struct Shared {
     pub finish_sent: Mutex<HashMap<AttemptId, UnixMillis>>,
     /// Machines currently flagged stale or unreachable by the liveness sweep.
     pub out_of_contact: Mutex<HashSet<MachineId>>,
-    /// When a frame last arrived from each machine, stamped on arrival and
-    /// before the frame is handled, so a busy ledger never makes a machine
-    /// that is talking look silent.
-    pub last_frame: Mutex<HashMap<MachineId, UnixMillis>>,
     /// Attempts for which a worker's refusal already forced one reconcile.
     pub forced_reconciles: Mutex<HashSet<AttemptId>>,
     /// Bounded bearer-token auth cache keyed by token hash, tagged with
@@ -151,6 +165,9 @@ pub(crate) struct Shared {
     /// collection. Objects only disappear through a collection, so these
     /// need no second look until the next one.
     pub complete_snapshots: Mutex<HashSet<SnapshotId>>,
+    /// Bounded cache of execution profiles keyed by job-history signature,
+    /// invalidated on job completion or machine inventory updates.
+    pub profile_cache: Mutex<HashMap<Digest, (Instant, Profile)>>,
     /// Learned per-machine adaptive load caps and rolling CPU usage samples.
     pub adaptive: Mutex<AdaptiveTracker>,
     /// Messages to threads that a worker has, or that wait.
@@ -184,6 +201,10 @@ impl Shared {
             fingerprint,
             public_url,
             reconciling: AtomicBool::new(true),
+            has_queued_jobs: AtomicBool::new(true),
+            has_pending_builds: AtomicBool::new(true),
+            has_live_environments: AtomicBool::new(true),
+            has_failure_notes: AtomicBool::new(true),
             hub: Hub::new(),
             dispatch_wake: Notify::new(),
             events: EventBus::new(),
@@ -193,11 +214,11 @@ impl Shared {
             pending_cancels: Mutex::new(HashMap::new()),
             finish_sent: Mutex::new(HashMap::new()),
             out_of_contact: Mutex::new(HashSet::new()),
-            last_frame: Mutex::new(HashMap::new()),
             forced_reconciles: Mutex::new(HashSet::new()),
             auth_cache: Mutex::new((0, HashMap::new())),
             gc_gate: RwLock::new(()),
             complete_snapshots: Mutex::new(HashSet::new()),
+            profile_cache: Mutex::new(HashMap::new()),
             adaptive: Mutex::new(adaptive),
             deliveries: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
@@ -215,6 +236,21 @@ impl Shared {
     /// Ask for a dispatch pass: capacity, the queue or a machine changed.
     pub(crate) fn kick_dispatch(&self) {
         self.dispatch_wake.notify_one();
+    }
+
+    pub(crate) fn mark_work_queued(&self) {
+        self.has_queued_jobs.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn mark_pending_builds(&self) {
+        self.has_pending_builds.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn clear_profile_cache(&self) {
+        let mut cache = lock(&self.profile_cache);
+        if !cache.is_empty() {
+            cache.clear();
+        }
     }
 
     pub(crate) async fn dispatch_kicked(&self) {

@@ -1,7 +1,7 @@
 //! `bella controller run` and `bella controller pair`.
 
 use crate::cli::{ControllerRunArgs, PairArgs};
-use crate::ctx::{Ctx, runtime, shutdown_signal};
+use crate::ctx::{Ctx, controller_runtime, shutdown_signal};
 use crate::error::{CliError, CliResult, Exit};
 use crate::output::utc;
 use bella_controller::{
@@ -143,7 +143,7 @@ pub fn run(ctx: &Ctx, args: &ControllerRunArgs) -> CliResult<Exit> {
         return run_as_windows_service(args.clone());
     }
     let config = config(args)?;
-    runtime()?.block_on(async {
+    controller_runtime()?.block_on(async {
         let handle = Controller::start(config)
             .await
             .map_err(|error| CliError::local(format!("the controller could not start: {error}")))?;
@@ -163,7 +163,7 @@ fn run_as_windows_service(args: ControllerRunArgs) -> CliResult<Exit> {
         .unwrap_or_else(|_| bella_service::Role::Controller.default_name().to_string());
     bella_service::run_as_service(&name, move |signal| -> Result<(), String> {
         let config = config(&args).map_err(|error| error.message)?;
-        let rt = runtime().map_err(|error| error.message)?;
+        let rt = controller_runtime().map_err(|error| error.message)?;
         rt.block_on(async {
             let handle = Controller::start(config)
                 .await

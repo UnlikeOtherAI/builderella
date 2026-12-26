@@ -16,44 +16,67 @@ use bella_core::api::{
 use bella_core::{EnvironmentId, JobId, MachineId, SnapshotId};
 use bella_net::{ClientCredentials, ControllerUrl, Fingerprint};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::runtime::{Handle, Runtime};
 
 const IN_RUNTIME: &str = "a blocking client call was made from a thread that belongs to a Tokio \
      runtime (an async task or a spawn_blocking closure); use the async Client there, or call \
      from a plain thread";
 
-/// A runtime that can be dropped from any thread.
-///
-/// Dropping a plain `Runtime` inside asynchronous code panics, because the
-/// drop waits for the runtime's threads. This one is shut down in the
-/// background instead.
-pub(crate) struct OwnedRuntime {
+struct RuntimeInner {
     /// Present until drop.
     runtime: Option<Runtime>,
     handle: Handle,
 }
 
+impl Drop for RuntimeInner {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// A lazily started runtime that can be dropped from any thread.
+///
+/// Starting the runtime on first use keeps idle clients (such as long-lived
+/// MCP servers that have not received a tool call yet) at zero Tokio threads.
+/// Dropping a plain `Runtime` inside asynchronous code panics, because the
+/// drop waits for the runtime's threads; this one shuts down in the
+/// background instead.
+pub(crate) struct OwnedRuntime {
+    inner: OnceLock<Result<RuntimeInner, String>>,
+}
+
 impl OwnedRuntime {
-    fn new() -> Result<Self, ClientError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .thread_name("bella-client")
-            .enable_io()
-            .enable_time()
-            .build()
-            .map_err(|e| {
-                ClientError::invalid(format!("could not start the client runtime: {e}"))
-            })?;
-        let handle = runtime.handle().clone();
-        Ok(Self {
-            runtime: Some(runtime),
-            handle,
-        })
+    fn new() -> Self {
+        Self {
+            inner: OnceLock::new(),
+        }
     }
 
-    pub(crate) fn handle(&self) -> Handle {
-        self.handle.clone()
+    pub(crate) fn handle(&self) -> Result<Handle, ClientError> {
+        let result = self.inner.get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(8)
+                .thread_keep_alive(Duration::from_secs(5))
+                .thread_name("bella-client")
+                .enable_io()
+                .enable_time()
+                .build()
+                .map_err(|e| format!("could not start the client runtime: {e}"))?;
+            let handle = runtime.handle().clone();
+            Ok(RuntimeInner {
+                runtime: Some(runtime),
+                handle,
+            })
+        });
+        match result {
+            Ok(inner) => Ok(inner.handle.clone()),
+            Err(message) => Err(ClientError::invalid(message.clone())),
+        }
     }
 
     /// Runs `future` to completion on the calling thread, unless that
@@ -62,15 +85,7 @@ impl OwnedRuntime {
         if Handle::try_current().is_ok() {
             return Err(ClientError::invalid(IN_RUNTIME));
         }
-        Ok(self.handle.block_on(future))
-    }
-}
-
-impl Drop for OwnedRuntime {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
+        Ok(self.handle()?.block_on(future))
     }
 }
 
@@ -122,11 +137,11 @@ impl BlockingClient {
         Self::from_client(Client::with_options(url, fingerprint, token, options)?)
     }
 
-    /// Wraps an existing client in a new runtime.
+    /// Wraps an existing client in a lazily started runtime.
     pub fn from_client(client: Client) -> Result<Self, ClientError> {
         Ok(Self {
             client,
-            runtime: Arc::new(OwnedRuntime::new()?),
+            runtime: Arc::new(OwnedRuntime::new()),
         })
     }
 
@@ -134,6 +149,37 @@ impl BlockingClient {
     /// any runtime.
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// Blocking [`Client::wait_job`] that aborts the in-flight HTTP long-poll
+    /// and returns `Ok(None)` when `abandoned()` becomes `true`.
+    pub fn wait_job_cancellable(
+        &self,
+        id: &JobId,
+        query: &WaitQuery,
+        abandoned: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<WaitResponse>, ClientError> {
+        if abandoned() {
+            return Ok(None);
+        }
+        self.run(async {
+            let wait = self.client.wait_job(id, query);
+            let cancel = async {
+                let mut tick = tokio::time::interval(Duration::from_millis(100));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    if abandoned() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancel => Ok(None),
+                res = wait => res.map(Some),
+            }
+        })
     }
 
     /// The controller's object store, running its requests on this

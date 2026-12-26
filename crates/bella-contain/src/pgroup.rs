@@ -384,6 +384,19 @@ struct Known {
     cpu_ns: u64,
 }
 
+/// Outcome of inspecting a process's environment for `BELLA_SCOPE=<name>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagCheck {
+    Found,
+    NotFound,
+    /// Permanent for this `(pid, start_time, comm)` (for example `EPERM`,
+    /// `EACCES`, or SIP-protected macOS binary) so we do not re-probe it every
+    /// second while the process stays unchanged.
+    UnreadablePermanent,
+    /// Process vanished or may be mid-`exec`; do not cache.
+    Transient,
+}
+
 struct TagSeen {
     start_time: u64,
     comm: [u8; 16],
@@ -618,21 +631,32 @@ impl State {
                 .map(|seen| seen.tagged);
             let tagged = match cached {
                 Some(tagged) => tagged,
-                // An unreadable environment is not cached: the process may
-                // be in the middle of an exec.
                 None => match sys::has_tag(proc.pid, &self.tag, &mut self.env_buf) {
-                    Some(tagged) => {
+                    TagCheck::Found => {
                         self.tag_cache.insert(
                             proc.pid,
                             TagSeen {
                                 start_time: proc.start_time,
                                 comm: proc.comm,
-                                tagged,
+                                tagged: true,
                             },
                         );
-                        tagged
+                        true
                     }
-                    None => false,
+                    TagCheck::NotFound | TagCheck::UnreadablePermanent => {
+                        self.tag_cache.insert(
+                            proc.pid,
+                            TagSeen {
+                                start_time: proc.start_time,
+                                comm: proc.comm,
+                                tagged: false,
+                            },
+                        );
+                        false
+                    }
+                    // A transient read failure is not cached: the process may
+                    // be in the middle of an exec.
+                    TagCheck::Transient => false,
                 },
             };
             if tagged {
@@ -1348,7 +1372,7 @@ fn probe_escape(
     let tag_readable = {
         let mut state = probe.scope.lock();
         let State { tag, env_buf, .. } = &mut *state;
-        sys::has_tag(leader, tag, env_buf) == Some(true)
+        sys::has_tag(leader, tag, env_buf) == TagCheck::Found
     };
 
     let mut line = String::new();
@@ -1530,7 +1554,7 @@ fn probe_limits(notes: &mut Vec<String>) -> Result<LimitProbe, ContainError> {
 
 #[cfg(target_os = "macos")]
 mod sys {
-    use super::{ProcInfo, ProcUsage};
+    use super::{ProcInfo, ProcUsage, TagCheck};
     use std::io;
     use std::sync::OnceLock;
 
@@ -1642,28 +1666,52 @@ mod sys {
         })
     }
 
+    /// Initial `KERN_PROCARGS2` buffer size (16 KiB instead of 1 MiB `ARG_MAX`),
+    /// grown on demand if a process has a larger argument/environment block.
+    const INITIAL_ENV_BUF: usize = 16 * 1024;
+
     /// Does the environment the process was started with contain `tag`?
-    /// `None` when it cannot be read.
-    pub fn has_tag(pid: i32, tag: &[u8], buf: &mut Vec<u8>) -> Option<bool> {
-        buf.resize(arg_max(), 0);
-        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-        let mut len = buf.len();
-        // SAFETY: `buf` is valid for `len` bytes and the kernel writes at
-        // most that many, updating `len` to what it wrote.
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                buf.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            return None;
+    pub fn has_tag(pid: i32, tag: &[u8], buf: &mut Vec<u8>) -> TagCheck {
+        let max_len = arg_max();
+        if buf.len() < INITIAL_ENV_BUF.min(max_len) {
+            buf.resize(INITIAL_ENV_BUF.min(max_len), 0);
         }
-        Some(procargs_env_contains(buf.get(..len)?, tag))
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        loop {
+            let mut len = buf.len();
+            // SAFETY: `buf` is valid for `len` bytes and the kernel writes at
+            // most that many, updating `len` to what it wrote.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 {
+                return match buf.get(..len) {
+                    Some(slice) if procargs_env_contains(slice, tag) => TagCheck::Found,
+                    Some(_) => TagCheck::NotFound,
+                    None => TagCheck::Transient,
+                };
+            }
+            let err = io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::ENOMEM) && buf.len() < max_len {
+                let next = (buf.len().saturating_mul(2)).min(max_len);
+                buf.resize(next, 0);
+                continue;
+            }
+            return match err {
+                // EPERM / EACCES / EINVAL on macOS indicates SIP-protected or
+                // inaccessible processes; caching by `(start_time, comm)` avoids
+                // re-probing every system process on every refresh.
+                Some(libc::EPERM | libc::EACCES | libc::EINVAL) => TagCheck::UnreadablePermanent,
+                _ => TagCheck::Transient,
+            };
+        }
     }
 
     /// `KERN_PROCARGS2` layout: argc, executable path, NUL padding, argc
@@ -1774,8 +1822,9 @@ mod sys {
 
 #[cfg(target_os = "linux")]
 mod sys {
-    use super::{ProcInfo, ProcUsage};
+    use super::{ProcInfo, ProcUsage, TagCheck};
     use std::io::{self, Read};
+    use std::sync::OnceLock;
 
     pub const SUPPORTED: bool = true;
     pub const LOW_PRIORITY_EXTRA: &str = "";
@@ -1858,14 +1907,28 @@ mod sys {
     }
 
     /// Does the environment the process was started with contain `tag`?
-    /// `None` when it cannot be read.
-    pub fn has_tag(pid: i32, tag: &[u8], buf: &mut Vec<u8>) -> Option<bool> {
+    pub fn has_tag(pid: i32, tag: &[u8], buf: &mut Vec<u8>) -> TagCheck {
         buf.clear();
-        std::fs::File::open(format!("/proc/{pid}/environ"))
-            .ok()?
-            .read_to_end(buf)
-            .ok()?;
-        Some(buf.split(|byte| *byte == 0).any(|entry| entry == tag))
+        let mut file = match std::fs::File::open(format!("/proc/{pid}/environ")) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return TagCheck::UnreadablePermanent;
+            }
+            Err(_) => return TagCheck::Transient,
+        };
+        match file.read_to_end(buf) {
+            Ok(_) => {
+                if buf.split(|byte| *byte == 0).any(|entry| entry == tag) {
+                    TagCheck::Found
+                } else {
+                    TagCheck::NotFound
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                TagCheck::UnreadablePermanent
+            }
+            Err(_) => TagCheck::Transient,
+        }
     }
 
     fn sysconf(name: libc::c_int) -> Option<u64> {
@@ -1874,15 +1937,25 @@ mod sys {
         u64::try_from(value).ok().filter(|value| *value > 0)
     }
 
+    fn clk_tck() -> u64 {
+        static CLK_TCK: OnceLock<u64> = OnceLock::new();
+        *CLK_TCK.get_or_init(|| sysconf(libc::_SC_CLK_TCK).unwrap_or(100))
+    }
+
+    fn page_size() -> u64 {
+        static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+        *PAGE_SIZE.get_or_init(|| sysconf(libc::_SC_PAGESIZE).unwrap_or(4096))
+    }
+
     /// CPU time of the process and of the children it has waited for, and
     /// its resident set size.
     pub fn usage(pid: i32) -> Option<ProcUsage> {
         let stat = read_stat(pid)?;
-        let ticks_per_second = sysconf(libc::_SC_CLK_TCK).unwrap_or(100);
+        let ticks_per_second = clk_tck();
         let cpu_ns = u128::from(stat.cpu_ticks) * 1_000_000_000 / u128::from(ticks_per_second);
         let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
         let resident_pages: u64 = statm.split_ascii_whitespace().nth(1)?.parse().ok()?;
-        let page_size = sysconf(libc::_SC_PAGESIZE).unwrap_or(4096);
+        let page_size = page_size();
         Some(ProcUsage {
             cpu_ns: u64::try_from(cpu_ns).unwrap_or(u64::MAX),
             memory_bytes: resident_pages.saturating_mul(page_size),
@@ -1930,7 +2003,7 @@ mod sys {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod sys {
-    use super::{ProcInfo, ProcUsage};
+    use super::{ProcInfo, ProcUsage, TagCheck};
     use std::io;
 
     pub const SUPPORTED: bool = false;
@@ -1948,8 +2021,8 @@ mod sys {
         None
     }
 
-    pub fn has_tag(_pid: i32, _tag: &[u8], _buf: &mut Vec<u8>) -> Option<bool> {
-        None
+    pub fn has_tag(_pid: i32, _tag: &[u8], _buf: &mut Vec<u8>) -> TagCheck {
+        TagCheck::Transient
     }
 
     pub fn usage(_pid: i32) -> Option<ProcUsage> {
