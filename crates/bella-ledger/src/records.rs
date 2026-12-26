@@ -447,6 +447,7 @@ pub struct QueuedJobSnapshot {
     pub spec: std::sync::Arc<JobSpec>,
     pub queued_at: UnixMillis,
     pub started_attempts: u32,
+    pub has_dependency_warnings: bool,
 }
 
 /// Everything the controller needs to assemble `FleetState`, loaded in one

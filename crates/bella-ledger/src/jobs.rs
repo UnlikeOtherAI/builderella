@@ -777,6 +777,7 @@ pub(crate) fn queued_snapshots_in_tx(
         origin_platform: Platform,
         queued_at: UnixMillis,
         started_attempts: u32,
+        has_dependency_warnings: bool,
     }
 
     let headers = all_rows(
@@ -786,7 +787,8 @@ pub(crate) fn queued_snapshots_in_tx(
                 CASE WHEN j.generation = 0 THEN 0
                      ELSE (SELECT COUNT(*) FROM attempts a
                             WHERE a.job_id = j.id AND a.start_committed_at IS NOT NULL)
-                END AS started_attempts
+                END AS started_attempts,
+                (j.dependency_warnings <> '[]') AS has_dependency_warnings
          FROM jobs j
          WHERE j.phase = 'queued'
          ORDER BY j.seq LIMIT ?1",
@@ -800,6 +802,7 @@ pub(crate) fn queued_snapshots_in_tx(
                 origin_platform: json(row, 4)?,
                 queued_at: time(row, 5)?,
                 started_attempts: uint32(row, 6)?,
+                has_dependency_warnings: row.get::<_, i64>(7)? != 0,
             })
         },
     )?;
@@ -939,6 +942,7 @@ pub(crate) fn queued_snapshots_in_tx(
             spec,
             queued_at: h.queued_at,
             started_attempts: h.started_attempts,
+            has_dependency_warnings: h.has_dependency_warnings,
         });
     }
     Ok(out)

@@ -10,7 +10,7 @@ use bella_core::platform::{CapabilityRequirement, CapabilityState, Os};
 use bella_core::resources::ResourceVector;
 use bella_ledger::{Ledger, LedgerError, MachineStatus};
 use bella_scheduler::{FleetState, HeldAttempt, MachineState, ProjectState, QueuedJob};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -119,7 +119,18 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
 
 /// Everything one scheduling decision depends on, read from the ledger in a
 /// single consistent snapshot.
+#[allow(dead_code)]
 pub(crate) fn fleet_state(shared: &Shared, ledger: &Ledger) -> Result<FleetState, LedgerError> {
+    Ok(build_fleet_state(shared, ledger, Some(shared.tuning.max_queue_scan))?.0)
+}
+
+/// Everything one scheduling decision depends on, together with the set of
+/// queued jobs that currently carry non-empty `dependency_warnings` in the
+/// ledger so the dispatch loop clears stale warnings even on its first pass.
+pub(crate) fn fleet_state_with_stored_warnings(
+    shared: &Shared,
+    ledger: &Ledger,
+) -> Result<(FleetState, HashSet<JobId>), LedgerError> {
     build_fleet_state(shared, ledger, Some(shared.tuning.max_queue_scan))
 }
 
@@ -129,14 +140,14 @@ pub(crate) fn fleet_state_for_planning(
     shared: &Shared,
     ledger: &Ledger,
 ) -> Result<FleetState, LedgerError> {
-    build_fleet_state(shared, ledger, None)
+    Ok(build_fleet_state(shared, ledger, None)?.0)
 }
 
 fn build_fleet_state(
     shared: &Shared,
     ledger: &Ledger,
     queue_limit: Option<u32>,
-) -> Result<FleetState, LedgerError> {
+) -> Result<(FleetState, HashSet<JobId>), LedgerError> {
     let now = shared.now();
     let snapshot = ledger.scheduler_snapshot(queue_limit)?;
 
@@ -181,6 +192,7 @@ fn build_fleet_state(
         .map(|status| machine_state(shared, status))
         .collect();
 
+    let mut stored_warnings = HashSet::new();
     let queue = if snapshot.queued.is_empty() {
         Vec::new()
     } else {
@@ -204,6 +216,9 @@ fn build_fleet_state(
             .queued
             .into_iter()
             .map(|job| {
+                if job.has_dependency_warnings {
+                    stored_warnings.insert(job.job_id.clone());
+                }
                 let recently_rejected_by =
                     per_job_rejections.remove(&job.job_id).unwrap_or_default();
                 QueuedJob {
@@ -227,15 +242,18 @@ fn build_fleet_state(
         queue
     };
 
-    Ok(FleetState {
-        now,
-        reconciling: shared.is_reconciling(),
-        machines,
-        queue,
-        projects,
-        held,
-        config: shared.tuning.scheduler.clone(),
-    })
+    Ok((
+        FleetState {
+            now,
+            reconciling: shared.is_reconciling(),
+            machines,
+            queue,
+            projects,
+            held,
+            config: shared.tuning.scheduler.clone(),
+        },
+        stored_warnings,
+    ))
 }
 
 /// The job as the scheduler should see it: requirements under the names the

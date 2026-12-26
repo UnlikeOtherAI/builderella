@@ -220,6 +220,12 @@ pub(crate) async fn submit(
             job.snapshot_windows_incompatible = meta.windows_incompatible;
             job.snapshot_case_sensitive_only = meta.case_sensitive_only;
             job.snapshot_has_symlinks = meta.has_symlinks;
+            state.queue.push(job);
+            crate::dispatch::apply_history(&app.ledger, &mut state);
+            let job = state
+                .queue
+                .pop()
+                .expect("planning job pushed before apply_history");
             let dependencies = if request.spec.compatibility.requires.is_empty() {
                 Vec::new()
             } else {
