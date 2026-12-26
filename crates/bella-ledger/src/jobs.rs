@@ -196,7 +196,8 @@ const JOB_VIEW_NO_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_nam
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
      (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
-     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine \
+     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine, \
+     (CASE WHEN json_extract(j.spec, '$.auto_size') = 0 THEN 0 ELSE 1 END) AS auto_size \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
@@ -206,6 +207,7 @@ const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_n
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
      (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
      (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine, \
+     (CASE WHEN json_extract(j.spec, '$.auto_size') = 0 THEN 0 ELSE 1 END) AS auto_size, \
      j.spec \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
@@ -216,6 +218,7 @@ const JOB_VIEW_QUEUED: &str = "SELECT j.id, j.project_id, p.name AS project_name
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
      (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
      (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine, \
+     (CASE WHEN json_extract(j.spec, '$.auto_size') = 0 THEN 0 ELSE 1 END) AS auto_size, \
      j.queued_at \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
@@ -234,6 +237,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let result_cacheable = flag(row, 19)?;
     let has_caches = flag(row, 20)?;
     let pinned_machine: Option<String> = row.get(21)?;
+    let auto_size = flag(row, 22)?;
     Ok(JobView {
         failure_help: None,
         failure_errors: None,
@@ -242,6 +246,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         cache_status: Some(initial_cache_status(result_cacheable, has_caches)),
         optimization_hints: Vec::new(),
         pinned_machine,
+        auto_size,
         id: id(row, 0)?,
         project_id: id(row, 1)?,
         project_name: text(row, 2)?,
@@ -268,7 +273,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         dependency_warnings: json(row, 18)?,
         warnings: Vec::new(),
         spec: if with_spec {
-            Some(json(row, 22)?)
+            Some(json(row, 23)?)
         } else {
             None
         },
@@ -424,7 +429,7 @@ pub(crate) fn queued_views(c: &Ctx<'_>) -> Result<Vec<(bella_core::UnixMillis, J
         c.conn,
         &format!("{JOB_VIEW_QUEUED} WHERE j.phase = 'queued' ORDER BY j.seq"),
         params![],
-        |row| Ok((time(row, 22)?, view_from(row, false)?)),
+        |row| Ok((time(row, 23)?, view_from(row, false)?)),
     )?;
     let mut queued_at = Vec::with_capacity(rows.len());
     let mut views = Vec::with_capacity(rows.len());
@@ -711,6 +716,7 @@ fn submit(
             bella_core::platform::PlacementChoice::Machine { machine } => Some(machine.clone()),
             _ => None,
         },
+        auto_size: spec.auto_size,
         id: job,
         project_id: project.id,
         project_name: project.name,

@@ -91,13 +91,21 @@ fn set(env: &mut BTreeMap<String, String>, name: &str, value: &str) {
     env.insert(name.to_string(), value.to_string());
 }
 
+/// Worker-provided persistent cache paths injected into a step's environment.
+#[derive(Clone, Copy)]
+pub(crate) struct StepCaches<'a> {
+    pub shared: Option<(&'a Path, &'a Path)>,
+    pub mounts: &'a BTreeMap<String, PathBuf>,
+}
+
 /// Build the complete environment of one step.
 ///
 /// In this order, later entries replacing earlier ones: the system set
 /// (`system`), the temporary directory variables pointing at `tmp_dir`,
-/// the `BELLA_*` variables and `CI=true`, the job's `env`, the step's
-/// `env`. Nothing else is added; in particular nothing else of the daemon's
-/// environment, no token and no controller address.
+/// the `BELLA_*` variables and `CI=true`, the job's `env`, the acquired
+/// cache slot variables (`BELLA_CACHE_*` and any custom `mount.env`), and
+/// the step's `env`. Nothing else is added; in particular nothing else of
+/// the daemon's environment, no token and no controller address.
 ///
 /// `BELLA_WORKSPACE` is the root of the materialized source set.
 /// `BELLA_JOBS` is the job's `parallelism`, or the granted CPUs rounded up,
@@ -109,7 +117,7 @@ pub(crate) fn step_env(
     src: &Path,
     tmp_dir: &Path,
     step: &BTreeMap<String, String>,
-    shared_caches: Option<(&Path, &Path)>,
+    caches: StepCaches<'_>,
 ) -> BTreeMap<String, String> {
     let mut env = system.clone();
     let tmp = tmp_dir.to_string_lossy();
@@ -160,10 +168,13 @@ pub(crate) fn step_env(
     for (name, value) in &offer.spec.env {
         set(&mut env, name, value);
     }
+    for (name, path) in caches.mounts {
+        set(&mut env, name, &path.to_string_lossy());
+    }
     for (name, value) in step {
         set(&mut env, name, value);
     }
-    if let Some((tool_root, project_dir)) = shared_caches {
+    if let Some((tool_root, project_dir)) = caches.shared {
         add_auto_caches(&mut env, tool_root, project_dir);
     }
     add_android_home(&mut env, &offer.spec.compatibility.requires, capabilities);

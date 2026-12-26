@@ -101,7 +101,7 @@ pub struct UtilizationHistory {
     pub last_memory_peak_bytes: Option<u64>,
     /// Median peak memory across measured runs, in bytes.
     pub median_memory_peak_bytes: u64,
-    /// P95 peak memory (>= 20 samples) or maximum peak memory (< 20 samples), in bytes.
+    /// Maximum peak memory across recent measured runs, in bytes.
     pub high_memory_peak_bytes: u64,
     /// Highest memory limit exhausted across recent runs (`0` if none).
     pub exhausted_memory_limit_bytes: u64,
@@ -111,7 +111,7 @@ pub struct UtilizationHistory {
     pub last_avg_cpu_milli: Option<u64>,
     /// Median average CPU use (milli-CPUs) across measured runs.
     pub median_avg_cpu_milli: u64,
-    /// P95 average CPU (>= 20 samples) or maximum average CPU (< 20 samples), in milli-CPUs.
+    /// Maximum average CPU across recent measured runs, in milli-CPUs.
     pub high_avg_cpu_milli: u64,
     /// True when any recent comparable run timed out (suppresses CPU shrink advice).
     pub any_timed_out: bool,
@@ -171,15 +171,13 @@ fn summarize_utilization(samples: Vec<UtilizationSample>) -> UtilizationHistory 
     }
     if !peaks.is_empty() {
         history.memory_samples = peaks.len();
-        let high_pct = if peaks.len() < 20 { 100 } else { 95 };
         history.median_memory_peak_bytes = percentile(&mut peaks, 50);
-        history.high_memory_peak_bytes = percentile(&mut peaks, high_pct);
+        history.high_memory_peak_bytes = percentile(&mut peaks, 100);
     }
     if !avg_cpus.is_empty() {
         history.cpu_samples = avg_cpus.len();
-        let high_pct = if avg_cpus.len() < 20 { 100 } else { 95 };
         history.median_avg_cpu_milli = percentile(&mut avg_cpus, 50);
-        history.high_avg_cpu_milli = percentile(&mut avg_cpus, high_pct);
+        history.high_avg_cpu_milli = percentile(&mut avg_cpus, 100);
     }
     history
 }
@@ -234,7 +232,12 @@ fn reliability(samples: &[Sample]) -> (BTreeMap<MachineId, u32>, BTreeSet<Machin
 }
 
 /// `samples` are newest first.
-fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -> Profile {
+fn summarize(
+    samples: Vec<Sample>,
+    reserved_mem: u64,
+    reserved_cpu_milli: u64,
+    has_caches: bool,
+) -> Profile {
     let (timed_out_on, passed_on) = reliability(&samples);
     // Evidence that a run needed more than it was given, whichever way the
     // worker found out. Such work is never right-sized downwards.
@@ -256,6 +259,8 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
         (vec![], vec![], vec![], vec![], vec![], vec![]);
     let mut exhausted = 0;
     let mut any_timed_out = false;
+    let mut has_cold_mem_sample = false;
+    let mut has_cold_cpu_sample = false;
     for s in samples {
         if matches!(s.outcome, Outcome::TimedOut { .. }) {
             any_timed_out = true;
@@ -282,8 +287,14 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
         queue.push(s.queue);
         duration.push(s.duration);
         if let Some(u) = s.usage {
+            // A run where every declared cache was warm cannot reveal cold-build
+            // resource headroom.
+            let warm_only = !u.warm_caches.is_empty() && u.cold_caches.is_empty();
             if u.memory_peak_bytes > 0 {
                 peaks.push(u.memory_peak_bytes);
+                if !warm_only {
+                    has_cold_mem_sample = true;
+                }
             }
             if u.disk_bytes > 0 {
                 disk.push(u.disk_bytes);
@@ -293,6 +304,9 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
                 if s.duration >= CPU_RIGHTSIZE_MIN_WALL_MS {
                     let avg_milli = u.cpu_time_ms.saturating_mul(1000).div_ceil(s.duration);
                     avg_cpus.push(avg_milli);
+                    if !warm_only {
+                        has_cold_cpu_sample = true;
+                    }
                 }
             }
         }
@@ -330,32 +344,45 @@ fn summarize(samples: Vec<Sample>, reserved_mem: u64, reserved_cpu_milli: u64) -
     } else if peaks.len() >= RIGHTSIZE_MIN_SAMPLES
         && !ran_out_of_memory
         && reserved_mem > RIGHTSIZE_MIN_BYTES
+        && (!has_caches || has_cold_mem_sample)
     {
-        let level = if peaks.len() < 20 { 100 } else { 95 };
-        let peak = percentile(&mut peaks, level);
-        // Add 30% safety headroom on top of observed P95/P100 peak, round to
-        // 256 MiB, and never shrink below 25% of declared or 512 MiB.
-        let with_margin = peak.saturating_add(peak.saturating_mul(30).div_ceil(100));
-        let floor = RIGHTSIZE_MIN_BYTES.max(reserved_mem / 4);
-        let sized = round_up(with_margin.max(floor), RIGHTSIZE_QUANTUM_BYTES);
-        if sized < reserved_mem {
-            report.suggested_memory_bytes = Some(sized);
+        // Always bound downward right-sizing by the true maximum (P100), never
+        // P95, so rare cold builds are not dropped after a streak of warm runs.
+        // Also suppress downward shrinking for bimodal workloads (max >= 2x median),
+        // which indicate external or incremental caches whose cold peak jumps sharply.
+        let median = percentile(&mut peaks, 50);
+        let peak = percentile(&mut peaks, 100);
+        let bimodal = median > 0 && peak >= median.saturating_mul(2);
+        if !bimodal {
+            // Add 30% safety headroom on top of observed maximum peak, round to
+            // 256 MiB, and never shrink below 25% of declared or 512 MiB.
+            let with_margin = peak.saturating_add(peak.saturating_mul(30).div_ceil(100));
+            let floor = RIGHTSIZE_MIN_BYTES.max(reserved_mem / 4);
+            let sized = round_up(with_margin.max(floor), RIGHTSIZE_QUANTUM_BYTES);
+            if sized < reserved_mem {
+                report.suggested_memory_bytes = Some(sized);
+            }
         }
     }
     if avg_cpus.len() >= RIGHTSIZE_MIN_SAMPLES
         && !any_timed_out
         && reserved_cpu_milli > RIGHTSIZE_MIN_CPU_MILLI
+        && (!has_caches || has_cold_cpu_sample)
     {
-        let level = if avg_cpus.len() < 20 { 100 } else { 95 };
-        let p = percentile(&mut avg_cpus, level);
-        // Builds have bursty compile phases above run-average CPU: add 50%
-        // headroom, round to 0.5 CPU, and never shrink below 1/3 of declared
-        // or 1.0 CPU. Retries always get the full declared reservation.
-        let with_margin = p.saturating_add(p.div_ceil(2));
-        let floor = RIGHTSIZE_MIN_CPU_MILLI.max(reserved_cpu_milli / 3);
-        let sized = round_up(with_margin.max(floor), RIGHTSIZE_QUANTUM_CPU_MILLI);
-        if sized < reserved_cpu_milli {
-            report.suggested_cpu_milli = Some(sized);
+        let median = percentile(&mut avg_cpus, 50);
+        let peak = percentile(&mut avg_cpus, 100);
+        let bimodal = median > 0 && peak >= median.saturating_mul(2);
+        if !bimodal {
+            // Builds have bursty compile phases above run-average CPU: add 50%
+            // headroom on top of the observed maximum, round to 0.5 CPU, and
+            // never shrink below 1/3 of declared or 1.0 CPU. Retries always get
+            // the full declared reservation.
+            let with_margin = peak.saturating_add(peak.div_ceil(2));
+            let floor = RIGHTSIZE_MIN_CPU_MILLI.max(reserved_cpu_milli / 3);
+            let sized = round_up(with_margin.max(floor), RIGHTSIZE_QUANTUM_CPU_MILLI);
+            if sized < reserved_cpu_milli {
+                report.suggested_cpu_milli = Some(sized);
+            }
         }
     }
     // Prefer samples matching the exact current inventory when enough exist;
@@ -402,6 +429,7 @@ impl Ledger {
                 peak.memory_bytes,
                 peak.cpu_milli,
                 spec.timeout_secs,
+                !spec.caches.is_empty(),
             ))?
             .as_bytes(),
         );
@@ -507,6 +535,7 @@ impl Ledger {
                 samples.into_iter().flatten().collect(),
                 spec.envelope.peak.memory_bytes,
                 spec.envelope.peak.cpu_milli,
+                !spec.caches.is_empty(),
             ))
         })
     }
@@ -624,6 +653,7 @@ mod tests {
             ],
             1 << 30,
             0,
+            false,
         );
         let id = |machine: &str| MachineId::derive(machine.as_bytes());
         assert_eq!(
@@ -639,13 +669,22 @@ mod tests {
     }
     #[test]
     fn estimates_require_evidence_and_exhaustion_is_a_floor() {
-        assert!(summarize(vec![sample(0)], 0, 0).service_ms.is_empty());
-        let profile = summarize((1..=8).map(|n| sample(n << 20)).collect(), 50 << 20, 4000);
+        assert!(
+            summarize(vec![sample(0)], 0, 0, false)
+                .service_ms
+                .is_empty()
+        );
+        let profile = summarize(
+            (1..=8).map(|n| sample(n << 20)).collect(),
+            50 << 20,
+            4000,
+            false,
+        );
         assert_eq!(profile.service_ms.values().next(), Some(&100));
         assert!(profile.advice.iter().any(|s| s.contains("10 MiB")));
         let mut failed = sample(0);
         failed.outcome=Outcome::ResourceExhausted{detail:"the attempt hit its memory limit 1 time(s): peak 0 bytes against a limit of 16777216 bytes (1 bytes reserved)".into()};
-        let profile = summarize(vec![failed], 0, 0);
+        let profile = summarize(vec![failed], 0, 0, false);
         assert!(profile.advice.iter().any(|s| s.contains("20 MiB")));
         assert!(profile.service_ms.is_empty());
     }
@@ -655,7 +694,7 @@ mod tests {
         const GIB: u64 = 1 << 30;
         // 4 clean runs peaking at 2 GiB against a 10 GiB reservation ->
         // 2 GiB * 1.30 = 2.6 GiB -> rounded up to 2.75 GiB (< 10 GiB).
-        let profile = summarize(vec![sample(2 * GIB); 4], 10 * GIB, 4000);
+        let profile = summarize(vec![sample(2 * GIB); 4], 10 * GIB, 4000, false);
         assert_eq!(profile.suggested_memory_bytes, Some(2 * GIB + 768 * MIB));
 
         // 4 clean runs averaging 1.0 CPU over 30s against an 8.0 CPU reservation ->
@@ -667,7 +706,7 @@ mod tests {
             cpu_time_ms: 30_000,
             ..Default::default()
         });
-        let cpu_profile = summarize(vec![cpu_sample.clone(); 4], 10 * GIB, 8000);
+        let cpu_profile = summarize(vec![cpu_sample.clone(); 4], 10 * GIB, 8000, false);
         assert_eq!(cpu_profile.suggested_cpu_milli, Some(3000));
 
         // Any timeout disables CPU right-sizing.
@@ -678,7 +717,7 @@ mod tests {
         };
         with_timeout.push(timed_out);
         assert_eq!(
-            summarize(with_timeout, 10 * GIB, 8000).suggested_cpu_milli,
+            summarize(with_timeout, 10 * GIB, 8000, false).suggested_cpu_milli,
             None
         );
 
@@ -690,7 +729,7 @@ mod tests {
         };
         samples.push(failed);
         assert_eq!(
-            summarize(samples, 10 * GIB, 4000).suggested_memory_bytes,
+            summarize(samples, 10 * GIB, 4000, false).suggested_memory_bytes,
             None
         );
 
@@ -702,7 +741,7 @@ mod tests {
         };
         samples.push(evicted);
         assert_eq!(
-            summarize(samples, 10 * GIB, 4000).suggested_memory_bytes,
+            summarize(samples, 10 * GIB, 4000, false).suggested_memory_bytes,
             None
         );
 
@@ -715,17 +754,110 @@ mod tests {
         };
         let mut samples = vec![sample(2 * GIB); 4];
         samples.push(hungry);
-        let grown = summarize(samples.clone(), 10 * GIB, 4000).suggested_memory_bytes;
+        let grown = summarize(samples.clone(), 10 * GIB, 4000, false).suggested_memory_bytes;
         assert_eq!(grown, Some(12 * GIB + 256 * MIB));
         samples.insert(0, sample(2 * GIB));
-        let shrunk = summarize(samples, 10 * GIB, 4000).suggested_memory_bytes;
+        let shrunk = summarize(samples, 10 * GIB, 4000, false).suggested_memory_bytes;
         assert_eq!(shrunk, Some(2 * GIB + 768 * MIB));
 
         // Fewer than 4 samples never shrink.
         assert_eq!(
-            summarize(vec![sample(2 * GIB); 3], 10 * GIB, 4000).suggested_memory_bytes,
+            summarize(vec![sample(2 * GIB); 3], 10 * GIB, 4000, false).suggested_memory_bytes,
             None
         );
+    }
+
+    #[test]
+    fn cold_builds_and_warm_only_cached_runs_are_never_starved_by_rightsizing() {
+        const GIB: u64 = 1 << 30;
+        // HorseLife scenario: 25 warm runs at 1.6 GiB / 0.5 CPU after 1 cold
+        // run at 23.6 GiB / 14 CPUs against 32 GiB / 16 CPUs declared. P95
+        // would drop the cold peak and slash the reservation to 8 GiB / 5.5 CPU;
+        // P100 + bimodal guard keep the declared envelope intact.
+        let mut warm = sample(1600 * MIB);
+        warm.duration = 60_000;
+        warm.usage = Some(UsageSummary {
+            memory_peak_bytes: 1600 * MIB,
+            cpu_time_ms: 30_000,
+            ..Default::default()
+        });
+        let mut cold = sample(23 * GIB + 614 * MIB);
+        cold.duration = 60_000;
+        cold.usage = Some(UsageSummary {
+            memory_peak_bytes: 23 * GIB + 614 * MIB,
+            cpu_time_ms: 840_000,
+            ..Default::default()
+        });
+        let mut mixed = vec![warm.clone(); 25];
+        mixed.push(cold.clone());
+        let profile = summarize(mixed, 32 * GIB, 16_000, false);
+        assert_eq!(profile.suggested_memory_bytes, None);
+        assert_eq!(profile.suggested_cpu_milli, None);
+
+        // Even when the cold peak alone is below declared (e.g. 8 GiB vs 32 GiB),
+        // a >= 2x spread between warm median (1.6 GiB) and max (8 GiB) signals
+        // bimodal cached work and suppresses automatic downward shrinking.
+        let mut bimodal = vec![warm; 6];
+        bimodal.push(sample(8 * GIB));
+        assert_eq!(
+            summarize(bimodal, 32 * GIB, 16_000, false).suggested_memory_bytes,
+            None
+        );
+
+        // A recipe declaring `caches` with only warm-cache runs observed so far
+        // never shrinks below declared until at least one cold run is measured.
+        let mut warm_cached = sample(2 * GIB);
+        warm_cached.duration = 30_000;
+        warm_cached.usage = Some(UsageSummary {
+            memory_peak_bytes: 2 * GIB,
+            cpu_time_ms: 30_000,
+            warm_caches: vec!["cargo-target".into()],
+            cold_caches: Vec::new(),
+            ..Default::default()
+        });
+        let warm_only = summarize(vec![warm_cached.clone(); 6], 16 * GIB, 8000, true);
+        assert_eq!(warm_only.suggested_memory_bytes, None);
+        assert_eq!(warm_only.suggested_cpu_milli, None);
+
+        // Once a cold run is measured with a similar footprint (not bimodal),
+        // safe downward right-sizing can proceed.
+        let mut cold_cached = warm_cached.clone();
+        if let Some(u) = cold_cached.usage.as_mut() {
+            u.warm_caches.clear();
+            u.cold_caches = vec!["cargo-target".into()];
+            u.memory_peak_bytes = 3 * GIB;
+            u.cpu_time_ms = 45_000;
+        }
+        let mut with_cold = vec![warm_cached; 5];
+        with_cold.push(cold_cached);
+        let sized = summarize(with_cold, 16 * GIB, 8000, true);
+        assert_eq!(sized.suggested_memory_bytes, Some(4 * GIB));
+        assert_eq!(sized.suggested_cpu_milli, Some(3000));
+
+        // UtilizationHistory also preserves the cold peak (max, not P95) even at >= 20 samples.
+        let mut hist_samples: Vec<UtilizationSample> = (0..25)
+            .map(|_| UtilizationSample {
+                exec_ms: 60_000,
+                outcome: Outcome::Succeeded,
+                usage: Some(UsageSummary {
+                    memory_peak_bytes: 1600 * MIB,
+                    cpu_time_ms: 30_000,
+                    ..Default::default()
+                }),
+            })
+            .collect();
+        hist_samples.push(UtilizationSample {
+            exec_ms: 60_000,
+            outcome: Outcome::Succeeded,
+            usage: Some(UsageSummary {
+                memory_peak_bytes: 24 * GIB,
+                cpu_time_ms: 840_000,
+                ..Default::default()
+            }),
+        });
+        let hist = summarize_utilization(hist_samples);
+        assert_eq!(hist.high_memory_peak_bytes, 24 * GIB);
+        assert_eq!(hist.high_avg_cpu_milli, 14_000);
     }
 
     #[test]

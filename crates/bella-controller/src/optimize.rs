@@ -138,6 +138,8 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
         }
     }
 
+    let auto_size = job.auto_size && job.spec.as_ref().is_none_or(|s| s.auto_size);
+
     // 2. Memory and CPU over-reservation detection.
     if let Some(attempt) = current
         && let Some(usage) = attempt.usage.as_ref()
@@ -147,7 +149,8 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
         let end = attempt.exited_at.unwrap_or(now);
         let wall_ms = end.0.saturating_sub(started_at.0);
         let res_mem = attempt.reserved.memory_bytes;
-        if wall_ms >= MEM_EFFICIENCY_MIN_WALL_MS
+        if auto_size
+            && wall_ms >= MEM_EFFICIENCY_MIN_WALL_MS
             && res_mem >= OVERRESERVED_MEM_MIN_BYTES
             && usage.memory_peak_bytes > 0
             && u128::from(usage.memory_peak_bytes) * 100
@@ -228,7 +231,8 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
         }
 
         let res_cpu = attempt.reserved.cpu_milli;
-        if wall_ms >= CPU_EFFICIENCY_MIN_WALL_MS
+        if auto_size
+            && wall_ms >= CPU_EFFICIENCY_MIN_WALL_MS
             && res_cpu >= OVERRESERVED_CPU_MIN_MILLI
             && usage.cpu_time_ms > 0
         {
@@ -321,9 +325,13 @@ pub(crate) fn submit_history_hints(
     };
 
     let res_mem = requested.memory_bytes;
+    let bimodal_mem = history.memory_samples >= 2
+        && history.median_memory_peak_bytes > 0
+        && history.high_memory_peak_bytes >= history.median_memory_peak_bytes.saturating_mul(2);
     if res_mem >= OVERRESERVED_MEM_MIN_BYTES
         && history.memory_samples >= 1
         && history.exhausted_memory_limit_bytes == 0
+        && !bimodal_mem
         && history.high_memory_peak_bytes > 0
         && u128::from(history.high_memory_peak_bytes) * 100
             < u128::from(res_mem) * u128::from(OVERRESERVED_MEM_MAX_PCT)
@@ -343,16 +351,11 @@ pub(crate) fn submit_history_hints(
                     format_gib(res_mem)
                 )
             } else {
-                let stat = if history.memory_samples < 20 {
-                    "max"
-                } else {
-                    "P95"
-                };
                 let last = history
                     .last_memory_peak_bytes
                     .unwrap_or(history.high_memory_peak_bytes);
                 format!(
-                    "Last {} runs of {label} peaked at {} ({stat}, median {}, last {}) against {} requested ({pct}%).",
+                    "Last {} runs of {label} peaked at {} (max, median {}, last {}) against {} requested ({pct}%).",
                     history.memory_samples,
                     format_gib(history.high_memory_peak_bytes),
                     format_gib(history.median_memory_peak_bytes),
@@ -375,9 +378,13 @@ pub(crate) fn submit_history_hints(
     }
 
     let res_cpu = requested.cpu_milli;
+    let bimodal_cpu = history.cpu_samples >= 2
+        && history.median_avg_cpu_milli > 0
+        && history.high_avg_cpu_milli >= history.median_avg_cpu_milli.saturating_mul(2);
     if res_cpu >= OVERRESERVED_CPU_MIN_MILLI
         && history.cpu_samples >= 1
         && !history.any_timed_out
+        && !bimodal_cpu
         && history.high_avg_cpu_milli > 0
         && history.high_avg_cpu_milli * 100 < res_cpu * OVERRESERVED_CPU_MAX_PCT
     {
@@ -396,16 +403,11 @@ pub(crate) fn submit_history_hints(
                     format_cpus(res_cpu)
                 )
             } else {
-                let stat = if history.cpu_samples < 20 {
-                    "max"
-                } else {
-                    "P95"
-                };
                 let last = history
                     .last_avg_cpu_milli
                     .unwrap_or(history.high_avg_cpu_milli);
                 format!(
-                    "Last {} runs of {label} averaged {} ({stat}, median {}, last {}) of {} requested CPUs ({pct}%).",
+                    "Last {} runs of {label} averaged {} (max, median {}, last {}) of {} requested CPUs ({pct}%).",
                     history.cpu_samples,
                     format_cpus(history.high_avg_cpu_milli),
                     format_cpus(history.median_avg_cpu_milli),
@@ -443,6 +445,8 @@ pub(crate) fn annotate_submit_history(job: &mut JobView, history: &UtilizationHi
     if job.current_attempt().is_some()
         || is_cancelled_or_rejected
         || is_service_env
+        || !job.auto_size
+        || job.spec.as_ref().is_some_and(|s| !s.auto_size)
         || matches!(
             job.submission,
             Some(SubmissionKind::ReusedSuccess | SubmissionKind::JoinedRunning)
@@ -792,6 +796,25 @@ mod tests {
         sized.envelope = ResourceEnvelope::fixed(ResourceVector::new(2000, 3 * GIB, 0));
         annotate_submit_history(&mut sized, &history);
         assert!(sized.optimization_hints.is_empty());
+
+        // Bimodal warm/cold spread suppresses submit-time shrink advice.
+        let mut bimodal = make_job("sub4", "HorseLife", "windows-game", "queued", 1_000);
+        bimodal.envelope = ResourceEnvelope::fixed(ResourceVector::new(16_000, 32 * GIB, 0));
+        let bimodal_history = UtilizationHistory {
+            completed_runs: 10,
+            memory_samples: 10,
+            last_memory_peak_bytes: Some(1600 * MIB),
+            median_memory_peak_bytes: 1600 * MIB,
+            high_memory_peak_bytes: 8 * GIB,
+            exhausted_memory_limit_bytes: 0,
+            cpu_samples: 10,
+            last_avg_cpu_milli: Some(500),
+            median_avg_cpu_milli: 500,
+            high_avg_cpu_milli: 4000,
+            any_timed_out: false,
+        };
+        annotate_submit_history(&mut bimodal, &bimodal_history);
+        assert!(bimodal.optimization_hints.is_empty());
     }
 
     #[test]

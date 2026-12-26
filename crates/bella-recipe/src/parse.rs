@@ -11,8 +11,8 @@ use crate::model::{CaptureSection, ProjectSection, Recipe, RecipeFile};
 use crate::text::{self, closest};
 use crate::units;
 use bella_core::job::{
-    CacheMount, CacheScope, CloudMode, CommandSpec, LeaseSpec, Priority, Readiness, ReadinessProbe,
-    RetryClass, StepKind, StepSpec,
+    CacheMount, CacheMountMode, CacheScope, CloudMode, CommandSpec, LeaseSpec, Priority, Readiness,
+    ReadinessProbe, RetryClass, StepKind, StepSpec,
 };
 use bella_core::platform::{
     CapabilityRequirement, Compatibility, IsolationLevel, PlatformSelector,
@@ -603,6 +603,7 @@ struct Settings {
     test_reports: Option<Vec<String>>,
     env: Option<BTreeMap<String, String>>,
     caches: Option<Vec<CacheMount>>,
+    auto_size: Option<bool>,
     shell: Option<Vec<String>>,
     cwd: Option<String>,
 }
@@ -644,6 +645,7 @@ impl Settings {
             artifacts,
             test_reports,
             caches,
+            auto_size,
             shell,
             cwd,
         );
@@ -695,6 +697,11 @@ const CACHE_SCOPES: [(&str, CacheScope); 2] = [
     ("recipe", CacheScope::Recipe),
 ];
 
+const CACHE_MODES: [(&str, CacheMountMode); 2] = [
+    ("move", CacheMountMode::Move),
+    ("fixed", CacheMountMode::Fixed),
+];
+
 fn settings(ctx: &mut Ctx<'_>, table: &mut Table<'_, '_>) -> Settings {
     macro_rules! key {
         ($name:literal, $parse:expr) => {
@@ -742,6 +749,7 @@ fn settings(ctx: &mut Ctx<'_>, table: &mut Table<'_, '_>) -> Settings {
         )),
         env: key!("env", env),
         caches: key!("caches", caches),
+        auto_size: key!("auto_size", as_bool),
         shell: key!("shell", shell),
         cwd: key!("cwd", cwd).flatten(),
     }
@@ -932,6 +940,10 @@ fn caches(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CacheMount>> {
                 None
             }
         };
+        let mode = table
+            .take(ctx, "mode")
+            .and_then(|field| as_choice(ctx, &field, &CACHE_MODES))
+            .unwrap_or_default();
         let path = match table.take(ctx, "path") {
             Some(field) => as_str(ctx, &field).and_then(|s| {
                 let trimmed = s.strip_suffix('/').unwrap_or(s);
@@ -943,10 +955,11 @@ fn caches(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CacheMount>> {
                 });
                 checked(ctx, &field, res)
             }),
+            None if mode == CacheMountMode::Fixed => Some(String::new()),
             None => {
                 ctx.error(
                     &item.path,
-                    "missing `path`: relative workspace directory to persist, such as `target`",
+                    "missing `path`: relative workspace directory to persist, such as `target` (or set `mode = \"fixed\"` for a stable slot path)",
                 );
                 None
             }
@@ -955,6 +968,19 @@ fn caches(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CacheMount>> {
             .take(ctx, "scope")
             .and_then(|field| as_choice(ctx, &field, &CACHE_SCOPES))
             .unwrap_or_default();
+        let env = table.take(ctx, "env").and_then(|field| {
+            as_str(ctx, &field).and_then(|s| {
+                let res = text::check_env_name(s).and_then(|()| {
+                    if s.len() >= 6 && s[..6].eq_ignore_ascii_case("BELLA_") {
+                        return Err(format!(
+                            "cache env `{s}` cannot use the reserved `BELLA_` prefix"
+                        ));
+                    }
+                    Ok(s.to_string())
+                });
+                checked(ctx, &field, res)
+            })
+        });
         table.finish(ctx);
         if ctx.error_count() != errors {
             ok = false;
@@ -969,9 +995,10 @@ fn caches(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CacheMount>> {
             ok = false;
             continue;
         }
-        if let Some(other) = out
-            .iter()
-            .find(|other: &&CacheMount| cache_paths_overlap(&other.path, &path))
+        if !path.is_empty()
+            && let Some(other) = out.iter().find(|other: &&CacheMount| {
+                !other.path.is_empty() && cache_paths_overlap(&other.path, &path)
+            })
         {
             ctx.error(
                 &item.path,
@@ -983,7 +1010,28 @@ fn caches(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CacheMount>> {
             ok = false;
             continue;
         }
-        out.push(CacheMount { name, path, scope });
+        if let Some(ref var) = env
+            && out.iter().any(|other: &CacheMount| {
+                other
+                    .env
+                    .as_deref()
+                    .is_some_and(|existing| existing.eq_ignore_ascii_case(var))
+            })
+        {
+            ctx.error(
+                &item.path,
+                format!("cache env `{var}` is already used by another cache"),
+            );
+            ok = false;
+            continue;
+        }
+        out.push(CacheMount {
+            name,
+            path,
+            scope,
+            mode,
+            env,
+        });
     }
     ok.then_some(out)
 }
@@ -1248,6 +1296,7 @@ fn recipe(ctx: &mut Ctx<'_>, name: &str, f: &Field<'_, '_>, defaults: &Settings)
         test_reports: merged.test_reports.unwrap_or_default(),
         env: merged.env.unwrap_or_default(),
         caches: merged.caches.unwrap_or_default(),
+        auto_size: merged.auto_size.unwrap_or(true),
         environment,
         parallelism: merged.parallelism,
         warnings,

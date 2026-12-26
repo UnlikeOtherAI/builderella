@@ -553,6 +553,7 @@ fn spec(recipe: &str, priority: Priority, peak: ResourceVector, steps: Vec<StepS
         environment: None,
         env: BTreeMap::new(),
         caches: Vec::new(),
+        auto_size: true,
         disconnected_continuation_secs: 300,
         parallelism: None,
     }
@@ -768,6 +769,7 @@ fn job(key: &str, project: &Project, spec: JobSpec, phase: JobPhase, age_secs: u
             PlacementChoice::Machine { machine } => Some(machine.clone()),
             _ => None,
         },
+        auto_size: spec.auto_size,
         queue_reason: None,
         envelope: spec.envelope.clone(),
         created_at: ago(age_secs),

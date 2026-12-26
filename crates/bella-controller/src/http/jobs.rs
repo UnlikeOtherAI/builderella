@@ -258,7 +258,8 @@ pub(crate) async fn submit(
                 &thresholds,
             )?);
             optimize::annotate_job(&mut view, now);
-            if view.current_attempt().is_none()
+            if request.spec.auto_size
+                && view.current_attempt().is_none()
                 && !matches!(
                     view.submission,
                     Some(
@@ -820,10 +821,14 @@ pub(crate) async fn plan(
             }
             let profile=app.ledger.execution_profile(&job.project,&job.spec,origin_platform).unwrap_or_default();
             let mut advice=profile.advice;
-            if let Ok(history) = app.ledger.utilization_history(&job.project, &job.spec) {
-                for hint in
-                    optimize::submit_history_hints(&job.spec.recipe, &job.spec.envelope.peak, &history)
-                {
+            if job.spec.auto_size
+                && let Ok(history) = app.ledger.utilization_history(&job.project, &job.spec)
+            {
+                for hint in optimize::submit_history_hints(
+                    &job.spec.recipe,
+                    &job.spec.envelope.peak,
+                    &history,
+                ) {
                     advice.push(hint.line());
                 }
             }
@@ -888,6 +893,7 @@ mod tests {
             environment: None,
             env: Default::default(),
             caches: Vec::new(),
+            auto_size: true,
             disconnected_continuation_secs: 0,
             parallelism: None,
         }

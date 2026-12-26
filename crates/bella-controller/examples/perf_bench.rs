@@ -154,6 +154,7 @@ fn make_spec(
         environment: None,
         env,
         caches: Vec::new(),
+        auto_size: true,
         disconnected_continuation_secs: 0,
         parallelism: None,
     }

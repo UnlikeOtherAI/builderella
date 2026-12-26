@@ -94,6 +94,7 @@ fn spec(reservation: &ResourceVector) -> JobSpec {
         environment: None,
         env: BTreeMap::new(),
         caches: Vec::new(),
+        auto_size: true,
         disconnected_continuation_secs: 120,
         parallelism: None,
     }

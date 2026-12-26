@@ -4,10 +4,14 @@
 //! * Exclusive per-slot workspace cache pools (`<work_root>/_caches/slots/<project>/<scope>/<name>/slot-N`)
 //!   atomically moved into `<workspace>/src/<path>` before steps execute and moved back
 //!   after the attempt's containment scope is verified empty, before workspace removal.
+//! * Exclusive fixed-path cache slots (`<work_root>/_caches/f/<hash>/sN`) kept at a
+//!   short, stable canonical absolute path across attempts (for absolute-path build
+//!   tools like Unreal UBT, CMake, or Xcode), exposed via `BELLA_CACHE_<NAME>` / `env`
+//!   and optionally linked into `<workspace>/src/<path>` via junction/symlink.
 
-use bella_core::job::{CacheMount, CacheScope};
+use bella_core::job::{CacheMount, CacheMountMode, CacheScope};
 use bella_core::snapshot::validate_rel_path;
-use bella_core::{AttemptId, ProjectId};
+use bella_core::{AttemptId, Digest, ProjectId};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,13 +22,16 @@ const CACHES_ROOT: &str = "_caches";
 const TOOL_DIR: &str = "tool";
 const PROJECT_DIR: &str = "project";
 const SLOTS_DIR: &str = "slots";
+const FIXED_DIR: &str = "f";
 const LAST_USED_MARKER: &str = ".bella-last-used";
 
 #[derive(Clone, Debug)]
 struct LeasedMount {
-    /// Target path inside the attempt's materialized workspace (`<src>/<mount.path>`).
-    workspace_path: PathBuf,
-    /// Pool slot directory under `<work_root>/_caches/slots/.../slot-N`.
+    mode: CacheMountMode,
+    /// Target path inside the attempt's materialized workspace (`<src>/<mount.path>`),
+    /// if the cache was moved or linked into the workspace.
+    workspace_path: Option<PathBuf>,
+    /// Pool slot directory under `<work_root>/_caches/...`.
     slot_path: PathBuf,
 }
 
@@ -38,6 +45,9 @@ pub(crate) struct AcquiredCaches {
     /// Absolute paths inside `<src>` currently backed by mounted persistent caches
     /// (excluded from scratch-disk exhaustion checks).
     pub mounted_paths: Vec<PathBuf>,
+    /// Environment variables pointing steps at acquired caches
+    /// (`BELLA_CACHE_<UPPER_NAME>` plus any custom `mount.env`).
+    pub env_vars: BTreeMap<String, PathBuf>,
     /// Non-fatal notes to write to the attempt's system log.
     pub notes: Vec<String>,
 }
@@ -93,53 +103,73 @@ impl WorkspaceCachePool {
         }
         let mut leased = Vec::new();
         for mount in mounts {
-            let rel = mount.path.strip_suffix('/').unwrap_or(&mount.path);
-            if rel.is_empty()
-                || rel.contains('\\')
-                || rel.contains(':')
-                || validate_rel_path(rel).is_err()
-            {
-                acquired.notes.push(format!(
-                    "skipped cache `{}`: invalid relative path `{}`",
-                    mount.name, mount.path
-                ));
-                continue;
-            }
-            let mut target = src.to_path_buf();
-            for component in rel.split('/') {
-                target.push(component);
-            }
-            // Refuse to overwrite tracked source files materialized from the snapshot.
-            if let Ok(meta) = fs::symlink_metadata(&target) {
-                if !meta.is_dir() || dir_has_entries(&target) {
-                    acquired.notes.push(format!(
-                        "skipped cache `{}` at `{}`: path already contains files from the snapshot",
-                        mount.name, mount.path
-                    ));
-                    continue;
-                }
-                let _ = fs::remove_dir(&target);
-            }
-            if let Some(parent) = target.parent()
-                && let Err(error) = fs::create_dir_all(parent)
-            {
-                acquired.notes.push(format!(
-                    "skipped cache `{}`: could not create parent directory: {error}",
-                    mount.name
-                ));
-                continue;
-            }
-
             let scope_dir = match mount.scope {
                 CacheScope::Project => "project".to_string(),
                 CacheScope::Recipe => format!("recipe-{}", sanitize_key(recipe)),
             };
-            let pool_dir = self
-                .root
-                .join(SLOTS_DIR)
-                .join(sanitize_key(project_id.as_str()))
-                .join(scope_dir)
-                .join(sanitize_key(&mount.name));
+            let rel = mount.path.strip_suffix('/').unwrap_or(&mount.path);
+            let needs_workspace_target = mount.mode == CacheMountMode::Move || !rel.is_empty();
+            let target = if needs_workspace_target {
+                if rel.is_empty()
+                    || rel.contains('\\')
+                    || rel.contains(':')
+                    || validate_rel_path(rel).is_err()
+                {
+                    acquired.notes.push(format!(
+                        "skipped cache `{}`: invalid relative path `{}`",
+                        mount.name, mount.path
+                    ));
+                    continue;
+                }
+                let mut target = src.to_path_buf();
+                for component in rel.split('/') {
+                    target.push(component);
+                }
+                // Refuse to overwrite tracked source files materialized from the snapshot.
+                if let Ok(meta) = fs::symlink_metadata(&target) {
+                    if !meta.is_dir() || dir_has_entries(&target) {
+                        acquired.notes.push(format!(
+                            "skipped cache `{}` at `{}`: path already contains files from the snapshot",
+                            mount.name, mount.path
+                        ));
+                        continue;
+                    }
+                    let _ = fs::remove_dir(&target);
+                }
+                if let Some(parent) = target.parent()
+                    && let Err(error) = fs::create_dir_all(parent)
+                {
+                    acquired.notes.push(format!(
+                        "skipped cache `{}`: could not create parent directory: {error}",
+                        mount.name
+                    ));
+                    continue;
+                }
+                Some(target)
+            } else {
+                None
+            };
+
+            let (pool_dir, slot_prefix) = match mount.mode {
+                CacheMountMode::Move => (
+                    self.root
+                        .join(SLOTS_DIR)
+                        .join(sanitize_key(project_id.as_str()))
+                        .join(&scope_dir)
+                        .join(sanitize_key(&mount.name)),
+                    "slot-",
+                ),
+                CacheMountMode::Fixed => {
+                    // Compact deterministic directory keeps Windows paths well
+                    // below MAX_PATH for deep Unreal/CMake build trees.
+                    let key = Digest::of_bytes(
+                        format!("{}\0{}\0{}", project_id.as_str(), scope_dir, mount.name)
+                            .as_bytes(),
+                    );
+                    let short = &key.as_str()[..12];
+                    (self.root.join(FIXED_DIR).join(short), "s")
+                }
+            };
             if let Err(error) = fs::create_dir_all(&pool_dir) {
                 acquired.notes.push(format!(
                     "skipped cache `{}`: could not create cache pool: {error}",
@@ -148,7 +178,8 @@ impl WorkspaceCachePool {
                 continue;
             }
 
-            let Some((slot_path, warm)) = self.lease_slot(attempt_id, &pool_dir) else {
+            let Some((slot_path, warm)) = self.lease_slot(attempt_id, &pool_dir, slot_prefix)
+            else {
                 acquired.notes.push(format!(
                     "skipped cache `{}`: could not allocate a cache slot",
                     mount.name
@@ -156,13 +187,41 @@ impl WorkspaceCachePool {
                 continue;
             };
 
-            if let Err(error) = fs::rename(&slot_path, &target) {
-                self.unlease_slot(&slot_path);
-                acquired.notes.push(format!(
-                    "skipped cache `{}`: could not move slot into workspace: {error}",
-                    mount.name
-                ));
-                continue;
+            let exposed_path = match mount.mode {
+                CacheMountMode::Move => {
+                    let target = target.as_ref().expect("move cache requires workspace path");
+                    if let Err(error) = fs::rename(&slot_path, target) {
+                        self.unlease_slot(&slot_path);
+                        acquired.notes.push(format!(
+                            "skipped cache `{}`: could not move slot into workspace: {error}",
+                            mount.name
+                        ));
+                        continue;
+                    }
+                    acquired.mounted_paths.push(target.clone());
+                    target.clone()
+                }
+                CacheMountMode::Fixed => {
+                    if let Some(target) = target.as_ref() {
+                        if let Err(error) = create_dir_link(target, &slot_path) {
+                            self.unlease_slot(&slot_path);
+                            acquired.notes.push(format!(
+                                "skipped cache `{}`: could not link fixed slot into workspace: {error}",
+                                mount.name
+                            ));
+                            continue;
+                        }
+                        acquired.mounted_paths.push(target.clone());
+                    }
+                    slot_path.clone()
+                }
+            };
+
+            acquired
+                .env_vars
+                .insert(cache_env_key(&mount.name), exposed_path.clone());
+            if let Some(custom_env) = &mount.env {
+                acquired.env_vars.insert(custom_env.clone(), exposed_path);
             }
 
             if warm {
@@ -170,8 +229,8 @@ impl WorkspaceCachePool {
             } else {
                 acquired.cold.push(mount.name.clone());
             }
-            acquired.mounted_paths.push(target.clone());
             leased.push(LeasedMount {
+                mode: mount.mode,
                 workspace_path: target,
                 slot_path,
             });
@@ -197,23 +256,47 @@ impl WorkspaceCachePool {
             state.by_attempt.remove(attempt_id).unwrap_or_default()
         };
         for mount in mounts {
-            if preserve && mount.workspace_path.is_dir() {
-                if let Some(parent) = mount.slot_path.parent() {
-                    let _ = fs::create_dir_all(parent);
+            match mount.mode {
+                CacheMountMode::Move => {
+                    if let Some(workspace_path) = &mount.workspace_path
+                        && preserve
+                        && workspace_path.is_dir()
+                    {
+                        if let Some(parent) = mount.slot_path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if mount.slot_path.exists() {
+                            let _ = bella_materialize::remove_tree(&mount.slot_path);
+                        }
+                        if let Err(error) = fs::rename(workspace_path, &mount.slot_path) {
+                            tracing::warn!(
+                                attempt = %attempt_id,
+                                from = %workspace_path.display(),
+                                to = %mount.slot_path.display(),
+                                %error,
+                                "could not return workspace cache slot; leaving it for workspace cleanup"
+                            );
+                        } else {
+                            let _ = fs::write(mount.slot_path.join(LAST_USED_MARKER), b"");
+                        }
+                    }
                 }
-                if mount.slot_path.exists() {
-                    let _ = bella_materialize::remove_tree(&mount.slot_path);
-                }
-                if let Err(error) = fs::rename(&mount.workspace_path, &mount.slot_path) {
-                    tracing::warn!(
-                        attempt = %attempt_id,
-                        from = %mount.workspace_path.display(),
-                        to = %mount.slot_path.display(),
-                        %error,
-                        "could not return workspace cache slot; leaving it for workspace cleanup"
-                    );
-                } else {
-                    let _ = fs::write(mount.slot_path.join(LAST_USED_MARKER), b"");
+                CacheMountMode::Fixed => {
+                    // Remove only the workspace junction/symlink, never touching
+                    // files inside the fixed canonical slot directory.
+                    if let Some(link_path) = &mount.workspace_path
+                        && let Err(error) = remove_dir_link(link_path)
+                    {
+                        tracing::warn!(
+                            attempt = %attempt_id,
+                            link = %link_path.display(),
+                            %error,
+                            "could not remove fixed cache workspace link"
+                        );
+                    }
+                    if preserve && mount.slot_path.is_dir() {
+                        let _ = fs::write(mount.slot_path.join(LAST_USED_MARKER), b"");
+                    }
                 }
             }
             self.unlease_slot(&mount.slot_path);
@@ -222,12 +305,16 @@ impl WorkspaceCachePool {
 
     /// Remove idle cache slots untouched for longer than `retention`.
     pub(crate) fn gc(&self, retention: Duration) {
-        let slots_root = self.root.join(SLOTS_DIR);
-        if !slots_root.is_dir() {
+        self.gc_tree(&self.root.join(SLOTS_DIR), "slot-", retention);
+        self.gc_tree(&self.root.join(FIXED_DIR), "s", retention);
+    }
+
+    fn gc_tree(&self, root: &Path, slot_prefix: &str, retention: Duration) {
+        if !root.is_dir() {
             return;
         }
         let now = SystemTime::now();
-        let mut stack = vec![slots_root];
+        let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
@@ -240,7 +327,10 @@ impl WorkspaceCachePool {
                 let is_slot = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("slot-"));
+                    .and_then(|n| n.strip_prefix(slot_prefix))
+                    .is_some_and(|rest| {
+                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                    });
                 if !is_slot {
                     stack.push(path);
                     continue;
@@ -267,7 +357,12 @@ impl WorkspaceCachePool {
         }
     }
 
-    fn lease_slot(&self, attempt_id: &AttemptId, pool_dir: &Path) -> Option<(PathBuf, bool)> {
+    fn lease_slot(
+        &self,
+        attempt_id: &AttemptId,
+        pool_dir: &Path,
+        slot_prefix: &str,
+    ) -> Option<(PathBuf, bool)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut existing: Vec<(u32, PathBuf, bool)> = Vec::new();
         if let Ok(entries) = fs::read_dir(pool_dir) {
@@ -279,7 +374,7 @@ impl WorkspaceCachePool {
                 let Some(num) = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_prefix("slot-"))
+                    .and_then(|n| n.strip_prefix(slot_prefix))
                     .and_then(|n| n.parse::<u32>().ok())
                 else {
                     continue;
@@ -291,7 +386,8 @@ impl WorkspaceCachePool {
                 existing.push((num, path, warm));
             }
         }
-        // Prefer an existing warm slot (lowest index) to maximize cache hits.
+        // Prefer an existing warm slot (lowest index) to maximize cache hits
+        // and keep fixed-path single-concurrency builds pinned to `s0`.
         existing.sort_by_key(|(num, _, warm)| (!warm, *num));
         if let Some((_, path, warm)) = existing.into_iter().next() {
             state.leased_slots.insert(path.clone(), attempt_id.clone());
@@ -301,7 +397,7 @@ impl WorkspaceCachePool {
         // All existing slots are in use (or none exist yet): allocate the lowest free index.
         let mut idx = 0u32;
         loop {
-            let candidate = pool_dir.join(format!("slot-{idx}"));
+            let candidate = pool_dir.join(format!("{slot_prefix}{idx}"));
             if !state.leased_slots.contains_key(&candidate) && !candidate.exists() {
                 fs::create_dir_all(&candidate).ok()?;
                 state
@@ -344,6 +440,74 @@ fn dir_has_entries(dir: &Path) -> bool {
         .is_some()
 }
 
+fn cache_env_key(name: &str) -> String {
+    let suffix: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("BELLA_CACHE_{suffix}")
+}
+
+#[cfg(unix)]
+fn create_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let link_str = link.to_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 link path")
+    })?;
+    let target_str = target.to_str().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 target path")
+    })?;
+    if [link_str, target_str]
+        .iter()
+        .any(|s| s.contains('"') || s.contains('\r') || s.contains('\n'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe characters in junction path",
+        ));
+    }
+    let output = std::process::Command::new("cmd.exe")
+        .raw_arg(format!("/D /C mklink /J \"{link_str}\" \"{target_str}\""))
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn remove_dir_link(link: &Path) -> std::io::Result<()> {
+    match fs::remove_file(link) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn remove_dir_link(link: &Path) -> std::io::Result<()> {
+    // Win32 RemoveDirectoryW removes only the junction reparse point, never the target.
+    match fs::remove_dir(link) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn slot_is_warm(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -369,6 +533,8 @@ mod tests {
             name: "cargo-target".into(),
             path: "target".into(),
             scope: CacheScope::Project,
+            mode: CacheMountMode::Move,
+            env: None,
         }];
 
         // Attempt 1: cold cache, populates a build artifact.
@@ -378,6 +544,10 @@ mod tests {
         let acq1 = pool.acquire(&a1, &project, "check", &src1, &mounts);
         assert!(acq1.warm.is_empty());
         assert_eq!(acq1.cold, vec!["cargo-target"]);
+        assert_eq!(
+            acq1.env_vars.get("BELLA_CACHE_CARGO_TARGET"),
+            Some(&src1.join("target"))
+        );
         fs::write(src1.join("target/lib.rlib"), b"compiled").unwrap();
 
         // Attempt 2 running concurrently gets an isolated second slot (also cold).
@@ -424,6 +594,8 @@ mod tests {
                 name: "build".into(),
                 path: "cache_dir".into(),
                 scope: CacheScope::Project,
+                mode: CacheMountMode::Move,
+                env: None,
             }],
         );
         assert!(acq.warm.is_empty() && acq.cold.is_empty());
@@ -432,5 +604,83 @@ mod tests {
             fs::read(src.join("cache_dir/tracked.txt")).unwrap(),
             b"keep me"
         );
+    }
+
+    #[test]
+    fn fixed_mode_keeps_stable_absolute_path_and_preserves_target_across_cleanup() {
+        let work = tempfile::tempdir().unwrap();
+        let pool = WorkspaceCachePool::new(work.path());
+        let project = ProjectId::derive(b"horselife");
+        let mounts = vec![
+            CacheMount {
+                name: "ue-slot".into(),
+                path: String::new(),
+                scope: CacheScope::Recipe,
+                mode: CacheMountMode::Fixed,
+                env: Some("HORSELIFE_SLOT_DIR".into()),
+            },
+            CacheMount {
+                name: "ue-int".into(),
+                path: "Intermediate".into(),
+                scope: CacheScope::Recipe,
+                mode: CacheMountMode::Fixed,
+                env: None,
+            },
+        ];
+
+        // Attempt 1: cold fixed slots at canonical paths.
+        let a1 = AttemptId::derive(b"att1");
+        let ws1 = work.path().join("ws1");
+        let src1 = ws1.join("src");
+        fs::create_dir_all(&src1).unwrap();
+        let acq1 = pool.acquire(&a1, &project, "windows-game", &src1, &mounts);
+        assert!(acq1.warm.is_empty());
+        assert_eq!(acq1.cold, vec!["ue-slot", "ue-int"]);
+        let slot1 = acq1.env_vars["HORSELIFE_SLOT_DIR"].clone();
+        assert_eq!(acq1.env_vars["BELLA_CACHE_UE_SLOT"], slot1);
+        let int1 = acq1.env_vars["BELLA_CACHE_UE_INT"].clone();
+        assert!(!slot1.starts_with(&ws1));
+        assert!(!int1.starts_with(&ws1));
+        fs::write(slot1.join("pch.bin"), b"unreal-pch").unwrap();
+        // Writing through the workspace link writes into the canonical fixed slot.
+        fs::write(src1.join("Intermediate/module.obj"), b"compiled-obj").unwrap();
+        assert_eq!(fs::read(int1.join("module.obj")).unwrap(), b"compiled-obj");
+
+        // Concurrent attempt 2 gets its own isolated fixed slot `s1`.
+        let a2 = AttemptId::derive(b"att2");
+        let src2 = work.path().join("ws2/src");
+        fs::create_dir_all(&src2).unwrap();
+        let acq2 = pool.acquire(&a2, &project, "windows-game", &src2, &mounts);
+        let slot2 = acq2.env_vars["HORSELIFE_SLOT_DIR"].clone();
+        assert_ne!(slot1, slot2);
+        assert!(!slot2.join("pch.bin").exists());
+
+        // Release attempt 1 and remove its workspace completely: the fixed slot
+        // contents must survive untouched.
+        pool.release(&a1, true);
+        bella_materialize::remove_tree(&ws1).unwrap();
+        assert_eq!(fs::read(slot1.join("pch.bin")).unwrap(), b"unreal-pch");
+        assert_eq!(fs::read(int1.join("module.obj")).unwrap(), b"compiled-obj");
+
+        // Attempt 3 reuses the exact same canonical path `slot1` / `int1` warm!
+        let a3 = AttemptId::derive(b"att3");
+        let src3 = work.path().join("ws3/src");
+        fs::create_dir_all(&src3).unwrap();
+        let acq3 = pool.acquire(&a3, &project, "windows-game", &src3, &mounts);
+        assert_eq!(acq3.warm, vec!["ue-slot", "ue-int"]);
+        assert!(acq3.cold.is_empty());
+        assert_eq!(acq3.env_vars["HORSELIFE_SLOT_DIR"], slot1);
+        assert_eq!(acq3.env_vars["BELLA_CACHE_UE_INT"], int1);
+        assert_eq!(
+            fs::read(src3.join("Intermediate/module.obj")).unwrap(),
+            b"compiled-obj"
+        );
+
+        pool.release(&a2, false);
+        pool.release(&a3, true);
+        // Zero-retention GC prunes released fixed slots.
+        pool.gc(Duration::ZERO);
+        assert!(!slot1.exists());
+        assert!(!int1.exists());
     }
 }
