@@ -19,7 +19,7 @@ use crate::{
 };
 use bella_core::api::{EntityKind, Role};
 use bella_core::ids::{AttemptId, JobId, MachineId, PrincipalId};
-use bella_core::job::{CleanupState, JobPhase, Outcome, QueueReason};
+use bella_core::job::{CleanupState, JobPhase, JobSpec, Outcome, QueueReason};
 use bella_core::protocol::{AttemptEvent, AttemptEventMsg, AttemptRef, ReleaseProof, StepState};
 use rusqlite::{Row, params};
 use serde_json::json;
@@ -812,23 +812,46 @@ impl Ledger {
                 ));
             }
             if let Some(guard) = guard && let Some(replacement) = &guard.replacement {
-                if !guard.confirmed_no_consumers || old.recipe == "(ad-hoc)"
-                    || old.session.as_ref().map(|s| &s.id) != Some(&guard.session_id) {
+                if !guard.confirmed_no_consumers
+                    || old.session.as_ref().map(|s| &s.id) != Some(&guard.session_id)
+                {
                     return Err(LedgerError::PolicyDenied(
-                        "replacement needs a named recipe owned by this session and confirmation that its consumers were checked".into(),
+                        "replacement needs a job owned by this session and confirmation that its consumers were checked".into(),
                     ));
                 }
-                let valid = count(c.conn,
-                    "SELECT COUNT(*) FROM jobs n JOIN jobs o ON o.id=?1
-                     WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
-                       AND o.session_id=n.session_id AND o.project_id=n.project_id AND o.recipe=n.recipe
-                       AND n.spec=o.spec AND n.origin_platform=o.origin_platform
-                       AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
-                    params![job.as_str(), replacement.as_str(), to_json(&Outcome::Succeeded)?],
-                )?;
-                if valid == 0 {
+                let is_adhoc = old.recipe.is_empty() || old.recipe == "(ad-hoc)";
+                let valid = if is_adhoc {
+                    opt_row(
+                        c.conn,
+                        "SELECT o.spec AS old_spec, n.spec AS new_spec
+                         FROM jobs n JOIN jobs o ON o.id=?1
+                         WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
+                           AND o.session_id=n.session_id AND o.project_id=n.project_id
+                           AND o.recipe=n.recipe AND n.origin_platform=o.origin_platform
+                           AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
+                        params![job.as_str(), replacement.as_str(), to_json(&Outcome::Succeeded)?],
+                        |row| {
+                            let old_spec: JobSpec = json(row, "old_spec")?;
+                            let new_spec: JobSpec = json(row, "new_spec")?;
+                            Ok(crate::profile::ad_hoc_command_signature(&old_spec)
+                                == crate::profile::ad_hoc_command_signature(&new_spec))
+                        },
+                    )?
+                    .unwrap_or(false)
+                } else {
+                    count(
+                        c.conn,
+                        "SELECT COUNT(*) FROM jobs n JOIN jobs o ON o.id=?1
+                         WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
+                           AND o.session_id=n.session_id AND o.project_id=n.project_id AND o.recipe=n.recipe
+                           AND n.spec=o.spec AND n.origin_platform=o.origin_platform
+                           AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
+                        params![job.as_str(), replacement.as_str(), to_json(&Outcome::Succeeded)?],
+                    )? > 0
+                };
+                if !valid {
                     return Err(LedgerError::PolicyDenied(
-                        "replacement must identify a newer viable job of the same owner, session, project, recipe and execution specification".into(),
+                        "replacement must identify a newer viable job of the same owner, session, project, recipe and execution specification (or matching ad-hoc command); omit replacement_job_id for plain owner cancellation when the target changed".into(),
                     ));
                 }
             }

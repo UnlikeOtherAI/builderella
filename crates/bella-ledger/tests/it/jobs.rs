@@ -580,6 +580,58 @@ fn a11_session_replacement_checks_ownership_order_and_consumers() {
 }
 
 #[test]
+fn a11_session_replacement_allows_matching_adhoc_and_rejects_unrelated_command() {
+    use bella_core::SessionId;
+    use bella_core::api::{SessionCancellation, SessionInfo};
+    let f = fixture();
+    let session = SessionId::generate();
+    let make_req = |cmd: &str, mem_bytes: u64| {
+        let mut s = spec();
+        s.steps[0].command = vec![cmd.into()];
+        s.resources.memory_bytes = mem_bytes;
+        let mut r = f.request("app", s);
+        r.recipe = "(ad-hoc)".into();
+        r.session = Some(SessionInfo {
+            id: session.clone(),
+            label: None,
+            agent: None,
+            origin_machine: None,
+            thread_ref: None,
+        });
+        r
+    };
+    let send =
+        |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap().id;
+    let old = send(&make_req("pnpm check", 6 << 30));
+    let unrelated = send(&make_req("pnpm e2e", 6 << 30));
+    let newer_resized = send(&make_req("pnpm check", 4 << 30));
+
+    let cancel = |job: &JobId, replacement: &JobId, confirmed: bool| {
+        let guard = SessionCancellation {
+            build_key: None,
+            session_id: session.clone(),
+            replacement: Some(replacement.clone()),
+            confirmed_no_consumers: confirmed,
+        };
+        f.ledger.cancel_for_principal(job, &f.dev, Some(&guard))
+    };
+
+    // Unconfirmed consumers or an unrelated ad-hoc command are refused.
+    assert!(cancel(&old, &newer_resized, false).is_err());
+    assert!(cancel(&old, &unrelated, true).is_err());
+    assert!(!f.ledger.job(&old).unwrap().cancel_requested);
+
+    // Same ad-hoc command from the same session cancels the superseded job,
+    // even when resource reservations were adjusted on the replacement.
+    cancel(&old, &newer_resized, true).unwrap();
+    assert_eq!(
+        f.ledger.job(&old).unwrap().outcome,
+        Some(Outcome::Cancelled)
+    );
+    assert!(!f.ledger.job(&newer_resized).unwrap().cancel_requested);
+}
+
+#[test]
 fn fresh_failure_invalidates_a_green_for_the_same_execution() {
     let f = fixture();
     let mut r = f.request("app", spec());
