@@ -279,12 +279,8 @@ pub(crate) async fn submit(
                 .into_iter()
                 .map(|entry| entry.job)
                 .collect();
-            let (backlog_hints, _) = optimize::queue_backlog(&queued_views, now);
-            for hint in backlog_hints {
-                if hint.title.contains(&view.project_name) {
-                    view.optimization_hints.push(hint);
-                }
-            }
+            let backlog_hints = optimize::queue_backlog_for_job(&queued_views, &view, now);
+            view.optimization_hints.extend(backlog_hints);
             Ok(view)
         })
         .await?;
@@ -690,6 +686,14 @@ pub(crate) async fn explain(
             let mut state = fleet_state(app, &app.ledger)?;
             crate::dispatch::apply_history(&app.ledger, &mut state);
             let position = bella_scheduler::queue_position(&state, &id);
+            let queued_views: Vec<JobView> = app
+                .ledger
+                .queue_view()?
+                .entries
+                .into_iter()
+                .map(|entry| entry.job)
+                .collect();
+            let backlog_hints = optimize::queue_backlog_for_job(&queued_views, &job, app.now());
             let reason = bella_scheduler::explain(&state, &id)
                 .or(job.queue_reason)
                 .unwrap_or_else(|| {
@@ -699,18 +703,8 @@ pub(crate) async fn explain(
                     )
                 });
             let mut sug = suggestions(reason.code);
-            let queued_views: Vec<JobView> = app
-                .ledger
-                .queue_view()?
-                .entries
-                .into_iter()
-                .map(|entry| entry.job)
-                .collect();
-            let (backlog_hints, _) = optimize::queue_backlog(&queued_views, app.now());
             for hint in backlog_hints {
-                if hint.title.contains(&job.project_name) {
-                    sug.push(hint.line());
-                }
+                sug.push(hint.line());
             }
             Ok(ExplainResponse {
                 suggestions: sug,

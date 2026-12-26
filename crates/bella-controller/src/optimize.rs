@@ -457,9 +457,42 @@ pub(crate) fn annotate_submit_history(job: &mut JobView, history: &UtilizationHi
     }
 }
 
-/// Detect project/recipe queue backlogs where multiple queued jobs from the
-/// same project (especially the same recipe) are waiting and older ones may be
-/// superseded by newer commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BacklogOwner<'a> {
+    Thread(&'a str),
+    Session(&'a str),
+    Principal(&'a str),
+}
+
+fn backlog_owner(job: &JobView) -> BacklogOwner<'_> {
+    if let Some(session) = job.session.as_ref() {
+        if let Some(thread_ref) = session
+            .thread_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            return BacklogOwner::Thread(thread_ref);
+        }
+        let session_id = session.id.as_str().trim();
+        if !session_id.is_empty() {
+            return BacklogOwner::Session(session_id);
+        }
+    }
+    BacklogOwner::Principal(job.principal_id.as_str())
+}
+
+fn is_ad_hoc_recipe(recipe: &str) -> bool {
+    recipe.is_empty() || recipe == "(ad-hoc)"
+}
+
+/// Detect per-owner project/recipe queue backlogs where multiple queued jobs
+/// from the same thread/session (or principal when no session is attached) are
+/// waiting and older ones may be superseded by newer commits.
+///
+/// Independent threads working on separate branches in the same project do not
+/// supersede each other, and a single multi-recipe component submission on one
+/// snapshot does not supersede its own sibling recipes.
 ///
 /// Builderella never cancels queued jobs automatically; these hints and
 /// warnings give humans and coding LLMs the exact older job IDs to review and
@@ -476,35 +509,55 @@ pub(crate) fn queue_backlog(
         return (Vec::new(), Vec::new());
     }
 
-    let mut by_project_recipe: BTreeMap<(&str, &str), Vec<&JobView>> = BTreeMap::new();
-    let mut by_project: BTreeMap<&str, Vec<&JobView>> = BTreeMap::new();
+    let mut by_project_recipe: BTreeMap<(&str, &str, BacklogOwner<'_>), Vec<&JobView>> =
+        BTreeMap::new();
+    let mut by_project: BTreeMap<(&str, BacklogOwner<'_>), Vec<&JobView>> = BTreeMap::new();
     for job in &active {
+        let owner = backlog_owner(job);
         by_project_recipe
-            .entry((job.project_name.as_str(), job.recipe.as_str()))
+            .entry((job.project_name.as_str(), job.recipe.as_str(), owner))
             .or_default()
             .push(*job);
         by_project
-            .entry(job.project_name.as_str())
+            .entry((job.project_name.as_str(), owner))
             .or_default()
             .push(*job);
     }
 
     let mut hints = Vec::new();
     let mut warnings_out = Vec::new();
-    let mut projects_reported_by_recipe = std::collections::BTreeSet::new();
+    let mut owners_reported_by_recipe = std::collections::BTreeSet::new();
 
-    for ((project, recipe), mut jobs) in by_project_recipe {
+    for ((project, recipe, owner), mut jobs) in by_project_recipe {
         if jobs.len() < RECIPE_BACKLOG_THRESHOLD {
             continue;
         }
         jobs.sort_by_key(|j| (j.created_at, j.id.as_str()));
-        let oldest = jobs[0];
-        let older_ids: Vec<JobId> = jobs[..jobs.len() - 1]
-            .iter()
-            .map(|j| j.id.clone())
-            .collect();
+        let ad_hoc = is_ad_hoc_recipe(recipe);
+        let (oldest, older_ids): (&JobView, Vec<JobId>) = if ad_hoc {
+            // Multiple ad-hoc jobs from the same thread on one snapshot are
+            // often distinct parallel commands; only flag older snapshots.
+            let newest_snapshot = &jobs[jobs.len() - 1].snapshot_id;
+            let older: Vec<&JobView> = jobs
+                .iter()
+                .copied()
+                .filter(|j| &j.snapshot_id != newest_snapshot)
+                .collect();
+            let Some(&first) = older.first() else {
+                continue;
+            };
+            (first, older.into_iter().map(|j| j.id.clone()).collect())
+        } else {
+            (
+                jobs[0],
+                jobs[..jobs.len() - 1]
+                    .iter()
+                    .map(|j| j.id.clone())
+                    .collect(),
+            )
+        };
         let wait_str = warnings::duration(now.since(oldest.created_at));
-        let recipe_label = if recipe.is_empty() || recipe == "(ad-hoc)" {
+        let recipe_label = if ad_hoc {
             "ad-hoc".to_string()
         } else {
             format!("`{recipe}`")
@@ -533,26 +586,34 @@ pub(crate) fn queue_backlog(
             machines: Vec::new(),
             since: Some(oldest.created_at),
         });
-        projects_reported_by_recipe.insert(project);
+        owners_reported_by_recipe.insert((project, owner));
     }
 
-    for (project, mut jobs) in by_project {
+    for ((project, owner), mut jobs) in by_project {
         if jobs.len() < PROJECT_BACKLOG_THRESHOLD {
             continue;
         }
-        // Only emit a separate project-wide hint if the project has queued work
+        // Only emit a separate project-wide hint if the owner has queued work
         // spanning multiple recipes (so we don't duplicate a single-recipe backlog).
         let unique_recipes: std::collections::BTreeSet<&str> =
             jobs.iter().map(|j| j.recipe.as_str()).collect();
-        if unique_recipes.len() <= 1 && projects_reported_by_recipe.contains(project) {
+        if unique_recipes.len() <= 1 && owners_reported_by_recipe.contains(&(project, owner)) {
             continue;
         }
         jobs.sort_by_key(|j| (j.created_at, j.id.as_str()));
-        let oldest = jobs[0];
-        let older_ids: Vec<JobId> = jobs[..jobs.len() - 1]
+        // A multi-recipe submission on a single snapshot does not supersede its
+        // own sibling recipes; only flag older snapshots when the same owner
+        // has queued work spanning >= 2 snapshots.
+        let newest_snapshot = &jobs[jobs.len() - 1].snapshot_id;
+        let older_jobs: Vec<&JobView> = jobs
             .iter()
-            .map(|j| j.id.clone())
+            .copied()
+            .filter(|j| &j.snapshot_id != newest_snapshot)
             .collect();
+        let Some(&oldest) = older_jobs.first() else {
+            continue;
+        };
+        let older_ids: Vec<JobId> = older_jobs.into_iter().map(|j| j.id.clone()).collect();
         let wait_str = warnings::duration(now.since(oldest.created_at));
         let message = format!(
             "Project `{project}` has {} jobs queued across {} recipes (oldest waiting {wait_str}); oldest queued: {}.",
@@ -581,6 +642,22 @@ pub(crate) fn queue_backlog(
     }
 
     (hints, warnings_out)
+}
+
+/// Compute queue backlog hints scoped strictly to `target`'s project and
+/// session/thread owner, for per-job `submit` and `explain` responses.
+pub(crate) fn queue_backlog_for_job(
+    queued: &[JobView],
+    target: &JobView,
+    now: UnixMillis,
+) -> Vec<OptimizationHint> {
+    let owner = backlog_owner(target);
+    let scoped: Vec<JobView> = queued
+        .iter()
+        .filter(|j| j.project_id == target.project_id && backlog_owner(j) == owner)
+        .cloned()
+        .collect();
+    queue_backlog(&scoped, now).0
 }
 
 #[cfg(test)]
@@ -806,5 +883,221 @@ mod tests {
             .find(|h| h.code == OptimizationCode::SingleHostPin)
             .expect("single_host_pin hint should appear on list views");
         assert!(pin.message.contains("server1"), "{}", pin.message);
+    }
+
+    fn with_session(
+        mut job: JobView,
+        session_seed: &str,
+        thread_ref: Option<&str>,
+        snap_byte: u8,
+    ) -> JobView {
+        use bella_core::api::SessionInfo;
+        use bella_core::ids::{Digest, SessionId, SnapshotId};
+        job.session = Some(SessionInfo {
+            id: SessionId::derive(session_seed.as_bytes()),
+            label: None,
+            agent: Some("mcp".into()),
+            origin_machine: Some("Minis".into()),
+            thread_ref: thread_ref.map(str::to_string),
+        });
+        job.snapshot_id = SnapshotId(Digest::of_bytes(&[snap_byte]));
+        job
+    }
+
+    #[test]
+    fn queue_backlog_ignores_independent_threads_and_single_snapshot_batches() {
+        // 5 independent PR threads each queuing `erp/check` must NOT look superseded.
+        let threads: Vec<JobView> = (0..5)
+            .map(|i| {
+                with_session(
+                    make_job(
+                        &format!("pr{i}"),
+                        "erp",
+                        "check",
+                        "queued",
+                        60_000 * (5 - i),
+                    ),
+                    &format!("ses-{i}"),
+                    Some(&format!("t3:thread-{i}")),
+                    0x10 + i as u8,
+                )
+            })
+            .collect();
+        let (hints, warns) = queue_backlog(&threads, UnixMillis(NOW));
+        assert!(
+            hints.is_empty(),
+            "independent threads should not warn: {hints:?}"
+        );
+        assert!(
+            warns.is_empty(),
+            "independent threads should not warn: {warns:?}"
+        );
+
+        // One thread queuing 5 distinct recipes on ONE snapshot (component build)
+        // must NOT look superseded either.
+        let batch: Vec<JobView> = ["types", "api", "admin", "worker", "lint"]
+            .iter()
+            .enumerate()
+            .map(|(i, recipe)| {
+                with_session(
+                    make_job(
+                        &format!("b{i}"),
+                        "nessie",
+                        recipe,
+                        "queued",
+                        30_000 - i as u64 * 1_000,
+                    ),
+                    "ses-batch",
+                    Some("t3:batch-thread"),
+                    0xaa,
+                )
+            })
+            .collect();
+        let (hints, warns) = queue_backlog(&batch, UnixMillis(NOW));
+        assert!(
+            hints.is_empty(),
+            "single-snapshot component batch should not warn: {hints:?}"
+        );
+        assert!(
+            warns.is_empty(),
+            "single-snapshot component batch should not warn: {warns:?}"
+        );
+
+        // Parallel ad-hoc commands from one thread on the SAME snapshot do not trigger.
+        let adhoc_same_snap = vec![
+            with_session(
+                make_job("ah1", "erp", "(ad-hoc)", "queued", 60_000),
+                "ses-ah",
+                Some("t3:ah"),
+                0xbb,
+            ),
+            with_session(
+                make_job("ah2", "erp", "(ad-hoc)", "queued", 50_000),
+                "ses-ah",
+                Some("t3:ah"),
+                0xbb,
+            ),
+        ];
+        let (hints, warns) = queue_backlog(&adhoc_same_snap, UnixMillis(NOW));
+        assert!(
+            hints.is_empty(),
+            "same-snapshot ad-hoc commands should not warn: {hints:?}"
+        );
+        assert!(warns.is_empty());
+    }
+
+    #[test]
+    fn queue_backlog_flags_same_thread_across_sessions_and_isolates_per_job_hints() {
+        // Same thread_ref reconnects with a new session ID and submits a newer commit
+        // of `erp/check`; another thread on `erp` and another project `erp-demo` stay unaffected.
+        let old_check = with_session(
+            make_job("old-chk", "erp", "check", "queued", 180_000),
+            "ses-a1",
+            Some("t3:thread-a"),
+            0x01,
+        );
+        let new_check = with_session(
+            make_job("new-chk", "erp", "check", "queued", 10_000),
+            "ses-a2",
+            Some("t3:thread-a"),
+            0x02,
+        );
+        let peer_thread = with_session(
+            make_job("peer-chk", "erp", "check", "queued", 120_000),
+            "ses-b1",
+            Some("t3:thread-b"),
+            0x03,
+        );
+        let prefix_project = with_session(
+            make_job("demo-chk", "erp-demo", "check", "queued", 90_000),
+            "ses-a1",
+            Some("t3:thread-a"),
+            0x04,
+        );
+
+        let all = vec![
+            old_check.clone(),
+            new_check.clone(),
+            peer_thread.clone(),
+            prefix_project.clone(),
+        ];
+        let (hints, warns) = queue_backlog(&all, UnixMillis(NOW));
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].related_jobs, vec![old_check.id.clone()]);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(warns[0].jobs, vec![old_check.id.clone()]);
+
+        // Per-job lookup surfaces the backlog only to thread-a on `erp`, not to
+        // thread-b or `erp-demo`.
+        assert_eq!(
+            queue_backlog_for_job(&all, &new_check, UnixMillis(NOW)).len(),
+            1
+        );
+        assert!(queue_backlog_for_job(&all, &peer_thread, UnixMillis(NOW)).is_empty());
+        assert!(queue_backlog_for_job(&all, &prefix_project, UnixMillis(NOW)).is_empty());
+
+        // Ad-hoc jobs across two snapshots from the same thread flag only the older snapshot.
+        let ah_old = with_session(
+            make_job("ah-old", "erp", "(ad-hoc)", "queued", 120_000),
+            "ses-ah",
+            Some("t3:thread-ah"),
+            0x21,
+        );
+        let ah_new1 = with_session(
+            make_job("ah-new1", "erp", "(ad-hoc)", "queued", 20_000),
+            "ses-ah",
+            Some("t3:thread-ah"),
+            0x22,
+        );
+        let ah_new2 = with_session(
+            make_job("ah-new2", "erp", "(ad-hoc)", "queued", 10_000),
+            "ses-ah",
+            Some("t3:thread-ah"),
+            0x22,
+        );
+        let (hints, _) = queue_backlog(&[ah_old.clone(), ah_new1, ah_new2], UnixMillis(NOW));
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].related_jobs, vec![ah_old.id]);
+    }
+
+    #[test]
+    fn multi_recipe_project_backlog_names_only_older_snapshot_jobs() {
+        let mut jobs = Vec::new();
+        let mut older_snap_ids = Vec::new();
+        for (i, recipe) in ["r1", "r2", "r3"].iter().enumerate() {
+            let j = with_session(
+                make_job(
+                    &format!("old-{i}"),
+                    "nessie",
+                    recipe,
+                    "queued",
+                    300_000 - i as u64 * 1_000,
+                ),
+                "ses-m",
+                Some("t3:multi"),
+                0x31,
+            );
+            older_snap_ids.push(j.id.clone());
+            jobs.push(j);
+        }
+        for (i, recipe) in ["r4", "r5"].iter().enumerate() {
+            jobs.push(with_session(
+                make_job(
+                    &format!("new-{i}"),
+                    "nessie",
+                    recipe,
+                    "queued",
+                    20_000 - i as u64 * 1_000,
+                ),
+                "ses-m",
+                Some("t3:multi"),
+                0x32,
+            ));
+        }
+        let (hints, warns) = queue_backlog(&jobs, UnixMillis(NOW));
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        assert_eq!(hints[0].related_jobs, older_snap_ids);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(warns[0].jobs, older_snap_ids);
     }
 }

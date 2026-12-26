@@ -212,31 +212,66 @@ impl Ledger {
             )?;
             findings.extend(uncached_running);
 
-            // Detect queued backlogs of >= 2 jobs for the same (project, recipe) so callers
-            // can decide whether older queued builds are superseded and prunable.
-            let queued_groups = all_rows(
-                c.conn,
-                "SELECT p.name AS project, j.recipe, COUNT(*) AS cnt
+            // Detect queued backlogs of >= 2 jobs for the same (project, recipe, owner)
+            // so callers can decide whether older queued builds from that thread/session
+            // are superseded and prunable. Independent threads working on separate
+            // branches in the same project do not supersede each other, and parallel
+            // ad-hoc commands on a single snapshot only trigger across >= 2 snapshots.
+            const OWNER_EXPR: &str = "CASE \
+                WHEN NULLIF(TRIM(json_extract(j.session, '$.thread_ref')), '') IS NOT NULL \
+                    THEN 'thread:' || TRIM(json_extract(j.session, '$.thread_ref')) \
+                WHEN NULLIF(TRIM(j.session_id), '') IS NOT NULL \
+                    THEN 'session:' || TRIM(j.session_id) \
+                ELSE 'principal:' || j.principal_id \
+            END";
+            let queued_groups_sql = format!(
+                "SELECT j.project_id, p.name AS project, j.recipe, {OWNER_EXPR} AS owner_key, COUNT(*) AS cnt
                  FROM jobs j JOIN projects p ON p.id = j.project_id
                  WHERE j.phase = 'queued' AND j.cancel_requested = 0
-                 GROUP BY j.project_id, j.recipe
+                 GROUP BY j.project_id, j.recipe, owner_key
                  HAVING COUNT(*) >= 2
-                 ORDER BY cnt DESC, p.name, j.recipe",
-                params![],
-                |row| Ok((text(row, 0)?, text(row, 1)?, row.get::<_, i64>(2)?)),
-            )?;
-            for (project, recipe, cnt) in queued_groups {
-                let ids = all_rows(
+                    AND ((j.recipe != '' AND j.recipe != '(ad-hoc)') OR COUNT(DISTINCT j.snapshot_id) >= 2)
+                 ORDER BY cnt DESC, p.name, j.recipe, owner_key"
+            );
+            let queued_groups = all_rows(c.conn, &queued_groups_sql, params![], |row| {
+                Ok((
+                    text(row, 0)?,
+                    text(row, 1)?,
+                    text(row, 2)?,
+                    text(row, 3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            let group_jobs_sql = format!(
+                "SELECT j.id, j.snapshot_id FROM jobs j
+                 WHERE j.phase = 'queued' AND j.cancel_requested = 0
+                   AND j.project_id = ?1 AND j.recipe = ?2 AND {OWNER_EXPR} = ?3
+                 ORDER BY j.created_at ASC, j.seq ASC"
+            );
+            for (project_id, project, recipe, owner_key, cnt) in queued_groups {
+                let rows = all_rows(
                     c.conn,
-                    "SELECT j.id FROM jobs j JOIN projects p ON p.id = j.project_id
-                     WHERE j.phase = 'queued' AND j.cancel_requested = 0
-                       AND p.name = ?1 AND j.recipe = ?2
-                     ORDER BY j.created_at ASC, j.seq ASC",
-                    params![&project, &recipe],
-                    |row| id::<bella_core::JobId, _>(row, 0),
+                    &group_jobs_sql,
+                    params![&project_id, &recipe, &owner_key],
+                    |row| Ok((id::<bella_core::JobId, _>(row, 0)?, text(row, 1)?)),
                 )?;
-                if let Some(oldest) = ids.first() {
-                    let older: Vec<&str> = ids[..ids.len().saturating_sub(1)]
+                let is_ad_hoc = recipe.is_empty() || recipe == "(ad-hoc)";
+                let older_ids: Vec<bella_core::JobId> = if is_ad_hoc {
+                    let Some((_, newest_snap)) = rows.last() else {
+                        continue;
+                    };
+                    rows.iter()
+                        .filter(|(_, snap)| snap != newest_snap)
+                        .map(|(job_id, _)| job_id.clone())
+                        .collect()
+                } else {
+                    rows[..rows.len().saturating_sub(1)]
+                        .iter()
+                        .map(|(job_id, _)| job_id.clone())
+                        .collect()
+                };
+                if let Some(oldest) = older_ids.first() {
+                    let older: Vec<&str> = older_ids
                         .iter()
                         .take(5)
                         .map(bella_core::JobId::as_str)
