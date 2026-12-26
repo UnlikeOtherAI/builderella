@@ -64,6 +64,7 @@ pub fn job_view(id: &JobId, phase: JobPhase) -> JobView {
         cache_status: None,
         optimization_hints: Vec::new(),
         pinned_machine: None,
+        auto_size: true,
         queue_reason: (phase == JobPhase::Queued).then(|| {
             QueueReason::new(
                 QueueReasonCode::WaitingForCapacity,

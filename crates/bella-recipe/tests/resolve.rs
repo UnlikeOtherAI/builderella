@@ -1619,7 +1619,7 @@ run = "python3 scripts/check.py"
 
 #[test]
 fn caches_parse_inherit_validate_and_preserve_digest_when_empty() {
-    use bella_core::job::{CacheMount, CacheScope};
+    use bella_core::job::{CacheMount, CacheMountMode, CacheScope};
 
     let without_caches = r#"
 [project]
@@ -1657,6 +1657,16 @@ cpu = 2
 memory = "2GiB"
 caches = [{ name = "derived", path = ".artifacts/derived", scope = "recipe" }]
 run = "xcodebuild"
+
+[recipes.unreal]
+cpu = 16
+memory = "32GiB"
+auto_size = false
+caches = [
+  { name = "ue-slot", mode = "fixed", env = "HORSELIFE_SLOT_DIR", scope = "recipe" },
+  { name = "ue-int", path = "Intermediate", mode = "fixed", scope = "recipe" }
+]
+run = "build.ps1"
 "#;
 
     let a = spec_of(
@@ -1671,6 +1681,23 @@ run = "xcodebuild"
     );
     assert_eq!(a.recipe_digest, b.recipe_digest);
     assert!(a.caches.is_empty());
+    assert!(a.auto_size);
+
+    // Turning auto_size off is a scheduling term and preserves the recipe digest.
+    let no_auto = spec_of(
+        r#"
+[project]
+name = "demo"
+
+[recipes.test]
+cpu = 2
+memory = "2GiB"
+auto_size = false
+run = "cargo build"
+"#,
+    );
+    assert!(!no_auto.auto_size);
+    assert_eq!(no_auto.recipe_digest, a.recipe_digest);
 
     let file = bella_recipe::parse(with_caches).unwrap();
     let inherited = resolve(&file, "build", &none(), &free()).unwrap().spec;
@@ -1680,6 +1707,8 @@ run = "xcodebuild"
             name: "cargo-target".into(),
             path: "target".into(),
             scope: CacheScope::Project,
+            mode: CacheMountMode::Move,
+            env: None,
         }]
     );
     assert_ne!(inherited.recipe_digest, a.recipe_digest);
@@ -1691,10 +1720,35 @@ run = "xcodebuild"
             name: "derived".into(),
             path: ".artifacts/derived".into(),
             scope: CacheScope::Recipe,
+            mode: CacheMountMode::Move,
+            env: None,
         }]
     );
 
-    // Reject overlapping cache paths, duplicate names, and path traversal.
+    let unreal = resolve(&file, "unreal", &none(), &free()).unwrap().spec;
+    assert!(!unreal.auto_size);
+    assert_eq!(
+        unreal.caches,
+        vec![
+            CacheMount {
+                name: "ue-slot".into(),
+                path: String::new(),
+                scope: CacheScope::Recipe,
+                mode: CacheMountMode::Fixed,
+                env: Some("HORSELIFE_SLOT_DIR".into()),
+            },
+            CacheMount {
+                name: "ue-int".into(),
+                path: "Intermediate".into(),
+                scope: CacheScope::Recipe,
+                mode: CacheMountMode::Fixed,
+                env: None,
+            },
+        ]
+    );
+
+    // Reject overlapping cache paths, duplicate names/envs, reserved BELLA_ env,
+    // missing path in move mode, invalid mode, and path traversal.
     for bad in [
         r#"
 [project]
@@ -1721,6 +1775,37 @@ run = "cargo build"
 name = "demo"
 [recipes.bad]
 caches = [{ name = "escape", path = "../outside" }]
+run = "cargo build"
+"#,
+        r#"
+[project]
+name = "demo"
+[recipes.bad]
+caches = [{ name = "no-path" }]
+run = "cargo build"
+"#,
+        r#"
+[project]
+name = "demo"
+[recipes.bad]
+caches = [{ name = "bad-mode", mode = "symlink", path = "target" }]
+run = "cargo build"
+"#,
+        r#"
+[project]
+name = "demo"
+[recipes.bad]
+caches = [{ name = "reserved-env", mode = "fixed", env = "BELLA_CUSTOM" }]
+run = "cargo build"
+"#,
+        r#"
+[project]
+name = "demo"
+[recipes.bad]
+caches = [
+  { name = "a", mode = "fixed", env = "SLOT_DIR" },
+  { name = "b", mode = "fixed", env = "slot_dir" }
+]
 run = "cargo build"
 "#,
     ] {

@@ -422,6 +422,7 @@ pub fn spec_with_memory(memory_gib: u64) -> JobSpec {
         environment: None,
         env: Default::default(),
         caches: Vec::new(),
+        auto_size: true,
         disconnected_continuation_secs: 120,
         parallelism: None,
     }

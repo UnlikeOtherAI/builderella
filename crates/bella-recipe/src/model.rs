@@ -98,6 +98,8 @@ pub struct Recipe {
     pub env: BTreeMap<String, String>,
     /// Persistent workspace cache mounts managed by the worker.
     pub caches: Vec<CacheMount>,
+    /// Whether automatic historical downward right-sizing is enabled (`true` by default).
+    pub auto_size: bool,
     /// `Some` keeps the services alive after the other steps finish. Only
     /// present when the recipe has at least one service.
     pub environment: Option<LeaseSpec>,

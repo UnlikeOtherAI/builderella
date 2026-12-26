@@ -201,18 +201,56 @@ pub enum CacheScope {
     Recipe,
 }
 
-/// A persistent directory mounted into the materialized workspace for the
-/// duration of an attempt and returned to a worker-local slot pool afterwards.
-/// Each concurrent attempt receives its own exclusive slot, preventing
-/// cross-build corruption while avoiding cold rebuilds.
+/// How the worker exposes an exclusive persistent cache slot to an attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMountMode {
+    /// Atomically move the slot into `<workspace>/src/<path>` before steps run
+    /// and move it back afterwards (default; works for relative-path tools like Cargo).
+    #[default]
+    Move,
+    /// Keep the slot at a short, stable worker-local absolute path
+    /// (`<work_root>/_caches/f/<hash>/sN`) that never changes between attempts.
+    /// Suits tools that record absolute paths (Unreal UBT, CMake, Xcode).
+    /// Exposed via `BELLA_CACHE_<UPPER_NAME>` (and `env` if declared); if `path`
+    /// is also set, a directory junction (Windows) or symlink (Unix) is placed at
+    /// `<workspace>/src/<path>` pointing to the fixed slot and removed on cleanup.
+    Fixed,
+}
+
+impl CacheMountMode {
+    pub fn is_move(&self) -> bool {
+        matches!(self, Self::Move)
+    }
+}
+
+fn default_auto_size() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// A persistent directory managed by a worker-local exclusive slot pool so
+/// concurrent attempts stay isolated while avoiding cold rebuilds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheMount {
     /// Logical cache key; `[a-z0-9_-]{1..64}`.
     pub name: String,
     /// Relative `/`-separated directory path inside the source root.
+    /// Required for `mode = "move"`; optional for `mode = "fixed"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
     #[serde(default)]
     pub scope: CacheScope,
+    /// How the slot is exposed (`move` into workspace or `fixed` canonical path).
+    #[serde(default, skip_serializing_if = "CacheMountMode::is_move")]
+    pub mode: CacheMountMode,
+    /// Optional environment variable name set to the acquired cache's absolute
+    /// path (in addition to `BELLA_CACHE_<UPPER_NAME>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 /// The fully resolved, frozen specification of a job. Changing a default
@@ -259,6 +297,12 @@ pub struct JobSpec {
     /// Persistent workspace cache directories mounted exclusively per attempt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caches: Vec<CacheMount>,
+    /// Allow automatic historical downward right-sizing of CPU/memory
+    /// reservations (default `true`). Set to `false` for recipes whose warm
+    /// and cold footprints differ sharply so cold builds always keep their
+    /// declared headroom.
+    #[serde(default = "default_auto_size", skip_serializing_if = "is_true")]
+    pub auto_size: bool,
     /// How long the attempt may continue without controller contact. Capped
     /// by the machine's own `max_disconnected_secs`.
     #[serde(default)]
