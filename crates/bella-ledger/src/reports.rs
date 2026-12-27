@@ -1,8 +1,8 @@
 //! Job diagnostics from accepted observations, evaluated against the ledger clock.
-use crate::db::{all_rows, flag, id, json, opt_json, opt_uint, text};
+use crate::db::{all_rows, flag, id, json, opt_json, opt_text, opt_uint, text};
 use crate::{Ledger, Result};
 use bella_core::api::{FindingKind, FleetReports, JobFinding};
-use bella_core::job::MachineBlocker;
+use bella_core::job::{AD_HOC_RECIPE, MachineBlocker};
 use bella_core::protocol::UsageSummary;
 use bella_core::resources::ResourceVector;
 use rusqlite::params;
@@ -212,11 +212,8 @@ impl Ledger {
             )?;
             findings.extend(uncached_running);
 
-            // Detect queued backlogs of >= 2 jobs for the same (project, recipe, owner)
-            // in one pass so callers can decide whether older queued builds from that
-            // thread/session are superseded and prunable. Independent threads working
-            // on separate branches in the same project do not supersede each other, and
-            // parallel ad-hoc commands on one snapshot only trigger across >= 2 snapshots.
+            // Compare work within the same project and owner. Ad-hoc jobs can
+            // supersede only an earlier snapshot of the same stored work.
             const OWNER_EXPR: &str = "CASE \
                 WHEN NULLIF(TRIM(json_extract(j.session, '$.thread_ref')), '') IS NOT NULL \
                     THEN 'thread:' || TRIM(json_extract(j.session, '$.thread_ref')) \
@@ -225,30 +222,24 @@ impl Ledger {
                 ELSE 'principal:' || j.principal_id \
             END";
             let queued_sql = format!(
-                "SELECT p.name, j.recipe, {OWNER_EXPR} AS owner_key, j.id, j.snapshot_id
+                "SELECT p.name, j.recipe, {OWNER_EXPR} AS owner_key, j.id, j.snapshot_id,
+                        CASE WHEN j.recipe IN ('', ?1) THEN j.work_key END
                  FROM jobs j JOIN projects p ON p.id = j.project_id
                  WHERE j.phase = 'queued' AND j.cancel_requested = 0
+                   AND (j.recipe NOT IN ('', ?1) OR j.work_key IS NOT NULL)
                  ORDER BY j.created_at ASC, j.seq ASC"
             );
-            let queued_rows: Vec<(String, String, String, bella_core::JobId, String)> =
-                all_rows(c.conn, &queued_sql, params![], |row| {
-                    Ok((
-                        text(row, 0)?,
-                        text(row, 1)?,
-                        text(row, 2)?,
-                        id(row, 3)?,
-                        text(row, 4)?,
-                    ))
-                })?;
-            type GroupKey = (String, String, String);
+            type GroupKey = (String, String, String, Option<String>);
             type QueuedEntry = (bella_core::JobId, String);
-            let mut by_group: std::collections::HashMap<GroupKey, Vec<QueuedEntry>> =
-                std::collections::HashMap::new();
-            for (project, recipe, owner_key, job_id, snap) in queued_rows {
-                by_group
-                    .entry((project, recipe, owner_key))
-                    .or_default()
-                    .push((job_id, snap));
+            let queued_rows = all_rows(c.conn, &queued_sql, params![AD_HOC_RECIPE], |row| {
+                let group: GroupKey = (text(row, 0)?, text(row, 1)?, text(row, 2)?, opt_text(row, 5)?);
+                let entry: QueuedEntry = (id(row, 3)?, text(row, 4)?);
+                Ok((group, entry))
+            })?;
+            let mut by_group: std::collections::BTreeMap<GroupKey, Vec<QueuedEntry>> =
+                std::collections::BTreeMap::new();
+            for (group, entry) in queued_rows {
+                by_group.entry(group).or_default().push(entry);
             }
             let mut groups: Vec<(GroupKey, Vec<QueuedEntry>)> = by_group
                 .into_iter()
@@ -258,14 +249,11 @@ impl Ledger {
                 rows_b
                     .len()
                     .cmp(&rows_a.len())
-                    .then_with(|| k_a.0.cmp(&k_b.0))
-                    .then_with(|| k_a.1.cmp(&k_b.1))
-                    .then_with(|| k_a.2.cmp(&k_b.2))
+                    .then_with(|| k_a.cmp(k_b))
             });
-            for ((project, recipe, _owner_key), rows) in groups {
+            for ((project, recipe, _, work_key), rows) in groups {
                 let cnt = rows.len();
-                let is_ad_hoc = recipe.is_empty() || recipe == "(ad-hoc)";
-                let older_ids: Vec<bella_core::JobId> = if is_ad_hoc {
+                let older_ids: Vec<bella_core::JobId> = if work_key.is_some() {
                     let Some((_, newest_snap)) = rows.last() else {
                         continue;
                     };

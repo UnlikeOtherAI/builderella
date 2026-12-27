@@ -1,7 +1,7 @@
 //! Read models for the scheduler, the API and the dashboard.
 
 use crate::db::{Ctx, all_rows, count, id, json, text, uint32};
-use crate::{Ledger, Result, environments, jobs, machines};
+use crate::{Ledger, QueuedWarningSummary, Result, environments, jobs, machines};
 use bella_core::UnixMillis;
 use bella_core::api::{FleetOverview, ProjectPolicy, ProjectShare, QueueEntry, QueueView};
 use bella_core::ids::ProjectId;
@@ -119,6 +119,13 @@ impl Ledger {
     /// of its held reservations.
     pub fn queue_view(&self) -> Result<QueueView> {
         self.read(queue)
+    }
+
+    /// Read queue entries and their warning inputs from the same snapshot.
+    pub fn queue_view_with_warning_summaries(
+        &self,
+    ) -> Result<(QueueView, Vec<QueuedWarningSummary>)> {
+        self.read(|c| Ok((queue(c)?, jobs::queued_warning_summaries(c)?)))
     }
 
     /// Sum of the reservations a project's attempts currently hold.

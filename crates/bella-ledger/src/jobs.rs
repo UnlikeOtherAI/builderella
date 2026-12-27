@@ -3,7 +3,7 @@
 
 use crate::db::{
     Ctx, all_rows, clamp_int, count, enum_text, enumeration, exec, flag, id, json, ms, opt_id,
-    opt_json, opt_row, opt_time, snapshot_id, text, time, to_json, uint, uint32,
+    opt_json, opt_row, opt_text, opt_time, snapshot_id, text, time, to_json, uint, uint32,
 };
 use crate::events::emit;
 use crate::identity::{load_principal, require_role};
@@ -489,6 +489,34 @@ pub(crate) fn queued_views(c: &Ctx<'_>) -> Result<Vec<(bella_core::UnixMillis, J
     }
     attach_attempts_batch(c, &mut views)?;
     Ok(queued_at.into_iter().zip(views).collect())
+}
+
+pub(crate) fn queued_warning_summaries(c: &Ctx<'_>) -> Result<Vec<QueuedWarningSummary>> {
+    all_rows(
+        c.conn,
+        "SELECT j.id, j.project_id, p.name, j.principal_id, j.session, j.snapshot_id,
+                j.recipe, j.cancel_requested, j.created_at, j.queued_at, j.queue_reason, j.work_key
+         FROM jobs j JOIN projects p ON p.id = j.project_id
+         WHERE j.phase = 'queued'
+         ORDER BY j.seq",
+        params![],
+        |row| {
+            Ok(QueuedWarningSummary {
+                id: id(row, 0)?,
+                project_id: id(row, 1)?,
+                project_name: text(row, 2)?,
+                principal_id: id(row, 3)?,
+                session: opt_json(row, 4)?,
+                snapshot_id: snapshot_id(row, 5)?,
+                recipe: text(row, 6)?,
+                cancel_requested: flag(row, 7)?,
+                created_at: time(row, 8)?,
+                queued_at: time(row, 9)?,
+                queue_reason: opt_json(row, 10)?,
+                work_key: opt_text(row, 11)?,
+            })
+        },
+    )
 }
 
 fn bind_request_key(
@@ -1169,32 +1197,7 @@ impl Ledger {
 
     /// Fast lightweight projection of queued jobs for warning/backlog summaries.
     pub fn queued_warning_summaries(&self) -> Result<Vec<QueuedWarningSummary>> {
-        self.read_single(|c| {
-            all_rows(
-                c.conn,
-                "SELECT j.id, j.project_id, p.name, j.principal_id, j.session, j.snapshot_id,
-                        j.recipe, j.cancel_requested, j.created_at, j.queued_at, j.queue_reason
-                 FROM jobs j JOIN projects p ON p.id = j.project_id
-                 WHERE j.phase = 'queued'
-                 ORDER BY j.seq",
-                params![],
-                |row| {
-                    Ok(QueuedWarningSummary {
-                        id: id(row, 0)?,
-                        project_id: id(row, 1)?,
-                        project_name: text(row, 2)?,
-                        principal_id: id(row, 3)?,
-                        session: opt_json(row, 4)?,
-                        snapshot_id: snapshot_id(row, 5)?,
-                        recipe: text(row, 6)?,
-                        cancel_requested: flag(row, 7)?,
-                        created_at: time(row, 8)?,
-                        queued_at: time(row, 9)?,
-                        queue_reason: opt_json(row, 10)?,
-                    })
-                },
-            )
-        })
+        self.read_single(queued_warning_summaries)
     }
 
     /// Publish newly observed dependency changes while the original job is still in the queue.

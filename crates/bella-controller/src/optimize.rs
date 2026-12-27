@@ -10,12 +10,12 @@
 use crate::warnings;
 use bella_core::UnixMillis;
 use bella_core::api::{
-    CacheStatus, JobView, OptimizationCode, OptimizationHint, OptimizationSeverity, QueueEntry,
-    SessionInfo, SubmissionKind, Warning, WarningCode, WarningScope,
+    CacheStatus, JobView, OptimizationCode, OptimizationHint, OptimizationSeverity, SessionInfo,
+    SubmissionKind, Warning, WarningCode, WarningScope,
 };
 use bella_core::defaults::{GIB, MIB};
 use bella_core::ids::{JobId, PrincipalId, ProjectId, SnapshotId};
-use bella_core::job::{JobPhase, Outcome};
+use bella_core::job::{AD_HOC_RECIPE, JobPhase, Outcome};
 use bella_core::platform::PlacementChoice;
 use bella_core::resources::ResourceVector;
 use bella_ledger::{QueuedWarningSummary, UtilizationHistory};
@@ -32,6 +32,9 @@ pub(crate) trait QueuedSummary {
     fn session(&self) -> Option<&SessionInfo>;
     fn snapshot_id(&self) -> &SnapshotId;
     fn recipe(&self) -> &str;
+    fn work_key(&self) -> Option<&str> {
+        None
+    }
     fn is_active_queued(&self) -> bool;
     fn created_at(&self) -> UnixMillis;
 }
@@ -66,36 +69,6 @@ impl QueuedSummary for JobView {
     }
 }
 
-impl QueuedSummary for QueueEntry {
-    fn job_id(&self) -> &JobId {
-        &self.job.id
-    }
-    fn project_id(&self) -> &ProjectId {
-        &self.job.project_id
-    }
-    fn project_name(&self) -> &str {
-        &self.job.project_name
-    }
-    fn principal_id(&self) -> &PrincipalId {
-        &self.job.principal_id
-    }
-    fn session(&self) -> Option<&SessionInfo> {
-        self.job.session.as_ref()
-    }
-    fn snapshot_id(&self) -> &SnapshotId {
-        &self.job.snapshot_id
-    }
-    fn recipe(&self) -> &str {
-        &self.job.recipe
-    }
-    fn is_active_queued(&self) -> bool {
-        self.job.phase == JobPhase::Queued && !self.job.cancel_requested
-    }
-    fn created_at(&self) -> UnixMillis {
-        self.job.created_at
-    }
-}
-
 impl QueuedSummary for QueuedWarningSummary {
     fn job_id(&self) -> &JobId {
         &self.id
@@ -117,6 +90,9 @@ impl QueuedSummary for QueuedWarningSummary {
     }
     fn recipe(&self) -> &str {
         &self.recipe
+    }
+    fn work_key(&self) -> Option<&str> {
+        self.work_key.as_deref()
     }
     fn is_active_queued(&self) -> bool {
         !self.cancel_requested
@@ -592,7 +568,7 @@ fn backlog_owner<T: QueuedSummary + ?Sized>(job: &T) -> BacklogOwner<'_> {
 }
 
 fn is_ad_hoc_recipe(recipe: &str) -> bool {
-    recipe.is_empty() || recipe == "(ad-hoc)"
+    recipe.is_empty() || recipe == AD_HOC_RECIPE
 }
 
 /// Detect per-owner project/recipe queue backlogs where multiple queued jobs
@@ -623,33 +599,40 @@ pub(crate) fn queue_backlog_items<T: QueuedSummary>(
         return (Vec::new(), Vec::new());
     }
 
-    let mut by_project_recipe: BTreeMap<(&str, &str, BacklogOwner<'_>), Vec<&T>> = BTreeMap::new();
+    type RecipeGroup<'a> = (&'a str, &'a str, BacklogOwner<'a>, Option<&'a str>);
+    let mut by_project_recipe: BTreeMap<RecipeGroup<'_>, Vec<&T>> = BTreeMap::new();
     let mut by_project: BTreeMap<(&str, BacklogOwner<'_>), Vec<&T>> = BTreeMap::new();
-    for job in &active {
-        let owner = backlog_owner(*job);
+    for job in active {
+        let project = job.project_name();
+        let recipe = job.recipe();
+        let owner = backlog_owner(job);
+        let work_key = if is_ad_hoc_recipe(recipe) {
+            let Some(key) = job.work_key() else {
+                continue;
+            };
+            Some(key)
+        } else {
+            by_project.entry((project, owner)).or_default().push(job);
+            None
+        };
         by_project_recipe
-            .entry((job.project_name(), job.recipe(), owner))
+            .entry((project, recipe, owner, work_key))
             .or_default()
-            .push(*job);
-        by_project
-            .entry((job.project_name(), owner))
-            .or_default()
-            .push(*job);
+            .push(job);
     }
 
     let mut hints = Vec::new();
     let mut warnings_out = Vec::new();
     let mut owners_reported_by_recipe = std::collections::BTreeSet::new();
 
-    for ((project, recipe, owner), mut jobs) in by_project_recipe {
+    for ((project, recipe, owner, work_key), mut jobs) in by_project_recipe {
         if jobs.len() < RECIPE_BACKLOG_THRESHOLD {
             continue;
         }
         jobs.sort_by_key(|j| (j.created_at(), j.job_id().as_str()));
         let ad_hoc = is_ad_hoc_recipe(recipe);
         let (oldest, older_ids): (&T, Vec<JobId>) = if ad_hoc {
-            // Multiple ad-hoc jobs from the same thread on one snapshot are
-            // often distinct parallel commands; only flag older snapshots.
+            // This group runs the same ad-hoc work. Only flag older snapshots.
             let newest_snapshot = jobs[jobs.len() - 1].snapshot_id();
             let older: Vec<&T> = jobs
                 .iter()
@@ -702,7 +685,9 @@ pub(crate) fn queue_backlog_items<T: QueuedSummary>(
             machines: Vec::new(),
             since: Some(oldest.created_at()),
         });
-        owners_reported_by_recipe.insert((project, owner));
+        if work_key.is_none() {
+            owners_reported_by_recipe.insert((project, owner));
+        }
     }
 
     for ((project, owner), mut jobs) in by_project {
@@ -806,6 +791,23 @@ mod tests {
             "last_event": 1,
         }))
         .unwrap()
+    }
+
+    fn warning_summary(job: JobView, work_key: Option<&str>) -> QueuedWarningSummary {
+        QueuedWarningSummary {
+            id: job.id,
+            project_id: job.project_id,
+            project_name: job.project_name,
+            principal_id: job.principal_id,
+            session: job.session,
+            snapshot_id: job.snapshot_id,
+            recipe: job.recipe,
+            work_key: work_key.map(str::to_owned),
+            cancel_requested: job.cancel_requested,
+            created_at: job.created_at,
+            queued_at: job.created_at,
+            queue_reason: job.queue_reason,
+        }
     }
 
     #[test]
@@ -1099,7 +1101,7 @@ mod tests {
         );
 
         // Parallel ad-hoc commands from one thread on the SAME snapshot do not trigger.
-        let adhoc_same_snap = vec![
+        let adhoc_same_snap = [
             with_session(
                 make_job("ah1", "erp", "(ad-hoc)", "queued", 60_000),
                 "ses-ah",
@@ -1113,7 +1115,8 @@ mod tests {
                 0xbb,
             ),
         ];
-        let (hints, warns) = queue_backlog(&adhoc_same_snap, UnixMillis(NOW));
+        let adhoc_same_snap = adhoc_same_snap.map(|job| warning_summary(job, Some("test")));
+        let (hints, warns) = queue_backlog_items(&adhoc_same_snap, UnixMillis(NOW));
         assert!(
             hints.is_empty(),
             "same-snapshot ad-hoc commands should not warn: {hints:?}"
@@ -1190,9 +1193,40 @@ mod tests {
             Some("t3:thread-ah"),
             0x22,
         );
-        let (hints, _) = queue_backlog(&[ah_old.clone(), ah_new1, ah_new2], UnixMillis(NOW));
+        let older_id = ah_old.id.clone();
+        let queued = [
+            warning_summary(ah_old, Some("test")),
+            warning_summary(ah_new1, Some("test")),
+            warning_summary(ah_new2, Some("build")),
+        ];
+        let (hints, _) = queue_backlog_items(&queued, UnixMillis(NOW));
         assert_eq!(hints.len(), 1, "{hints:?}");
-        assert_eq!(hints[0].related_jobs, vec![ah_old.id]);
+        assert_eq!(hints[0].related_jobs, vec![older_id]);
+    }
+
+    #[test]
+    fn unrelated_ad_hoc_commands_on_different_snapshots_do_not_suggest_pruning() {
+        let queued: Vec<_> = (0..PROJECT_BACKLOG_THRESHOLD)
+            .map(|i| {
+                let work_key = format!("command-{i}");
+                let job = with_session(
+                    make_job(
+                        &work_key,
+                        "nessie",
+                        AD_HOC_RECIPE,
+                        "queued",
+                        30_000 - i as u64,
+                    ),
+                    "same-session",
+                    Some("t3:same-thread"),
+                    u8::try_from(i).unwrap(),
+                );
+                warning_summary(job, Some(&work_key))
+            })
+            .collect();
+        let (hints, warns) = queue_backlog_items(&queued, UnixMillis(NOW));
+        assert!(hints.is_empty(), "{hints:?}");
+        assert!(warns.is_empty(), "{warns:?}");
     }
 
     #[test]

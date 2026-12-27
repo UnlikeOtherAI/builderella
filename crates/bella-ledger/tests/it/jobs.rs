@@ -865,6 +865,7 @@ fn a21_inputs_gate_the_transaction_and_survive_a_client_disconnect() {
 #[test]
 fn queue_backlog_reports_scope_to_thread_and_snapshot() {
     use bella_core::api::FindingKind;
+    use bella_core::job::CommandSpec;
 
     let f = fixture();
     let make_session = |sid: &str, thread: Option<&str>| SessionInfo {
@@ -931,15 +932,31 @@ fn queue_backlog_reports_scope_to_thread_and_snapshot() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0].recipe, "check");
 
-    // Thread-ah queues an ad-hoc job on a newer snapshot -> older-snapshot ad-hoc jobs trigger.
-    let mut s = spec();
-    s.recipe = "(ad-hoc)".into();
-    let mut req = f.request("erp", s);
+    let mut unrelated = spec();
+    unrelated.recipe = "(ad-hoc)".into();
+    unrelated.steps[0].command = CommandSpec::Argv {
+        argv: vec!["another-command".into()],
+    };
+    let mut req = f.request("erp", unrelated);
+    req.snapshot_id = f.snapshot("erp", "adhoc-unrelated-snap");
+    req.session = Some(make_session("ses-ah", Some("t3:thread-ah")));
+    let unrelated_job = f.ledger.submit_job(&f.dev, None, &req).unwrap();
+    f.advance_secs(5);
+    assert_eq!(backlog_findings().len(), 1);
+
+    // Repeat the original command on a newer snapshot.
+    let mut repeated = spec();
+    repeated.recipe = "(ad-hoc)".into();
+    let mut req = f.request("erp", repeated);
     req.snapshot_id = f.snapshot("erp", "adhoc-snap-2");
     req.session = Some(make_session("ses-ah", Some("t3:thread-ah")));
     f.ledger.submit_job(&f.dev, None, &req).unwrap();
 
     let findings = backlog_findings();
     assert_eq!(findings.len(), 2, "{findings:?}");
-    assert!(findings.iter().any(|finding| finding.recipe == "(ad-hoc)"));
+    let adhoc = findings
+        .iter()
+        .find(|finding| finding.recipe == "(ad-hoc)")
+        .unwrap();
+    assert!(!adhoc.message.contains(unrelated_job.id.as_str()));
 }
