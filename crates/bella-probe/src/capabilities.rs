@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Longer deadline for heavy Apple developer tools (`xcodebuild`, `simctl`)
-/// which routinely take >5 s when the host is compiling concurrently.
-const XCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// which routinely exceed 15 s when CoreSimulator enumerates multiple
+/// runtimes or the host is compiling concurrently.
+const XCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Longest diagnostic kept in an `error` attribute.
 const MAX_ERROR_CHARS: usize = 200;

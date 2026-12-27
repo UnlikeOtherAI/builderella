@@ -294,6 +294,9 @@ verify access to the controller from that login session.
    replacement. Confirm in `bella fleet` that the same machine has reconnected
    with fresh telemetry before clearing the maintenance drain. If it fails
    to reconnect, restore the previous executable and verify the connection.
+   When a newer worker upgrades the local journal schema, it first writes a
+   consistent `<journal>.v<old>.bak` copy beside `journal.sqlite` so a rollback
+   to the previous binary can restore that backup cleanly.
 3. For the controller: stop it, replace the binary, start it. Workers
    reconnect, and nothing is offered to a worker until it has reconciled.
 

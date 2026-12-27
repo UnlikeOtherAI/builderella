@@ -64,17 +64,52 @@ impl fmt::Debug for Journal {
     }
 }
 
+/// Sibling path used to preserve a pre-migration snapshot of schema `version`.
+fn migration_backup_path(path: &Path, version: u32) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".v{version}.bak"));
+    PathBuf::from(name)
+}
+
+/// Writes a self-contained SQLite copy before applying a schema upgrade so
+/// rolling back to the previous worker executable remains possible if the new
+/// binary cannot reconnect (for example under macOS Local Network privacy).
+/// Best-effort: a full disk or read-only directory must never block recovery.
+fn backup_before_migration(conn: &Connection, path: &Path, from_version: u32) {
+    let backup = migration_backup_path(path, from_version);
+    if backup.exists() {
+        return;
+    }
+    let mut tmp = backup.as_os_str().to_os_string();
+    tmp.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let Some(tmp_str) = tmp.to_str() else {
+        return;
+    };
+    if conn.execute("VACUUM INTO ?1", [tmp_str]).is_ok() {
+        if std::fs::rename(&tmp, &backup).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Verifies, configures and migrates a freshly opened connection.
 ///
 /// The database is inspected before anything is written to it, so a file
 /// that is not a journal, or one from a newer build, is left exactly as it
 /// was, journal mode included.
-fn prepare(conn: &mut Connection, file_backed: bool, upgrade: Upgrade) -> Result<()> {
+fn prepare(conn: &mut Connection, path: Option<&Path>, upgrade: Upgrade) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(JournalError::sqlite)?;
     conn.set_prepared_statement_cache_capacity(32);
-    schema::inspect(conn, upgrade)?;
-    if file_backed {
+    let found = schema::inspect(conn, upgrade)?;
+    if let Some(db_path) = path {
+        if upgrade == Upgrade::Apply && found > 0 && found < schema::SCHEMA_VERSION {
+            backup_before_migration(conn, db_path, found);
+        }
         let page_count: i64 = conn
             .pragma_query_value(None, "page_count", |row| row.get(0))
             .unwrap_or(1);
@@ -85,7 +120,7 @@ fn prepare(conn: &mut Connection, file_backed: bool, upgrade: Upgrade) -> Result
     let mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .map_err(JournalError::sqlite)?;
-    if file_backed && !mode.eq_ignore_ascii_case("wal") {
+    if path.is_some() && !mode.eq_ignore_ascii_case("wal") {
         return Err(JournalError::WalUnavailable(mode));
     }
     conn.execute_batch(
@@ -133,7 +168,7 @@ impl Journal {
     pub fn open(path: impl AsRef<Path>, clock: Arc<dyn Clock>) -> Result<Self> {
         let path = path.as_ref();
         let mut conn = Connection::open(path).map_err(JournalError::sqlite)?;
-        prepare(&mut conn, true, Upgrade::Apply)?;
+        prepare(&mut conn, Some(path), Upgrade::Apply)?;
         let reserve = ReserveFile::beside(path, RESERVE_BYTES);
         // A full disk must not keep the worker from recovering; the caller
         // sees the missing reserve through `reserve_present`.
@@ -172,7 +207,7 @@ impl Journal {
     fn open_present(path: &Path, clock: Arc<dyn Clock>, upgrade: Upgrade) -> Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut conn = Connection::open_with_flags(path, flags).map_err(JournalError::sqlite)?;
-        prepare(&mut conn, true, upgrade)?;
+        prepare(&mut conn, Some(path), upgrade)?;
         let reader = open_reader(path)?;
         Ok(Self::assemble(
             conn,
@@ -187,7 +222,7 @@ impl Journal {
     /// reserve file. For tests and dry runs.
     pub fn open_in_memory(clock: Arc<dyn Clock>) -> Result<Self> {
         let mut conn = Connection::open_in_memory().map_err(JournalError::sqlite)?;
-        prepare(&mut conn, false, Upgrade::Apply)?;
+        prepare(&mut conn, None, Upgrade::Apply)?;
         Ok(Self::assemble(conn, None, clock, None, None))
     }
 
