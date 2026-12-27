@@ -222,7 +222,7 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
                     related_jobs: Vec::new(),
                 });
             }
-            Some(CacheStatus::ColdCache) => {
+            Some(CacheStatus::ColdCache | CacheStatus::WarmCache) => {
                 if let Some(usage) = current.and_then(|a| a.usage.as_ref())
                     && !usage.cold_caches.is_empty()
                 {
@@ -231,7 +231,7 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
                         severity: OptimizationSeverity::Info,
                         title: "Cold workspace cache".into(),
                         message: format!(
-                            "Workspace cache(s) [{}] started empty on this machine and are priming; subsequent runs on the same host will reuse them.",
+                            "These workspace caches started empty on this machine: {}.",
                             usage.cold_caches.join(", ")
                         ),
                         action: None,
@@ -855,6 +855,46 @@ mod tests {
             codes.contains(&OptimizationCode::OverreservedCpu),
             "{codes:?}"
         );
+    }
+
+    #[test]
+    fn names_cold_slots_when_other_workspace_caches_are_warm() {
+        let mut job = make_job("a", "nessie", "admin-typecheck", "executing", 60_000);
+        job.cache_status = Some(CacheStatus::WarmCache);
+        job.attempts.push(
+            serde_json::from_value(json!({
+                "id": AttemptId::derive(b"att"),
+                "generation": 1,
+                "machine_id": MachineId::derive(b"m"),
+                "machine_name": "minis",
+                "phase": "executing",
+                "cleanup": "not_started",
+                "uncertain": false,
+                "start_committed": true,
+                "reserved": ResourceVector::new(2000, 8 * GIB, 0),
+                "usage": UsageSummary {
+                    warm_caches: vec!["node-modules".into()],
+                    cold_caches: vec!["turbo".into()],
+                    ..UsageSummary::default()
+                },
+                "offered_at": NOW - 50_000,
+                "started_at": NOW - 45_000,
+            }))
+            .unwrap(),
+        );
+
+        annotate_job(&mut job, UnixMillis(NOW));
+
+        let hint = job
+            .optimization_hints
+            .iter()
+            .find(|hint| hint.code == OptimizationCode::ColdCachePrime)
+            .unwrap();
+        assert_eq!(
+            hint.message,
+            "These workspace caches started empty on this machine: turbo."
+        );
+        assert_eq!(job.cache_status, Some(CacheStatus::WarmCache));
     }
 
     #[test]
