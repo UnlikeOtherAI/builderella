@@ -19,7 +19,7 @@ use crate::{
 };
 use bella_core::api::{EntityKind, Role};
 use bella_core::ids::{AttemptId, JobId, MachineId, PrincipalId};
-use bella_core::job::{CleanupState, JobPhase, Outcome, QueueReason};
+use bella_core::job::{CleanupState, JobPhase, JobSpec, Outcome, QueueReason};
 use bella_core::protocol::{AttemptEvent, AttemptEventMsg, AttemptRef, ReleaseProof, StepState};
 use rusqlite::{Row, params};
 use serde_json::json;
@@ -839,24 +839,56 @@ impl Ledger {
                 ));
             }
             if let Some(guard) = guard && let Some(replacement) = &guard.replacement {
-                if !guard.confirmed_no_consumers || old.recipe == "(ad-hoc)"
-                    || old.session.as_ref().map(|s| &s.id) != Some(&guard.session_id) {
+                if !guard.confirmed_no_consumers
+                    || old.session.as_ref().map(|s| &s.id) != Some(&guard.session_id)
+                {
                     return Err(LedgerError::PolicyDenied(
-                        "replacement needs a named recipe owned by this session and confirmation that its consumers were checked".into(),
+                        "replacement needs a job owned by this session and confirmation that its consumers were checked".into(),
                     ));
                 }
-                let valid = count(c.conn,
-                    "SELECT COUNT(*) FROM jobs n JOIN jobs o ON o.id=?1
-                     WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
-                       AND o.session_id=n.session_id AND o.project_id=n.project_id AND o.recipe=n.recipe
-                       AND COALESCE(n.spec_digest, n.spec)=COALESCE(o.spec_digest, o.spec)
-                       AND n.origin_platform=o.origin_platform
-                       AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
-                    params![job.as_str(), replacement.as_str(), to_json(&Outcome::Succeeded)?],
-                )?;
-                if valid == 0 {
+                let is_adhoc = old.recipe.is_empty() || old.recipe == "(ad-hoc)";
+                let valid = if is_adhoc {
+                    opt_row(
+                        c.conn,
+                        "SELECT o.spec AS old_spec, ojs.spec AS old_blob,
+                                n.spec AS new_spec, njs.spec AS new_blob
+                         FROM jobs n
+                         JOIN jobs o ON o.id=?1
+                         LEFT JOIN job_specs ojs ON ojs.digest = o.spec_digest
+                         LEFT JOIN job_specs njs ON njs.digest = n.spec_digest
+                         WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
+                           AND o.session_id=n.session_id AND o.project_id=n.project_id
+                           AND o.recipe=n.recipe AND n.origin_platform=o.origin_platform
+                           AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
+                        params![job.as_str(), replacement.as_str(), to_json(&Outcome::Succeeded)?],
+                        |row| {
+                            let old_spec = jobs::decode_spec_blob(
+                                row.get_ref("old_spec")?.as_str().ok(),
+                                row.get_ref("old_blob")?.as_blob().ok(),
+                            )?;
+                            let new_spec = jobs::decode_spec_blob(
+                                row.get_ref("new_spec")?.as_str().ok(),
+                                row.get_ref("new_blob")?.as_blob().ok(),
+                            )?;
+                            Ok(same_adhoc_replacement(&old_spec, &new_spec))
+                        },
+                    )?
+                    .unwrap_or(false)
+                } else {
+                    count(
+                        c.conn,
+                        "SELECT COUNT(*) FROM jobs n JOIN jobs o ON o.id=?1
+                         WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
+                           AND o.session_id=n.session_id AND o.project_id=n.project_id AND o.recipe=n.recipe
+                           AND COALESCE(n.spec_digest, n.spec)=COALESCE(o.spec_digest, o.spec)
+                           AND n.origin_platform=o.origin_platform
+                           AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
+                        params![job.as_str(), replacement.as_str(), to_json(&Outcome::Succeeded)?],
+                    )? > 0
+                };
+                if !valid {
                     return Err(LedgerError::PolicyDenied(
-                        "replacement must identify a newer viable job of the same owner, session, project, recipe and execution specification".into(),
+                        "replacement must identify a newer viable job of the same owner, session, project, recipe and execution specification (or matching ad-hoc command); omit replacement_job_id for plain owner cancellation when the target changed".into(),
                     ));
                 }
             }
@@ -908,4 +940,32 @@ impl Ledger {
             )
         })
     }
+}
+
+/// Whether `new_spec` executes the same ad-hoc work as `old_spec` so it may
+/// replace it in a guarded cancellation: preserves commands, working
+/// directories, job/step environment, compatibility, outputs, caches, and
+/// service definitions while allowing CPU/memory/timeout/priority adjustments.
+fn same_adhoc_replacement(old_spec: &JobSpec, new_spec: &JobSpec) -> bool {
+    old_spec.env == new_spec.env
+        && old_spec.compatibility == new_spec.compatibility
+        && old_spec.outputs == new_spec.outputs
+        && old_spec.environment == new_spec.environment
+        && old_spec.caches == new_spec.caches
+        && old_spec.source_lan_only == new_spec.source_lan_only
+        && old_spec.steps.len() == new_spec.steps.len()
+        && old_spec
+            .steps
+            .iter()
+            .zip(&new_spec.steps)
+            .all(|(old_step, new_step)| {
+                old_step.name == new_step.name
+                    && old_step.kind == new_step.kind
+                    && old_step.command == new_step.command
+                    && old_step.cwd == new_step.cwd
+                    && old_step.env == new_step.env
+                    && old_step.depends_on == new_step.depends_on
+                    && old_step.readiness == new_step.readiness
+                    && old_step.ports == new_step.ports
+            })
 }

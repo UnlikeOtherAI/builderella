@@ -7,7 +7,7 @@
 //! awaited: the reservation is committed, then the offer is sent, and the
 //! worker's answer is handled by its connection.
 
-use crate::fleet::fleet_state;
+use crate::fleet::fleet_state_with_stored_warnings;
 use crate::state::App;
 use crate::warnings;
 use bella_core::UnixMillis;
@@ -258,14 +258,14 @@ async fn pass(
         return Ok(());
     }
     let shared = app.clone();
-    let state = app
+    let (state, stored_warnings) = app
         .db(move |ledger| {
-            let mut state = fleet_state(&shared, ledger)?;
+            let (mut state, stored_warnings) = fleet_state_with_stored_warnings(&shared, ledger)?;
             if state.queue.is_empty() {
-                return Ok(state);
+                return Ok((state, stored_warnings));
             }
             apply_history(ledger, &mut state);
-            Ok(state)
+            Ok((state, stored_warnings))
         })
         .await?;
     if state.queue.is_empty() {
@@ -291,8 +291,10 @@ async fn pass(
     for (id, warnings) in &current_reports_bt {
         let changed = match reports.get(id) {
             Some(prev) => !Arc::ptr_eq(prev, warnings) && prev.as_ref() != warnings.as_ref(),
-            // Avoid a spurious startup write for queued jobs whose warnings are empty.
-            None => !warnings.is_empty(),
+            // Avoid a spurious startup write for queued jobs whose warnings are
+            // already empty in the ledger, while still clearing stale warnings
+            // persisted at submission time or before a controller restart.
+            None => !warnings.is_empty() || stored_warnings.contains(id),
         };
         if changed {
             updates.push((id.clone(), warnings.to_vec()));

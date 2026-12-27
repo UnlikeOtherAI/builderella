@@ -580,6 +580,88 @@ fn a11_session_replacement_checks_ownership_order_and_consumers() {
 }
 
 #[test]
+fn a11_session_replacement_allows_matching_adhoc_and_rejects_unrelated_command() {
+    use bella_core::SessionId;
+    use bella_core::api::{SessionCancellation, SessionInfo};
+    use bella_core::job::CommandSpec;
+    use bella_core::resources::ResourceEnvelope;
+    let f = fixture();
+    let session = SessionId::generate();
+    let make_req = |cmd: &str, mem_gib: u64| {
+        let mut s = spec();
+        s.recipe = "(ad-hoc)".into();
+        s.steps[0].command = CommandSpec::Argv {
+            argv: vec![cmd.into()],
+        };
+        s.envelope = ResourceEnvelope::fixed(vector(2000, mem_gib));
+        let mut r = f.request("app", s);
+        r.session = Some(SessionInfo {
+            id: session.clone(),
+            label: None,
+            agent: None,
+            origin_machine: None,
+            thread_ref: None,
+        });
+        r
+    };
+    let send =
+        |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap().id;
+    let old = send(&make_req("pnpm check", 6));
+    let unrelated = send(&make_req("pnpm e2e", 6));
+    let mut diff_job_env = make_req("pnpm check", 4);
+    diff_job_env
+        .spec
+        .env
+        .insert("TARGET".into(), "mobile".into());
+    let different_job_env = send(&diff_job_env);
+    let mut diff_step_env = make_req("pnpm check", 4);
+    diff_step_env.spec.steps[0]
+        .env
+        .insert("MODE".into(), "release".into());
+    let different_step_env = send(&diff_step_env);
+    let mut diff_compat = make_req("pnpm check", 4);
+    diff_compat
+        .spec
+        .compatibility
+        .requires
+        .push(bella_core::platform::CapabilityRequirement {
+            name: "docker".into(),
+            version: None,
+            attributes: Default::default(),
+        });
+    let different_compat = send(&diff_compat);
+    let newer_resized = send(&make_req("pnpm check", 4));
+
+    let cancel = |job: &JobId, replacement: &JobId, confirmed: bool| {
+        let guard = SessionCancellation {
+            build_key: None,
+            session_id: session.clone(),
+            replacement: Some(replacement.clone()),
+            confirmed_no_consumers: confirmed,
+        };
+        f.ledger.cancel_for_principal(job, &f.dev, Some(&guard))
+    };
+
+    // Unconfirmed consumers, unrelated commands, or execution-affecting env /
+    // compatibility changes are refused as replacements.
+    assert!(cancel(&old, &newer_resized, false).is_err());
+    assert!(cancel(&old, &unrelated, true).is_err());
+    assert!(cancel(&old, &different_job_env, true).is_err());
+    assert!(cancel(&old, &different_step_env, true).is_err());
+    assert!(cancel(&old, &different_compat, true).is_err());
+    assert!(!f.ledger.job(&old).unwrap().cancel_requested);
+
+    // Same ad-hoc command from the same session cancels the superseded job,
+    // even when resource reservations were adjusted on the replacement.
+    cancel(&old, &newer_resized, true).unwrap();
+    assert_eq!(
+        f.ledger.job(&old).unwrap().outcome,
+        Some(Outcome::Cancelled)
+    );
+    assert!(!f.ledger.job(&newer_resized).unwrap().cancel_requested);
+}
+
+#[test]
 fn fresh_failure_invalidates_a_green_for_the_same_execution() {
     let f = fixture();
     let mut r = f.request("app", spec());

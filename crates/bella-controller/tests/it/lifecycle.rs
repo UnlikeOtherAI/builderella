@@ -1447,3 +1447,174 @@ async fn never_runnable_jobs_are_automatically_rejected_after_ttl() {
     let queue: bella_core::api::QueueView = developer.get("/queue").await;
     assert!(queue.entries.is_empty(), "{:?}", queue.entries);
 }
+
+#[tokio::test]
+async fn stale_dependency_warnings_clear_after_controller_restart() {
+    let mut harness = Harness::start_with(|config| {
+        config.tuning.never_runnable_ttl = Duration::ZERO;
+    })
+    .await;
+    let developer_token = harness.token(bella_core::api::Role::Developer).await;
+    let developer = harness.api(&developer_token);
+    let enrolled = harness.enroll("linux-builder", 8, 32).await;
+    let (mut worker, _) = FakeWorker::connect(&harness, &enrolled, boot(1), 1, Vec::new()).await;
+    worker.heartbeat().await;
+
+    let mut needs_bun = spec();
+    needs_bun
+        .compatibility
+        .requires
+        .push(bella_core::platform::CapabilityRequirement::named("bun"));
+    let queued = harness.submit(&developer, "app", needs_bun).await;
+    assert_eq!(queued.phase, JobPhase::Queued);
+    assert!(
+        !queued.dependency_warnings.is_empty(),
+        "expected initial missing-capability warning for linux-builder"
+    );
+
+    // Restart the controller without reconnecting the worker: the dispatch loop
+    // begins with an empty in-memory reports map while SQLite still holds the
+    // stale warning. The first dispatch pass must clear it.
+    drop(worker);
+    harness.restart().await;
+    let developer = harness.api(&developer_token);
+
+    let cleared = harness
+        .job_until(&queued.id, "stale dependency warnings cleared", |job| {
+            job.dependency_warnings.is_empty()
+        })
+        .await;
+    assert!(cleared.dependency_warnings.is_empty());
+
+    let reports: bella_core::api::FleetReports = developer.get("/reports").await;
+    assert!(
+        !reports.findings.iter().any(|f| {
+            f.job_id == queued.id && f.kind == bella_core::api::FindingKind::MissingDependency
+        }),
+        "stale MissingDependency remained in reports: {:?}",
+        reports.findings
+    );
+}
+
+#[tokio::test]
+async fn submission_dependency_warnings_respect_historical_memory_growth() {
+    use bella_core::api::{FindingKind, FleetReports, UpdateMachineRequest};
+    use bella_core::platform::{Capability, CapabilityRequirement, CapabilityState};
+    use bella_core::protocol::UsageSummary;
+
+    let harness = Harness::start_with(|config| {
+        config.tuning.never_runnable_ttl = Duration::ZERO;
+    })
+    .await;
+    let admin = harness.admin_api();
+    let developer = harness.developer().await;
+
+    let small_enrolled = harness.enroll("small-host", 4, 12).await;
+    let (mut small, _) =
+        FakeWorker::connect(&harness, &small_enrolled, boot(1), 1, Vec::new()).await;
+    small.budget = bella_core::resources::ResourceVector::new(4_000, 12 * GIB, 100 * GIB);
+    small.heartbeat().await;
+
+    let large_enrolled = harness.enroll("large-host", 4, 32).await;
+    let (mut large, _) =
+        FakeWorker::connect(&harness, &large_enrolled, boot(2), 1, Vec::new()).await;
+    large.budget = bella_core::resources::ResourceVector::new(4_000, 32 * GIB, 100 * GIB);
+    let mut large_inv = large.inventory.clone();
+    large_inv.revision += 1;
+    large_inv.capabilities.push(Capability {
+        name: "android-sdk".into(),
+        version: Some("37.0".into()),
+        state: CapabilityState::Installed,
+        attributes: Default::default(),
+    });
+    large
+        .send(WorkerMsg::InventoryChanged {
+            inventory: Box::new(large_inv),
+        })
+        .await;
+    large.heartbeat().await;
+
+    // Wait until `large-host` advertises `android-sdk`.
+    eventually("large-host advertises android-sdk", || async {
+        let m = harness.machine(&large.machine_id).await;
+        m.inventory
+            .capabilities
+            .iter()
+            .any(|c| c.name == "android-sdk" && c.state == CapabilityState::Installed)
+            .then_some(())
+    })
+    .await;
+
+    let mut android = spec_with_memory(10);
+    android.recipe = "mobile-android".into();
+    android
+        .compatibility
+        .requires
+        .push(CapabilityRequirement::named("android-sdk"));
+
+    // Run 1 on large-host records 14 GiB peak memory so historical growth lifts
+    // effective memory above small-host's 12 GiB ceiling.
+    let first = harness.submit(&developer, "app", android.clone()).await;
+    let offer = large.start_next().await;
+    assert_eq!(offer.job_id, first.id);
+    large.event(&offer.attempt, AttemptEvent::Preparing).await;
+    harness.clock.advance(Duration::from_secs(30));
+    large
+        .events(
+            &offer.attempt,
+            vec![
+                AttemptEvent::Exited {
+                    outcome: Outcome::Succeeded,
+                    usage: UsageSummary {
+                        cpu_time_ms: 15_000,
+                        memory_current_bytes: 14 * GIB,
+                        memory_peak_bytes: 14 * GIB,
+                        ..UsageSummary::default()
+                    },
+                },
+                released(),
+            ],
+        )
+        .await;
+    harness
+        .job_until(&first.id, "first android job finishes", |j| {
+            j.phase == JobPhase::Finished && j.cleanup == CleanupState::Released
+        })
+        .await;
+
+    // Drain large-host so the second submission stays queued for inspection.
+    let _: bella_core::api::MachineView = admin
+        .try_patch(
+            &format!("/machines/{}", large.machine_id),
+            &UpdateMachineRequest {
+                drain: Some(true),
+                ..UpdateMachineRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    large
+        .expect_command("SetDrain", |command| match command {
+            ControllerCommand::SetDrain { draining: true } => Some(()),
+            _ => None,
+        })
+        .await;
+
+    let second = harness.submit(&developer, "app", android).await;
+    assert_eq!(second.phase, JobPhase::Queued);
+    assert!(
+        second.dependency_warnings.is_empty(),
+        "small-host is permanently too small after historical growth and must not emit missing-capability warnings: {:?}",
+        second.dependency_warnings
+    );
+
+    let reports: FleetReports = developer.get("/reports").await;
+    assert!(
+        !reports
+            .findings
+            .iter()
+            .any(|f| f.job_id == second.id && f.kind == FindingKind::MissingDependency),
+        "unexpected MissingDependency report: {:?}",
+        reports.findings
+    );
+}
