@@ -460,6 +460,53 @@ fn a_newer_schema_is_refused_and_left_untouched() {
 }
 
 #[test]
+fn migrating_a_file_backed_journal_writes_a_pre_migration_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let clock = clock();
+    {
+        let journal = open(&path, &clock);
+        journal.observe_epoch(42).unwrap();
+    }
+    // Simulate a journal saved at schema v1 (before the v2 indexes).
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "DROP INDEX IF EXISTS attempts_active_state; \
+             DROP INDEX IF EXISTS attempts_reportable; \
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let backup = dir.path().join("journal.db.v1.bak");
+    assert!(!backup.exists());
+
+    // Opening migrates the live database and preserves a self-contained v1 backup.
+    let journal = open(&path, &clock);
+    assert_eq!(journal.known_epoch().unwrap(), 42);
+    assert!(
+        backup.exists(),
+        "expected pre-migration backup at {backup:?}"
+    );
+
+    let raw_live = rusqlite::Connection::open(&path).unwrap();
+    let live_ver: u32 = raw_live
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(live_ver, SCHEMA_VERSION);
+
+    let raw_bak = rusqlite::Connection::open(&backup).unwrap();
+    let bak_ver: u32 = raw_bak
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    let bak_epoch: i64 = raw_bak
+        .query_row("SELECT known_epoch FROM identity", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(bak_ver, 1);
+    assert_eq!(bak_epoch, 42);
+}
+
+#[test]
 fn a_database_that_is_not_a_journal_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     // One that numbers its own schema, and one that looks unversioned.

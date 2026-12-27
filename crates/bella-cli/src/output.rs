@@ -202,12 +202,29 @@ pub fn job_detail(job: &JobView) -> String {
             reason.message
         ));
     }
-    let peak = &job.envelope.peak;
-    lines.push(format!(
-        "reserves  {}, {} memory",
-        format_cpus(peak.cpu_milli),
-        human_bytes(peak.memory_bytes)
-    ));
+    let requested = &job.envelope.peak;
+    let effective = job
+        .attempts
+        .last()
+        .map(|attempt| &attempt.reserved)
+        .unwrap_or(requested);
+    if effective.cpu_milli != requested.cpu_milli
+        || effective.memory_bytes != requested.memory_bytes
+    {
+        lines.push(format!(
+            "reserves  {}, {} memory (requested {}, {})",
+            format_cpus(effective.cpu_milli),
+            human_bytes(effective.memory_bytes),
+            format_cpus(requested.cpu_milli),
+            human_bytes(requested.memory_bytes)
+        ));
+    } else {
+        lines.push(format!(
+            "reserves  {}, {} memory",
+            format_cpus(effective.cpu_milli),
+            human_bytes(effective.memory_bytes)
+        ));
+    }
     lines.push(format!("created   {}", utc(job.created_at)));
     if let Some(environment) = &job.environment_id {
         lines.push(format!("env       {environment}"));
@@ -315,5 +332,79 @@ mod tests {
         assert_eq!(human_bytes(8 << 30), "8GiB");
         assert_eq!(human_bytes(30_923_764_538), "28.8GiB");
         assert_eq!(human_bytes(7), "7B");
+    }
+
+    #[test]
+    fn job_detail_shows_effective_attempt_reservation_when_adjusted() {
+        use bella_core::api::AttemptView;
+        use bella_core::job::{CleanupState, JobPhase, Priority};
+        use bella_core::resources::{ResourceEnvelope, ResourceVector};
+        use bella_core::{AttemptId, Digest, JobId, MachineId, PrincipalId, ProjectId, SnapshotId};
+
+        let requested = ResourceVector::new(1000, 2560 << 20, 0);
+        let adjusted = ResourceVector::new(1000, 4608 << 20, 0);
+        let base_job = JobView {
+            failure_help: None,
+            failure_errors: None,
+            failure_history: None,
+            submission: None,
+            cache_status: None,
+            optimization_hints: Vec::new(),
+            pinned_machine: None,
+            id: JobId::derive(b"job-reserves"),
+            project_id: ProjectId::derive(b"proj-reserves"),
+            project_name: "demo".into(),
+            principal_id: PrincipalId::derive(b"prn-reserves"),
+            session: None,
+            snapshot_id: SnapshotId(Digest::of_bytes(b"snap-reserves")),
+            recipe: "(ad-hoc)".into(),
+            priority: Priority::Normal,
+            phase: JobPhase::Executing,
+            outcome: None,
+            cleanup: CleanupState::NotStarted,
+            cancel_requested: false,
+            queue_reason: None,
+            dependency_warnings: Vec::new(),
+            warnings: Vec::new(),
+            envelope: ResourceEnvelope::fixed(requested),
+            created_at: UnixMillis(0),
+            updated_at: UnixMillis(0),
+            attempts: Vec::new(),
+            environment_id: None,
+            last_event: 1,
+            spec: None,
+        };
+
+        let queued_out = job_detail(&base_job);
+        assert!(
+            queued_out.contains("reserves  1 CPU, 2560MiB memory\n"),
+            "{queued_out}"
+        );
+
+        let mut running_job = base_job;
+        running_job.attempts.push(AttemptView {
+            id: AttemptId::derive(b"att-reserves"),
+            generation: 1,
+            machine_id: MachineId::derive(b"mch-reserves"),
+            machine_name: "server1".into(),
+            phase: JobPhase::Executing,
+            outcome: None,
+            cleanup: CleanupState::NotStarted,
+            uncertain: false,
+            start_committed: true,
+            reserved: adjusted,
+            usage: None,
+            offered_at: UnixMillis(0),
+            started_at: Some(UnixMillis(1)),
+            exited_at: None,
+            released_at: None,
+            quarantine_reason: None,
+            steps: Vec::new(),
+        });
+        let running_out = job_detail(&running_job);
+        assert!(
+            running_out.contains("reserves  1 CPU, 4608MiB memory (requested 1 CPU, 2560MiB)\n"),
+            "{running_out}"
+        );
     }
 }
