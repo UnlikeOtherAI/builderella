@@ -1,7 +1,7 @@
 // Queries and mutations, one per API operation the views use.
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useSyncExternalStore } from 'react';
+import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { api, getToken, subscribeToken, type ListJobsQuery } from './client';
 import { usePollInterval } from './live';
 import type {
@@ -80,7 +80,7 @@ function getSharedClock(intervalMs: number): SharedClock {
         }
       };
     },
-    getSnapshot: () => (listeners.size > 0 ? snapshot : serverNow()),
+    getSnapshot: () => snapshot,
   };
   clocks.set(intervalMs, clock);
   return clock;
@@ -91,7 +91,18 @@ const noopSubscribe = () => () => undefined;
 /** The controller's current time, backed by a single shared timer per cadence. */
 export function useNow(intervalMs = 1000, active = true): number {
   const clock = getSharedClock(intervalMs);
-  return useSyncExternalStore(active ? clock.subscribe : noopSubscribe, active ? clock.getSnapshot : serverNow, serverNow);
+  const frozenRef = useRef<number | null>(null);
+  if (active) {
+    frozenRef.current = null;
+  } else if (frozenRef.current === null) {
+    frozenRef.current = serverNow();
+  }
+  const getFrozenSnapshot = useCallback(() => frozenRef.current ?? clock.getSnapshot(), [clock]);
+  return useSyncExternalStore(
+    active ? clock.subscribe : noopSubscribe,
+    active ? clock.getSnapshot : getFrozenSnapshot,
+    active ? clock.getSnapshot : getFrozenSnapshot,
+  );
 }
 
 /**
