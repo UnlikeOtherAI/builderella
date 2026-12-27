@@ -265,7 +265,7 @@ pub(crate) async fn submit(
             }
             let queued = app.ledger.queued_warning_summaries()?;
             let machines = app.ledger.machine_views()?;
-            let (fleet_warnings, backlog_hints) =
+            let (fleet_warnings, _) =
                 warnings::for_fleet_summaries(&queued, &machines, Some(&view.id), now, &thresholds);
             view.warnings.extend(fleet_warnings);
             optimize::annotate_job(&mut view, now);
@@ -282,11 +282,8 @@ pub(crate) async fn submit(
             {
                 optimize::annotate_submit_history(&mut view, &history);
             }
-            for hint in backlog_hints {
-                if hint.title.contains(&view.project_name) {
-                    view.optimization_hints.push(hint);
-                }
-            }
+            let backlog_hints = optimize::queue_backlog_for_job(&queued, &view, now);
+            view.optimization_hints.extend(backlog_hints);
             Ok(view)
         })
         .await?;
@@ -736,6 +733,8 @@ pub(crate) async fn explain(
             let mut state = fleet_state(app, &app.ledger)?;
             crate::dispatch::apply_history(&app.ledger, &mut state);
             let position = bella_scheduler::queue_position(&state, &id);
+            let queued = app.ledger.queued_warning_summaries()?;
+            let backlog_hints = optimize::queue_backlog_for_job(&queued, &job, app.now());
             let reason = bella_scheduler::explain(&state, &id)
                 .or(job.queue_reason)
                 .unwrap_or_else(|| {
@@ -745,12 +744,8 @@ pub(crate) async fn explain(
                     )
                 });
             let mut sug = suggestions(reason.code);
-            let queued = app.ledger.queued_warning_summaries()?;
-            let (backlog_hints, _) = optimize::queue_backlog_items(&queued, app.now());
             for hint in backlog_hints {
-                if hint.title.contains(&job.project_name) {
-                    sug.push(hint.line());
-                }
+                sug.push(hint.line());
             }
             Ok(ExplainResponse {
                 suggestions: sug,

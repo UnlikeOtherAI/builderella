@@ -861,3 +861,85 @@ fn a21_inputs_gate_the_transaction_and_survive_a_client_disconnect() {
     assert!(matches!(job.outcome, Some(Outcome::Rejected { .. })));
     assert!(job.attempts.is_empty());
 }
+
+#[test]
+fn queue_backlog_reports_scope_to_thread_and_snapshot() {
+    use bella_core::api::FindingKind;
+
+    let f = fixture();
+    let make_session = |sid: &str, thread: Option<&str>| SessionInfo {
+        id: SessionId::derive(sid.as_bytes()),
+        label: None,
+        agent: Some("mcp".into()),
+        origin_machine: Some("Minis".into()),
+        thread_ref: thread.map(str::to_string),
+    };
+
+    // Three independent threads queuing the same `check` recipe must NOT trigger backlog findings.
+    for i in 0..3 {
+        let mut s = spec();
+        s.recipe = "check".into();
+        let mut req = f.request("erp", s);
+        req.snapshot_id = f.snapshot("erp", &format!("pr-{i}"));
+        req.session = Some(make_session(
+            &format!("ses-{i}"),
+            Some(&format!("t3:thread-{i}")),
+        ));
+        f.ledger.submit_job(&f.dev, None, &req).unwrap();
+        f.advance_secs(5);
+    }
+    let backlog_findings = || {
+        f.ledger
+            .reports()
+            .unwrap()
+            .findings
+            .into_iter()
+            .filter(|finding| finding.kind == FindingKind::ProjectQueueBacklog)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        backlog_findings().is_empty(),
+        "independent threads should not trigger backlog findings"
+    );
+
+    // Parallel ad-hoc jobs from one thread on the SAME snapshot do not trigger.
+    let same_snap = f.snapshot("erp", "adhoc-snap-1");
+    for _ in 0..2 {
+        let mut s = spec();
+        s.recipe = "(ad-hoc)".into();
+        let mut req = f.request("erp", s);
+        req.snapshot_id = same_snap.clone();
+        req.session = Some(make_session("ses-ah", Some("t3:thread-ah")));
+        f.ledger.submit_job(&f.dev, None, &req).unwrap();
+        f.advance_secs(5);
+    }
+    assert!(
+        backlog_findings().is_empty(),
+        "same-snapshot ad-hoc commands should not trigger backlog findings"
+    );
+
+    // Thread-0 reconnects with a new session ID and queues a second `check` on a newer snapshot.
+    let mut s = spec();
+    s.recipe = "check".into();
+    let mut req = f.request("erp", s);
+    req.snapshot_id = f.snapshot("erp", "pr-0-v2");
+    req.session = Some(make_session("ses-0-reconnected", Some("t3:thread-0")));
+    f.ledger.submit_job(&f.dev, None, &req).unwrap();
+    f.advance_secs(5);
+
+    let findings = backlog_findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].recipe, "check");
+
+    // Thread-ah queues an ad-hoc job on a newer snapshot -> older-snapshot ad-hoc jobs trigger.
+    let mut s = spec();
+    s.recipe = "(ad-hoc)".into();
+    let mut req = f.request("erp", s);
+    req.snapshot_id = f.snapshot("erp", "adhoc-snap-2");
+    req.session = Some(make_session("ses-ah", Some("t3:thread-ah")));
+    f.ledger.submit_job(&f.dev, None, &req).unwrap();
+
+    let findings = backlog_findings();
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(findings.iter().any(|finding| finding.recipe == "(ad-hoc)"));
+}

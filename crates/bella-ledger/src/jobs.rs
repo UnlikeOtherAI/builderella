@@ -1172,8 +1172,8 @@ impl Ledger {
         self.read_single(|c| {
             all_rows(
                 c.conn,
-                "SELECT j.id, p.name, j.recipe, j.cancel_requested, j.created_at,
-                        j.queued_at, j.queue_reason
+                "SELECT j.id, j.project_id, p.name, j.principal_id, j.session, j.snapshot_id,
+                        j.recipe, j.cancel_requested, j.created_at, j.queued_at, j.queue_reason
                  FROM jobs j JOIN projects p ON p.id = j.project_id
                  WHERE j.phase = 'queued'
                  ORDER BY j.seq",
@@ -1181,12 +1181,16 @@ impl Ledger {
                 |row| {
                     Ok(QueuedWarningSummary {
                         id: id(row, 0)?,
-                        project_name: text(row, 1)?,
-                        recipe: text(row, 2)?,
-                        cancel_requested: flag(row, 3)?,
-                        created_at: time(row, 4)?,
-                        queued_at: time(row, 5)?,
-                        queue_reason: opt_json(row, 6)?,
+                        project_id: id(row, 1)?,
+                        project_name: text(row, 2)?,
+                        principal_id: id(row, 3)?,
+                        session: opt_json(row, 4)?,
+                        snapshot_id: snapshot_id(row, 5)?,
+                        recipe: text(row, 6)?,
+                        cancel_requested: flag(row, 7)?,
+                        created_at: time(row, 8)?,
+                        queued_at: time(row, 9)?,
+                        queue_reason: opt_json(row, 10)?,
                     })
                 },
             )

@@ -466,7 +466,11 @@ pub struct SchedulerSnapshot {
 #[derive(Clone, Debug)]
 pub struct QueuedWarningSummary {
     pub id: JobId,
+    pub project_id: ProjectId,
     pub project_name: String,
+    pub principal_id: PrincipalId,
+    pub session: Option<bella_core::api::SessionInfo>,
+    pub snapshot_id: SnapshotId,
     pub recipe: String,
     pub cancel_requested: bool,
     pub created_at: UnixMillis,
