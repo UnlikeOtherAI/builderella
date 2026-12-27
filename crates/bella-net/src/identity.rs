@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bella_core::{Clock, SystemClock};
@@ -272,7 +272,8 @@ impl fmt::Debug for ServerIdentity {
 /// The crypto provider every configuration in this crate is built with.
 /// Constructed per use so that no process-wide default has to be installed.
 pub(crate) fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
 }
 
 /// Returns `(certificate PEM, private key PEM)` for a new identity.

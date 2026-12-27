@@ -104,12 +104,25 @@ impl Default for ObjectStoreOptions {
 ///   accepted, and a download is cut off once it is longer than any valid
 ///   encoding of the length it announced.
 #[derive(Clone)]
+enum RuntimeSource {
+    Handle(Handle),
+    Owned(Arc<OwnedRuntime>),
+}
+
+impl RuntimeSource {
+    fn handle(&self) -> Result<&Handle, StoreError> {
+        match self {
+            Self::Handle(handle) => Ok(handle),
+            Self::Owned(runtime) => runtime.handle().map_err(|e| store_error(e, None)),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct HttpObjectStore {
     client: Client,
-    handle: Handle,
+    runtime: RuntimeSource,
     options: ObjectStoreOptions,
-    /// Keeps the runtime of a blocking client alive while the store exists.
-    _runtime: Option<Arc<OwnedRuntime>>,
 }
 
 impl std::fmt::Debug for HttpObjectStore {
@@ -132,18 +145,16 @@ impl HttpObjectStore {
     pub fn with_options(client: Client, handle: Handle, options: ObjectStoreOptions) -> Self {
         Self {
             client,
-            handle,
+            runtime: RuntimeSource::Handle(handle),
             options,
-            _runtime: None,
         }
     }
 
     pub(crate) fn with_runtime(client: Client, runtime: Arc<OwnedRuntime>) -> Self {
         Self {
             client,
-            handle: runtime.handle(),
+            runtime: RuntimeSource::Owned(runtime),
             options: ObjectStoreOptions::default(),
-            _runtime: Some(runtime),
         }
     }
 
@@ -166,13 +177,13 @@ impl HttpObjectStore {
         if digests.is_empty() {
             return Ok(Vec::new());
         }
+        let handle = self.runtime.handle()?;
         let mut missing = std::collections::HashSet::new();
         for batch in digests.chunks(MISSING_BATCH) {
             let request = MissingObjectsRequest {
                 digests: batch.to_vec(),
             };
-            let response = self
-                .handle
+            let response = handle
                 .block_on(self.client.missing_objects(&request))
                 .map_err(|e| store_error(e, None))?;
             missing.extend(response.missing);
@@ -346,7 +357,7 @@ impl HttpObjectStore {
             Ok(total_bytes.load(std::sync::atomic::Ordering::Relaxed))
         };
 
-        self.handle.block_on(upload_all)
+        self.runtime.handle()?.block_on(upload_all)
     }
 
     /// Streams the stored `BOBJ` compressed representation of `digest` straight
@@ -362,21 +373,21 @@ impl HttpObjectStore {
         F: FnMut(&mut dyn Read) -> Result<T, StoreError>,
     {
         self.guard()?;
+        let handle = self.runtime.handle()?;
         let url = self.object_url(digest)?;
         let mut attempts = Attempts::new(&self.client.options().retry);
         loop {
             let mut call = Call::new(Method::GET, url.clone()).accept(OBJECT_CONTENT_TYPE);
             call.retry = false;
             let attempt = (|| -> Result<T, Interrupted> {
-                let response = self
-                    .handle
+                let response = handle
                     .block_on(self.client.open_once(&call))
                     .map_err(|failure| Interrupted::Transfer(failure.error))?;
                 let limit = Cell::new(format::max_stored_len(self.options.max_object_bytes));
                 let failure = RefCell::new(None);
                 let mut body = ChunkReader {
                     response,
-                    handle: &self.handle,
+                    handle,
                     idle: self.client.options().stream_idle_timeout,
                     current: Bytes::new(),
                     received: 0,
@@ -403,8 +414,7 @@ impl HttpObjectStore {
                 return Err(store_error(error, Some(digest)));
             };
             tracing::debug!(%error, %digest, "repeating a compressed object download");
-            self.handle
-                .block_on(async move { tokio::time::sleep(delay).await });
+            handle.block_on(async move { tokio::time::sleep(delay).await });
         }
     }
 
@@ -454,7 +464,8 @@ impl HttpObjectStore {
             SpoolContent::Memory(bytes) => UploadSource::Memory(Bytes::from(bytes)),
             SpoolContent::File(file) => UploadSource::File(Arc::new(Mutex::new(file))),
         };
-        self.handle
+        self.runtime
+            .handle()?
             .block_on(upload_source_async(
                 &self.client,
                 &url,
@@ -473,13 +484,14 @@ impl HttpObjectStore {
     /// After a transient failure the sink is emptied and the download
     /// starts again, within the client's retry policy.
     fn download(&self, digest: &Digest, raw: bool, sink: &mut dyn Sink) -> Result<u64, StoreError> {
+        let handle = self.runtime.handle()?;
         let mut url = self.object_url(digest)?;
         if raw {
             url.query_pairs_mut().append_pair("raw", "1");
         }
         let mut attempts = Attempts::new(&self.client.options().retry);
         loop {
-            let error = match self.download_once(&url, digest, raw, sink) {
+            let error = match self.download_once(handle, &url, digest, raw, sink) {
                 Ok(len) => return Ok(len),
                 Err(Interrupted::Store(error)) => return Err(error),
                 Err(Interrupted::Transfer(error)) => error,
@@ -493,14 +505,14 @@ impl HttpObjectStore {
             tracing::debug!(%error, %digest, "repeating an object download");
             // The timer has to be created inside the runtime, which this
             // thread is not part of.
-            self.handle
-                .block_on(async move { tokio::time::sleep(delay).await });
+            handle.block_on(async move { tokio::time::sleep(delay).await });
             sink.reset()?;
         }
     }
 
     fn download_once(
         &self,
+        handle: &Handle,
         url: &Url,
         digest: &Digest,
         raw: bool,
@@ -513,8 +525,7 @@ impl HttpObjectStore {
         });
         // `download` repeats the whole transfer, so one try is one request.
         call.retry = false;
-        let response = self
-            .handle
+        let response = handle
             .block_on(self.client.open_once(&call))
             .map_err(|failure| Interrupted::Transfer(failure.error))?;
 
@@ -527,7 +538,7 @@ impl HttpObjectStore {
         let failure = RefCell::new(None);
         let mut body = ChunkReader {
             response,
-            handle: &self.handle,
+            handle,
             idle: self.client.options().stream_idle_timeout,
             current: Bytes::new(),
             received: 0,
@@ -614,7 +625,7 @@ impl ObjectStore for HttpObjectStore {
     fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
         self.guard()?;
         let call = Call::new(Method::HEAD, self.object_url(digest)?);
-        let response = match self.handle.block_on(self.client.open(&call)) {
+        let response = match self.runtime.handle()?.block_on(self.client.open(&call)) {
             Ok(response) => response,
             Err(error) if is_not_found(&error) => return Ok(None),
             Err(error) => return Err(store_error(error, Some(digest))),

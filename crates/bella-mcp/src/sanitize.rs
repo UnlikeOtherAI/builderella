@@ -100,11 +100,25 @@ fn is_bidi_control(c: char) -> bool {
 /// One line of display text: controls removed, whitespace runs (including
 /// line breaks) collapsed to single spaces, at most `max_chars` characters.
 pub(crate) fn inline(input: &str, max_chars: usize) -> String {
-    let cleaned = strip_controls(input);
-    let mut out = String::with_capacity(cleaned.len().min(max_chars * 4));
+    if max_chars == 0 || input.is_empty() {
+        return String::new();
+    }
+    // Fast path: clean ASCII without escape sequences or control characters
+    // avoids allocating an intermediate `strip_controls` String.
+    let clean_ascii = input
+        .bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) || b == b'\n' || b == b'\t');
+    let cleaned_owned;
+    let source: &str = if clean_ascii {
+        input
+    } else {
+        cleaned_owned = strip_controls(input);
+        &cleaned_owned
+    };
+    let mut out = String::with_capacity(source.len().min(max_chars.saturating_mul(4)));
     let mut count = 0usize;
     let mut pending_space = false;
-    for c in cleaned.chars() {
+    for c in source.chars() {
         if c.is_whitespace() {
             pending_space = !out.is_empty();
             continue;
@@ -120,9 +134,7 @@ pub(crate) fn inline(input: &str, max_chars: usize) -> String {
             }
             let trimmed = out.trim_end().len();
             out.truncate(trimmed);
-            if max_chars > 0 {
-                out.push('…');
-            }
+            out.push('…');
             return out;
         }
         if pending_space {

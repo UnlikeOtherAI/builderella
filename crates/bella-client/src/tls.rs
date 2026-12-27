@@ -5,9 +5,15 @@
 use crate::error::ClientError;
 use bella_net::{ALPN_H2, ALPN_HTTP11, ControllerUrl, Fingerprint};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn ring_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+}
 
 /// The TLS configuration for a controller URL, or `None` for plain HTTP.
 ///
@@ -57,7 +63,7 @@ fn pinned_config_alpn(
                     pin_mismatch: false,
                     message: e.to_string(),
                 })?;
-            let mut config = (*pinned).clone();
+            let mut config = Arc::try_unwrap(pinned).unwrap_or_else(|arc| (*arc).clone());
             config.alpn_protocols = alpn;
             Ok(Some(Arc::new(config)))
         }
@@ -72,7 +78,7 @@ fn pinned_config_alpn(
 /// configuration removes its own default (the platform's trust store) as
 /// well, so even a bug elsewhere cannot make it trust a public certificate.
 pub(crate) fn refusing_config() -> Result<rustls::ClientConfig, ClientError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let schemes = provider
         .signature_verification_algorithms
         .supported_schemes();

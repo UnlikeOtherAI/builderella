@@ -384,7 +384,7 @@ impl Tool {
     /// Validate the arguments against the published schema, then run.
     pub(crate) fn invoke(&self, call: &Call<'_>, arguments: &Map<String, Value>) -> Finished {
         let (input_schema, _) = &cached_schemas()[self.index()];
-        let checked = schema::validate(input_schema, &Value::Object(arguments.clone()))
+        let checked = schema::validate_object(input_schema, arguments)
             .map_err(Failure::Invalid)
             .and_then(|()| (self.run)(call, arguments));
         match checked {

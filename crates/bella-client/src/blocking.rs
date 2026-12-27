@@ -16,26 +16,35 @@ use bella_core::api::{
 use bella_core::{EnvironmentId, JobId, MachineId, SnapshotId};
 use bella_net::{ClientCredentials, ControllerUrl, Fingerprint};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::runtime::{Handle, Runtime};
 
 const IN_RUNTIME: &str = "a blocking client call was made from a thread that belongs to a Tokio \
      runtime (an async task or a spawn_blocking closure); use the async Client there, or call \
      from a plain thread";
 
-/// A runtime that can be dropped from any thread.
+/// A runtime that starts lazily on the first blocking call and can be dropped
+/// from any thread.
 ///
-/// Dropping a plain `Runtime` inside asynchronous code panics, because the
-/// drop waits for the runtime's threads. This one is shut down in the
-/// background instead.
+/// Lazy initialization keeps idle `bella mcp` servers at 0 Tokio threads until
+/// the first tool call. Dropping a plain `Runtime` inside asynchronous code
+/// panics, because the drop waits for the runtime's threads; this one is shut
+/// down in the background instead.
 pub(crate) struct OwnedRuntime {
-    /// Present until drop.
-    runtime: Option<Runtime>,
-    handle: Handle,
+    runtime: OnceLock<Runtime>,
 }
 
 impl OwnedRuntime {
-    fn new() -> Result<Self, ClientError> {
+    fn new() -> Self {
+        Self {
+            runtime: OnceLock::new(),
+        }
+    }
+
+    fn get_or_init(&self) -> Result<&Runtime, ClientError> {
+        if let Some(rt) = self.runtime.get() {
+            return Ok(rt);
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(4)
@@ -48,15 +57,17 @@ impl OwnedRuntime {
             .map_err(|e| {
                 ClientError::invalid(format!("could not start the client runtime: {e}"))
             })?;
-        let handle = runtime.handle().clone();
-        Ok(Self {
-            runtime: Some(runtime),
-            handle,
-        })
+        match self.runtime.set(runtime) {
+            Ok(()) => {}
+            Err(extra) => extra.shutdown_background(),
+        }
+        self.runtime
+            .get()
+            .ok_or_else(|| ClientError::invalid("client runtime failed to initialize".to_string()))
     }
 
-    pub(crate) fn handle(&self) -> Handle {
-        self.handle.clone()
+    pub(crate) fn handle(&self) -> Result<&Handle, ClientError> {
+        Ok(self.get_or_init()?.handle())
     }
 
     /// Runs `future` to completion on the calling thread, unless that
@@ -65,7 +76,7 @@ impl OwnedRuntime {
         if Handle::try_current().is_ok() {
             return Err(ClientError::invalid(IN_RUNTIME));
         }
-        Ok(self.handle.block_on(future))
+        Ok(self.handle()?.block_on(future))
     }
 }
 
@@ -125,11 +136,11 @@ impl BlockingClient {
         Self::from_client(Client::with_options(url, fingerprint, token, options)?)
     }
 
-    /// Wraps an existing client in a new runtime.
+    /// Wraps an existing client in a lazily-started runtime.
     pub fn from_client(client: Client) -> Result<Self, ClientError> {
         Ok(Self {
             client,
-            runtime: Arc::new(OwnedRuntime::new()?),
+            runtime: Arc::new(OwnedRuntime::new()),
         })
     }
 
