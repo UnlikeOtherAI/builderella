@@ -222,6 +222,10 @@ until its cleanup is confirmed. Declare what the job needs at its busiest.
 | `auto_size` | boolean | Default `true`. Allows Builderella to shrink over-reserved first-attempt CPU/memory based on the maximum of recent clean runs (skipping warm-only cached runs and bimodal warm/cold workloads). Set `false` for recipes whose cold builds need guaranteed full headroom and should not emit downward sizing advice. Recipes that require `docker` are never shrunk and get no over-reservation advice: their builds run inside the Docker daemon, outside the job's process tree, so the worker measures only the client. |
 | `caches` | array of tables | Persistent worker-local exclusive cache slots: `{ name, path?, scope?, mode?, env? }`. `scope` is `"project"` (default) or `"recipe"`. `mode` is `"move"` (default, moves the slot into `path` inside the workspace) or `"fixed"` (keeps the slot at a short, stable canonical path that never changes across attempts, for tools like Unreal UBT or CMake). Every acquired slot is exported as `BELLA_CACHE_<UPPER_NAME>` plus `env` if set; `mode = "fixed"` with `path` also links the slot into the workspace via junction (Windows) or symlink (Unix). |
 
+Builderella reports a workspace cache as warm or cold after the worker reports
+what it mounted. Jobs cancelled before any mount report have no workspace
+cache status.
+
 A recipe that declares no `cpu` or no `memory` reserves none, and gets a
 warning: the scheduler would be free to place it on a machine that has no
 room for it.

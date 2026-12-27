@@ -31,6 +31,58 @@ fn a_submitted_job_is_queued_with_a_frozen_spec() {
 }
 
 #[test]
+fn workspace_cache_status_requires_an_observed_mount() {
+    use crate::common::{scope, usage};
+    use bella_core::api::CacheStatus;
+    use bella_core::job::CacheMount;
+    use bella_core::protocol::AttemptEvent;
+
+    let f = fixture();
+    let mut build = spec();
+    build.caches.push(CacheMount {
+        name: "target".into(),
+        path: "target".into(),
+        scope: Default::default(),
+        mode: Default::default(),
+        env: None,
+    });
+    let request = f.request("app", build);
+    let submit = || f.ledger.submit_job(&f.dev, None, &request).unwrap();
+
+    let cancelled = submit();
+    assert_eq!(cancelled.cache_status, None);
+    assert_eq!(f.ledger.job(&cancelled.id).unwrap().cache_status, None);
+    f.ledger.request_cancel(&cancelled.id).unwrap();
+    let listed = f.ledger.list_jobs(&ListJobsQuery::default()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].outcome, Some(Outcome::Cancelled));
+    assert_eq!(listed[0].cache_status, None);
+
+    let worker = f.machine("builder");
+    let job = submit();
+    let attempt = f.start(&job.id, &worker);
+    assert_eq!(f.ledger.job(&job.id).unwrap().cache_status, None);
+    let mut observed = usage();
+    observed.cold_caches.push("target".into());
+    f.events(
+        &attempt,
+        1,
+        vec![
+            AttemptEvent::Preparing,
+            AttemptEvent::Started { scope: scope() },
+            AttemptEvent::Exited {
+                outcome: Outcome::Succeeded,
+                usage: observed,
+            },
+        ],
+    );
+    assert_eq!(
+        f.ledger.job(&job.id).unwrap().cache_status,
+        Some(CacheStatus::ColdCache)
+    );
+}
+
+#[test]
 fn active_dependency_reports_follow_queue_membership() {
     use bella_core::api::FindingKind;
     use bella_core::job::MachineBlocker;
