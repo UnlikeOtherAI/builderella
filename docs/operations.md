@@ -286,14 +286,20 @@ Use `--credentials <file>` if the read credentials are outside the account's
 default location. If the check fails, keep the current service running and
 verify access to the controller from that login session.
 
-1. `bella worker drain --wait --data-dir …` on each worker returns when the
-   machine runs nothing. From elsewhere, `bella machine drain` starts the same;
-   wait until `bella fleet` shows nothing reserved there. Stopping a worker
-   ends the jobs that still run on it.
-2. Stop the worker service, retain its previous executable, and start the
-   replacement. Confirm in `bella fleet` that the same machine has reconnected
-   with fresh telemetry before clearing the maintenance drain. If it fails
-   to reconnect, restore the previous executable and verify the connection.
+1. **Live rolling worker upgrade (no drain required):** Workers run steps inside
+   detached pure-stdlib step shims (`KillMode=process` on systemd,
+   `AbandonProcessGroup=true` on launchd, keeper-backed named Job Objects on
+   Windows). Stop the worker service, retain its previous executable, and start
+   the replacement. The stopping worker detaches cleanly without killing active
+   builds, and the restarted worker re-adopts every live containment scope,
+   resumes tailing step logs without gaps, and reconciles with the controller.
+   (If upgrading from an older pre-shim worker release or when you explicitly
+   want an empty host first, run `bella worker drain --wait --data-dir …` before
+   stopping and `bella worker undrain --data-dir …` after confirming the machine
+   reconnected in `bella fleet`.)
+2. Confirm in `bella fleet` that the same machine has reconnected with fresh
+   telemetry. If it fails to reconnect, restore the previous executable and
+   verify the connection.
 3. For the controller: stop it, replace the binary, start it. Workers
    reconnect, and nothing is offered to a worker until it has reconciled.
 

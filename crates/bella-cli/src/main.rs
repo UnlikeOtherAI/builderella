@@ -28,6 +28,19 @@ use output::Out;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(feature = "worker")]
+    {
+        let mut raw_args = std::env::args_os();
+        let _exe = raw_args.next();
+        if raw_args
+            .next()
+            .is_some_and(|arg| arg == bella_worker::shim::SHIM_ARG)
+        {
+            let rest: Vec<std::ffi::OsString> = raw_args.collect();
+            let code = bella_worker::shim::main(&rest);
+            return ExitCode::from(u8::try_from(code).unwrap_or(1));
+        }
+    }
     let cli = Cli::parse();
     let daemon = matches!(
         cli.command,

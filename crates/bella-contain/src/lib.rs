@@ -123,11 +123,23 @@ pub trait Scope: Send {
     /// executes any of its own code, so no descendant can escape by racing.
     fn spawn(&mut self, spec: &ProcessSpec) -> Result<Spawned, ContainError>;
 
+    /// Start a process inside the scope with null standard streams so the
+    /// caller holds no open pipes to it (used for detached step shims that
+    /// survive worker restarts).
+    fn spawn_detached(&mut self, spec: &ProcessSpec) -> Result<Box<dyn Child>, ContainError> {
+        Ok(self.spawn(spec)?.child)
+    }
+
     /// Aggregate usage of every member, including exited ones where the OS
     /// accounts for them.
     fn usage(&self) -> Result<UsageSummary, ContainError>;
 
     fn members(&self) -> Result<Membership, ContainError>;
+
+    /// Whether `pid` is currently a verified live member of this scope.
+    fn contains_pid(&self, _pid: u32) -> Result<bool, ContainError> {
+        Ok(self.members()? != Membership::Empty)
+    }
 
     /// Limit violations so far, so a job killed by its memory limit is
     /// reported as resource exhaustion and not as an ordinary failure.
@@ -209,6 +221,85 @@ pub fn native() -> Result<Box<dyn Containment>, ContainError> {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        Err(ContainError::Unavailable(
+            "unsupported operating system".into(),
+        ))
+    }
+}
+
+/// Handle returned by [`spawn_direct`] for a step shim's managed child.
+pub struct DirectSpawned {
+    pub child: Box<dyn Child>,
+    pub stdout: Box<dyn Read + Send>,
+    pub stderr: Box<dyn Read + Send>,
+    pub killer: DirectKiller,
+}
+
+/// Thread-safe terminator for a child started by [`spawn_direct`].
+///
+/// Used by a step shim's deadline watchdog while the shim's main thread is
+/// blocked in [`Child::wait`]. Call [`DirectKiller::mark_exited`] as soon as
+/// `wait` returns so no signal can ever reach a reused PID.
+#[derive(Clone)]
+pub struct DirectKiller {
+    #[cfg(unix)]
+    inner: pgroup::DirectKillerInner,
+    #[cfg(windows)]
+    inner: windows::DirectKillerInner,
+}
+
+impl DirectKiller {
+    /// Mark the child as reaped so subsequent calls become no-ops.
+    pub fn mark_exited(&self) {
+        self.inner.mark_exited();
+    }
+
+    /// Ask the child (and on Unix its process group) to terminate politely.
+    pub fn terminate(&self) {
+        self.inner.terminate();
+    }
+
+    /// Forcibly kill the child (and on Unix its process group).
+    pub fn kill(&self) {
+        self.inner.kill();
+    }
+}
+
+/// Ignore polite termination signals in the calling process.
+///
+/// Called by a step shim before spawning its managed child so that scope-wide
+/// `SIGTERM` / `CTRL_BREAK_EVENT` reaches the child while the shim stays alive
+/// to finish draining output and record the exit status. `SIGKILL` and
+/// `TerminateJobObject` still end the shim immediately.
+pub fn ignore_termination_signals() {
+    #[cfg(unix)]
+    pgroup::ignore_termination_signals();
+    #[cfg(windows)]
+    windows::ignore_termination_signals();
+}
+
+/// Spawn `spec` directly as a child of the calling process, inheriting the
+/// caller's existing containment scope (cgroup v2, Job Object, or session).
+///
+/// Used inside a detached step shim that already runs inside an attempt scope:
+/// - On Unix, restores default signal dispositions (`SIG_DFL`) for termination
+///   signals, places the child in its own process group (`setpgid(0, 0)`), and
+///   preserves the `BELLA_SCOPE` tag if set on the shim.
+/// - On Windows, uses the same `PATH` lookup, `cmd.exe` quoting and
+///   environment-block construction as [`windows::JobScope::spawn`], sharing
+///   the shim's windowless console so `CTRL_BREAK_EVENT` reaches the child.
+pub fn spawn_direct(spec: &ProcessSpec) -> Result<DirectSpawned, ContainError> {
+    #[cfg(unix)]
+    {
+        pgroup::spawn_direct(spec)
+    }
+    #[cfg(windows)]
+    {
+        windows::spawn_direct(spec)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = spec;
         Err(ContainError::Unavailable(
             "unsupported operating system".into(),
         ))

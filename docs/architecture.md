@@ -613,9 +613,10 @@ One process per physical machine.
   log and reported with the attempt's usage.
 * A paused attempt starts no process, and its pause does not count as silence.
 * Restart: attempts from an earlier boot are lost and released once their
-  workspace is gone. Attempts from this boot are re-adopted by scope and,
-  in v0.1, stopped and reported as interrupted, because their output pipes
-  cannot be recovered.
+  workspace is gone. Attempts from this boot running under detached step shims
+  are re-adopted by scope, their log streams and exit files re-attached, and
+  execution continues seamlessly without interrupting running builds; legacy
+  unshimmed scopes fall back to stopping and reporting interrupted.
 * Local pause, resume and drain are written to the journal by the CLI and
   picked up by the running worker, so they work offline.
 * Covers end to end: A05, A07, A08, A11, A16, A17, A19, A24, A25, A47, A66.
@@ -647,8 +648,9 @@ manager. `ShutdownSignal` is the stop request, and on Windows
   clean exit or a requested stop.
 * A stop gets the cleanup timeout plus the terminate grace plus 30 s.
 * Linux workers get `Delegate=yes` (§6.8), `OOMPolicy=continue` and
-  `KillMode=mixed`. The Windows worker stays in session 0, where its job
-  objects are found again after a restart.
+  `KillMode=process` (controllers keep `KillMode=mixed`); macOS workers set
+  `AbandonProcessGroup=true`. The Windows worker stays in session 0 (or the
+  same logon session), where its job objects are found again after a restart.
 * Windows services have no standard output and no working directory
   setting: the definition passes both directories in the environment,
   `run_as_service` changes to the working one, and the program writes its own

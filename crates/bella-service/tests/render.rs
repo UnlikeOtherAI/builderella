@@ -89,7 +89,7 @@ Environment="NOTE=50%% \"off\" $x <&> \\ ž"
 User=builder
 Restart=on-failure
 RestartSec=5
-KillMode=mixed
+KillMode=process
 TimeoutStopSec=160
 Delegate=yes
 OOMPolicy=continue
@@ -190,6 +190,8 @@ fn macos_worker_agent() {
 	<integer>10</integer>
 	<key>ExitTimeOut</key>
 	<integer>160</integer>
+	<key>AbandonProcessGroup</key>
+	<true/>
 	<key>StandardOutPath</key>
 	<string>/home/builder/logs &amp; more/builderella-worker.out.log</string>
 	<key>StandardErrorPath</key>

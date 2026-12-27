@@ -54,8 +54,18 @@ pub const CONTROLLER_URL: &str = "https://controller.invalid:7420";
 
 // ------------------------------------------------------------------ helper
 
-/// Run the helper mode named by `BELLA_TEST_HELPER`, if any, and exit.
+/// Run the helper mode named by `BELLA_TEST_HELPER`, or act as the detached
+/// step shim when invoked with `__step-shim <spec-path>`, and exit.
 pub fn helper_entry() {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(pos) = raw
+        .iter()
+        .position(|arg| arg == bella_worker::shim::SHIM_ARG)
+        && let Some(spec_path) = raw.get(pos + 1)
+    {
+        let code = bella_worker::shim::main(std::slice::from_ref(spec_path));
+        std::process::exit(code);
+    }
     // A mode on the command line (see `helper_command`) wins over the
     // environment, which a readiness probe shares with its service.
     let from_args = std::env::args().find_map(|arg| arg.strip_prefix(MODE_ARG).map(str::to_string));
@@ -116,6 +126,24 @@ fn helper_main(mode: &str) -> i32 {
                     1
                 }
             }
+        }
+        "gate" => {
+            // gate|<started_file>|<finish_file>|<before_line>|<after_line>
+            let started_file = parts.get(1).copied().unwrap_or("");
+            let finish_file = parts.get(2).copied().unwrap_or("");
+            let before = parts.get(3).copied().unwrap_or("before");
+            let after = parts.get(4).copied().unwrap_or("after");
+            println!("{before}");
+            let _ = std::io::stdout().flush();
+            if !started_file.is_empty() {
+                let _ = std::fs::write(started_file, b"started");
+            }
+            while !finish_file.is_empty() && !Path::new(finish_file).exists() {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            println!("{after}");
+            let _ = std::io::stdout().flush();
+            0
         }
         "sleep" => {
             println!("sleeping");
@@ -1202,6 +1230,7 @@ pub struct Options {
     pub tuning: Tuning,
     pub policy: MachinePolicy,
     pub allow_connections: bool,
+    pub use_shim: bool,
 }
 
 impl Default for Options {
@@ -1211,6 +1240,7 @@ impl Default for Options {
             tuning: test_tuning(),
             policy: test_policy(),
             allow_connections: true,
+            use_shim: false,
         }
     }
 }
@@ -1238,6 +1268,7 @@ pub struct Harness {
     /// Containment for the next start; `None` uses the native adapter.
     pub containment: Option<Box<dyn Containment>>,
     pub boot_id: Option<BootId>,
+    pub use_shim: bool,
     running: Option<Running>,
 }
 
@@ -1311,6 +1342,7 @@ impl Harness {
             machine: machine.clone(),
             containment: None,
             boot_id: None,
+            use_shim: options.use_shim,
             running: None,
         };
         bella_worker::store_enrollment(
@@ -1353,6 +1385,17 @@ impl Harness {
             .take()
             .unwrap_or_else(|| bella_contain::native().expect("a containment adapter"));
         let inventory = test_inventory(containment.as_ref());
+        let shim_command = self.use_shim.then(|| {
+            let mut argv = vec![
+                std::env::current_exe()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ];
+            argv.extend(helper_args());
+            argv.push(bella_worker::shim::SHIM_ARG.to_string());
+            argv
+        });
         WorkerConfig {
             data_dir: self.data_dir(),
             work_root: self.work_root(),
@@ -1372,6 +1415,7 @@ impl Harness {
                 })),
                 inventory: Some(inventory),
                 boot_id: self.boot_id.clone(),
+                shim_command,
             },
         }
     }
