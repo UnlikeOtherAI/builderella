@@ -7,9 +7,11 @@
 use crate::{LedgerError, Result};
 use bella_core::UnixMillis;
 use bella_core::ids::{Digest, FleetId, IdError, SnapshotId};
+use bella_core::job::Outcome;
 use rusqlite::{Connection, Params, Row, RowIndex};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::cell::Cell;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -22,6 +24,24 @@ pub(crate) struct Ctx<'a> {
     pub fleet_id: &'a FleetId,
     /// Directory for log files; `None` keeps log bytes in the database.
     pub log_dir: Option<&'a Path>,
+    /// Set to `true` when any job transitions to `finished` inside this tx,
+    /// so `Ledger::write` bumps `finished_jobs_version` right after commit.
+    pub finished_bumped: Cell<bool>,
+    /// Highest event sequence emitted inside this tx, propagated to
+    /// `Ledger::latest_event_seq` right after commit.
+    pub max_event_seq: Cell<u64>,
+}
+
+pub(crate) fn outcome_type_str(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Succeeded => "succeeded",
+        Outcome::Failed { .. } => "failed",
+        Outcome::TimedOut { .. } => "timed_out",
+        Outcome::Cancelled => "cancelled",
+        Outcome::Rejected { .. } => "rejected",
+        Outcome::InfraInterrupted { .. } => "infra_interrupted",
+        Outcome::ResourceExhausted { .. } => "resource_exhausted",
+    }
 }
 
 // ----------------------------------------------------------------- encoding
@@ -221,6 +241,24 @@ pub(crate) fn digest<I: RowIndex>(row: &Row<'_>, col: I) -> Result<Digest> {
         .as_str()
         .map_err(|e| LedgerError::Corrupt(format!("expected text column for digest: {e}")))?;
     Digest::parse(raw).map_err(|e| LedgerError::Corrupt(e.to_string()))
+}
+
+pub(crate) fn opt_digest<I: RowIndex>(row: &Row<'_>, col: I) -> Result<Option<Digest>> {
+    match row.get_ref(col)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            let s = std::str::from_utf8(bytes).map_err(|e| {
+                LedgerError::Corrupt(format!("invalid UTF-8 in digest column: {e}"))
+            })?;
+            Digest::parse(s)
+                .map(Some)
+                .map_err(|e| LedgerError::Corrupt(e.to_string()))
+        }
+        other => Err(LedgerError::Corrupt(format!(
+            "expected text or null for digest column, got {:?}",
+            other.data_type()
+        ))),
+    }
 }
 
 pub(crate) fn snapshot_id<I: RowIndex>(row: &Row<'_>, col: I) -> Result<SnapshotId> {

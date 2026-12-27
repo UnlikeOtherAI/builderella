@@ -76,10 +76,10 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
         Command::Worker(command) => match command {
             WorkerCmd::Enroll(args) => worker::enroll(ctx, args),
             WorkerCmd::Run(args) => worker::run(ctx, args),
-            WorkerCmd::Pause(args) => worker::local_control(ctx, args, |h| h.set_paused(true)),
-            WorkerCmd::Resume(args) => worker::local_control(ctx, args, |h| h.set_paused(false)),
+            WorkerCmd::Pause(args) => worker::pause(ctx, args),
+            WorkerCmd::Resume(args) => worker::resume(ctx, args),
             WorkerCmd::Drain(args) => worker::drain(ctx, args),
-            WorkerCmd::Undrain(args) => worker::local_control(ctx, args, |h| h.set_draining(false)),
+            WorkerCmd::Undrain(args) => worker::undrain(ctx, args),
             WorkerCmd::Boost(args) => worker::boost(ctx, args),
             WorkerCmd::Status(args) => worker::status(ctx, args),
             WorkerCmd::SelfTest(args) => worker::self_test(ctx, args),

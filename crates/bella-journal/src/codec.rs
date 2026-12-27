@@ -5,8 +5,37 @@
 
 use crate::error::{JournalError, Result};
 use bella_core::UnixMillis;
+use bella_core::protocol::{LocalAttemptState, StepState};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IntoDeserializer};
+
+pub(crate) fn local_attempt_state_str(state: LocalAttemptState) -> &'static str {
+    match state {
+        LocalAttemptState::OfferHeld => "offer_held",
+        LocalAttemptState::StartAuthorized => "start_authorized",
+        LocalAttemptState::Preparing => "preparing",
+        LocalAttemptState::Running => "running",
+        LocalAttemptState::EnvironmentHeld => "environment_held",
+        LocalAttemptState::Collecting => "collecting",
+        LocalAttemptState::Cleaning => "cleaning",
+        LocalAttemptState::Released => "released",
+        LocalAttemptState::Quarantined => "quarantined",
+        LocalAttemptState::LostAcrossBoot => "lost_across_boot",
+    }
+}
+
+pub(crate) fn step_state_str(state: StepState) -> &'static str {
+    match state {
+        StepState::Pending => "pending",
+        StepState::Running => "running",
+        StepState::Ready => "ready",
+        StepState::Succeeded => "succeeded",
+        StepState::Failed => "failed",
+        StepState::TimedOut => "timed_out",
+        StepState::Skipped => "skipped",
+        StepState::Stopped => "stopped",
+    }
+}
 
 /// A counter or offset for storage. Values past `i64::MAX` are refused
 /// rather than wrapped.
@@ -44,6 +73,7 @@ pub(crate) fn opt_from_json<T: DeserializeOwned>(
 }
 
 /// The wire name of a unit enum variant, e.g. `start_authorized`.
+#[cfg(test)]
 pub(crate) fn to_text<T: Serialize>(value: &T, what: &'static str) -> Result<String> {
     let encoded =
         serde_json::to_string(value).map_err(|error| JournalError::corrupt(what, error))?;

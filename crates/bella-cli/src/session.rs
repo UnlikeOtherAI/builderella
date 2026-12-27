@@ -10,7 +10,7 @@ const T3_THREAD: &str = "T3CODE_THREAD_ID";
 /// thread gets the same session, however often its MCP server restarts.
 pub fn of_thread(agent: &str) -> Option<SessionInfo> {
     let thread = std::env::var(T3_THREAD).ok()?;
-    named(&thread, bella_probe::hostname(), agent)
+    named(&thread, crate::ctx::hostname(), agent)
 }
 
 fn named(thread: &str, host: String, agent: &str) -> Option<SessionInfo> {

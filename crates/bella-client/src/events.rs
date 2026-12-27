@@ -95,8 +95,20 @@ impl SseParser {
     }
 
     fn end_line(&mut self, out: &mut Vec<SseEvent>) -> Result<(), SseTooLarge> {
-        let raw = std::mem::take(&mut self.line);
-        let mut bytes = raw.as_slice();
+        let mut raw = std::mem::take(&mut self.line);
+        let result = self.process_line(&raw, out);
+        raw.clear();
+        if raw.capacity() <= 64 * 1024 {
+            self.line = raw;
+        }
+        result
+    }
+
+    fn process_line(
+        &mut self,
+        mut bytes: &[u8],
+        out: &mut Vec<SseEvent>,
+    ) -> Result<(), SseTooLarge> {
         if self.at_start {
             self.at_start = false;
             bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);

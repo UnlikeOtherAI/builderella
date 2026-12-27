@@ -263,23 +263,77 @@ fn fetch(
     }
 
     let canonical_dest = fs::canonicalize(dest).ok();
-    let mut written: Vec<Value> = Vec::new();
-    let already = |written: &[Value]| {
-        if written.is_empty() {
+    let already = |count: usize| {
+        if count == 0 {
             "No file was written.".to_string()
         } else {
             format!(
-                "{} file(s) were written to `{}` before this and were left in place.",
-                written.len(),
+                "{count} file(s) were written to `{}` before this and were left in place.",
                 dest.display()
             )
         }
     };
-    for artifact in selected {
-        if call.shutdown.load(Ordering::SeqCst) {
-            return Err(Failure::Abandoned);
+    let fetched: Vec<Option<Result<std::path::PathBuf, bella_core::ApiError>>> = if selected.len()
+        <= 1
+    {
+        let mut out = Vec::with_capacity(selected.len());
+        for artifact in selected {
+            if call.shutdown.load(Ordering::SeqCst) {
+                return Err(Failure::Abandoned);
+            }
+            out.push(Some(call.fleet.fetch_artifact_view(id, artifact, dest)));
         }
-        let file = match call.fleet.fetch_artifact_view(id, artifact, dest) {
+        out
+    } else {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let concurrency = selected.len().min(8);
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        type FetchResult = Result<std::path::PathBuf, bella_core::ApiError>;
+        let slots: Vec<Mutex<Option<FetchResult>>> =
+            (0..selected.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..concurrency {
+                let next = &next;
+                let stop = &stop;
+                let slots = &slots;
+                scope.spawn(move || {
+                    loop {
+                        if stop.load(Ordering::Acquire) || call.shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= selected.len() {
+                            break;
+                        }
+                        let res = call.fleet.fetch_artifact_view(id, selected[idx], dest);
+                        if res.is_err() {
+                            stop.store(true, Ordering::Release);
+                        }
+                        if let Ok(mut guard) = slots[idx].lock() {
+                            *guard = Some(res);
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| slot.into_inner().ok().flatten())
+            .collect()
+    };
+
+    let total_ok = fetched
+        .iter()
+        .filter(|entry| matches!(entry, Some(Ok(_))))
+        .count();
+    let mut written: Vec<Value> = Vec::with_capacity(selected.len());
+    for (artifact, result) in selected.iter().zip(fetched) {
+        let Some(result) = result else {
+            return Err(Failure::Abandoned);
+        };
+        let file = match result {
             Ok(file) => file,
             Err(error) => {
                 return Err(Failure::Api {
@@ -287,7 +341,7 @@ fn fetch(
                     note: Some(format!(
                         "The download stopped at `{}`. {}",
                         shown(&artifact.path),
-                        already(&written)
+                        already(total_ok)
                     )),
                 });
             }
@@ -301,7 +355,7 @@ fn fetch(
             return Err(Failure::Other(format!(
                 "the download of `{}` reported a file outside `dest`; stopping. {}",
                 shown(&artifact.path),
-                already(&written)
+                already(written.len())
             )));
         }
         written.push(json!({

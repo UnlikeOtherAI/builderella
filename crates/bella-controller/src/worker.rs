@@ -17,14 +17,15 @@ use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use bella_core::UnixMillis;
-use bella_core::ids::{AttemptId, BootId, CommandId, MachineId};
+use bella_core::ids::{AttemptId, BootId, CommandId, JobId, MachineId};
 use bella_core::job::Outcome;
-use bella_core::machine::{AvailabilityFlag, Inventory};
+use bella_core::machine::{AvailabilityFlag, Inventory, LocalControl};
 use bella_core::protocol::{
     AttemptEvent, AttemptEventMsg, AttemptRef, AttemptReport, CommandResult, ControllerCommand,
     ControllerMsg, Heartbeat, LocalAttemptState, LogChunk, OfferDecision, PROTOCOL_VERSION,
     ReconcileAction, RejectCode, WorkerMsg,
 };
+use bella_core::resources::ResourceVector;
 use bella_core::store::ObjectStore;
 use bella_ledger::{EventDisposition, LedgerError, LogAppendStatus, OfferReplyOutcome};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -268,31 +269,30 @@ async fn handshake(app: &App, conn: &Arc<Conn>, hello: Hello) -> Result<Session,
     }
 
     let id = machine.clone();
-    app.db(move |ledger| ledger.machine_connected(&id, connection_generation))
-        .await
-        .map_err(|error| error.to_string())?;
-    debug!(connection_generation, "connection recorded");
-
-    let id = machine.clone();
-    let revision = app
-        .db(move |ledger| ledger.update_inventory(&id, &inventory))
-        .await
-        .map_err(|error| error.to_string())?;
-    debug!(inventory_revision = revision, "inventory recorded");
-
-    let id = machine.clone();
     let boot = boot_id.clone();
-    let reports = attempts.clone();
-    let (verdicts, policy) = app
+    let (res, attempts) = app
         .db(move |ledger| {
-            let verdicts = ledger.reconcile(&id, &boot, &reports)?;
-            // The machine is in contact again.
-            ledger.set_machine_condition(&id, AvailabilityFlag::Stale, false)?;
-            ledger.set_machine_condition(&id, AvailabilityFlag::Unreachable, false)?;
-            Ok((verdicts, ledger.machine_policy(&id)?))
+            let res = ledger.worker_handshake(
+                &id,
+                connection_generation,
+                &boot,
+                &inventory,
+                &attempts,
+            )?;
+            Ok((res, attempts))
         })
         .await
         .map_err(|error| error.to_string())?;
+    let bella_ledger::WorkerHandshakeResult {
+        inventory_revision,
+        verdicts,
+        policy,
+        ..
+    } = res;
+    debug!(
+        connection_generation,
+        inventory_revision, "handshake recorded"
+    );
     lock(&app.out_of_contact).remove(&machine);
     lock(&app.adaptive).reset_connection(&machine);
     for verdict in &verdicts {
@@ -337,6 +337,7 @@ async fn handshake(app: &App, conn: &Arc<Conn>, hello: Hello) -> Result<Session,
         owned: HashMap::new(),
         last_heartbeat_seq: None,
         frames_since_heartbeat: 0,
+        last_dispatch_state: None,
     };
     // A start permit that was committed but never arrived: the worker still
     // only holds the offer. The permit stands, so the start is sent again.
@@ -367,7 +368,27 @@ async fn write_loop(app: &App, conn: &Arc<Conn>, sink: &mut Sink, mut outbox: Ou
             _ = ping.tick() => Some(Message::Ping(Default::default())),
         };
         let Some(frame) = frame else { continue };
-        match tokio::time::timeout(tuning.ws_send_timeout, sink.send(frame)).await {
+        let send_batch = async {
+            sink.feed(frame).await?;
+            let mut batch = 1usize;
+            while batch < 32 {
+                if let Ok(message) = outbox.control.try_recv() {
+                    if let Some(next) = encode(&message) {
+                        sink.feed(next).await?;
+                        batch += 1;
+                    }
+                } else if let Ok(message) = outbox.acks.try_recv() {
+                    if let Some(next) = encode(&message) {
+                        sink.feed(next).await?;
+                        batch += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            sink.flush().await
+        };
+        match tokio::time::timeout(tuning.ws_send_timeout, send_batch).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 conn.close(format!("the socket failed: {error}"));
@@ -524,14 +545,23 @@ enum Flow {
     Close(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Ownership {
-    /// The attempt was created for this machine.
-    Mine,
+    /// The attempt was created for this machine, belonging to this job.
+    Mine(JobId),
     /// The attempt belongs to another machine.
     Foreign,
     /// The ledger has no such attempt.
     Unknown,
+}
+
+#[derive(PartialEq, Eq)]
+struct DispatchState {
+    admitting: bool,
+    flags: Vec<AvailabilityFlag>,
+    local_control: LocalControl,
+    effective_budget: ResourceVector,
+    attempt_count: usize,
 }
 
 struct Session {
@@ -541,6 +571,7 @@ struct Session {
     last_heartbeat_seq: Option<u64>,
     /// Messages received since the last heartbeat, counting the next one.
     frames_since_heartbeat: u64,
+    last_dispatch_state: Option<DispatchState>,
 }
 
 impl Session {
@@ -561,11 +592,11 @@ impl Session {
     /// were placed on its own machine.
     async fn ownership(&mut self, attempt: &AttemptId) -> Ownership {
         if let Some(known) = self.owned.get(attempt) {
-            return *known;
+            return known.clone();
         }
         let id = attempt.clone();
         let ownership = match self.app.db(move |ledger| ledger.attempt(&id)).await {
-            Ok(record) if record.machine_id == *self.machine() => Ownership::Mine,
+            Ok(record) if record.machine_id == *self.machine() => Ownership::Mine(record.job_id),
             Ok(_) => Ownership::Foreign,
             Err(LedgerError::NotFound(_)) => Ownership::Unknown,
             Err(error) => {
@@ -577,7 +608,7 @@ impl Session {
         if self.owned.len() >= MAX_OWNERSHIP_CACHE {
             self.owned.clear();
         }
-        self.owned.insert(attempt.clone(), ownership);
+        self.owned.insert(attempt.clone(), ownership.clone());
         ownership
     }
 
@@ -665,6 +696,16 @@ impl Session {
                 .observe_pauses(&machine, &heartbeat.flags, &heartbeat.attempts, at)
                 .or(update)
         };
+        let adaptive_changed = adaptive_update.is_some();
+        let dispatch_state = DispatchState {
+            admitting: heartbeat.admitting,
+            flags: heartbeat.flags.clone(),
+            local_control: heartbeat.local_control,
+            effective_budget: heartbeat.effective_budget.clone(),
+            attempt_count: heartbeat.attempts.len(),
+        };
+        let dispatch_state_changed = self.last_dispatch_state.as_ref() != Some(&dispatch_state);
+        self.last_dispatch_state = Some(dispatch_state);
         let was_out_of_contact = lock(&self.app.out_of_contact).contains(&machine);
         let recorded = self
             .app
@@ -705,7 +746,7 @@ impl Session {
                 }
                 if outcome.events_emitted || was_out_of_contact {
                     self.app.changed();
-                } else {
+                } else if adaptive_changed || dispatch_state_changed {
                     self.app.kick_dispatch();
                 }
                 Flow::Continue
@@ -790,8 +831,8 @@ impl Session {
 
     async fn offer_reply(&mut self, attempt: AttemptRef, decision: OfferDecision) {
         let accepted = matches!(decision, OfferDecision::Accepted);
-        match self.ownership(&attempt.attempt_id).await {
-            Ownership::Mine => {}
+        let job_id = match self.ownership(&attempt.attempt_id).await {
+            Ownership::Mine(job_id) => job_id,
             Ownership::Foreign => {
                 warn!(attempt_id = %attempt.attempt_id, "offer reply for another machine's attempt dropped");
                 return;
@@ -805,25 +846,24 @@ impl Session {
                 }
                 return;
             }
-        }
+        };
         let reference = attempt.clone();
         // A refusal keeps the job off this machine before the requeue
         // commits; noted afterwards, a dispatch pass in between could offer
         // the job straight back to the machine that just declined it.
-        let setback = (!accepted).then(|| (self.app.clone(), self.machine().clone()));
+        if !accepted {
+            self.app.note_rejection(
+                &job_id,
+                self.machine(),
+                bella_scheduler::OfferSetback::Declined,
+            );
+        }
         let recorded = self
             .app
-            .db(move |ledger| {
-                let job_id = ledger.attempt(&reference.attempt_id)?.job_id;
-                if let Some((app, machine)) = &setback {
-                    app.note_rejection(&job_id, machine, bella_scheduler::OfferSetback::Declined);
-                }
-                let outcome = ledger.record_offer_reply(&reference, &decision)?;
-                Ok((outcome, job_id))
-            })
+            .db(move |ledger| ledger.record_offer_reply(&reference, &decision))
             .await;
         match recorded {
-            Ok((OfferReplyOutcome::Accepted, job_id)) => {
+            Ok(OfferReplyOutcome::Accepted) => {
                 info!(
                     %job_id,
                     attempt_id = %attempt.attempt_id,
@@ -832,7 +872,7 @@ impl Session {
                 );
                 self.send_start(&attempt, false).await;
             }
-            Ok((OfferReplyOutcome::Requeued, job_id)) => {
+            Ok(OfferReplyOutcome::Requeued) => {
                 info!(
                     %job_id,
                     attempt_id = %attempt.attempt_id,
@@ -841,7 +881,7 @@ impl Session {
                 );
                 self.app.changed();
             }
-            Ok((OfferReplyOutcome::AlreadyReleased, _)) => {}
+            Ok(OfferReplyOutcome::AlreadyReleased) => {}
             Err(error) => {
                 // Expired, revoked, cancelled or superseded: a late answer
                 // starts nothing.
@@ -909,13 +949,18 @@ impl Session {
                     }
                     CommandKind::Offer | CommandKind::Revoke => false,
                 };
-                if disagrees && lock(&self.app.forced_reconciles).insert(attempt.attempt_id.clone())
-                {
-                    return Flow::Close(format!(
-                        "the worker and the controller disagree about attempt {}; reconnect to \
-                         reconcile",
-                        attempt.attempt_id
-                    ));
+                if disagrees {
+                    let mut forced = lock(&self.app.forced_reconciles);
+                    if forced.len() >= MAX_OWNERSHIP_CACHE {
+                        forced.clear();
+                    }
+                    if forced.insert(attempt.attempt_id.clone()) {
+                        return Flow::Close(format!(
+                            "the worker and the controller disagree about attempt {}; reconnect to \
+                             reconcile",
+                            attempt.attempt_id
+                        ));
+                    }
                 }
                 Flow::Continue
             }
@@ -934,8 +979,8 @@ impl Session {
     async fn attempt_event(&mut self, event: AttemptEventMsg) {
         let attempt = event.attempt.clone();
         let seq = event.seq;
-        match self.ownership(&attempt.attempt_id).await {
-            Ownership::Mine => {}
+        let job_id = match self.ownership(&attempt.attempt_id).await {
+            Ownership::Mine(job_id) => job_id,
             Ownership::Foreign => {
                 warn!(attempt_id = %attempt.attempt_id, "event for another machine's attempt dropped");
                 return;
@@ -947,7 +992,7 @@ impl Session {
                 self.ack_events(&attempt, seq);
                 return;
             }
-        }
+        };
         let kind = event_name(&event.event);
         let released = matches!(event.event, AttemptEvent::Released { .. });
         let published = match &event.event {
@@ -958,7 +1003,6 @@ impl Session {
         let applied = self
             .app
             .db(move |ledger| {
-                let job_id = ledger.attempt(&event.attempt.attempt_id)?.job_id;
                 let missing_object = match &published {
                     Some(digest) => !app.store.contains(digest).unwrap_or(false),
                     None => false,
@@ -969,10 +1013,10 @@ impl Session {
                 } else {
                     None
                 };
-                Ok((job_id, missing_object, outcome, disposition))
+                Ok((missing_object, outcome, disposition))
             })
             .await;
-        let (job_id, missing_object, outcome, disposition) = match applied {
+        let (missing_object, outcome, disposition) = match applied {
             Ok(applied) => applied,
             Err(error) => {
                 warn!(%error, attempt_id = %attempt.attempt_id, seq, "event not applied");
@@ -1082,7 +1126,7 @@ impl Session {
             };
             let end = chunk.offset.saturating_add(decoded_len(&chunk.data_b64));
             match self.ownership(&chunk.attempt.attempt_id).await {
-                Ownership::Mine => {
+                Ownership::Mine(_) => {
                     owned_meta.push((reference, end));
                     owned_chunks.push(chunk);
                 }
@@ -1160,7 +1204,7 @@ impl Session {
         };
         let end = chunk.offset.saturating_add(decoded_len(&chunk.data_b64));
         match self.ownership(&chunk.attempt.attempt_id).await {
-            Ownership::Mine => {}
+            Ownership::Mine(_) => {}
             Ownership::Foreign => {
                 warn!(attempt_id = %chunk.attempt.attempt_id, "log for another machine's attempt dropped");
                 return;

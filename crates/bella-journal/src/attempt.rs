@@ -2,7 +2,8 @@
 //! state change in between.
 
 use crate::codec::{
-    from_db, from_json, from_text, opt_from_json, time_from_db, time_to_db, to_json, to_text,
+    from_db, from_json, from_text, local_attempt_state_str, opt_from_json, step_state_str,
+    time_from_db, time_to_db, to_json,
 };
 use crate::error::{JournalError, Result};
 use crate::tx::JournalTx;
@@ -15,7 +16,7 @@ use bella_core::resources::ResourceVector;
 use bella_core::{AttemptId, BootId, JobId, UnixMillis};
 use rusqlite::{Row, params};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// What [`JournalTx::hold_offer`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -230,10 +231,11 @@ const HEAD_SQL: &str = "SELECT generation, state, expires_at, authority, scope, 
      last_event_seq, acked_event_seq \
      FROM attempts WHERE attempt_id = ?1";
 
-const RECORD_COLUMNS: &str = "attempt_id, generation, job_id, boot_id, offer, reservation, state, \
-     authority, scope, stale_scope, workspace, outcome, usage, cancel_requested_at, \
-     cancel_reason, last_event_seq, acked_event_seq, created_at, updated_at, authorized_at, \
-     released_at";
+const RECORD_COLUMNS: &str = "a.attempt_id, a.generation, a.job_id, a.boot_id, \
+     COALESCE(NULLIF(ao.offer, ''), a.offer), a.reservation, a.state, \
+     a.authority, a.scope, a.stale_scope, a.workspace, a.outcome, a.usage, a.cancel_requested_at, \
+     a.cancel_reason, a.last_event_seq, a.acked_event_seq, a.created_at, a.updated_at, a.authorized_at, \
+     a.released_at";
 
 struct RawRecord {
     attempt_id: String,
@@ -378,7 +380,7 @@ impl JournalTx<'_> {
         state: LocalAttemptState,
         at: UnixMillis,
     ) -> Result<()> {
-        let name = to_text(&state, "attempt state")?;
+        let name = local_attempt_state_str(state);
         let at = time_to_db(at);
         let sql = if state == LocalAttemptState::Released {
             "UPDATE attempts SET state = ?2, updated_at = ?3, released_at = ?3 \
@@ -463,22 +465,25 @@ impl JournalTx<'_> {
         }
         let offer_json = to_json(offer, "offer")?;
         let reservation = to_json(&offer.reservation, "reservation")?;
-        let state = to_text(&LocalAttemptState::OfferHeld, "attempt state")?;
+        let state = local_attempt_state_str(LocalAttemptState::OfferHeld);
         self.exec(
             "INSERT INTO attempts (attempt_id, generation, job_id, boot_id, active_boot_id, \
              offer, reservation, expires_at, state, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?4, '', ?5, ?6, ?7, ?8, ?8)",
             params![
                 id.as_str(),
                 i64::from(offered),
                 offer.job_id.as_str(),
                 boot.as_str(),
-                offer_json,
                 reservation,
                 time_to_db(offer.expires_at),
                 state,
                 time_to_db(self.now),
             ],
+        )?;
+        self.exec(
+            "INSERT INTO attempt_offers (attempt_id, offer) VALUES (?1, ?2)",
+            params![id.as_str(), offer_json],
         )?;
         Ok(HoldOutcome::Held)
     }
@@ -521,15 +526,18 @@ impl JournalTx<'_> {
                         attempt: id.clone(),
                     });
                 }
-                let state = to_text(&LocalAttemptState::StartAuthorized, "attempt state")?;
+                let state = local_attempt_state_str(LocalAttemptState::StartAuthorized);
                 self.exec(
                     "UPDATE attempts SET state = ?2, authority = ?3, authorized_at = ?4, \
-                     updated_at = ?4 WHERE attempt_id = ?1",
+                     updated_at = ?4, authority_valid_until = ?5, authority_hard_deadline = ?6 \
+                     WHERE attempt_id = ?1",
                     params![
                         id.as_str(),
                         state,
                         to_json(&authority, "execution authority")?,
                         time_to_db(self.now),
+                        time_to_db(authority.valid_until),
+                        time_to_db(authority.hard_deadline),
                     ],
                 )?;
                 Ok(StartDecision::Fresh)
@@ -613,11 +621,13 @@ impl JournalTx<'_> {
             ..current
         };
         self.exec(
-            "UPDATE attempts SET authority = ?2, updated_at = ?3 WHERE attempt_id = ?1",
+            "UPDATE attempts SET authority = ?2, updated_at = ?3, authority_valid_until = ?4 \
+             WHERE attempt_id = ?1",
             params![
                 id.as_str(),
                 to_json(&renewed, "execution authority")?,
                 time_to_db(self.now),
+                time_to_db(renewed.valid_until),
             ],
         )?;
         Ok(renewed)
@@ -795,7 +805,7 @@ impl JournalTx<'_> {
                 state: head.state,
             });
         }
-        let name = to_text(&state, "step state")?;
+        let name = step_state_str(state);
         let current = self.one(
             "SELECT state, exit_code FROM attempt_steps WHERE attempt_id = ?1 AND step = ?2",
             params![attempt.as_str(), step],
@@ -909,42 +919,70 @@ impl JournalTx<'_> {
     }
 
     fn records(&self, filter: &str, id: Option<&AttemptId>) -> Result<Vec<AttemptRecord>> {
-        let sql = format!("SELECT {RECORD_COLUMNS} FROM attempts {filter} ORDER BY rowid");
+        let sql = format!(
+            "SELECT {RECORD_COLUMNS} FROM attempts a \
+             LEFT JOIN attempt_offers ao ON ao.attempt_id = a.attempt_id \
+             {filter} ORDER BY a.rowid"
+        );
         let raws = match id {
             Some(id) => self.all(&sql, params![id.as_str()], read_record)?,
             None => self.all(&sql, params![], read_record)?,
         };
-        raws.into_iter().map(|raw| self.decode(raw)).collect()
-    }
-
-    fn decode(&self, raw: RawRecord) -> Result<AttemptRecord> {
-        let attempt_id = attempt_id_from_db(&raw.attempt_id)?;
-        let steps = self
-            .all(
-                "SELECT step, state, exit_code, updated_at FROM attempt_steps \
+        if raws.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut steps_by_attempt: HashMap<String, BTreeMap<String, StepRecord>> = HashMap::new();
+        let step_rows = match id {
+            Some(id) => self.all(
+                "SELECT attempt_id, step, state, exit_code, updated_at FROM attempt_steps \
                  WHERE attempt_id = ?1 ORDER BY step",
-                params![attempt_id.as_str()],
+                params![id.as_str()],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, Option<i32>>(2)?,
-                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i32>>(3)?,
+                        row.get::<_, i64>(4)?,
                     ))
                 },
-            )?
-            .into_iter()
-            .map(|(step, state, exit_code, updated_at)| {
-                Ok((
-                    step,
-                    StepRecord {
-                        state: from_text(&state, "step state")?,
-                        exit_code,
-                        updated_at: time_from_db(updated_at, "step timestamp")?,
-                    },
-                ))
+            )?,
+            None => self.all(
+                "SELECT attempt_id, step, state, exit_code, updated_at FROM attempt_steps \
+                 ORDER BY attempt_id, step",
+                params![],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i32>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )?,
+        };
+        for (aid, step, state, exit_code, updated_at) in step_rows {
+            let entry = steps_by_attempt.entry(aid).or_default();
+            entry.insert(
+                step,
+                StepRecord {
+                    state: from_text(&state, "step state")?,
+                    exit_code,
+                    updated_at: time_from_db(updated_at, "step timestamp")?,
+                },
+            );
+        }
+        raws.into_iter()
+            .map(|raw| {
+                let steps = steps_by_attempt.remove(&raw.attempt_id).unwrap_or_default();
+                Self::decode(raw, steps)
             })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+            .collect()
+    }
+
+    fn decode(raw: RawRecord, steps: BTreeMap<String, StepRecord>) -> Result<AttemptRecord> {
+        let attempt_id = attempt_id_from_db(&raw.attempt_id)?;
         let cancel = match (raw.cancel_requested_at, raw.cancel_reason) {
             (Some(at), reason) => Some(CancelRequest {
                 requested_at: time_from_db(at, "cancel timestamp")?,
@@ -990,7 +1028,7 @@ impl JournalTx<'_> {
     /// One attempt, or `None` when the journal has no row for it.
     pub fn attempt(&self, attempt: &AttemptId) -> Result<Option<AttemptRecord>> {
         Ok(self
-            .records("WHERE attempt_id = ?1", Some(attempt))?
+            .records("WHERE a.attempt_id = ?1", Some(attempt))?
             .into_iter()
             .next())
     }
@@ -1003,7 +1041,7 @@ impl JournalTx<'_> {
 
     /// Every attempt that still holds resources, oldest first.
     pub fn active_attempts(&self) -> Result<Vec<AttemptRecord>> {
-        self.records("WHERE state != 'released'", None)
+        self.records("WHERE a.state != 'released'", None)
     }
 
     /// What this machine has promised to attempts: the sum of the

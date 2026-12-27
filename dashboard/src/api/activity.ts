@@ -6,6 +6,8 @@ import type { EventRecord } from './schemas';
 
 /** Events kept for the feed. */
 export const FEED_LENGTH = 50;
+/** Bound tracked active-job phases so long-lived sessions never leak memory. */
+const MAX_PHASES = 500;
 /**
  * How many sequence numbers before the newest one a job list reports the
  * first connection asks to have replayed, so the feed does not start empty.
@@ -75,7 +77,14 @@ export class ActivityLog {
       const generation = generationOf(event.data);
       if (phase !== undefined && generation !== null) {
         phases ??= new Map(this.snapshot.phases);
+        // Re-insert so recently updated jobs stay at the newest end.
+        phases.delete(job);
         phases.set(job, { phase, generation, at: event.at });
+        while (phases.size > MAX_PHASES) {
+          const oldest = phases.keys().next().value;
+          if (oldest === undefined) break;
+          phases.delete(oldest);
+        }
       }
     }
     if (fresh.length === 0 && phases === null) return;

@@ -172,10 +172,26 @@ pub(crate) fn build(
     worker_version: &str,
 ) -> Inventory {
     let os = bella_probe::os_info();
-    let executor = executor_info(data_dir, containment, &os);
     let path = data_dir.join(INVENTORY_FILE);
     let previous: Option<Inventory> = read_json(&path);
-    let inventory = bella_probe::inventory(worker_version, vec![executor], previous.as_ref());
+    let (executor, hardware, capabilities) = std::thread::scope(|scope| {
+        let exec_handle = scope.spawn(|| executor_info(data_dir, containment, &os));
+        let hw_handle = scope.spawn(bella_probe::hardware);
+        let caps = bella_probe::detect_capabilities(&bella_probe::ProbeOptions::default());
+        let executor = exec_handle
+            .join()
+            .unwrap_or_else(|_| executor_info(data_dir, containment, &os));
+        let hardware = hw_handle.join().unwrap_or_else(|_| bella_probe::hardware());
+        (executor, hardware, caps)
+    });
+    let inventory = bella_probe::assemble_inventory(
+        hardware,
+        os,
+        capabilities,
+        vec![executor],
+        worker_version,
+        previous.as_ref(),
+    );
     if previous.as_ref() != Some(&inventory) {
         write_json(&path, &inventory);
     }

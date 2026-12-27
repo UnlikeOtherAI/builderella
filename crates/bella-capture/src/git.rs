@@ -190,12 +190,19 @@ pub(crate) fn parse_index(output: &[u8]) -> Result<Vec<IndexEntry<'_>>, String> 
     for record in split_nul(output) {
         let bad = || format!("unexpected record `{}`", String::from_utf8_lossy(record));
         let tab = record.iter().position(|b| *b == b'\t').ok_or_else(bad)?;
-        let fields: Vec<&[u8]> = record[..tab].split(|b| *b == b' ').collect();
-        let (tag, mode) = match fields.as_slice() {
-            [tag, mode, _object, _stage] => (*tag, *mode),
-            [mode, _object, _stage] => (&b"H"[..], *mode),
-            _ => return Err(bad()),
+        let mut fields = record[..tab].split(|b| *b == b' ');
+        let f0 = fields.next().ok_or_else(bad)?;
+        let f1 = fields.next().ok_or_else(bad)?;
+        let f2 = fields.next().ok_or_else(bad)?;
+        let f3 = fields.next();
+        if fields.next().is_some() {
+            return Err(bad());
+        }
+        let (tag, mode) = match f3 {
+            Some(_stage) => (f0, f1),
+            None => (&b"H"[..], f0),
         };
+        let _ = f2;
         let mode = std::str::from_utf8(mode)
             .ok()
             .and_then(|m| u32::from_str_radix(m, 8).ok())
@@ -272,16 +279,31 @@ fn text(done: Finished) -> Option<String> {
 /// Where a working tree stood when it was captured. `dirty` covers the
 /// directory being captured, not the rest of the repository.
 pub(crate) fn provenance(dir: &Path, with_untracked: bool) -> Result<GitProvenance, CaptureError> {
-    let head = text(query(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?);
-    let branch = text(query(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])?);
     let untracked = if with_untracked {
         "--untracked-files=normal"
     } else {
         "--untracked-files=no"
     };
-    let status = run(dir, &["status", "--porcelain", "-z", untracked, "--", "."])?;
-    let remote_url = text(query(dir, &["config", "--get", "remote.origin.url"])?)
-        .map(|url| strip_credentials(&url));
+    let (head, branch, status, remote) = std::thread::scope(|scope| {
+        let h_head = scope.spawn(|| query(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]));
+        let h_branch = scope.spawn(|| query(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]));
+        let h_remote = scope.spawn(|| query(dir, &["config", "--get", "remote.origin.url"]));
+        let status = run(dir, &["status", "--porcelain", "-z", untracked, "--", "."]);
+        let head = h_head
+            .join()
+            .unwrap_or_else(|_| Err(unavailable(dir, io::Error::other("git thread panicked"))));
+        let branch = h_branch
+            .join()
+            .unwrap_or_else(|_| Err(unavailable(dir, io::Error::other("git thread panicked"))));
+        let remote = h_remote
+            .join()
+            .unwrap_or_else(|_| Err(unavailable(dir, io::Error::other("git thread panicked"))));
+        (head, branch, status, remote)
+    });
+    let head = text(head?);
+    let branch = text(branch?);
+    let status = status?;
+    let remote_url = text(remote?).map(|url| strip_credentials(&url));
     Ok(GitProvenance {
         head,
         branch,

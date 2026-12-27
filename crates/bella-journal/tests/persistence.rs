@@ -468,12 +468,16 @@ fn migrating_a_file_backed_journal_writes_a_pre_migration_backup() {
         let journal = open(&path, &clock);
         journal.observe_epoch(42).unwrap();
     }
-    // Simulate a journal saved at schema v1 (before the v2 indexes).
+    // Simulate a journal saved at schema v1 (before the v2 indexes and v3 columns/table).
     {
         let raw = rusqlite::Connection::open(&path).unwrap();
         raw.execute_batch(
             "DROP INDEX IF EXISTS attempts_active_state; \
              DROP INDEX IF EXISTS attempts_reportable; \
+             DROP INDEX IF EXISTS attempts_gc; \
+             DROP TABLE IF EXISTS attempt_offers; \
+             ALTER TABLE attempts DROP COLUMN authority_valid_until; \
+             ALTER TABLE attempts DROP COLUMN authority_hard_deadline; \
              PRAGMA user_version = 1;",
         )
         .unwrap();

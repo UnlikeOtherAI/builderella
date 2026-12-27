@@ -21,13 +21,15 @@ use crate::convert::{
 use crate::engine::Actor;
 use crate::error::{CloudError, Result};
 use crate::intent::{
-    self, Intent, IntentState, chain_attempts, get_intent, insert_event, live_resources,
+    self, Intent, IntentState, TrackedResource, chain_attempts, get_intent, insert_event,
+    live_resources,
 };
 use crate::provider::{PurchaseModel, Quote};
 use bella_core::api::Role;
 use bella_core::{CloudIntentId, ProjectId, UnixMillis};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 const MILLIS_PER_DAY: u64 = 86_400_000;
 
@@ -356,8 +358,8 @@ pub struct Budget {
     pub hourly_micros: u64,
 }
 
-struct MoneyRow {
-    hold: Hold,
+pub(crate) struct MoneyRow {
+    pub(crate) hold: Hold,
     estimate: Option<Accrued>,
     assumed_micros: u64,
     assumed_note: Option<String>,
@@ -370,14 +372,17 @@ const MONEY_COLUMNS: &str = "intent, currency, amount_micros, startup_micros, li
      estimate_assumptions, assumed_micros, assumed_note, actual_micros, actual_reported_at, \
      actual_final";
 
-fn money_from_row(row: &Row<'_>) -> rusqlite::Result<MoneyRow> {
-    let amount_micros = col_u64(row, 2)?;
-    let estimate = match (col_opt_u64(row, 14)?, col_opt_ms(row, 15)?) {
+fn money_from_row_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<MoneyRow> {
+    let amount_micros = col_u64(row, offset + 2)?;
+    let estimate = match (
+        col_opt_u64(row, offset + 14)?,
+        col_opt_ms(row, offset + 15)?,
+    ) {
         (Some(micros), Some(as_of)) => {
-            let text: Option<String> = row.get(16)?;
+            let text: Option<String> = row.get(offset + 16)?;
             let assumptions = match text {
                 Some(text) => serde_json::from_str(&text)
-                    .map_err(|e| crate::convert::bad_column(16, e.to_string()))?,
+                    .map_err(|e| crate::convert::bad_column(offset + 16, e.to_string()))?,
                 None => Vec::new(),
             };
             Some(Accrued {
@@ -388,46 +393,77 @@ fn money_from_row(row: &Row<'_>) -> rusqlite::Result<MoneyRow> {
         }
         _ => None,
     };
-    let actual = match (col_opt_u64(row, 19)?, col_opt_ms(row, 20)?) {
+    let actual = match (
+        col_opt_u64(row, offset + 19)?,
+        col_opt_ms(row, offset + 20)?,
+    ) {
         (Some(micros), Some(reported_at)) => Some(ActualCost {
             micros,
             reported_at,
-            is_final: row.get(21)?,
+            is_final: row.get(offset + 21)?,
         }),
         _ => None,
     };
     Ok(MoneyRow {
         hold: Hold {
-            intent: col_parsed(row, 0, |s| CloudIntentId::parse(s).ok())?,
-            currency: row.get(1)?,
+            intent: col_parsed(row, offset, |s| CloudIntentId::parse(s).ok())?,
+            currency: row.get(offset + 1)?,
             amount_micros,
             breakdown: HoldBreakdown {
-                startup_micros: col_u64(row, 3)?,
-                lifetime_micros: col_u64(row, 4)?,
-                minimum_micros: col_u64(row, 5)?,
-                retries_micros: col_u64(row, 6)?,
+                startup_micros: col_u64(row, offset + 3)?,
+                lifetime_micros: col_u64(row, offset + 4)?,
+                minimum_micros: col_u64(row, offset + 5)?,
+                retries_micros: col_u64(row, offset + 6)?,
                 total_micros: amount_micros,
             },
-            hourly_micros: col_u64(row, 7)?,
-            minimum_commitment_micros: col_u64(row, 8)?,
-            attempts_allowed: col_u32(row, 9)?,
-            quote_priced_at: col_ms(row, 10)?,
-            quote_assumptions: col_json(row, 11)?,
-            created_at: col_ms(row, 12)?,
-            released_at: col_opt_ms(row, 13)?,
+            hourly_micros: col_u64(row, offset + 7)?,
+            minimum_commitment_micros: col_u64(row, offset + 8)?,
+            attempts_allowed: col_u32(row, offset + 9)?,
+            quote_priced_at: col_ms(row, offset + 10)?,
+            quote_assumptions: col_json(row, offset + 11)?,
+            created_at: col_ms(row, offset + 12)?,
+            released_at: col_opt_ms(row, offset + 13)?,
         },
         estimate,
-        assumed_micros: col_u64(row, 17)?,
-        assumed_note: row.get(18)?,
+        assumed_micros: col_u64(row, offset + 17)?,
+        assumed_note: row.get(offset + 18)?,
         actual,
     })
 }
 
+fn money_from_row(row: &Row<'_>) -> rusqlite::Result<MoneyRow> {
+    money_from_row_at(row, 0)
+}
+
 fn money_row(conn: &Connection, id: &CloudIntentId) -> Result<Option<MoneyRow>> {
     let sql = format!("SELECT {MONEY_COLUMNS} FROM cloud_money WHERE intent = ?1");
-    Ok(conn
-        .query_row(&sql, [id.as_str()], money_from_row)
-        .optional()?)
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_row([id.as_str()], money_from_row).optional()?)
+}
+
+/// Batch-load money rows for all unsettled intentions of `provider`.
+pub(crate) fn money_rows_for_unsettled(
+    conn: &Connection,
+    provider: &str,
+) -> Result<HashMap<CloudIntentId, MoneyRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.intent, m.currency, m.amount_micros, m.startup_micros, m.lifetime_micros, \
+                m.minimum_micros, m.retries_micros, m.hourly_micros, m.minimum_commitment_micros, \
+                m.attempts_allowed, m.quote_priced_at, m.quote_assumptions, m.created_at, \
+                m.released_at, m.estimate_micros, m.estimate_at, m.estimate_assumptions, \
+                m.assumed_micros, m.assumed_note, m.actual_micros, m.actual_reported_at, \
+                m.actual_final \
+         FROM cloud_money m \
+         JOIN cloud_intents i ON i.id = m.intent \
+         WHERE i.provider = ?1 AND i.settled_at IS NULL",
+    )?;
+    let rows = stmt.query_map([provider], money_from_row)?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let mr = row?;
+        map.insert(mr.hold.intent.clone(), mr);
+    }
+    Ok(map)
 }
 
 /// The hold of an intention, released or not; `None` when it was never authorized.
@@ -567,7 +603,7 @@ pub fn allowances(conn: &Connection) -> Result<Vec<Allowance>> {
     let sql = format!(
         "SELECT {ALLOWANCE_COLUMNS} FROM cloud_allowances ORDER BY scope_kind, scope_id, period"
     );
-    let mut statement = conn.prepare(&sql)?;
+    let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map([], allowance_from_row)?;
     let mut found = Vec::new();
     for row in rows {
@@ -578,13 +614,18 @@ pub fn allowances(conn: &Connection) -> Result<Vec<Allowance>> {
 
 /// The allowances that apply to one project: the fleet's and its own.
 pub fn allowances_for(conn: &Connection, project: &ProjectId) -> Result<Vec<Allowance>> {
-    Ok(allowances(conn)?
-        .into_iter()
-        .filter(|allowance| match &allowance.scope {
-            Scope::Fleet => true,
-            Scope::Project(owner) => owner == project,
-        })
-        .collect())
+    let sql = format!(
+        "SELECT {ALLOWANCE_COLUMNS} FROM cloud_allowances \
+         WHERE scope_kind = 'fleet' OR (scope_kind = 'project' AND scope_id = ?1) \
+         ORDER BY scope_kind, scope_id, period"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let rows = statement.query_map([project.as_str()], allowance_from_row)?;
+    let mut found = Vec::new();
+    for row in rows {
+        found.push(row?);
+    }
+    Ok(found)
 }
 
 /// Create attempts permitted for one request of `project`: the smallest
@@ -611,16 +652,15 @@ pub fn purchase_permitted(
             .all(|allowance| allowance.allowed_purchase.contains(&purchase)))
 }
 
-fn accrued_for(
-    conn: &Connection,
+pub(crate) fn accrued_with_resources(
     intent: &Intent,
     row: Option<&MoneyRow>,
+    tracked: &[TrackedResource],
     now: UnixMillis,
 ) -> Result<Accrued> {
-    let tracked = intent::resources(conn, &intent.id)?;
     let mut micros = 0u64;
     let mut assumptions = Vec::new();
-    for resource in &tracked {
+    for resource in tracked {
         let end = resource.gone_at.unwrap_or(now);
         let millis = end.0.saturating_sub(resource.created_at.0);
         let cost = prorate_up(resource.hourly_micros, millis).ok_or(CloudError::AmountOverflow)?;
@@ -670,6 +710,16 @@ fn accrued_for(
     })
 }
 
+fn accrued_for(
+    conn: &Connection,
+    intent: &Intent,
+    row: Option<&MoneyRow>,
+    now: UnixMillis,
+) -> Result<Accrued> {
+    let tracked = intent::resources(conn, &intent.id)?;
+    accrued_with_resources(intent, row, &tracked, now)
+}
+
 /// The accrued estimate of an intention as of `now`.
 ///
 /// It is this crate's own arithmetic, not a bill: tracked resource time at
@@ -697,6 +747,182 @@ pub fn money(conn: &Connection, id: &CloudIntentId, now: UnixMillis) -> Result<M
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct OpenStanding {
+    held_micros: u64,
+    hourly_micros: u64,
+    active: u32,
+    pending: u32,
+}
+
+fn open_standing(conn: &Connection, scope: &Scope, now: UnixMillis) -> Result<OpenStanding> {
+    let project = match scope {
+        Scope::Fleet => None,
+        Scope::Project(p) => Some(p.as_str()),
+    };
+    let intent_cols = "i.id, i.provider, i.fleet, i.project, i.job, i.covers, i.chain, \
+        i.retry_of, i.preset, i.region, i.purchase, i.image, i.lifetime_secs, i.expires_at, \
+        i.requested_by, i.mode, i.priority, i.escalated, i.state, i.state_since, i.reason, \
+        i.failure, i.bootstrap_hash, i.bootstrap_used_at, i.create_attempts, i.last_create_at, \
+        i.create_uncertain, i.resources_seen, i.cancel_requested_at, i.settled_at, \
+        i.created_at, i.updated_at";
+    let money_cols = "m.intent, m.currency, m.amount_micros, m.startup_micros, m.lifetime_micros, \
+        m.minimum_micros, m.retries_micros, m.hourly_micros, m.minimum_commitment_micros, \
+        m.attempts_allowed, m.quote_priced_at, m.quote_assumptions, m.created_at, m.released_at, \
+        m.estimate_micros, m.estimate_at, m.estimate_assumptions, m.assumed_micros, \
+        m.assumed_note, m.actual_micros, m.actual_reported_at, m.actual_final";
+
+    let mut pairs: Vec<(Intent, MoneyRow)> = Vec::new();
+    match project {
+        None => {
+            let sql = format!(
+                "SELECT {intent_cols}, {money_cols} \
+                 FROM cloud_money m JOIN cloud_intents i ON i.id = m.intent \
+                 WHERE m.released_at IS NULL ORDER BY i.rowid"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map([], |row| {
+                Ok((intent::intent_from_row(row)?, money_from_row_at(row, 32)?))
+            })?;
+            for row in rows {
+                pairs.push(row?);
+            }
+        }
+        Some(project) => {
+            let sql = format!(
+                "SELECT {intent_cols}, {money_cols} \
+                 FROM cloud_money m JOIN cloud_intents i ON i.id = m.intent \
+                 WHERE m.released_at IS NULL AND i.project = ?1 ORDER BY i.rowid"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map([project], |row| {
+                Ok((intent::intent_from_row(row)?, money_from_row_at(row, 32)?))
+            })?;
+            for row in rows {
+                pairs.push(row?);
+            }
+        }
+    }
+
+    let resources_by_intent = if pairs.is_empty() {
+        HashMap::new()
+    } else {
+        intent::resources_for_open_holds(conn, project)?
+    };
+    let mut held_micros = 0u64;
+    let mut hourly_micros = 0u64;
+    let mut active = 0u32;
+    for (intent, row) in &pairs {
+        let tracked = resources_by_intent
+            .get(&intent.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let accrued = accrued_with_resources(intent, Some(row), tracked, now)?;
+        held_micros = add(held_micros, row.hold.amount_micros.max(accrued.micros))?;
+        hourly_micros = add(hourly_micros, row.hold.hourly_micros)?;
+        active = active.saturating_add(1);
+    }
+
+    let pending: i64 = match project {
+        None => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT COUNT(*) FROM cloud_intents \
+                 WHERE state IN ('authorized', 'provisioning', 'unknown', 'bootstrapping')",
+            )?;
+            stmt.query_row([], |row| row.get(0))?
+        }
+        Some(project) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT COUNT(*) FROM cloud_intents \
+                 WHERE project = ?1 \
+                   AND state IN ('authorized', 'provisioning', 'unknown', 'bootstrapping')",
+            )?;
+            stmt.query_row([project], |row| row.get(0))?
+        }
+    };
+    Ok(OpenStanding {
+        held_micros,
+        hourly_micros,
+        active,
+        pending: u32::try_from(pending).unwrap_or(u32::MAX),
+    })
+}
+
+fn settled_spend(
+    conn: &Connection,
+    scope: &Scope,
+    window_start: UnixMillis,
+    window_end: UnixMillis,
+) -> Result<u64> {
+    let map_row = |row: &Row<'_>| -> rusqlite::Result<u64> {
+        let estimate = col_opt_u64(row, 0)?.unwrap_or(0);
+        let actual = col_opt_u64(row, 1)?;
+        let is_final: bool = row.get(2)?;
+        Ok(match actual {
+            Some(actual) if is_final => actual,
+            Some(actual) => actual.max(estimate),
+            None => estimate,
+        })
+    };
+    let mut spent_micros = 0u64;
+    match scope {
+        Scope::Fleet => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.estimate_micros, m.actual_micros, m.actual_final \
+                 FROM cloud_money m \
+                 WHERE m.released_at IS NOT NULL AND m.released_at >= ?1 AND m.released_at < ?2",
+            )?;
+            let rows = stmt.query_map(params![ms(window_start)?, ms(window_end)?], map_row)?;
+            for row in rows {
+                spent_micros = add(spent_micros, row?)?;
+            }
+        }
+        Scope::Project(project) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.estimate_micros, m.actual_micros, m.actual_final \
+                 FROM cloud_money m JOIN cloud_intents i ON i.id = m.intent \
+                 WHERE m.released_at IS NOT NULL AND m.released_at >= ?2 AND m.released_at < ?3 \
+                   AND i.project = ?1",
+            )?;
+            let rows = stmt.query_map(
+                params![project.as_str(), ms(window_start)?, ms(window_end)?],
+                map_row,
+            )?;
+            for row in rows {
+                spent_micros = add(spent_micros, row?)?;
+            }
+        }
+    }
+    Ok(spent_micros)
+}
+
+fn budget_with_open(
+    conn: &Connection,
+    allowance: &Allowance,
+    open: OpenStanding,
+    now: UnixMillis,
+) -> Result<Budget> {
+    let (window_start, window_end) = period_window(allowance.period, now);
+    let spent_micros = settled_spend(conn, &allowance.scope, window_start, window_end)?;
+    Ok(Budget {
+        scope: allowance.scope.clone(),
+        period: allowance.period,
+        currency: allowance.currency.clone(),
+        limit_micros: allowance.limit_micros,
+        held_micros: open.held_micros,
+        spent_micros,
+        available_micros: allowance
+            .limit_micros
+            .saturating_sub(open.held_micros)
+            .saturating_sub(spent_micros),
+        window_start,
+        window_end,
+        active: open.active,
+        pending: open.pending,
+        hourly_micros: open.hourly_micros,
+    })
+}
+
 /// How `allowance` stands at `now`.
 ///
 /// An outstanding hold counts as the larger of the hold and the intention's
@@ -705,83 +931,29 @@ pub fn money(conn: &Connection, id: &CloudIntentId, now: UnixMillis) -> Result<M
 /// when there is one, otherwise the larger of the estimate and whatever the
 /// provider has reported so far.
 pub fn budget(conn: &Connection, allowance: &Allowance, now: UnixMillis) -> Result<Budget> {
-    let (window_start, window_end) = period_window(allowance.period, now);
-    let project = allowance.scope.project_key();
+    let open = open_standing(conn, &allowance.scope, now)?;
+    budget_with_open(conn, allowance, open, now)
+}
 
-    let mut statement = conn.prepare(
-        "SELECT i.id FROM cloud_money m JOIN cloud_intents i ON i.id = m.intent \
-         WHERE m.released_at IS NULL AND (?1 = '' OR i.project = ?1) ORDER BY i.rowid",
-    )?;
-    let rows = statement.query_map([project], |row| {
-        col_parsed(row, 0, |s| CloudIntentId::parse(s).ok())
-    })?;
-    let mut outstanding = Vec::new();
-    for row in rows {
-        outstanding.push(row?);
+pub(crate) fn budgets_for_all(
+    conn: &Connection,
+    allowances: &[Allowance],
+    now: UnixMillis,
+) -> Result<Vec<Budget>> {
+    let mut cached_open: HashMap<Scope, OpenStanding> = HashMap::new();
+    let mut budgets = Vec::with_capacity(allowances.len());
+    for allowance in allowances {
+        let open = match cached_open.get(&allowance.scope) {
+            Some(&open) => open,
+            None => {
+                let open = open_standing(conn, &allowance.scope, now)?;
+                cached_open.insert(allowance.scope.clone(), open);
+                open
+            }
+        };
+        budgets.push(budget_with_open(conn, allowance, open, now)?);
     }
-
-    let mut held_micros = 0u64;
-    let mut hourly_micros = 0u64;
-    let mut active = 0u32;
-    for id in &outstanding {
-        let intent = get_intent(conn, id)?;
-        let row = money_row(conn, id)?
-            .ok_or_else(|| CloudError::Corrupt(format!("hold of {id} disappeared")))?;
-        let accrued = accrued_for(conn, &intent, Some(&row), now)?;
-        held_micros = add(held_micros, row.hold.amount_micros.max(accrued.micros))?;
-        hourly_micros = add(hourly_micros, row.hold.hourly_micros)?;
-        active = active.saturating_add(1);
-    }
-
-    let pending: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM cloud_intents i WHERE (?1 = '' OR i.project = ?1) \
-         AND i.state IN ('authorized', 'provisioning', 'unknown', 'bootstrapping')",
-        [project],
-        |row| row.get(0),
-    )?;
-    let pending = u32::try_from(pending).unwrap_or(u32::MAX);
-
-    let mut statement = conn.prepare(
-        "SELECT m.estimate_micros, m.actual_micros, m.actual_final \
-         FROM cloud_money m JOIN cloud_intents i ON i.id = m.intent \
-         WHERE m.released_at IS NOT NULL AND m.released_at >= ?2 AND m.released_at < ?3 \
-         AND (?1 = '' OR i.project = ?1)",
-    )?;
-    let rows = statement.query_map(
-        params![project, ms(window_start)?, ms(window_end)?],
-        |row| {
-            let estimate = col_opt_u64(row, 0)?.unwrap_or(0);
-            let actual = col_opt_u64(row, 1)?;
-            let is_final: bool = row.get(2)?;
-            Ok(match actual {
-                Some(actual) if is_final => actual,
-                Some(actual) => actual.max(estimate),
-                None => estimate,
-            })
-        },
-    )?;
-    let mut spent_micros = 0u64;
-    for row in rows {
-        spent_micros = add(spent_micros, row?)?;
-    }
-
-    Ok(Budget {
-        scope: allowance.scope.clone(),
-        period: allowance.period,
-        currency: allowance.currency.clone(),
-        limit_micros: allowance.limit_micros,
-        held_micros,
-        spent_micros,
-        available_micros: allowance
-            .limit_micros
-            .saturating_sub(held_micros)
-            .saturating_sub(spent_micros),
-        window_start,
-        window_end,
-        active,
-        pending,
-        hourly_micros,
-    })
+    Ok(budgets)
 }
 
 /// What an admission check needs to know about the request.
@@ -867,6 +1039,7 @@ pub fn check_admission(
     )
     .ok_or(Denial::AmountOverflow)?;
 
+    let mut cached_open: HashMap<Scope, OpenStanding> = HashMap::new();
     for allowance in &applicable {
         let scope = allowance.scope.kind();
         if allowance.currency != quote.currency {
@@ -914,7 +1087,15 @@ pub fn check_admission(
             }
             .into());
         }
-        let standing = budget(conn, allowance, now)?;
+        let open = match cached_open.get(&allowance.scope) {
+            Some(&open) => open,
+            None => {
+                let open = open_standing(conn, &allowance.scope, now)?;
+                cached_open.insert(allowance.scope.clone(), open);
+                open
+            }
+        };
+        let standing = budget_with_open(conn, allowance, open, now)?;
         let would_be_micros = standing
             .hourly_micros
             .checked_add(quote.hourly_micros)

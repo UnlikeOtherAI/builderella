@@ -9,12 +9,26 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// Linux needs no per-sampler state.
-pub(crate) struct SamplerState;
+/// Reusable scratch buffer for `/proc` reads.
+pub(crate) struct SamplerState {
+    buf: String,
+}
 
 impl SamplerState {
     pub fn new() -> Self {
-        SamplerState
+        SamplerState {
+            buf: String::with_capacity(4096),
+        }
+    }
+
+    fn read_into(&mut self, path: &str) -> Option<&str> {
+        use std::io::Read;
+        self.buf.clear();
+        std::fs::File::open(path)
+            .ok()?
+            .read_to_string(&mut self.buf)
+            .ok()?;
+        Some(self.buf.as_str())
     }
 }
 
@@ -30,8 +44,8 @@ fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
     (!line.is_empty()).then(|| line.to_string())
 }
 
-pub(crate) fn cpu_times(_state: &mut SamplerState) -> Option<CpuTimes> {
-    osparse::proc_stat_cpu(&read("/proc/stat")?)
+pub(crate) fn cpu_times(state: &mut SamplerState) -> Option<CpuTimes> {
+    osparse::proc_stat_cpu(state.read_into("/proc/stat")?)
 }
 
 /// CPUs the kernel accounts in `/proc/stat`. Unlike

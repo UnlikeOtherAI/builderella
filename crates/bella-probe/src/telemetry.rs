@@ -242,11 +242,9 @@ impl Sampler {
         let memory = sys::os::memory();
         let (pressure, pressure_origin) = sys::os::pressure(&self.state, memory.as_ref());
         let disk = self.disk_usage();
-        let slow = self.slow_readings(now);
-        let thermal = [sys::os::thermal_fast(&self.state), slow.thermal]
-            .into_iter()
-            .flatten()
-            .max();
+        let thermal_fast = sys::os::thermal_fast(&self.state);
+        let slow = self.slow_readings(now, thermal_fast.is_some());
+        let thermal = [thermal_fast, slow.thermal].into_iter().flatten().max();
 
         let measured_if = |present: bool| {
             if present {
@@ -294,7 +292,7 @@ impl Sampler {
         self.work_dir.ancestors().find_map(sys::os::disk_usage)
     }
 
-    fn slow_readings(&mut self, now: Instant) -> SlowReadings {
+    fn slow_readings(&mut self, now: Instant, has_fast_thermal: bool) -> SlowReadings {
         match self.slow {
             Some(cached) if now.saturating_duration_since(cached.taken) < Self::SLOW_REFRESH => {
                 cached
@@ -303,7 +301,11 @@ impl Sampler {
                 let fresh = SlowReadings {
                     taken: now,
                     power: sys::os::power(),
-                    thermal: sys::os::thermal_slow(),
+                    thermal: if has_fast_thermal {
+                        None
+                    } else {
+                        sys::os::thermal_slow()
+                    },
                 };
                 self.slow = Some(fresh);
                 fresh

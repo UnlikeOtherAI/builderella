@@ -37,7 +37,10 @@ pub(crate) struct OwnedRuntime {
 impl OwnedRuntime {
     fn new() -> Result<Self, ClientError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(1)
+            .max_blocking_threads(4)
+            .thread_keep_alive(std::time::Duration::from_secs(5))
+            .thread_stack_size(512 * 1024)
             .thread_name("bella-client")
             .enable_io()
             .enable_time()
@@ -156,6 +159,34 @@ impl BlockingClient {
         future: impl Future<Output = Result<T, ClientError>>,
     ) -> Result<T, ClientError> {
         self.runtime.block_on(future)?
+    }
+
+    /// Long-poll a job up to `query.timeout_ms`, aborting within ~100 ms if
+    /// `abandoned()` returns `true` (returning `Ok(None)` without cancelling
+    /// the job). Avoids slicing a long wait into dozens of short HTTP polls.
+    pub fn wait_job_cancellable(
+        &self,
+        id: &JobId,
+        query: &WaitQuery,
+        abandoned: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<WaitResponse>, ClientError> {
+        let fut = self.client.wait_job(id, query);
+        self.runtime.block_on(async move {
+            tokio::pin!(fut);
+            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(100));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut fut => return res.map(Some),
+                    _ = ticker.tick() => {
+                        if abandoned() {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        })?
     }
 }
 

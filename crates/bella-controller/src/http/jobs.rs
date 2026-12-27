@@ -196,12 +196,16 @@ pub(crate) async fn submit(
     };
     validate_project_name(&request.project)?;
     validate_spec(&request.spec)?;
-    // Held so that a garbage collection cannot remove the snapshot's
-    // objects between the check below and the job that makes them live.
-    let _no_collection = app.gc_gate.read().await;
+    // Held only while verifying snapshot completeness and committing the job,
+    // so post-submit warning/hint queries never block garbage collection.
+    let no_collection = app.gc_gate.read().await;
+    let has_build_imports = request
+        .build
+        .as_ref()
+        .is_some_and(|b| !b.imports.is_empty());
     let submitter = principal.id.clone();
     let thresholds = app.tuning.warnings;
-    let view = app
+    let (mut view, reason, spec) = app
         .blocking(move |app| {
             let policy = project_policy(app, &request.project)?;
             apply_project_policy(&mut request.spec, &policy, &request.project)?;
@@ -220,43 +224,44 @@ pub(crate) async fn submit(
             job.snapshot_windows_incompatible = meta.windows_incompatible;
             job.snapshot_case_sensitive_only = meta.case_sensitive_only;
             job.snapshot_has_symlinks = meta.has_symlinks;
-            let dependencies = if request.spec.compatibility.requires.is_empty() {
-                Vec::new()
+            let (dependencies, reason) = if request.spec.compatibility.requires.is_empty() {
+                (Vec::new(), bella_scheduler::placement_reason(&state, &job))
             } else {
-                bella_scheduler::dependency_warnings(&state, &job)
+                bella_scheduler::dependency_warnings_and_placement_reason(&state, &job)
             };
-            // What the first scheduling pass would say, told now.
-            let reason = bella_scheduler::placement_reason(&state, &job);
-            let mut view = app.ledger.submit_with_warnings(
+            // Persist the initial queue reason in the same durable transaction
+            // so `POST /jobs` pays 1 fsync instead of 2.
+            let initial_reason = if has_build_imports {
+                None
+            } else {
+                reason.as_ref()
+            };
+            let view = app.ledger.submit_with_warnings_and_reason(
                 &submitter,
                 key.as_deref(),
                 &request,
                 &dependencies,
+                initial_reason,
             )?;
-            // Persist the initial queue reason for newly queued jobs so an
-            // immediate `GET /jobs` or `GET /queue` sees warnings before the
-            // async dispatch loop finishes its next pass.
-            if view.phase == JobPhase::Queued
-                && view.queue_reason.is_none()
-                && let Some(ref initial_reason) = reason
-                && app
-                    .ledger
-                    .set_queue_reason(&view.id, initial_reason)
-                    .unwrap_or(false)
-            {
-                view.queue_reason = Some(initial_reason.clone());
-            }
+            Ok((view, reason, request.spec))
+        })
+        .await?;
+    drop(no_collection);
+    if has_build_imports {
+        app.note_pending_build();
+    }
+    let view = app
+        .blocking(move |app| {
             let now = app.now();
             view.warnings = warnings::for_job(&view, reason.as_ref(), now, &thresholds);
             if view.submission == Some(SubmissionKind::Created) {
                 view.warnings.extend(app.ledger.repeated_failure(&view.id)?);
             }
-            view.warnings.extend(warnings::fleet(
-                &app.ledger,
-                Some(&view.id),
-                now,
-                &thresholds,
-            )?);
+            let queued = app.ledger.queued_warning_summaries()?;
+            let machines = app.ledger.machine_views()?;
+            let (fleet_warnings, backlog_hints) =
+                warnings::for_fleet_summaries(&queued, &machines, Some(&view.id), now, &thresholds);
+            view.warnings.extend(fleet_warnings);
             optimize::annotate_job(&mut view, now);
             if view.current_attempt().is_none()
                 && !matches!(
@@ -266,20 +271,10 @@ pub(crate) async fn submit(
                             | bella_core::api::SubmissionKind::JoinedRunning
                     )
                 )
-                && let Ok(history) = app
-                    .ledger
-                    .utilization_history(&view.project_id, &request.spec)
+                && let Ok(history) = app.ledger.utilization_history(&view.project_id, &spec)
             {
                 optimize::annotate_submit_history(&mut view, &history);
             }
-            let queued_views: Vec<JobView> = app
-                .ledger
-                .queue_view()?
-                .entries
-                .into_iter()
-                .map(|entry| entry.job)
-                .collect();
-            let (backlog_hints, _) = optimize::queue_backlog(&queued_views, now);
             for hint in backlog_hints {
                 if hint.title.contains(&view.project_name) {
                     view.optimization_hints.push(hint);
@@ -318,14 +313,26 @@ pub(crate) async fn list(
     Ok(Json(jobs))
 }
 
+fn session_header(headers: &HeaderMap) -> Option<SessionId> {
+    headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+fn mark_seen_sync(ledger: &bella_ledger::Ledger, session: Option<&SessionId>, job: &JobId) {
+    let Some(session) = session else { return };
+    if let Err(error) = ledger.result_seen(job, session) {
+        warn!(%error, job_id = %job, "not recorded that the result was read");
+    }
+}
+
 /// The session a request names was given the job's result, if it has one:
 /// there is no need to send it a message about it.
 async fn seen(app: &App, headers: &HeaderMap, job: &JobId) {
-    let session: Option<SessionId> = headers
-        .get(SESSION_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok());
-    let Some(session) = session else { return };
+    let Some(session) = session_header(headers) else {
+        return;
+    };
     let id = job.clone();
     if let Err(error) = app
         .db(move |ledger| ledger.result_seen(&id, &session))
@@ -343,14 +350,32 @@ pub(crate) async fn show(
     headers: HeaderMap,
 ) -> ApiResult<Json<JobView>> {
     let id: JobId = parse_id(&id)?;
-    let mut job = app.db(move |ledger| ledger.job(&id)).await?;
-    if job.outcome.is_some() {
-        seen(&app, &headers, &job.id).await;
-    }
+    let session = session_header(&headers);
+    let mut job = app
+        .db(move |ledger| {
+            let job = ledger.job(&id)?;
+            if job.outcome.is_some() {
+                mark_seen_sync(ledger, session.as_ref(), &job.id);
+            }
+            Ok(job)
+        })
+        .await?;
     let now = app.now();
     warnings::annotate(&mut job, now, &app.tuning.warnings);
     optimize::annotate_job(&mut job, now);
     Ok(Json(job))
+}
+
+fn event_can_settle_job(kind: &str) -> bool {
+    matches!(
+        kind,
+        "job.finished"
+            | "job.quarantined"
+            | "job.cancel_requested"
+            | "attempt.exited"
+            | "attempt.released"
+            | "attempt.quarantined"
+    )
 }
 
 /// `GET /jobs/{id}/wait`: hold the request until the job has an event newer
@@ -370,7 +395,7 @@ pub(crate) async fn wait(
         .min(app.tuning.max_wait);
     let deadline = tokio::time::Instant::now() + limit;
     // Subscribed before the job is read, so no event falls between the two.
-    let mut events = app.events.subscribe();
+    let mut events = app.subscribe_events();
     loop {
         let wanted = id.clone();
         let mut job = app.db(move |ledger| ledger.job(&wanted)).await?;
@@ -390,6 +415,7 @@ pub(crate) async fn wait(
                 timed_out: false,
             }));
         }
+        let wait_for_any_event = query.after_event.is_some();
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => {
@@ -399,7 +425,12 @@ pub(crate) async fn wait(
                     return Ok(Json(WaitResponse { job, timed_out: true }));
                 }
                 received = events.recv() => match received {
-                    Ok(event) if event.record.job_id.as_ref() == Some(&id) => break,
+                    Ok(event)
+                        if event.record.job_id.as_ref() == Some(&id)
+                            && (wait_for_any_event || event_can_settle_job(&event.record.kind)) =>
+                    {
+                        break;
+                    }
                     Ok(_) => {}
                     // Too far behind to know what was missed: look again.
                     Err(RecvError::Lagged(_)) => break,
@@ -525,9 +556,13 @@ pub(crate) async fn logs(
     ApiQuery(query): ApiQuery<LogQuery>,
 ) -> ApiResult<Json<LogPage>> {
     let id: JobId = parse_id(&id)?;
-    seen(&app, &headers, &id).await;
+    let session = session_header(&headers);
     Ok(Json(
-        app.db(move |ledger| ledger.read_logs(&id, &query)).await?,
+        app.db(move |ledger| {
+            mark_seen_sync(ledger, session.as_ref(), &id);
+            ledger.read_logs(&id, &query)
+        })
+        .await?,
     ))
 }
 
@@ -540,9 +575,13 @@ pub(crate) async fn evidence(
     headers: HeaderMap,
 ) -> ApiResult<Json<FailureEvidence>> {
     let id: JobId = parse_id(&id)?;
-    seen(&app, &headers, &id).await;
+    let session = session_header(&headers);
     Ok(Json(
-        app.db(move |ledger| ledger.failure_evidence(&id)).await?,
+        app.db(move |ledger| {
+            mark_seen_sync(ledger, session.as_ref(), &id);
+            ledger.failure_evidence(&id)
+        })
+        .await?,
     ))
 }
 
@@ -699,14 +738,8 @@ pub(crate) async fn explain(
                     )
                 });
             let mut sug = suggestions(reason.code);
-            let queued_views: Vec<JobView> = app
-                .ledger
-                .queue_view()?
-                .entries
-                .into_iter()
-                .map(|entry| entry.job)
-                .collect();
-            let (backlog_hints, _) = optimize::queue_backlog(&queued_views, app.now());
+            let queued = app.ledger.queued_warning_summaries()?;
+            let (backlog_hints, _) = optimize::queue_backlog_items(&queued, app.now());
             for hint in backlog_hints {
                 if hint.title.contains(&job.project_name) {
                     sug.push(hint.line());

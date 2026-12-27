@@ -1,11 +1,12 @@
 //! Stable identifiers. Paths, hostnames and account names are labels and
 //! never stand in for these.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as _, Sha256};
 use std::fmt;
 use std::io;
 use std::str::FromStr;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IdError {
@@ -17,45 +18,105 @@ pub enum IdError {
     BadDigest(String),
 }
 
+#[inline]
+fn is_lower_hex(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 macro_rules! id_type {
     ($(#[$meta:meta])* $name:ident, $prefix:literal) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-        #[serde(try_from = "String", into = "String")]
-        pub struct $name(String);
+        #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name([u8; $prefix.len() + 1 + 32]);
 
         impl $name {
             pub const PREFIX: &'static str = $prefix;
+            const LEN: usize = $prefix.len() + 1 + 32;
+
+            #[inline]
+            fn from_hex_bytes(hex_src: &[u8; 16]) -> Self {
+                let mut buf = [0u8; Self::LEN];
+                let p = $prefix.as_bytes();
+                buf[..p.len()].copy_from_slice(p);
+                buf[p.len()] = b'_';
+                let _ = hex::encode_to_slice(hex_src, &mut buf[p.len() + 1..]);
+                Self(buf)
+            }
 
             /// A new time-ordered identifier.
             pub fn generate() -> Self {
-                Self(format!("{}_{}", $prefix, uuid::Uuid::now_v7().simple()))
+                Self::from_hex_bytes(uuid::Uuid::now_v7().as_bytes())
             }
 
             /// A stable identifier derived from `seed`: the same seed always
             /// gives the same id.
             pub fn derive(seed: &[u8]) -> Self {
-                let hash = hex::encode(Sha256::digest(seed));
-                Self(format!("{}_{}", $prefix, &hash[..32]))
+                let hash = Sha256::digest(seed);
+                let mut half = [0u8; 16];
+                half.copy_from_slice(&hash[..16]);
+                Self::from_hex_bytes(&half)
             }
 
             pub fn parse(s: &str) -> Result<Self, IdError> {
                 let rest = s
                     .strip_prefix(concat!($prefix, "_"))
-                    .ok_or_else(|| IdError::WrongPrefix { expected: $prefix, got: s.to_string() })?;
-                let ok = rest.len() == 32
-                    && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-                if ok { Ok(Self(s.to_string())) } else { Err(IdError::Malformed(s.to_string())) }
+                    .ok_or_else(|| IdError::WrongPrefix {
+                        expected: $prefix,
+                        got: s.to_string(),
+                    })?;
+                if rest.len() == 32 && is_lower_hex(rest.as_bytes()) {
+                    let mut buf = [0u8; Self::LEN];
+                    buf.copy_from_slice(s.as_bytes());
+                    Ok(Self(buf))
+                } else {
+                    Err(IdError::Malformed(s.to_string()))
+                }
             }
 
+            #[inline]
             pub fn as_str(&self) -> &str {
-                &self.0
+                // Every constructor guarantees pure ASCII bytes.
+                std::str::from_utf8(&self.0).unwrap_or("")
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_tuple(stringify!($name))
+                    .field(&self.as_str())
+                    .finish()
             }
         }
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.0)
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct IdVisitor;
+                impl serde::de::Visitor<'_> for IdVisitor {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        write!(f, "a {} identifier string", stringify!($name))
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        $name::parse(v).map_err(E::custom)
+                    }
+                }
+                deserializer.deserialize_str(IdVisitor)
             }
         }
 
@@ -75,7 +136,7 @@ macro_rules! id_type {
 
         impl From<$name> for String {
             fn from(id: $name) -> String {
-                id.0
+                id.as_str().to_string()
             }
         }
     };
@@ -148,44 +209,83 @@ id_type!(
 );
 
 /// SHA-256 content digest, lowercase hex.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Digest(String);
+///
+/// Backed by `Arc<[u8; 64]>` so every `Digest` and `SnapshotId` is an 8-byte
+/// thin pointer: `Clone` is an atomic refcount bump with zero heap allocation,
+/// `Entry::File` in large manifests saves 56 bytes per file, and `StoreError`
+/// stays compact (32 bytes).
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Digest(Arc<[u8; 64]>);
 
 impl Digest {
     pub fn parse(s: &str) -> Result<Self, IdError> {
-        let ok = s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if ok {
-            Ok(Self(s.to_string()))
+        if s.len() == 64 && is_lower_hex(s.as_bytes()) {
+            let mut buf = [0u8; 64];
+            buf.copy_from_slice(s.as_bytes());
+            Ok(Self(Arc::new(buf)))
         } else {
             Err(IdError::BadDigest(s.to_string()))
         }
     }
 
     pub fn of_bytes(bytes: &[u8]) -> Self {
-        Self(hex::encode(Sha256::digest(bytes)))
+        let mut buf = [0u8; 64];
+        let _ = hex::encode_to_slice(Sha256::digest(bytes), &mut buf);
+        Self(Arc::new(buf))
     }
 
+    #[inline]
     pub fn as_str(&self) -> &str {
-        &self.0
+        // Every constructor guarantees pure ASCII hex bytes.
+        std::str::from_utf8(self.0.as_slice()).unwrap_or("")
     }
 
     /// First two hex characters, used as a fan-out directory name.
+    #[inline]
     pub fn shard(&self) -> &str {
-        &self.0[..2]
+        &self.as_str()[..2]
     }
 
     /// Abbreviated form for display only.
+    #[inline]
     pub fn short(&self) -> &str {
-        &self.0[..12]
+        &self.as_str()[..12]
+    }
+}
+
+impl fmt::Debug for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Digest").field(&self.as_str()).finish()
     }
 }
 
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Digest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Digest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DigestVisitor;
+        impl serde::de::Visitor<'_> for DigestVisitor {
+            type Value = Digest;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 64-character lowercase hex SHA-256 digest")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Digest::parse(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(DigestVisitor)
     }
 }
 
@@ -205,7 +305,7 @@ impl TryFrom<String> for Digest {
 
 impl From<Digest> for String {
     fn from(d: Digest) -> String {
-        d.0
+        d.as_str().to_string()
     }
 }
 
@@ -236,7 +336,9 @@ impl DigestWriter {
     }
 
     pub fn finish(self) -> (Digest, u64) {
-        (Digest(hex::encode(self.hasher.finalize())), self.len)
+        let mut buf = [0u8; 64];
+        let _ = hex::encode_to_slice(self.hasher.finalize(), &mut buf);
+        (Digest(Arc::new(buf)), self.len)
     }
 }
 

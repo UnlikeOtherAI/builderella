@@ -235,11 +235,14 @@ pub fn stop_scope(
 
 fn wait_empty(scope: &dyn Scope, limit: Duration) -> Result<Membership, ContainError> {
     let start = std::time::Instant::now();
+    let mut pause = Duration::from_millis(5);
     loop {
         let membership = scope.members()?;
-        if membership == Membership::Empty || start.elapsed() >= limit {
+        let elapsed = start.elapsed();
+        if membership == Membership::Empty || elapsed >= limit {
             return Ok(membership);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(pause.min(limit - elapsed));
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }

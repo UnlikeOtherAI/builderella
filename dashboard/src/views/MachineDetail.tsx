@@ -67,7 +67,7 @@ export function MachineDetailView() {
 }
 
 function MachineBody({ machine }: { machine: MachineView }) {
-  const now = useNow(5000);
+  const now = useNow(machine.connected ? 5000 : 15_000);
   const who = useWhoAmI();
   const status = machineStatus(machine);
   const reasons = notAdmittingReasons(machine);

@@ -36,15 +36,10 @@ pub(crate) async fn overview(
     let mut overview = app
         .db(move |ledger| {
             let mut overview = ledger.fleet_overview(CONTROLLER_VERSION, reconciling)?;
-            let queued_views: Vec<bella_core::api::JobView> = ledger
-                .queue_view()?
-                .entries
-                .into_iter()
-                .map(|entry| entry.job)
-                .collect();
-            overview.warnings =
-                warnings::for_fleet(&queued_views, &overview.machines, None, now, &thresholds);
-            let (backlog_hints, _) = optimize::queue_backlog(&queued_views, now);
+            let queued = ledger.queued_warning_summaries()?;
+            let (fleet_warnings, backlog_hints) =
+                warnings::for_fleet_summaries(&queued, &overview.machines, None, now, &thresholds);
+            overview.warnings = fleet_warnings;
             overview.optimization_hints = backlog_hints;
             Ok(overview)
         })
@@ -208,9 +203,7 @@ pub(crate) async fn queue(State(app): State<App>, _viewer: Viewer) -> ApiResult<
         warnings::annotate(&mut entry.job, now, &app.tuning.warnings);
         optimize::annotate_job(&mut entry.job, now);
     }
-    let queued_jobs: Vec<bella_core::api::JobView> =
-        view.entries.iter().map(|e| e.job.clone()).collect();
-    let (backlog_hints, _) = optimize::queue_backlog(&queued_jobs, now);
+    let (backlog_hints, _) = optimize::queue_backlog_items(&view.entries, now);
     view.optimization_hints = backlog_hints;
     Ok(Json(view))
 }
@@ -241,13 +234,14 @@ pub(crate) async fn compatibility(
                 .collect();
             machines.sort_by(|a, b| a.id.cmp(&b.id));
 
-            let mut jobs = Vec::with_capacity(rows.len());
+            let mut queued_jobs = Vec::with_capacity(rows.len());
+            let mut row_meta = Vec::with_capacity(rows.len());
             for row in rows {
                 let mut spec = row.spec;
                 spec.compatibility.canonicalize();
                 let placement = spec.placement.clone();
                 let peak = spec.envelope.peak.clone();
-                let queued = bella_scheduler::QueuedJob {
+                queued_jobs.push(bella_scheduler::QueuedJob {
                     id: row.id.clone(),
                     project: row.project_id,
                     session: None,
@@ -262,33 +256,51 @@ pub(crate) async fn compatibility(
                     history: Default::default(),
                     has_unresolved_attempt: false,
                     recently_rejected_by: Vec::new(),
-                };
-                let cells = bella_scheduler::evaluate(&state, &queued)
-                    .into_iter()
-                    .map(|(machine_id, verdict)| match verdict {
-                        Ok(()) => CompatibilityCell {
-                            machine_id,
-                            eligible_now: true,
-                            blocker: None,
-                        },
-                        Err(blocker) => CompatibilityCell {
-                            machine_id,
-                            eligible_now: false,
-                            blocker: Some(blocker),
-                        },
-                    })
-                    .collect();
-                jobs.push(JobCompatibility {
-                    job_id: row.id,
-                    project: row.project_name,
-                    recipe: row.recipe,
-                    phase: row.phase,
-                    running_on: row.running_on,
+                });
+                row_meta.push((
+                    row.id,
+                    row.project_name,
+                    row.recipe,
+                    row.phase,
+                    row.running_on,
                     placement,
                     peak,
-                    cells,
-                });
+                ));
             }
+            let evaluations = bella_scheduler::evaluate_batch(&state, &queued_jobs);
+            let jobs = row_meta
+                .into_iter()
+                .zip(evaluations)
+                .map(
+                    |((job_id, project, recipe, phase, running_on, placement, peak), verdicts)| {
+                        let cells = verdicts
+                            .into_iter()
+                            .map(|(machine_id, verdict)| match verdict {
+                                Ok(()) => CompatibilityCell {
+                                    machine_id,
+                                    eligible_now: true,
+                                    blocker: None,
+                                },
+                                Err(blocker) => CompatibilityCell {
+                                    machine_id,
+                                    eligible_now: false,
+                                    blocker: Some(blocker),
+                                },
+                            })
+                            .collect();
+                        JobCompatibility {
+                            job_id,
+                            project,
+                            recipe,
+                            phase,
+                            running_on,
+                            placement,
+                            peak,
+                            cells,
+                        }
+                    },
+                )
+                .collect();
             Ok(FleetCompatibility { machines, jobs })
         })
         .await?;
