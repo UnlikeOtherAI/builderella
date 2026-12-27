@@ -459,3 +459,41 @@ pub struct SchedulerSnapshot {
     pub live_environments: std::collections::HashMap<ProjectId, u32>,
     pub queued: Vec<QueuedJobSnapshot>,
 }
+
+/// Lightweight queued-job projection for warning/backlog summaries (`/fleet`,
+/// `POST /jobs`, alerts), avoiding attempt/step/envelope/share queries.
+#[derive(Clone, Debug)]
+pub struct QueuedWarningSummary {
+    pub id: JobId,
+    pub project_id: ProjectId,
+    pub project_name: String,
+    pub principal_id: PrincipalId,
+    pub session: Option<bella_core::api::SessionInfo>,
+    pub snapshot_id: SnapshotId,
+    pub recipe: String,
+    pub cancel_requested: bool,
+    pub created_at: UnixMillis,
+    pub queued_at: UnixMillis,
+    pub queue_reason: Option<bella_core::job::QueueReason>,
+}
+
+/// One planned offer to commit inside [`crate::Ledger::create_offers_batch`].
+#[derive(Clone, Debug)]
+pub struct OfferRequest {
+    pub job_id: JobId,
+    pub machine_id: MachineId,
+    pub reservation: ResourceVector,
+    pub capacity: ResourceVector,
+    pub max_concurrent: Option<u32>,
+    pub expires_at: UnixMillis,
+}
+
+/// Result of an atomic [`crate::Ledger::worker_handshake`] transaction.
+#[derive(Clone, Debug)]
+pub struct WorkerHandshakeResult {
+    pub inventory_revision: u64,
+    pub verdicts: Vec<bella_core::protocol::ReconcileVerdict>,
+    pub policy: MachinePolicy,
+    pub stale_cleared: bool,
+    pub unreachable_cleared: bool,
+}

@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Longer deadline for heavy Apple developer tools (`xcodebuild`, `simctl`)
-/// which routinely take >5 s when the host is compiling concurrently.
-const XCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// which routinely exceed 15 s when CoreSimulator enumerates multiple
+/// runtimes or the host is compiling concurrently.
+const XCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Longest diagnostic kept in an `error` attribute.
 const MAX_ERROR_CHARS: usize = 200;
@@ -182,13 +183,15 @@ fn run_detectors(context: &Context, detectors: &[Detector]) -> Vec<Capability> {
 /// Order by name, then version (newest last), then install path.
 fn sort(capabilities: &mut [Capability]) {
     capabilities.sort_by(|a, b| {
-        let version = |c: &Capability| c.version.clone().unwrap_or_default();
-        let path = |c: &Capability| c.attributes.get("path").cloned().unwrap_or_default();
+        let ver_a = a.version.as_deref().unwrap_or("");
+        let ver_b = b.version.as_deref().unwrap_or("");
+        let path_a = a.attributes.get("path").map(String::as_str).unwrap_or("");
+        let path_b = b.attributes.get("path").map(String::as_str).unwrap_or("");
         a.name
             .cmp(&b.name)
-            .then_with(|| version::compare(&version(a), &version(b)))
-            .then_with(|| version(a).cmp(&version(b)))
-            .then_with(|| path(a).cmp(&path(b)))
+            .then_with(|| version::compare(ver_a, ver_b))
+            .then_with(|| ver_a.cmp(ver_b))
+            .then_with(|| path_a.cmp(path_b))
     });
 }
 
@@ -381,11 +384,10 @@ fn detect_rust(context: &Context) -> Vec<Capability> {
 
 /// Targets whose standard library is installed for the `rustc` on `PATH`.
 ///
-/// When that compiler belongs to a rustup toolchain, rustup is asked with
-/// `rustup target list --installed` for exactly that toolchain. A compiler
-/// from elsewhere (a distribution package, Homebrew) is not described by
-/// rustup, so its own sysroot is listed instead. The host triple is the
-/// last resort.
+/// Listing `<sysroot>/lib/rustlib` directly avoids spawning `rustup` on every
+/// probe pass while returning the exact same installed targets. Falls back to
+/// `rustup target list --installed` if the sysroot directory listing is empty,
+/// and finally to the host triple.
 fn rust_targets(context: &Context, rustc: &Path, host: Option<&str>) -> Vec<String> {
     let sysroot = context
         .runner
@@ -394,33 +396,33 @@ fn rust_targets(context: &Context, rustc: &Path, host: Option<&str>) -> Vec<Stri
         .filter(|output| output.success)
         .map(|output| PathBuf::from(output.stdout.trim()))
         .filter(|path| path.is_dir());
-    if let (Some(sysroot), Some(rustup)) = (&sysroot, context.runner.find("rustup")) {
-        let in_rustup_home = sysroot
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|dir| dir == "toolchains");
-        let toolchain = sysroot.file_name().and_then(|name| name.to_str());
-        if let (true, Some(toolchain)) = (in_rustup_home, toolchain) {
-            let listed = context
-                .runner
-                .run(
-                    &rustup,
-                    &["target", "list", "--installed", "--toolchain", toolchain],
-                )
-                .ok()
-                .filter(|output| output.success)
-                .map(|output| parse::rustup_targets(&output.stdout))
-                .unwrap_or_default();
-            if !listed.is_empty() {
-                return listed;
+    if let Some(sysroot) = &sysroot {
+        let from_sysroot = sysroot_targets(sysroot);
+        if !from_sysroot.is_empty() {
+            return from_sysroot;
+        }
+        if let Some(rustup) = context.runner.find("rustup") {
+            let in_rustup_home = sysroot
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|dir| dir == "toolchains");
+            let toolchain = sysroot.file_name().and_then(|name| name.to_str());
+            if let (true, Some(toolchain)) = (in_rustup_home, toolchain) {
+                let listed = context
+                    .runner
+                    .run(
+                        &rustup,
+                        &["target", "list", "--installed", "--toolchain", toolchain],
+                    )
+                    .ok()
+                    .filter(|output| output.success)
+                    .map(|output| parse::rustup_targets(&output.stdout))
+                    .unwrap_or_default();
+                if !listed.is_empty() {
+                    return listed;
+                }
             }
         }
-    }
-    let from_sysroot = sysroot
-        .map(|sysroot| sysroot_targets(&sysroot))
-        .unwrap_or_default();
-    if !from_sysroot.is_empty() {
-        return from_sysroot;
     }
     host.map(|host| vec![host.to_string()]).unwrap_or_default()
 }

@@ -36,16 +36,14 @@ struct Draft {
 /// indexes of migration 0011.
 const PASSED_ELSEWHERE: &str = "WITH failed AS (
          SELECT f.job_id, f.project_id, f.work_key, f.snapshot_id, f.machine_id,
-                f.finished_seq, o.recipe,
-                CASE WHEN f.work_key = o.recipe THEN NULL
-                     ELSE json_extract(o.spec, '$.steps') END AS steps
+                f.finished_seq, o.recipe
          FROM job_failures f JOIN jobs o ON o.id = f.job_id
          WHERE f.machine_id = ?1 AND f.finished_at >= ?2),
      passes AS (
          SELECT f.job_id, a.machine_id = f.machine_id AS here
          FROM failed f JOIN jobs j ON j.project_id = f.project_id AND j.recipe = f.recipe
               AND j.phase = 'finished' AND j.snapshot_id = f.snapshot_id AND j.outcome = ?3
-              AND (f.steps IS NULL OR json_extract(j.spec, '$.steps') = f.steps)
+              AND (f.work_key = f.recipe OR j.work_key = f.work_key)
          JOIN attempts a ON a.job_id = j.id AND a.generation = j.generation)
      SELECT job_id, work_key || ':' || snapshot_id FROM failed
      WHERE job_id IN (SELECT job_id FROM passes GROUP BY job_id HAVING MAX(here) = 0)
@@ -193,7 +191,7 @@ impl Ledger {
 
     /// Notices for threads and for the owner, newest first.
     pub fn notices(&self, limit: u32) -> Result<Vec<Notice>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 "SELECT n.id, n.at, n.rule, n.audience, p.name, n.job_id, n.text, n.state,

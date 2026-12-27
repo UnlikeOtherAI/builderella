@@ -43,8 +43,9 @@ uuid = { version = "1", features = ["v7", "serde"] }
 sha2 = "0.11"
 hex = "0.4"
 tracing = "0.1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
+zstd = { version = "0.14", default-features = false }
 tempfile = "3"
 
 [workspace.lints.rust]
@@ -56,9 +57,33 @@ dbg_macro = "deny"
 todo = "warn"
 
 [profile.release]
+opt-level = 3
 lto = "thin"
-codegen-units = 4
-strip = "symbols"
+strip = true
+
+# Ultra-compact release profile for client-only and worker-only binaries
+# (`--profile release-slim`), keeping hashing and compression at opt-level 3.
+[profile.release-slim]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.release-slim.package.bella-core]
+opt-level = 3
+[profile.release-slim.package.bella-store]
+opt-level = 3
+[profile.release-slim.package.bella-capture]
+opt-level = 3
+[profile.release-slim.package.bella-materialize]
+opt-level = 3
+[profile.release-slim.package.sha2]
+opt-level = 3
+[profile.release-slim.package.zstd-safe]
+opt-level = 3
+[profile.release-slim.package.zstd-sys]
+opt-level = 3
 
 [profile.dev]
 debug = "line-tables-only"

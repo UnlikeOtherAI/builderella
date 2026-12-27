@@ -14,10 +14,11 @@ use bella_core::lease::LeaseEnd;
 use bella_core::machine::{AvailabilityFlag, MachineLifecycle};
 use bella_core::protocol::ControllerCommand;
 use bella_core::snapshot::Manifest;
-use bella_core::store::{ObjectStore, get_bytes};
+use bella_core::store::get_bytes;
 use bella_ledger::notes::NoteComparison;
-use bella_ledger::{AttemptTarget, LedgerError, notes};
+use bella_ledger::{AttemptTarget, LedgerError, RetentionPolicy, notes};
 use bella_store::GcReport;
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -147,6 +148,28 @@ pub(crate) async fn run_gc(app: App) {
                 if let Err(failure) = collect_garbage(&app).await {
                     warn!(?failure, "object garbage collection failed");
                 }
+                match app
+                    .db(|ledger| ledger.maintenance(RetentionPolicy::default()))
+                    .await
+                {
+                    Ok(report)
+                        if report.pairing_codes_pruned
+                            + report.events_pruned
+                            + report.failures_pruned
+                            + report.log_chunks_pruned
+                            > 0 =>
+                    {
+                        info!(
+                            pairing_codes = report.pairing_codes_pruned,
+                            events = report.events_pruned,
+                            failures = report.failures_pruned,
+                            log_chunks = report.log_chunks_pruned,
+                            "ledger maintenance finished"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "ledger maintenance failed"),
+                }
             }
         }
     }
@@ -257,13 +280,7 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
     let unreachable_after = app.tuning.unreachable_after;
     let started_at = app.started_at;
     let shared = app.clone();
-    let mut frames = lock(&app.last_frame).clone();
-    for (id, at) in app.hub.last_frames() {
-        frames
-            .entry(id)
-            .and_modify(|prev| *prev = (*prev).max(at))
-            .or_insert(at);
-    }
+    let frames = app.hub.last_frames();
     let changed = app
         .db(move |ledger| {
             let mut changed = false;
@@ -468,6 +485,10 @@ fn lease_end_reason(end: LeaseEnd) -> &'static str {
 /// Finish environments whose lease has ended, and keep telling the worker
 /// of every environment that is finishing until it lets go.
 async fn environment_leases(app: &App) -> Result<(), LedgerError> {
+    if !app.db(|ledger| ledger.has_live_environments()).await? {
+        lock(&app.finish_sent).clear();
+        return Ok(());
+    }
     let now = app.now();
     let expired = app
         .db(move |ledger| ledger.expired_environments(now))
@@ -509,6 +530,25 @@ async fn environment_leases(app: &App) -> Result<(), LedgerError> {
 /// Snapshot registration and job submission are held off while this runs,
 /// so neither can come to rely on an object this pass is about to remove:
 /// they either see it gone and refuse, or commit first and make it live.
+/// Minimal manifest view used during garbage collection so scanning thousands
+/// of live manifests skips allocating every file's path, symlink target, and
+/// metadata strings.
+#[derive(Deserialize)]
+struct ManifestDigestsOnly {
+    roots: Vec<RootDigestsOnly>,
+}
+
+#[derive(Deserialize)]
+struct RootDigestsOnly {
+    entries: Vec<EntryDigestOnly>,
+}
+
+#[derive(Deserialize)]
+struct EntryDigestOnly {
+    #[serde(default)]
+    digest: Option<Digest>,
+}
+
 pub(crate) async fn collect_garbage(app: &App) -> Result<GcReport, Failure> {
     let _exclusive = app.gc_gate.write().await;
     lock(&app.complete_snapshots).clear();
@@ -519,14 +559,22 @@ pub(crate) async fn collect_garbage(app: &App) -> Result<GcReport, Failure> {
             let mut live: HashSet<Digest> = roots.artifacts.into_iter().collect();
             live.extend(roots.compared_manifests);
             for manifest_digest in roots.snapshot_manifests {
-                let manifest = get_bytes(app.store.as_ref(), &manifest_digest)
+                let parsed = get_bytes(app.store.as_ref(), &manifest_digest)
                     .map_err(|error| error.to_string())
                     .and_then(|bytes| {
-                        serde_json::from_slice::<Manifest>(&bytes)
+                        serde_json::from_slice::<ManifestDigestsOnly>(&bytes)
                             .map_err(|error| error.to_string())
                     });
-                match manifest {
-                    Ok(manifest) => live.extend(manifest.digests()),
+                match parsed {
+                    Ok(manifest) => {
+                        for root in manifest.roots {
+                            for entry in root.entries {
+                                if let Some(digest) = entry.digest {
+                                    live.insert(digest);
+                                }
+                            }
+                        }
+                    }
                     Err(error) => {
                         // Its files cannot be named, so nothing can be told
                         // apart from them: collecting now could delete the
@@ -540,6 +588,7 @@ pub(crate) async fn collect_garbage(app: &App) -> Result<GcReport, Failure> {
                 live.insert(manifest_digest);
             }
             let report = app.store.gc(&|digest| live.contains(digest), grace)?;
+            bella_store::shrink_pools();
             Ok(report)
         })
         .await?;
@@ -553,19 +602,4 @@ pub(crate) async fn collect_garbage(app: &App) -> Result<GcReport, Failure> {
         "object garbage collection finished"
     );
     Ok(report)
-}
-
-/// Whether every object a stored manifest lists is present. `Err` carries
-/// the digests that are missing.
-pub(crate) fn missing_objects(
-    store: &dyn ObjectStore,
-    digests: impl IntoIterator<Item = Digest>,
-) -> Result<Vec<Digest>, Failure> {
-    let mut missing = Vec::new();
-    for digest in digests {
-        if !store.contains(&digest)? {
-            missing.push(digest);
-        }
-    }
-    Ok(missing)
 }

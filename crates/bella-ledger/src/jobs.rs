@@ -8,7 +8,8 @@ use crate::db::{
 use crate::events::emit;
 use crate::identity::{load_principal, require_role};
 use crate::{
-    JobCounts, Ledger, LedgerError, QueuedJob, QueuedJobSnapshot, Result, machines, phase, projects,
+    JobCounts, Ledger, LedgerError, QueuedJob, QueuedJobSnapshot, QueuedWarningSummary, Result,
+    phase, projects,
 };
 use bella_core::UnixMillis;
 use bella_core::api::{
@@ -66,12 +67,58 @@ pub(crate) fn load_row(c: &Ctx<'_>, job: &JobId) -> Result<JobRow> {
     .ok_or_else(|| LedgerError::NotFound(format!("job {job}")))
 }
 
+pub(crate) fn decode_spec_blob(raw_text: Option<&str>, blob: Option<&[u8]>) -> Result<JobSpec> {
+    if let Some(compressed) = blob {
+        let decompressed = crate::compress::decompress_spec(compressed)?;
+        let text = std::str::from_utf8(&decompressed)
+            .map_err(|e| LedgerError::Corrupt(format!("stored spec is not UTF-8: {e}")))?;
+        return crate::db::from_json(text);
+    }
+    if let Some(raw) = raw_text
+        && !raw.is_empty()
+    {
+        return crate::db::from_json(raw);
+    }
+    Err(LedgerError::Corrupt(
+        "missing job specification payload".into(),
+    ))
+}
+
+pub(crate) fn store_spec(c: &Ctx<'_>, spec: &JobSpec) -> Result<(Digest, String, Digest)> {
+    let spec_json = to_json(spec)?;
+    let digest = Digest::of_bytes(spec_json.as_bytes());
+    let exists = opt_row(
+        c.conn,
+        "SELECT 1 FROM job_specs WHERE digest = ?1",
+        params![digest.as_str()],
+        |_| Ok(()),
+    )?
+    .is_some();
+    if !exists {
+        let compressed = crate::compress::compress(spec_json.as_bytes())?;
+        exec(
+            c.conn,
+            "INSERT OR IGNORE INTO job_specs (digest, spec) VALUES (?1, ?2)",
+            params![digest.as_str(), compressed],
+        )?;
+    }
+    let work_key = crate::failures::Work::of(spec)?.key;
+    let pc_digest = Digest::of_bytes(to_json(&(&spec.placement, &spec.compatibility))?.as_bytes());
+    Ok((digest, work_key, pc_digest))
+}
+
 pub(crate) fn load_spec(c: &Ctx<'_>, job: &JobId) -> Result<JobSpec> {
     opt_row(
         c.conn,
-        "SELECT spec FROM jobs WHERE id = ?1",
+        "SELECT j.spec, js.spec
+         FROM jobs j LEFT JOIN job_specs js ON js.digest = j.spec_digest
+         WHERE j.id = ?1",
         params![job.as_str()],
-        |row| json(row, 0),
+        |row| {
+            let raw = row.get_ref(0)?.as_str().ok();
+            let blob = row.get_ref(1)?.as_blob().ok();
+            decode_spec_blob(raw, blob)
+        },
     )?
     .ok_or_else(|| LedgerError::NotFound(format!("job {job}")))
 }
@@ -126,11 +173,24 @@ pub(crate) fn finish(
 ) -> Result<()> {
     phase::check(&format!("job {}", job.id), job.phase, JobPhase::Finished)?;
     let outcome = job.outcome.as_ref().unwrap_or(outcome);
+    let outcome_type = crate::db::outcome_type_str(outcome);
+    let needs_index = job.generation > 0
+        && matches!(
+            outcome,
+            Outcome::Failed { .. } | Outcome::TimedOut { .. } | Outcome::ResourceExhausted { .. }
+        );
     exec(
         c.conn,
-        "UPDATE jobs SET phase = 'finished', outcome = ?1, cleanup = ?2, queue_reason = NULL
-         WHERE id = ?3",
-        params![to_json(outcome)?, enum_text(&cleanup)?, job.id.as_str()],
+        "UPDATE jobs SET phase = 'finished', outcome = ?1, outcome_type = ?2,
+                needs_failure_index = ?3, cleanup = ?4, queue_reason = NULL
+         WHERE id = ?5",
+        params![
+            to_json(outcome)?,
+            outcome_type,
+            needs_index,
+            enum_text(&cleanup)?,
+            job.id.as_str()
+        ],
     )?;
     if job.phase == JobPhase::Queued {
         exec(
@@ -152,6 +212,7 @@ pub(crate) fn finish(
         "UPDATE jobs SET finished_seq = ?1 WHERE id = ?2",
         params![crate::db::int(finished_seq)?, job.id.as_str()],
     )?;
+    c.finished_bumped.set(true);
     Ok(())
 }
 
@@ -171,7 +232,8 @@ pub(crate) fn requeue(
     };
     exec(
         c.conn,
-        "UPDATE jobs SET phase = 'queued', outcome = NULL, cleanup = 'not_started',
+        "UPDATE jobs SET phase = 'queued', outcome = NULL, outcome_type = NULL,
+                needs_failure_index = 0, cleanup = 'not_started',
                 queue_reason = ?1, environment_id = NULL, result_seen_at = NULL,
                 queued_at = CASE WHEN ?2 THEN ?3 ELSE queued_at END
          WHERE id = ?4",
@@ -195,8 +257,7 @@ const JOB_VIEW_NO_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_nam
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
-     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine \
+     j.has_caches, j.pinned_machine \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
@@ -204,18 +265,17 @@ const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_n
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
-     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine, \
-     j.spec \
-     FROM jobs j JOIN projects p ON p.id = j.project_id";
+     j.has_caches, j.pinned_machine, \
+     j.spec, js.spec \
+     FROM jobs j JOIN projects p ON p.id = j.project_id \
+     LEFT JOIN job_specs js ON js.digest = j.spec_digest";
 
 const JOB_VIEW_QUEUED: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
      j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     (CASE WHEN json_type(j.spec, '$.caches') = 'array' AND COALESCE(json_array_length(j.spec, '$.caches'), 0) > 0 THEN 1 ELSE 0 END) AS has_caches, \
-     (CASE WHEN json_extract(j.spec, '$.placement.type') = 'machine' THEN json_extract(j.spec, '$.placement.machine') ELSE NULL END) AS pinned_machine, \
+     j.has_caches, j.pinned_machine, \
      j.queued_at \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
@@ -268,60 +328,50 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         dependency_warnings: json(row, 18)?,
         warnings: Vec::new(),
         spec: if with_spec {
-            Some(json(row, 22)?)
+            let raw = row.get_ref(22)?.as_str().ok();
+            let blob = row.get_ref(23)?.as_blob().ok();
+            Some(decode_spec_blob(raw, blob)?)
         } else {
             None
         },
     })
 }
 
-fn placeholders(n: usize) -> String {
-    let mut s = String::with_capacity(n * 2);
-    for i in 0..n {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('?');
-    }
-    s
-}
-
 /// Batch-load attempts, steps, and (if needed) quarantine reasons for a slice
-/// of `JobView`s in 2–3 queries instead of `O(jobs * attempts)` N+1 queries.
+/// of `JobView`s in 2–3 cached queries instead of `O(jobs * attempts)` N+1 queries.
 pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Result<()> {
     if views.is_empty() {
         return Ok(());
     }
-    const CHUNK: usize = 400;
+    const CHUNK: usize = 500;
     let mut job_index: HashMap<JobId, usize> = HashMap::with_capacity(views.len());
     for (idx, v) in views.iter().enumerate() {
         job_index.insert(v.id.clone(), idx);
     }
 
-    // Collect `(job_idx, AttemptView)` in generation order across all jobs.
     let mut attempts_by_id: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut all_attempt_ids: Vec<String> = Vec::new();
-    let mut quarantined: Vec<(usize, usize)> = Vec::new();
+    let mut all_attempt_ids: Vec<&str> = Vec::new();
+    let mut quarantined_missing: Vec<(usize, usize)> = Vec::new();
 
-    let job_ids: Vec<String> = views.iter().map(|v| v.id.as_str().to_string()).collect();
+    let job_ids: Vec<JobId> = views.iter().map(|v| v.id.clone()).collect();
     for chunk in job_ids.chunks(CHUNK) {
-        let sql = format!(
+        let chunk_strs: Vec<&str> = chunk.iter().map(JobId::as_str).collect();
+        let ids_json = to_json(&chunk_strs)?;
+        let mut stmt = c.conn.prepare_cached(
             "SELECT a.job_id, a.id, a.generation, a.machine_id, m.name, a.phase, a.outcome,
                     a.cleanup, a.uncertain, a.start_committed_at, a.reserved, a.usage,
-                    a.offered_at, a.started_at, a.exited_at, a.released_at
+                    a.offered_at, a.started_at, a.exited_at, a.released_at, a.quarantine_reason
              FROM attempts a JOIN machines m ON m.id = a.machine_id
-             WHERE a.job_id IN ({})
+             WHERE a.job_id IN (SELECT value FROM json_each(?1))
              ORDER BY a.job_id, a.generation",
-            placeholders(chunk.len())
-        );
-        let id_refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
-        let mut stmt = c.conn.prepare(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(id_refs))?;
+        )?;
+        let mut rows = stmt.query(params![ids_json])?;
         while let Some(row) = rows.next()? {
             let job_id: JobId = id(row, 0)?;
             let Some(&j_idx) = job_index.get(&job_id) else {
                 continue;
             };
+            let q_reason: Option<String> = row.get(16)?;
             let attempt_view = AttemptView {
                 id: id(row, 1)?,
                 generation: uint32(row, 2)?,
@@ -338,32 +388,35 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
                 started_at: opt_time(row, 13)?,
                 exited_at: opt_time(row, 14)?,
                 released_at: opt_time(row, 15)?,
-                quarantine_reason: None,
+                quarantine_reason: q_reason,
                 steps: Vec::new(),
             };
-            let is_q = attempt_view.cleanup == CleanupState::Quarantined
-                || attempt_view.phase == JobPhase::Quarantined;
+            let is_q = (attempt_view.cleanup == CleanupState::Quarantined
+                || attempt_view.phase == JobPhase::Quarantined)
+                && attempt_view.quarantine_reason.is_none();
             let a_id_str = attempt_view.id.as_str().to_string();
             let a_idx = views[j_idx].attempts.len();
             views[j_idx].attempts.push(attempt_view);
-            attempts_by_id.insert(a_id_str.clone(), (j_idx, a_idx));
-            all_attempt_ids.push(a_id_str);
+            attempts_by_id.insert(a_id_str, (j_idx, a_idx));
             if is_q {
-                quarantined.push((j_idx, a_idx));
+                quarantined_missing.push((j_idx, a_idx));
             }
         }
     }
 
+    all_attempt_ids.reserve(attempts_by_id.len());
+    for key in attempts_by_id.keys() {
+        all_attempt_ids.push(key.as_str());
+    }
     for chunk in all_attempt_ids.chunks(CHUNK) {
-        let sql = format!(
+        let ids_json = to_json(chunk)?;
+        let mut stmt = c.conn.prepare_cached(
             "SELECT attempt_id, name, kind, state, exit_code, started_at, finished_at
              FROM attempt_steps
-             WHERE attempt_id IN ({})
+             WHERE attempt_id IN (SELECT value FROM json_each(?1))
              ORDER BY attempt_id, position",
-            placeholders(chunk.len())
-        );
-        let mut stmt = c.conn.prepare(&sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter().map(String::as_str)))?;
+        )?;
+        let mut rows = stmt.query(params![ids_json])?;
         while let Some(row) = rows.next()? {
             let aid = row
                 .get_ref(0)?
@@ -383,7 +436,7 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
         }
     }
 
-    for (j_idx, a_idx) in quarantined {
+    for (j_idx, a_idx) in quarantined_missing {
         let job_id = views[j_idx].id.clone();
         let attempt_str = views[j_idx].attempts[a_idx].id.as_str().to_string();
         views[j_idx].attempts[a_idx].quarantine_reason =
@@ -466,25 +519,34 @@ fn submit(
     idempotency_key: Option<&str>,
     request: &SubmitJobRequest,
     warnings: &[bella_core::job::MachineBlocker],
-) -> Result<JobView> {
+    initial_reason: Option<&QueueReason>,
+) -> Result<(JobView, Option<(Digest, JobSpec)>)> {
     let submitter = load_principal(c, principal)?;
     if submitter.revoked_at.is_some() {
         return Err(LedgerError::Unauthorized(format!(
             "principal {principal} is revoked"
         )));
     }
-    let receipt = |job: &JobId, kind| -> Result<JobView> {
+    let receipt = |job: &JobId, kind| -> Result<(JobView, Option<(Digest, JobSpec)>)> {
         let mut value = view(c, job, false)?;
         value.submission = Some(kind);
-        Ok(value)
+        Ok((value, None))
     };
-    // Reconnecting an MCP client changes its session label, not its build intent.
-    // The original job retains the session that actually submitted it.
-    let identity = SubmitJobRequest {
-        session: None,
-        ..request.clone()
+    let request_digest = {
+        let mut dw = bella_core::ids::DigestWriter::new();
+        if request.session.is_none() {
+            serde_json::to_writer(&mut dw, request)
+                .map_err(|e| LedgerError::Corrupt(format!("cannot encode request: {e}")))?;
+        } else {
+            let identity = SubmitJobRequest {
+                session: None,
+                ..request.clone()
+            };
+            serde_json::to_writer(&mut dw, &identity)
+                .map_err(|e| LedgerError::Corrupt(format!("cannot encode request: {e}")))?;
+        }
+        dw.finish().0
     };
-    let request_digest = Digest::of_bytes(to_json(&identity)?.as_bytes());
     if let Some(key) = idempotency_key {
         if key.is_empty() || key.len() > 255 {
             return Err(LedgerError::Invalid(
@@ -499,13 +561,15 @@ fn submit(
             |row| Ok((text(row, 0)?, id::<JobId, _>(row, 1)?)),
         )?;
         if let Some((digest, job)) = previous {
-            // Keys bound by an earlier version may cover the session too.
-            if digest != request_digest.as_str()
-                && digest != Digest::of_bytes(to_json(request)?.as_bytes()).as_str()
-            {
-                return Err(LedgerError::IdempotencyMismatch {
-                    key: key.to_string(),
-                });
+            if digest != request_digest.as_str() {
+                let mut dw = bella_core::ids::DigestWriter::new();
+                serde_json::to_writer(&mut dw, request)
+                    .map_err(|e| LedgerError::Corrupt(format!("cannot encode request: {e}")))?;
+                if digest != dw.finish().0.as_str() {
+                    return Err(LedgerError::IdempotencyMismatch {
+                        key: key.to_string(),
+                    });
+                }
             }
             return receipt(&job, SubmissionKind::ReplayedRequest);
         }
@@ -607,12 +671,13 @@ fn submit(
                 "SELECT j.id, j.outcome = ?4 AND j.cancel_requested = 0 AND j.cleanup = 'released'
                         AND EXISTS (SELECT 1 FROM attempts a JOIN machines m ON a.machine_id=m.id
                                     WHERE a.job_id=j.id AND a.generation=j.generation
-                                    AND a.cache_inventory=m.inventory AND m.connected=1
+                                    AND a.cache_inventory_digest=m.inventory_digest AND m.connected=1
                                     AND m.retired_at IS NULL)
                         AND NOT EXISTS (SELECT 1 FROM jobs later WHERE later.project_id=j.project_id
                             AND later.principal_id=j.principal_id AND later.snapshot_id=j.snapshot_id
                             AND later.recipe=j.recipe
-                            AND later.spec=j.spec AND later.origin_platform=j.origin_platform
+                            AND COALESCE(later.spec_digest, later.spec)=COALESCE(j.spec_digest, j.spec)
+                            AND later.origin_platform=j.origin_platform
                             AND later.phase='finished' AND later.finished_seq>j.finished_seq
                             AND later.outcome!=?4)
                  FROM jobs j WHERE j.project_id=?1 AND j.principal_id=?2 AND j.result_cache_key=?3
@@ -649,15 +714,29 @@ fn submit(
         None => None,
     };
 
+    let (spec_digest, work_key, pc_digest) = store_spec(c, spec)?;
+    let has_caches = !spec.caches.is_empty();
+    let pinned_machine = match &spec.placement {
+        PlacementChoice::Machine { machine } => Some(machine.clone()),
+        _ => None,
+    };
+    let has_thread = request
+        .session
+        .as_ref()
+        .is_some_and(|s| s.thread_ref.is_some());
+    let reason_json = initial_reason.map(to_json).transpose()?;
+
     let job = JobId::generate();
     exec(
         c.conn,
         "INSERT INTO jobs
              (id, project_id, principal_id, session_id, session, snapshot_id, origin_platform,
-              recipe, priority, spec, envelope, retry_class, max_attempts, max_log_bytes, phase,
+              recipe, priority, spec, spec_digest, has_caches, pinned_machine, work_key,
+              placement_compat_digest, timeout_secs, has_thread, queue_reason,
+              envelope, retry_class, max_attempts, max_log_bytes, phase,
               cleanup, created_at, queued_at, updated_at, dependency_warnings, result_cache_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'queued',
-                 'not_started', ?15, ?15, ?15, ?16, ?17)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18, ?19, ?20, ?21, 'queued', 'not_started', ?22, ?22, ?22, ?23, ?24)",
         params![
             job.as_str(),
             project.id.as_str(),
@@ -671,7 +750,14 @@ fn submit(
             to_json(&request.origin_platform)?,
             spec.recipe,
             enum_text(&spec.priority)?,
-            to_json(spec)?,
+            spec_digest.as_str(),
+            has_caches,
+            pinned_machine.as_deref(),
+            work_key,
+            pc_digest.as_str(),
+            clamp_int(spec.timeout_secs),
+            has_thread,
+            reason_json.as_deref(),
             to_json(&spec.envelope)?,
             enum_text(&spec.retry_class)?,
             spec.max_attempts.max(1),
@@ -698,48 +784,48 @@ fn submit(
     )?;
     if let Some(build) = &request.build {
         crate::distribution::attach(c, &job, build)?;
-        return receipt(&job, SubmissionKind::Created);
+        let (v, _) = receipt(&job, SubmissionKind::Created)?;
+        return Ok((v, Some((spec_digest, spec.clone()))));
     }
-    Ok(JobView {
-        submission: Some(SubmissionKind::Created),
-        cache_status: Some(initial_cache_status(
-            cache_key.is_some(),
-            !spec.caches.is_empty(),
-        )),
-        optimization_hints: Vec::new(),
-        pinned_machine: match &spec.placement {
-            bella_core::platform::PlacementChoice::Machine { machine } => Some(machine.clone()),
-            _ => None,
+    Ok((
+        JobView {
+            submission: Some(SubmissionKind::Created),
+            cache_status: Some(initial_cache_status(cache_key.is_some(), has_caches)),
+            optimization_hints: Vec::new(),
+            pinned_machine,
+            id: job,
+            project_id: project.id,
+            project_name: project.name,
+            principal_id: principal.clone(),
+            session: request.session.clone(),
+            snapshot_id: request.snapshot_id.clone(),
+            recipe: spec.recipe.clone(),
+            priority: spec.priority,
+            phase: JobPhase::Queued,
+            outcome: None,
+            failure_help: None,
+            failure_errors: None,
+            failure_history: None,
+            cleanup: CleanupState::NotStarted,
+            cancel_requested: false,
+            queue_reason: initial_reason.cloned(),
+            dependency_warnings: warnings.to_vec(),
+            warnings: Vec::new(),
+            envelope: spec.envelope.clone(),
+            created_at: c.now,
+            updated_at: c.now,
+            attempts: Vec::new(),
+            environment_id: None,
+            last_event,
+            spec: None,
         },
-        id: job,
-        project_id: project.id,
-        project_name: project.name,
-        principal_id: principal.clone(),
-        session: request.session.clone(),
-        snapshot_id: request.snapshot_id.clone(),
-        recipe: spec.recipe.clone(),
-        priority: spec.priority,
-        phase: JobPhase::Queued,
-        outcome: None,
-        failure_help: None,
-        failure_errors: None,
-        failure_history: None,
-        cleanup: CleanupState::NotStarted,
-        cancel_requested: false,
-        queue_reason: None,
-        dependency_warnings: warnings.to_vec(),
-        warnings: Vec::new(),
-        envelope: spec.envelope.clone(),
-        created_at: c.now,
-        updated_at: c.now,
-        attempts: Vec::new(),
-        environment_id: None,
-        last_event,
-        spec: None,
-    })
+        Some((spec_digest, spec.clone())),
+    ))
 }
 
 fn queued_from(row: &Row<'_>) -> Result<QueuedJob> {
+    let raw = row.get_ref("spec")?.as_str().ok();
+    let blob = row.get_ref("spec_blob")?.as_blob().ok();
     Ok(QueuedJob {
         job_id: id(row, "id")?,
         submit_seq: uint(row, "seq")?,
@@ -752,7 +838,7 @@ fn queued_from(row: &Row<'_>) -> Result<QueuedJob> {
         snapshot_meta: json(row, "snapshot_meta")?,
         origin_platform: json(row, "origin_platform")?,
         priority: enumeration(row, "priority")?,
-        spec: json(row, "spec")?,
+        spec: decode_spec_blob(raw, blob)?,
         created_at: time(row, "created_at")?,
         queued_at: time(row, "queued_at")?,
         started_attempts: uint32(row, "started_attempts")?,
@@ -760,13 +846,12 @@ fn queued_from(row: &Row<'_>) -> Result<QueuedJob> {
     })
 }
 
-/// Load queued jobs for the scheduler using `spec_cache` and `meta_cache` to
-/// skip reading and JSON-deserializing immutable `spec` / `meta` blobs for
-/// jobs and snapshots already seen.
+/// Load queued jobs for the scheduler using content-addressed `spec_cache` and
+/// `meta_cache` to skip reading, decompressing, and parsing immutable payloads.
 pub(crate) fn queued_snapshots_in_tx(
     c: &Ctx<'_>,
     limit: u32,
-    spec_cache: &std::sync::Mutex<HashMap<JobId, Arc<JobSpec>>>,
+    spec_cache: &std::sync::Mutex<HashMap<Digest, Arc<JobSpec>>>,
     meta_cache: &std::sync::Mutex<HashMap<SnapshotId, Arc<SnapshotMeta>>>,
 ) -> Result<Vec<QueuedJobSnapshot>> {
     struct Header {
@@ -777,6 +862,7 @@ pub(crate) fn queued_snapshots_in_tx(
         origin_platform: Platform,
         queued_at: UnixMillis,
         started_attempts: u32,
+        spec_digest: Option<Digest>,
     }
 
     let headers = all_rows(
@@ -786,12 +872,22 @@ pub(crate) fn queued_snapshots_in_tx(
                 CASE WHEN j.generation = 0 THEN 0
                      ELSE (SELECT COUNT(*) FROM attempts a
                             WHERE a.job_id = j.id AND a.start_committed_at IS NOT NULL)
-                END AS started_attempts
+                END AS started_attempts,
+                j.spec_digest
          FROM jobs j
          WHERE j.phase = 'queued'
          ORDER BY j.seq LIMIT ?1",
         params![i64::from(limit.max(1))],
         |row| {
+            let sd = match row.get_ref(7)? {
+                rusqlite::types::ValueRef::Null => None,
+                rusqlite::types::ValueRef::Text(b) => {
+                    let s = std::str::from_utf8(b)
+                        .map_err(|e| LedgerError::Corrupt(format!("invalid spec_digest: {e}")))?;
+                    Some(Digest::parse(s).map_err(|e| LedgerError::Corrupt(e.to_string()))?)
+                }
+                _ => None,
+            };
             Ok(Header {
                 job_id: id(row, 0)?,
                 project_id: id(row, 1)?,
@@ -800,6 +896,7 @@ pub(crate) fn queued_snapshots_in_tx(
                 origin_platform: json(row, 4)?,
                 queued_at: time(row, 5)?,
                 started_attempts: uint32(row, 6)?,
+                spec_digest: sd,
             })
         },
     )?;
@@ -808,54 +905,85 @@ pub(crate) fn queued_snapshots_in_tx(
         return Ok(Vec::new());
     }
 
-    const MAX_CACHE: usize = 8192;
+    const MAX_SPEC_CACHE: usize = 512;
+    const MAX_META_CACHE: usize = 2048;
     const CHUNK: usize = 500;
 
-    // Resolve specs from cache; batch-load only misses.
     let mut resolved_specs: Vec<Option<Arc<JobSpec>>> = Vec::with_capacity(headers.len());
-    let mut missing_spec_indices: Vec<usize> = Vec::new();
+    let mut missing_digests: Vec<Digest> = Vec::new();
+    let mut missing_digest_seen: std::collections::HashSet<Digest> =
+        std::collections::HashSet::new();
+    let mut legacy_indices: Vec<usize> = Vec::new();
     {
         let cache = spec_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (i, h) in headers.iter().enumerate() {
-            if let Some(s) = cache.get(&h.job_id) {
-                resolved_specs.push(Some(Arc::clone(s)));
+            if let Some(sd) = &h.spec_digest {
+                if let Some(s) = cache.get(sd) {
+                    resolved_specs.push(Some(Arc::clone(s)));
+                } else {
+                    resolved_specs.push(None);
+                    if missing_digest_seen.insert(sd.clone()) {
+                        missing_digests.push(sd.clone());
+                    }
+                }
             } else {
                 resolved_specs.push(None);
-                missing_spec_indices.push(i);
+                legacy_indices.push(i);
             }
         }
     }
-    if !missing_spec_indices.is_empty() {
-        let mut loaded: HashMap<JobId, Arc<JobSpec>> =
-            HashMap::with_capacity(missing_spec_indices.len());
-        for chunk in missing_spec_indices.chunks(CHUNK) {
-            let sql = format!(
-                "SELECT id, spec FROM jobs WHERE id IN ({})",
-                placeholders(chunk.len())
-            );
-            let id_refs: Vec<&str> = chunk.iter().map(|&i| headers[i].job_id.as_str()).collect();
-            let mut stmt = c.conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(id_refs))?;
+    if !missing_digests.is_empty() {
+        let mut loaded: HashMap<Digest, Arc<JobSpec>> =
+            HashMap::with_capacity(missing_digests.len());
+        for chunk in missing_digests.chunks(CHUNK) {
+            let ids_json = to_json(&chunk.iter().map(Digest::as_str).collect::<Vec<_>>())?;
+            let mut stmt = c.conn.prepare_cached(
+                "SELECT digest, spec FROM job_specs
+                 WHERE digest IN (SELECT value FROM json_each(?1))",
+            )?;
+            let mut rows = stmt.query(params![ids_json])?;
             while let Some(row) = rows.next()? {
-                let jid: JobId = id(row, 0)?;
-                let spec: JobSpec = json(row, 1)?;
-                loaded.insert(jid, Arc::new(spec));
+                let d: Digest = crate::db::digest(row, 0)?;
+                let blob = row
+                    .get_ref(1)?
+                    .as_blob()
+                    .map_err(|e| LedgerError::Corrupt(format!("expected blob spec: {e}")))?;
+                let spec = decode_spec_blob(None, Some(blob))?;
+                loaded.insert(d, Arc::new(spec));
             }
         }
-        let mut cache = spec_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() + loaded.len() > MAX_CACHE {
-            cache.clear();
-        }
-        for &i in &missing_spec_indices {
-            if let Some(spec) = loaded.get(&headers[i].job_id) {
-                resolved_specs[i] = Some(Arc::clone(spec));
-                cache.insert(headers[i].job_id.clone(), Arc::clone(spec));
+        {
+            let mut cache = spec_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() + loaded.len() > MAX_SPEC_CACHE {
+                let target = MAX_SPEC_CACHE / 2;
+                while cache.len() > target {
+                    if let Some(k) = cache.keys().next().cloned() {
+                        cache.remove(&k);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for (d, spec) in &loaded {
+                cache.insert(d.clone(), Arc::clone(spec));
             }
         }
+        for (i, slot) in resolved_specs.iter_mut().enumerate() {
+            if slot.is_none()
+                && let Some(sd) = &headers[i].spec_digest
+                && let Some(spec) = loaded.get(sd)
+            {
+                *slot = Some(Arc::clone(spec));
+            }
+        }
+    }
+    for i in legacy_indices {
+        let spec = load_spec(c, &headers[i].job_id)?;
+        resolved_specs[i] = Some(Arc::new(spec));
     }
 
     // Resolve snapshot metadata from cache; batch-load only unique misses.
@@ -882,29 +1010,39 @@ pub(crate) fn queued_snapshots_in_tx(
         let mut loaded: HashMap<SnapshotId, Arc<SnapshotMeta>> =
             HashMap::with_capacity(missing_meta_ids.len());
         for chunk in missing_meta_ids.chunks(CHUNK) {
-            let sql = format!(
-                "SELECT id, meta FROM snapshots WHERE id IN ({})",
-                placeholders(chunk.len())
-            );
-            let id_refs: Vec<String> = chunk.iter().map(ToString::to_string).collect();
-            let mut stmt = c.conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(
-                id_refs.iter().map(String::as_str),
-            ))?;
+            let ids_json = to_json(
+                &chunk
+                    .iter()
+                    .map(|s| s.digest().as_str())
+                    .collect::<Vec<_>>(),
+            )?;
+            let mut stmt = c.conn.prepare_cached(
+                "SELECT id, meta FROM snapshots WHERE id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let mut rows = stmt.query(params![ids_json])?;
             while let Some(row) = rows.next()? {
                 let sid: SnapshotId = snapshot_id(row, 0)?;
                 let meta: SnapshotMeta = json(row, 1)?;
                 loaded.insert(sid, Arc::new(meta));
             }
         }
-        let mut cache = meta_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() + loaded.len() > MAX_CACHE {
-            cache.clear();
-        }
-        for (sid, meta) in &loaded {
-            cache.insert(sid.clone(), Arc::clone(meta));
+        {
+            let mut cache = meta_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() + loaded.len() > MAX_META_CACHE {
+                let target = MAX_META_CACHE / 2;
+                while cache.len() > target {
+                    if let Some(k) = cache.keys().next().cloned() {
+                        cache.remove(&k);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for (sid, meta) in &loaded {
+                cache.insert(sid.clone(), Arc::clone(meta));
+            }
         }
         for (i, slot) in resolved_metas.iter_mut().enumerate() {
             if slot.is_none()
@@ -974,7 +1112,81 @@ impl Ledger {
         request: &SubmitJobRequest,
         warnings: &[bella_core::job::MachineBlocker],
     ) -> Result<JobView> {
-        self.write(|c| submit(c, principal, idempotency_key, request, warnings))
+        self.submit_with_warnings_and_reason(principal, idempotency_key, request, warnings, None)
+    }
+
+    /// Save the placement assessment and initial queue reason in one durable transaction.
+    pub fn submit_with_warnings_and_reason(
+        &self,
+        principal: &PrincipalId,
+        idempotency_key: Option<&str>,
+        request: &SubmitJobRequest,
+        warnings: &[bella_core::job::MachineBlocker],
+        initial_reason: Option<&QueueReason>,
+    ) -> Result<JobView> {
+        let (view, cached) = self.write(|c| {
+            submit(
+                c,
+                principal,
+                idempotency_key,
+                request,
+                warnings,
+                initial_reason,
+            )
+        })?;
+        if let Some((digest, spec)) = cached {
+            let mut cache = self
+                .spec_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() < 512 {
+                cache.entry(digest).or_insert_with(|| Arc::new(spec));
+            }
+        }
+        Ok(view)
+    }
+
+    /// Fast O(1) check: is at least one job currently in `queued` phase?
+    pub fn has_queued_jobs(&self) -> Result<bool> {
+        self.read_single(|c| {
+            Ok(opt_row(
+                c.conn,
+                "SELECT 1 FROM jobs WHERE phase = 'queued' LIMIT 1",
+                params![],
+                |_| Ok(()),
+            )?
+            .is_some())
+        })
+    }
+
+    /// Fast lightweight projection of queued jobs for warning/backlog summaries.
+    pub fn queued_warning_summaries(&self) -> Result<Vec<QueuedWarningSummary>> {
+        self.read_single(|c| {
+            all_rows(
+                c.conn,
+                "SELECT j.id, j.project_id, p.name, j.principal_id, j.session, j.snapshot_id,
+                        j.recipe, j.cancel_requested, j.created_at, j.queued_at, j.queue_reason
+                 FROM jobs j JOIN projects p ON p.id = j.project_id
+                 WHERE j.phase = 'queued'
+                 ORDER BY j.seq",
+                params![],
+                |row| {
+                    Ok(QueuedWarningSummary {
+                        id: id(row, 0)?,
+                        project_id: id(row, 1)?,
+                        project_name: text(row, 2)?,
+                        principal_id: id(row, 3)?,
+                        session: opt_json(row, 4)?,
+                        snapshot_id: snapshot_id(row, 5)?,
+                        recipe: text(row, 6)?,
+                        cancel_requested: flag(row, 7)?,
+                        created_at: time(row, 8)?,
+                        queued_at: time(row, 9)?,
+                        queue_reason: opt_json(row, 10)?,
+                    })
+                },
+            )
+        })
     }
 
     /// Publish newly observed dependency changes while the original job is still in the queue.
@@ -1075,12 +1287,13 @@ impl Ledger {
     /// Queued jobs in submission order, with what a scheduler needs to
     /// place them. At most `limit` jobs.
     pub fn queued_jobs(&self, limit: u32) -> Result<Vec<QueuedJob>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 "SELECT j.seq, j.id, j.project_id, p.name AS project_name, j.principal_id,
                         j.session, j.session_id, j.snapshot_id, s.meta AS snapshot_meta,
-                        j.origin_platform, j.priority, j.spec, j.created_at, j.queued_at,
+                        j.origin_platform, j.priority, j.spec, js.spec AS spec_blob,
+                        j.created_at, j.queued_at,
                         (SELECT COUNT(*) FROM attempts a
                           WHERE a.job_id = j.id AND a.start_committed_at IS NOT NULL)
                             AS started_attempts,
@@ -1090,6 +1303,7 @@ impl Ledger {
                  FROM jobs j
                  JOIN projects p ON p.id = j.project_id
                  JOIN snapshots s ON s.id = j.snapshot_id
+                 LEFT JOIN job_specs js ON js.digest = j.spec_digest
                  WHERE j.phase = 'queued'
                    AND NOT EXISTS (SELECT 1 FROM build_inputs b WHERE b.consumer=j.id AND b.resolved=0)
                  ORDER BY j.seq LIMIT ?1",
@@ -1101,20 +1315,23 @@ impl Ledger {
 
     /// Number of jobs in each phase.
     pub fn job_counts(&self) -> Result<JobCounts> {
-        self.read(counts)
+        self.read_single(counts)
     }
 
     /// Record why a queued job is waiting. Ignored, returning `false`, when
     /// the job is not queued. This is an explanation, not a transition: it
     /// writes no event.
     pub fn set_queue_reason(&self, job: &JobId, reason: &QueueReason) -> Result<bool> {
-        self.write(|c| set_queue_reason(c, job, reason))
+        self.write_relaxed(|c| set_queue_reason(c, job, reason))
     }
 
     /// [`Ledger::set_queue_reason`] for many jobs in one transaction.
     /// Returns how many were updated.
     pub fn set_queue_reasons(&self, reasons: &[(JobId, QueueReason)]) -> Result<u32> {
-        self.write(|c| {
+        if reasons.is_empty() {
+            return Ok(0);
+        }
+        self.write_relaxed(|c| {
             let mut updated = 0;
             for (job, reason) in reasons {
                 if set_queue_reason(c, job, reason)? {
@@ -1125,10 +1342,41 @@ impl Ledger {
         })
     }
 
+    /// Like [`Ledger::set_queue_reasons`], serializing each unique shared
+    /// `Arc<QueueReason>` JSON payload only once.
+    pub fn set_queue_reasons_shared(&self, reasons: &[(JobId, Arc<QueueReason>)]) -> Result<u32> {
+        if reasons.is_empty() {
+            return Ok(0);
+        }
+        let mut encoded: HashMap<usize, String> = HashMap::new();
+        for (_, reason) in reasons {
+            let ptr = Arc::as_ptr(reason) as usize;
+            if let std::collections::hash_map::Entry::Vacant(slot) = encoded.entry(ptr) {
+                slot.insert(to_json(reason.as_ref())?);
+            }
+        }
+        self.write_relaxed(|c| {
+            let mut updated = 0;
+            for (job, reason) in reasons {
+                let ptr = Arc::as_ptr(reason) as usize;
+                let json_str = &encoded[&ptr];
+                let changed = exec(
+                    c.conn,
+                    "UPDATE jobs SET queue_reason = ?1 WHERE id = ?2 AND phase = 'queued'",
+                    params![json_str, job.as_str()],
+                )?;
+                if changed == 1 {
+                    updated += 1;
+                }
+            }
+            Ok(updated)
+        })
+    }
+
     /// Queued jobs already recorded as `no_compatible_machine` in the ledger,
     /// mapped to their `queued_at` timestamp so auto-rejection survives restarts.
     pub fn queued_never_runnable_timestamps(&self) -> Result<HashMap<JobId, UnixMillis>> {
-        self.read(|c| {
+        self.read_single(|c| {
             let rows = all_rows(
                 c.conn,
                 "SELECT id, queued_at FROM jobs
@@ -1148,7 +1396,7 @@ impl Ledger {
         if rejections.is_empty() {
             return Ok(Vec::new());
         }
-        let rejected = self.write(|c| {
+        self.write(|c| {
             let mut done = Vec::new();
             for (job_id, detail) in rejections {
                 let job = match load_row(c, job_id) {
@@ -1170,17 +1418,7 @@ impl Ledger {
                 done.push(job_id.clone());
             }
             Ok(done)
-        })?;
-        if !rejected.is_empty() {
-            let mut cache = self
-                .spec_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for job_id in &rejected {
-                cache.remove(job_id);
-            }
-        }
-        Ok(rejected)
+        })
     }
 
     /// Clear a queued job's `--machine` pin so the scheduler can place it on
@@ -1192,7 +1430,7 @@ impl Ledger {
         job_id: &JobId,
         platform: Option<PlatformSelector>,
     ) -> Result<JobView> {
-        let updated = self.write(|c| {
+        self.write(|c| {
             let principal = load_principal(c, actor)?;
             let current = view(c, job_id, true)?;
             if principal.revoked_at.is_some()
@@ -1220,24 +1458,19 @@ impl Ledger {
             };
             let _ = unpin_spec_in_tx(c, job_id, actor, &mut spec, platform)?;
             view(c, job_id, true)
-        })?;
-        self.spec_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(job_id);
-        Ok(updated)
+        })
     }
 
     /// Clear every `--machine` pin on currently queued jobs so the fleet
     /// scheduler can distribute them across all compatible machines.
     /// Administrators only.
     pub fn unpin_queued_jobs(&self, actor: &PrincipalId) -> Result<Vec<JobView>> {
-        let updated = self.write(|c| {
+        self.write(|c| {
             require_role(c, actor, Role::Admin)?;
             let ids = all_rows(
                 c.conn,
                 "SELECT id FROM jobs
-                 WHERE phase = 'queued' AND cancel_requested = 0
+                 WHERE phase = 'queued' AND cancel_requested = 0 AND pinned_machine IS NOT NULL
                  ORDER BY seq",
                 params![],
                 |row| id::<JobId, _>(row, 0),
@@ -1253,17 +1486,7 @@ impl Ledger {
                 }
             }
             Ok(changed)
-        })?;
-        if !updated.is_empty() {
-            let mut cache = self
-                .spec_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for job in &updated {
-                cache.remove(&job.id);
-            }
-        }
-        Ok(updated)
+        })
     }
 }
 
@@ -1289,9 +1512,6 @@ fn unpin_spec_in_tx(
                 if !spec.compatibility.build_hosts.is_empty() {
                     PlacementChoice::Any
                 } else {
-                    // An ad-hoc command has no `build_hosts`; preserve the
-                    // pinned machine's OS so it spreads across workers of that
-                    // OS instead of falling back to `origin_platform`.
                     match resolve_machine_os(c, pinned)? {
                         Some(os) => PlacementChoice::Require {
                             platform: PlatformSelector::os(os),
@@ -1307,6 +1527,11 @@ fn unpin_spec_in_tx(
         return Ok(false);
     }
     spec.placement = replacement.clone();
+    let (spec_digest, work_key, pc_digest) = store_spec(c, spec)?;
+    let pinned_machine = match &spec.placement {
+        PlacementChoice::Machine { machine } => Some(machine.as_str()),
+        _ => None,
+    };
     let seq = emit(
         c,
         EntityKind::Job,
@@ -1317,10 +1542,14 @@ fn unpin_spec_in_tx(
     )?;
     exec(
         c.conn,
-        "UPDATE jobs SET spec = ?1, queue_reason = NULL, updated_at = ?2, last_event = ?3
-         WHERE id = ?4",
+        "UPDATE jobs SET spec = '', spec_digest = ?1, pinned_machine = ?2, work_key = ?3,
+                placement_compat_digest = ?4, queue_reason = NULL, updated_at = ?5, last_event = ?6
+         WHERE id = ?7",
         params![
-            to_json(spec)?,
+            spec_digest.as_str(),
+            pinned_machine,
+            work_key,
+            pc_digest.as_str(),
             ms(c.now),
             i64::try_from(seq).unwrap_or(i64::MAX),
             job_id.as_str()
@@ -1352,57 +1581,97 @@ impl Ledger {
     pub fn job_evaluation_rows(&self, limit: u32) -> Result<Vec<JobEvaluationRow>> {
         self.read(|c| {
             let cap = i64::from(limit.clamp(1, 100));
-            all_rows(
+            let map_row = |row: &Row<'_>| -> Result<JobEvaluationRow> {
+                let phase: JobPhase = enumeration(row, 4)?;
+                let running_on = if phase == JobPhase::Queued || phase == JobPhase::Finished {
+                    None
+                } else {
+                    row.get::<_, Option<String>>(5)?
+                };
+                let raw_spec = row.get_ref(8)?.as_str().ok();
+                let spec_blob = row.get_ref(9)?.as_blob().ok();
+                Ok(JobEvaluationRow {
+                    id: id(row, 0)?,
+                    project_id: id(row, 1)?,
+                    project_name: text(row, 2)?,
+                    recipe: text(row, 3)?,
+                    phase,
+                    running_on,
+                    snapshot_meta: json(row, 6)?,
+                    origin_platform: json(row, 7)?,
+                    spec: decode_spec_blob(raw_spec, spec_blob)?,
+                    queued_at: time(row, 10)?,
+                })
+            };
+            // Two indexed queries replace full-table `ORDER BY CASE`:
+            // 1. Active jobs via `jobs_active_seq`
+            let mut rows = all_rows(
                 c.conn,
                 "SELECT j.id, j.project_id, p.name AS project_name, j.recipe, j.phase,
-                        (SELECT m.name FROM attempts a
-                          JOIN machines m ON m.id = a.machine_id
-                          WHERE a.job_id = j.id
-                          ORDER BY a.generation DESC LIMIT 1) AS running_on,
-                        s.meta AS snapshot_meta, j.origin_platform, j.spec, j.queued_at
+                        CASE WHEN j.phase = 'queued' THEN NULL
+                             ELSE (SELECT m.name FROM attempts a
+                                   JOIN machines m ON m.id = a.machine_id
+                                   WHERE a.job_id = j.id
+                                   ORDER BY a.generation DESC LIMIT 1)
+                        END AS running_on,
+                        s.meta AS snapshot_meta, j.origin_platform, j.spec, js.spec, j.queued_at
                  FROM jobs j
                  JOIN projects p ON p.id = j.project_id
                  JOIN snapshots s ON s.id = j.snapshot_id
-                 WHERE j.cancel_requested = 0
-                 ORDER BY CASE WHEN j.phase = 'finished' THEN 1 ELSE 0 END,
-                          j.seq DESC
+                 LEFT JOIN job_specs js ON js.digest = j.spec_digest
+                 WHERE j.phase != 'finished' AND j.cancel_requested = 0
+                 ORDER BY j.seq DESC
                  LIMIT ?1",
                 params![cap],
-                |row| {
-                    let phase: JobPhase = enumeration(row, 4)?;
-                    let running_on = if phase == JobPhase::Queued || phase == JobPhase::Finished {
-                        None
-                    } else {
-                        row.get::<_, Option<String>>(5)?
-                    };
-                    Ok(JobEvaluationRow {
-                        id: id(row, 0)?,
-                        project_id: id(row, 1)?,
-                        project_name: text(row, 2)?,
-                        recipe: text(row, 3)?,
-                        phase,
-                        running_on,
-                        snapshot_meta: json(row, 6)?,
-                        origin_platform: json(row, 7)?,
-                        spec: json(row, 8)?,
-                        queued_at: time(row, 9)?,
-                    })
-                },
-            )
+                map_row,
+            )?;
+            let remaining = cap - i64::try_from(rows.len()).unwrap_or(cap);
+            if remaining > 0 {
+                // 2. Recent finished jobs via `jobs_by_phase (phase, seq)`
+                let finished = all_rows(
+                    c.conn,
+                    "SELECT j.id, j.project_id, p.name AS project_name, j.recipe, j.phase,
+                            NULL AS running_on,
+                            s.meta AS snapshot_meta, j.origin_platform, j.spec, js.spec, j.queued_at
+                     FROM jobs j
+                     JOIN projects p ON p.id = j.project_id
+                     JOIN snapshots s ON s.id = j.snapshot_id
+                     LEFT JOIN job_specs js ON js.digest = j.spec_digest
+                     WHERE j.phase = 'finished' AND j.cancel_requested = 0
+                     ORDER BY j.seq DESC
+                     LIMIT ?1",
+                    params![remaining],
+                    map_row,
+                )?;
+                rows.extend(finished);
+            }
+            Ok(rows)
         })
     }
 }
 
+pub(crate) fn queued_count(c: &Ctx<'_>) -> Result<u32> {
+    let n = count(
+        c.conn,
+        "SELECT COUNT(*) FROM jobs WHERE phase IN ('capturing', 'queued')",
+        params![],
+    )?;
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 fn resolve_machine_os(c: &Ctx<'_>, wanted: &str) -> Result<Option<bella_core::platform::Os>> {
-    let list = machines::views(c)?;
-    if let Some(found) = list
-        .iter()
-        .find(|m| m.id.as_str() == wanted || m.name == wanted)
-        .or_else(|| list.iter().find(|m| m.name.eq_ignore_ascii_case(wanted)))
-    {
-        return Ok(Some(found.inventory.os.platform.os));
-    }
-    Ok(None)
+    let mut stmt = c.conn.prepare_cached(
+        "SELECT inventory FROM machines
+         WHERE id = ?1 OR name = ?1 OR LOWER(name) = LOWER(?1)
+         ORDER BY CASE WHEN id = ?1 THEN 0 WHEN name = ?1 THEN 1 ELSE 2 END
+         LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![wanted])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let inv: bella_core::machine::Inventory = json(row, 0)?;
+    Ok(Some(inv.os.platform.os))
 }
 
 pub(crate) fn set_queue_reason(c: &Ctx<'_>, job: &JobId, reason: &QueueReason) -> Result<bool> {

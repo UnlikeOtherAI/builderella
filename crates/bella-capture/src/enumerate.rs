@@ -243,8 +243,86 @@ impl Builder<'_> {
         self.repos.push(Repo { dir: dir.clone() });
         let owner = Some((repo, prefix.len()));
 
+        // Run independent read-only `git ls-files` queries concurrently so
+        // tracked, untracked, and ignored enumeration overlap instead of
+        // paying three serial git spawns.
         let args = ["ls-files", "-z", "-s", "-t"];
-        let output = git::run(&dir, &args)?;
+        let want_untracked = self.rules.include_untracked;
+        let want_ignored = !self.rules.include_ignored.is_empty();
+        // When at the repository root and every `include_ignored` pattern is
+        // anchored with a literal prefix, pass pathspecs so git does not walk
+        // unrelated ignored trees like `target/` or `node_modules/`.
+        let ignored_pathspecs: Option<Vec<String>> = if want_ignored && prefix.is_empty() {
+            let mut specs: Option<Vec<String>> = self
+                .rules
+                .include_ignored
+                .patterns()
+                .iter()
+                .map(|p| p.anchored_literal_prefix())
+                .collect();
+            if let Some(ref mut list) = specs {
+                list.sort();
+                list.dedup();
+            }
+            specs
+        } else {
+            None
+        };
+        let dir_ref = dir.as_path();
+        let (tracked_out, untracked_out, ignored_out) = std::thread::scope(|scope| {
+            let h_untracked = want_untracked.then(|| {
+                scope.spawn(move || {
+                    git::run(
+                        dir_ref,
+                        &["ls-files", "-z", "--others", "--exclude-standard"],
+                    )
+                })
+            });
+            let h_ignored = want_ignored.then(|| {
+                let specs = ignored_pathspecs.as_deref();
+                scope.spawn(move || {
+                    let mut cmd: Vec<&str> = vec![
+                        "ls-files",
+                        "-z",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                    ];
+                    if let Some(specs) = specs
+                        && !specs.is_empty()
+                    {
+                        cmd.push("--");
+                        for s in specs {
+                            cmd.push(s.as_str());
+                        }
+                    }
+                    git::run(dir_ref, &cmd)
+                })
+            });
+            let tracked_out = git::run(dir_ref, &args);
+            let untracked_out = h_untracked
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(CaptureError::GitUnavailable {
+                            dir: dir_ref.display().to_string(),
+                            reason: "git worker thread panicked".into(),
+                        })
+                    })
+                })
+                .transpose();
+            let ignored_out = h_ignored
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(CaptureError::GitUnavailable {
+                            dir: dir_ref.display().to_string(),
+                            reason: "git worker thread panicked".into(),
+                        })
+                    })
+                })
+                .transpose();
+            (tracked_out, untracked_out, ignored_out)
+        });
+        let output = tracked_out?;
         let index = git::parse_index(&output).map_err(|detail| CaptureError::Git {
             command: args.join(" "),
             dir: dir.display().to_string(),
@@ -301,8 +379,7 @@ impl Builder<'_> {
             self.list_repo(abs, format!("{rel}/"), depth + 1)?;
         }
 
-        if self.rules.include_untracked {
-            let output = git::run(&dir, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+        if let Some(output) = untracked_out? {
             for name in git::split_nul(&output) {
                 let path = self.utf8(&prefix, name)?;
                 // git names a directory only when it is another repository.
@@ -342,17 +419,7 @@ impl Builder<'_> {
             }
         }
 
-        if !self.rules.include_ignored.is_empty() {
-            let output = git::run(
-                &dir,
-                &[
-                    "ls-files",
-                    "-z",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                ],
-            )?;
+        if let Some(output) = ignored_out? {
             for name in git::split_nul(&output) {
                 let path = self.utf8(&prefix, name)?;
                 if let Some(nested) = path.strip_suffix('/') {

@@ -2,11 +2,17 @@
 //! their explanations compare with what fixed the jobs.
 
 use crate::cli::{AdvisorCmd, AdvisorReportArgs, AdvisorRunArgs};
-use crate::ctx::{Ctx, runtime, shutdown_signal};
-use crate::error::{CliError, CliResult, Exit, wire_name};
+use crate::ctx::Ctx;
+#[cfg(feature = "advisor")]
+use crate::ctx::{runtime, shutdown_signal};
+#[cfg(feature = "advisor")]
+use crate::error::CliError;
+use crate::error::{CliResult, Exit, wire_name};
 use crate::output::utc;
+#[cfg(feature = "advisor")]
 use bella_advisor::{Advisor, Config};
 use bella_core::api::{FailureClass, FailureNote, ListNotesQuery, NoteVerdict};
+#[cfg(feature = "advisor")]
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -19,6 +25,7 @@ pub fn advisor(ctx: &Ctx, command: &AdvisorCmd) -> CliResult<Exit> {
     }
 }
 
+#[cfg(feature = "advisor")]
 fn load(ctx: &Ctx, path: &Path) -> CliResult<Config> {
     let config = Config::load(path).map_err(|error| CliError::local(error.to_string()))?;
     for line in config.summary() {
@@ -27,6 +34,7 @@ fn load(ctx: &Ctx, path: &Path) -> CliResult<Config> {
     Ok(config)
 }
 
+#[cfg(feature = "advisor")]
 fn run(ctx: &Ctx, args: &AdvisorRunArgs) -> CliResult<Exit> {
     let advisor = Advisor::new(ctx.client()?, load(ctx, &args.config)?);
     if !args.once {
@@ -84,6 +92,7 @@ fn run(ctx: &Ctx, args: &AdvisorRunArgs) -> CliResult<Exit> {
     Ok(if stopped { Exit::Usage } else { Exit::Success })
 }
 
+#[cfg(feature = "advisor")]
 fn check(ctx: &Ctx, path: &Path) -> CliResult<Exit> {
     let config = load(ctx, path)?;
     let trials = runtime()?.block_on(config.try_out());
@@ -117,6 +126,20 @@ fn check(ctx: &Ctx, path: &Path) -> CliResult<Exit> {
     });
     let failed = trials.iter().any(|trial| trial.result.is_err());
     Ok(if failed { Exit::Usage } else { Exit::Success })
+}
+
+#[cfg(not(feature = "advisor"))]
+fn run(_ctx: &Ctx, _args: &AdvisorRunArgs) -> CliResult<Exit> {
+    Err(crate::error::CliError::local(
+        "this slim `bella` build does not include the LLM advisor (`bella advisor report` still works)",
+    ))
+}
+
+#[cfg(not(feature = "advisor"))]
+fn check(_ctx: &Ctx, _path: &Path) -> CliResult<Exit> {
+    Err(crate::error::CliError::local(
+        "this slim `bella` build does not include the LLM advisor",
+    ))
 }
 
 fn report(ctx: &Ctx, args: &AdvisorReportArgs) -> CliResult<Exit> {

@@ -13,15 +13,18 @@ use crate::read::Sig;
 use bella_core::ids::Digest;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HEADER: &str = "bella-stat-cache-v1";
+const HEADER_V1: &str = "bella-stat-cache-v1";
+const MAGIC_V2: &[u8; 5] = b"BSCA\x02";
 /// Maximum entries kept on disk so the cache stays fast and bounded across many workspaces.
 const MAX_ENTRIES: usize = 250_000;
 /// Files modified within this window before capture start are always re-read (racy-mtime guard).
 pub(crate) const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Platform-specific metadata fingerprint derived from [`Sig`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,9 +59,26 @@ impl StatCache {
         let Ok(file) = fs::File::open(path) else {
             return Self::default();
         };
-        let mut reader = BufReader::new(file);
-        let mut first = String::new();
-        if reader.read_line(&mut first).is_err() || first.trim_end() != HEADER {
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut peek = [0u8; 5];
+        if reader.read_exact(&mut peek).is_err() {
+            return Self::default();
+        }
+        if &peek == MAGIC_V2 {
+            return load_v2(reader);
+        }
+        // Fallback: legacy TSV v1 format.
+        let mut rest = String::new();
+        if reader.read_line(&mut rest).is_err() {
+            return Self::default();
+        }
+        let Ok(prefix) = std::str::from_utf8(&peek) else {
+            return Self::default();
+        };
+        let mut first = String::with_capacity(prefix.len() + rest.len());
+        first.push_str(prefix);
+        first.push_str(&rest);
+        if first.trim_end() != HEADER_V1 {
             return Self::default();
         }
         let mut entries = HashMap::new();
@@ -102,31 +122,32 @@ impl StatCache {
         {
             return;
         }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         let write_ok = (|| -> std::io::Result<()> {
             let file = fs::File::create(&tmp)?;
-            let mut out = BufWriter::new(file);
-            writeln!(out, "{HEADER}")?;
+            let mut out = BufWriter::with_capacity(64 * 1024, file);
+            out.write_all(MAGIC_V2)?;
+            let count = self.entries.len().min(MAX_ENTRIES) as u32;
+            out.write_all(&count.to_le_bytes())?;
             for (path_key, entry) in self.entries.iter().take(MAX_ENTRIES) {
-                if path_key.contains('\n') || path_key.contains('\r') || path_key.contains('\t') {
+                let path_bytes = path_key.as_bytes();
+                let Ok(path_len) = u32::try_from(path_bytes.len()) else {
                     continue;
-                }
+                };
                 let k = &entry.key;
-                writeln!(
-                    out,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    k.len,
-                    k.mtime_sec,
-                    k.mtime_nsec,
-                    k.a,
-                    k.b,
-                    k.c,
-                    k.d,
-                    k.e,
-                    u8::from(entry.not_lfs),
-                    entry.digest.as_str(),
-                    path_key
-                )?;
+                out.write_all(&k.len.to_le_bytes())?;
+                out.write_all(&k.mtime_sec.to_le_bytes())?;
+                out.write_all(&k.mtime_nsec.to_le_bytes())?;
+                out.write_all(&k.a.to_le_bytes())?;
+                out.write_all(&k.b.to_le_bytes())?;
+                out.write_all(&k.c.to_le_bytes())?;
+                out.write_all(&k.d.to_le_bytes())?;
+                out.write_all(&k.e.to_le_bytes())?;
+                out.write_all(&[u8::from(entry.not_lfs)])?;
+                out.write_all(entry.digest.as_str().as_bytes())?;
+                out.write_all(&path_len.to_le_bytes())?;
+                out.write_all(path_bytes)?;
             }
             out.flush()
         })();
@@ -141,6 +162,73 @@ impl StatCache {
                 let _ = fs::remove_file(&tmp);
             }
         }
+    }
+}
+
+fn load_v2(mut reader: BufReader<fs::File>) -> StatCache {
+    let mut count_bytes = [0u8; 4];
+    if reader.read_exact(&mut count_bytes).is_err() {
+        return StatCache::default();
+    }
+    let count = (u32::from_le_bytes(count_bytes) as usize).min(MAX_ENTRIES);
+    let mut entries = HashMap::with_capacity(count);
+    let mut fixed = [0u8; 8 + 8 + 4 + 8 * 5 + 1 + 64 + 4];
+    let mut path_buf = Vec::with_capacity(256);
+    for _ in 0..count {
+        if reader.read_exact(&mut fixed).is_err() {
+            break;
+        }
+        let len = u64::from_le_bytes(fixed[0..8].try_into().unwrap_or([0; 8]));
+        let mtime_sec = i64::from_le_bytes(fixed[8..16].try_into().unwrap_or([0; 8]));
+        let mtime_nsec = u32::from_le_bytes(fixed[16..20].try_into().unwrap_or([0; 4]));
+        let a = u64::from_le_bytes(fixed[20..28].try_into().unwrap_or([0; 8]));
+        let b = u64::from_le_bytes(fixed[28..36].try_into().unwrap_or([0; 8]));
+        let c = u64::from_le_bytes(fixed[36..44].try_into().unwrap_or([0; 8]));
+        let d = i64::from_le_bytes(fixed[44..52].try_into().unwrap_or([0; 8]));
+        let e = i64::from_le_bytes(fixed[52..60].try_into().unwrap_or([0; 8]));
+        let not_lfs = match fixed[60] {
+            0 => false,
+            1 => true,
+            _ => break,
+        };
+        let Ok(digest_str) = std::str::from_utf8(&fixed[61..125]) else {
+            break;
+        };
+        let Ok(digest) = Digest::parse(digest_str) else {
+            break;
+        };
+        let path_len = u32::from_le_bytes(fixed[125..129].try_into().unwrap_or([0; 4])) as usize;
+        if path_len == 0 || path_len > 32 * 1024 {
+            break;
+        }
+        path_buf.resize(path_len, 0);
+        if reader.read_exact(&mut path_buf).is_err() {
+            break;
+        }
+        let Ok(path_key) = String::from_utf8(path_buf.clone()) else {
+            break;
+        };
+        entries.insert(
+            path_key,
+            StatEntry {
+                key: StatKey {
+                    len,
+                    mtime_sec,
+                    mtime_nsec,
+                    a,
+                    b,
+                    c,
+                    d,
+                    e,
+                },
+                digest,
+                not_lfs,
+            },
+        );
+    }
+    StatCache {
+        entries,
+        dirty: false,
     }
 }
 

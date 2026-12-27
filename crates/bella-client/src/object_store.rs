@@ -14,7 +14,6 @@ use bytes::Bytes;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
 use reqwest::{Method, Response, Url};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -32,9 +31,10 @@ pub const OBJECT_CONTENT_TYPE: &str = "application/vnd.builderella.object";
 pub const OBJECT_LENGTH_HEADER: &str = "x-bella-object-length";
 
 /// Digests asked about in one `POST /objects/missing`.
-const MISSING_BATCH: usize = 1000;
+/// Kept at 1,000 for wire compatibility with the controller's request limit.
+const MISSING_BATCH: usize = 1_000;
 /// Bytes per body chunk of an upload.
-const UPLOAD_CHUNK: usize = 64 * 1024;
+const UPLOAD_CHUNK: usize = 256 * 1024;
 /// The slowest rate at which the controller is expected to verify an upload
 /// it has received, used to allow large objects more time for the answer.
 const VERIFY_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
@@ -163,7 +163,10 @@ impl HttpObjectStore {
     /// can be passed. Blocking; see the type documentation.
     pub fn missing(&self, digests: &[Digest]) -> Result<Vec<Digest>, StoreError> {
         self.guard()?;
-        let mut missing = BTreeSet::new();
+        if digests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut missing = std::collections::HashSet::new();
         for batch in digests.chunks(MISSING_BATCH) {
             let request = MissingObjectsRequest {
                 digests: batch.to_vec(),
@@ -174,12 +177,29 @@ impl HttpObjectStore {
                 .map_err(|e| store_error(e, None))?;
             missing.extend(response.missing);
         }
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::HashSet::with_capacity(missing.len());
         Ok(digests
             .iter()
-            .filter(|digest| missing.contains(*digest) && seen.insert(*digest))
+            .filter(|digest| missing.contains(*digest) && seen.insert((*digest).clone()))
             .cloned()
             .collect())
+    }
+
+    /// Downloads the stored compressed `BOBJ` representation of `digest`,
+    /// decodes and verifies SHA-256 locally, and writes the verified bytes
+    /// into a new file at `path`. Cuts network bytes and controller CPU
+    /// compared to `?raw=1`. Blocking; see the type documentation.
+    pub fn fetch_to_file(&self, digest: &Digest, path: &Path) -> Result<u64, StoreError> {
+        self.guard()?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let result = self
+            .download(digest, false, &mut file)
+            .and_then(|len| flush_file(&file).map(|()| len).map_err(StoreError::Io));
+        drop(file);
+        if result.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        result
     }
 
     /// Downloads the raw bytes of an object into a new file at `path` and
@@ -261,16 +281,37 @@ impl HttpObjectStore {
                             return Ok(0);
                         }
                         let (mut file, stored_len) = open_ref(&digest)?;
-                        let header =
-                            format::Header::read_from(&mut file).map_err(StoreError::Io)?;
-                        let source = if stored_len <= mem_limit as u64 {
-                            let mut buf = Vec::with_capacity(stored_len as usize);
-                            buf.extend_from_slice(&header.encode());
-                            file.read_to_end(&mut buf).map_err(StoreError::Io)?;
-                            UploadSource::Memory(Bytes::from(buf))
+                        let (header, source) = if stored_len <= mem_limit as u64 {
+                            let len_usize = stored_len as usize;
+                            let buf = if len_usize > 64 * 1024 {
+                                tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+                                    let mut buf = vec![0u8; len_usize];
+                                    file.read_exact(&mut buf)?;
+                                    Ok(buf)
+                                })
+                                .await
+                                .map_err(|e| StoreError::Io(io::Error::other(e)))?
+                                .map_err(StoreError::Io)?
+                            } else {
+                                let mut buf = vec![0u8; len_usize];
+                                file.read_exact(&mut buf).map_err(StoreError::Io)?;
+                                buf
+                            };
+                            if buf.len() < format::HEADER_LEN {
+                                return Err(StoreError::Io(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "stored object is shorter than its header",
+                                )));
+                            }
+                            let mut hdr = [0u8; format::HEADER_LEN];
+                            hdr.copy_from_slice(&buf[..format::HEADER_LEN]);
+                            let header = format::Header::parse(&hdr).map_err(StoreError::Io)?;
+                            (header, UploadSource::Memory(Bytes::from(buf)))
                         } else {
+                            let header =
+                                format::Header::read_from(&mut file).map_err(StoreError::Io)?;
                             file.seek(SeekFrom::Start(0)).map_err(StoreError::Io)?;
-                            UploadSource::File(Arc::new(Mutex::new(file)))
+                            (header, UploadSource::File(Arc::new(Mutex::new(file))))
                         };
                         upload_source_async(&client, &url, &digest, stored_len, &source)
                             .await
@@ -308,32 +349,75 @@ impl HttpObjectStore {
         self.handle.block_on(upload_all)
     }
 
-    /// Downloads the stored `BOBJ` compressed representation of `digest`
-    /// straight into `sink` without decompressing it (the caller's `FsStore::put_compressed`
-    /// verifies both the zstd frame and the SHA-256 digest while storing).
-    pub fn download_compressed_bytes(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
+    /// Streams the stored `BOBJ` compressed representation of `digest` straight
+    /// into `consume` without decompressing it (e.g. `FsStore::put_compressed`),
+    /// with full transient retries and idle-timeout protection. Blocking; see
+    /// the type documentation.
+    pub fn fetch_compressed_into<T, F>(
+        &self,
+        digest: &Digest,
+        mut consume: F,
+    ) -> Result<T, StoreError>
+    where
+        F: FnMut(&mut dyn Read) -> Result<T, StoreError>,
+    {
         self.guard()?;
         let url = self.object_url(digest)?;
-        let client = &self.client;
-        let fut = async {
-            let call = Call::new(Method::GET, url.clone()).accept(OBJECT_CONTENT_TYPE);
-            let mut response = client.open(&call).await?;
-            let cap = response
-                .content_length()
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0)
-                .min(16 * 1024 * 1024);
-            let mut out = Vec::with_capacity(cap);
-            while let Some(chunk) = response.chunk().await.map_err(|e| ClientError::Transport {
-                message: e.to_string(),
-            })? {
-                out.extend_from_slice(&chunk);
+        let mut attempts = Attempts::new(&self.client.options().retry);
+        loop {
+            let mut call = Call::new(Method::GET, url.clone()).accept(OBJECT_CONTENT_TYPE);
+            call.retry = false;
+            let attempt = (|| -> Result<T, Interrupted> {
+                let response = self
+                    .handle
+                    .block_on(self.client.open_once(&call))
+                    .map_err(|failure| Interrupted::Transfer(failure.error))?;
+                let limit = Cell::new(format::max_stored_len(self.options.max_object_bytes));
+                let failure = RefCell::new(None);
+                let mut body = ChunkReader {
+                    response,
+                    handle: &self.handle,
+                    idle: self.client.options().stream_idle_timeout,
+                    current: Bytes::new(),
+                    received: 0,
+                    limit: &limit,
+                    failure: &failure,
+                };
+                match consume(&mut body) {
+                    Ok(out) => Ok(out),
+                    Err(error) => match failure.take() {
+                        Some(transfer) => Err(Interrupted::Transfer(transfer)),
+                        None => Err(Interrupted::Store(error)),
+                    },
+                }
+            })();
+            let error = match attempt {
+                Ok(out) => return Ok(out),
+                Err(Interrupted::Store(error)) => return Err(error),
+                Err(Interrupted::Transfer(error)) => error,
+            };
+            if !error.is_transient() {
+                return Err(store_error(error, Some(digest)));
             }
-            Ok::<_, ClientError>(out)
-        };
-        self.handle
-            .block_on(fut)
-            .map_err(|e| store_error(e, Some(digest)))
+            let Some(delay) = attempts.next_delay() else {
+                return Err(store_error(error, Some(digest)));
+            };
+            tracing::debug!(%error, %digest, "repeating a compressed object download");
+            self.handle
+                .block_on(async move { tokio::time::sleep(delay).await });
+        }
+    }
+
+    /// Downloads the stored `BOBJ` compressed representation of `digest`
+    /// straight into `Vec<u8>` without decompressing it (the caller's
+    /// `FsStore::put_compressed` verifies both the zstd frame and the SHA-256
+    /// digest while storing).
+    pub fn download_compressed_bytes(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
+        self.fetch_compressed_into(digest, |reader| {
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out)?;
+            Ok(out)
+        })
     }
 
     /// Refuses to block a thread that belongs to a runtime.
@@ -552,6 +636,14 @@ impl ObjectStore for HttpObjectStore {
     fn verifies_on_open(&self) -> bool {
         true
     }
+
+    fn fetch_compressed_into(
+        &self,
+        digest: &Digest,
+        sink: &mut (dyn FnMut(&mut dyn Read) -> Result<u64, StoreError> + Send),
+    ) -> Result<Option<u64>, StoreError> {
+        HttpObjectStore::fetch_compressed_into(self, digest, |reader| sink(reader)).map(Some)
+    }
 }
 
 async fn upload_source_async(
@@ -672,6 +764,13 @@ impl UploadSource {
     /// blocking task, so the body of an abandoned try that is still being
     /// torn down cannot move the position under a later try.
     fn body(&self, len: u64, progress: Arc<Progress>) -> reqwest::Body {
+        if let UploadSource::Memory(bytes) = self
+            && len <= UPLOAD_CHUNK as u64
+            && bytes.len() as u64 >= len
+        {
+            progress.advance(true);
+            return reqwest::Body::from(bytes.slice(..len as usize));
+        }
         let source = match self {
             UploadSource::Memory(bytes) => UploadSource::Memory(bytes.clone()),
             UploadSource::File(file) => UploadSource::File(file.clone()),

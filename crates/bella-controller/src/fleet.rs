@@ -61,22 +61,27 @@ fn stays(attempt: &ActiveAttemptView, now: UnixMillis) -> bool {
 /// The scheduler's view of one machine. A machine counts as connected and
 /// reconciled only while the hub holds a connection for it that is past
 /// `Welcome` and `Reconcile`.
-fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
-    let now = shared.now();
+fn machine_state(
+    shared: &Shared,
+    now: UnixMillis,
+    adaptive: &crate::adaptive::AdaptiveTracker,
+    status: MachineStatus,
+) -> MachineState {
     let conn = shared.hub.ready(&status.view.id);
     let view = status.view;
     let on_lan = view.policy.profile != MachineProfile::EphemeralCloud
         && conn.as_ref().is_some_and(|conn| conn.peer_is_local());
     let logical_cpus = view.inventory.hardware.logical_cpus;
     let fallback_cpu = view.telemetry.as_ref().map(|t| t.cpu_used_milli);
-    let (live_cpu_used_milli, adaptive_cpu_scale_bps, adaptive_memory_scale_bps) = {
-        let adaptive = lock(&shared.adaptive);
-        (
-            adaptive.live_cpu_used_milli(&view.id, fallback_cpu),
-            adaptive.cpu_scale_bps(&view.id),
-            adaptive.memory_scale_bps(&view.id),
-        )
-    };
+    let live_cpu_used_milli = adaptive.live_cpu_used_milli(&view.id, fallback_cpu);
+    let adaptive_cpu_scale_bps = adaptive.cpu_scale_bps(&view.id);
+    let adaptive_memory_scale_bps = adaptive.memory_scale_bps(&view.id);
+    let mut staying = ResourceVector::ZERO;
+    for attempt in &view.attempts {
+        if stays(attempt, now) {
+            staying.add_assign_saturating(&attempt.reserved);
+        }
+    }
     MachineState {
         platform: view.inventory.os.platform,
         os_version: view.inventory.os.os_version.clone(),
@@ -86,13 +91,7 @@ fn machine_state(shared: &Shared, status: MachineStatus) -> MachineState {
         managed_ceiling: view.managed_ceiling,
         effective_budget: view.effective_budget,
         reserved: view.reserved,
-        staying: view
-            .attempts
-            .iter()
-            .filter(|attempt| stays(attempt, now))
-            .fold(ResourceVector::ZERO, |sum, attempt| {
-                sum.saturating_add(&attempt.reserved)
-            }),
+        staying,
         held_attempts: u32::try_from(view.attempts.len()).unwrap_or(u32::MAX),
         connected: view.connected && conn.is_some(),
         admitting: status.admitting,
@@ -175,11 +174,14 @@ fn build_fleet_state(
         })
         .collect();
 
-    let machines = snapshot
-        .machines
-        .into_iter()
-        .map(|status| machine_state(shared, status))
-        .collect();
+    let machines = {
+        let adaptive = lock(&shared.adaptive);
+        snapshot
+            .machines
+            .into_iter()
+            .map(|status| machine_state(shared, now, &adaptive, status))
+            .collect()
+    };
 
     let queue = if snapshot.queued.is_empty() {
         Vec::new()

@@ -3,12 +3,12 @@
 use crate::enumerate::{Candidate, Class, Listing, Rules, enumerate, first_difference, link_above};
 use crate::error::CaptureError;
 use crate::git;
-use crate::read::{DirCache, Observed, Sig, SpoolError, Spooled, observe};
+use crate::read::{DirCache, Observed, READ_BUFFER_BYTES, Sig, SpoolError, Spooled, observe};
 use crate::stat_cache::{RACY_MTIME_WINDOW, StatCache, StatEntry};
 use crate::{CaptureBarrier, CapturePolicy, CaptureResult, CaptureStats, RootSpec};
 use bella_core::snapshot::{
     Consistency, Entry, Manifest, ManifestError, RootManifest, RootProvenance, SnapshotMeta,
-    find_collisions, validate_symlink, windows_incompatibility,
+    has_collisions, validate_symlink, windows_incompatibility,
 };
 use bella_core::store::{ObjectStore, StoreError};
 use bella_core::time::Clock;
@@ -201,38 +201,40 @@ fn capture_pass(
     let mut total_bytes = 0u64;
     let mut done = Vec::with_capacity(roots.len());
     for (root, listing) in roots.iter().zip(listings) {
-        let git = if listing.git {
-            Some(git::provenance(&root.path, rules.include_untracked)?)
-        } else {
-            None
-        };
         let label = fs::canonicalize(&root.path)
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        let (observed, entries, warnings, stat_updates) =
-            if tuning.hooks.is_none() && listing.candidates.len() >= 32 {
+        let prefix = shown_prefix(root);
+        let stat_cache_ref = stat_cache.as_deref();
+        // Overlap `git::provenance` subprocesses with reading and storing the
+        // working tree so git status/rev-parse latency stays off the critical path.
+        let (git_res, capture_res) = std::thread::scope(|scope| {
+            let h_git = listing
+                .git
+                .then(|| scope.spawn(|| git::provenance(&root.path, rules.include_untracked)));
+            let capture_res = if tuning.hooks.is_none() && listing.candidates.len() >= 32 {
                 capture_root_parallel(
                     &root.path,
-                    &shown_prefix(root),
+                    &prefix,
                     &listing,
                     policy,
                     store,
                     tuning,
-                    stat_cache.as_deref(),
+                    stat_cache_ref,
                     racy_cutoff,
                     carried,
                     &mut total_bytes,
-                )?
+                )
             } else {
                 let mut reader = Reader {
                     root: &root.path,
-                    shown_prefix: shown_prefix(root),
+                    shown_prefix: prefix,
                     listing: &listing,
                     policy,
                     store,
                     tuning,
-                    stat_cache: stat_cache.as_deref(),
+                    stat_cache: stat_cache_ref,
                     racy_cutoff,
                     stat_updates: Vec::new(),
                     carried: &mut *carried,
@@ -240,16 +242,43 @@ fn capture_pass(
                     dirs: DirCache::default(),
                     symlink_support: vec![None; listing.repos.len()],
                     warnings: Vec::new(),
+                    read_buf: vec![0u8; READ_BUFFER_BYTES],
+                    spool_buf: Vec::new(),
                 };
                 let mut observed = Vec::with_capacity(listing.candidates.len());
                 let mut entries = Vec::with_capacity(listing.candidates.len());
+                let mut err = None;
                 for candidate in &listing.candidates {
-                    let (entry, seen) = reader.capture(candidate)?;
-                    entries.extend(entry);
-                    observed.push(seen);
+                    match reader.capture(candidate) {
+                        Ok((entry, seen)) => {
+                            entries.extend(entry);
+                            observed.push(seen);
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
                 }
-                (observed, entries, reader.warnings, reader.stat_updates)
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok((observed, entries, reader.warnings, reader.stat_updates)),
+                }
             };
+            let git_res = h_git
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(CaptureError::GitUnavailable {
+                            dir: root.path.display().to_string(),
+                            reason: "git provenance thread panicked".into(),
+                        })
+                    })
+                })
+                .transpose();
+            (git_res, capture_res)
+        });
+        let git = git_res?;
+        let (observed, entries, warnings, stat_updates) = capture_res?;
         if let Some(cache) = stat_cache.as_deref_mut() {
             cache.merge(stat_updates);
         }
@@ -331,9 +360,26 @@ fn capture_root_parallel(
     type WorkerBatch = (Vec<(usize, SlotOutcome)>, Carried, Vec<(String, StatEntry)>);
     let run_worker = || -> WorkerBatch {
         let mut local_carried = Carried::default();
-        let mut dirs = DirCache::default();
+        let mut single_bytes = 0u64;
+        let mut reader = Reader {
+            root,
+            shown_prefix: shown_prefix.to_string(),
+            listing,
+            policy,
+            store,
+            tuning,
+            stat_cache,
+            racy_cutoff,
+            stat_updates: Vec::new(),
+            carried: &mut local_carried,
+            total_bytes: &mut single_bytes,
+            dirs: DirCache::default(),
+            symlink_support: symlink_support.clone(),
+            warnings: Vec::new(),
+            read_buf: vec![0u8; READ_BUFFER_BYTES],
+            spool_buf: Vec::new(),
+        };
         let mut out = Vec::new();
-        let mut local_stat_updates = Vec::new();
         loop {
             let start = next.fetch_add(CHUNK, Ordering::Relaxed);
             if start >= n || start > first_failed.load(Ordering::Relaxed) {
@@ -345,23 +391,8 @@ fn capture_root_parallel(
                 if idx > first_failed.load(Ordering::Relaxed) {
                     break;
                 }
-                let mut single_bytes = 0u64;
-                let mut reader = Reader {
-                    root,
-                    shown_prefix: shown_prefix.to_string(),
-                    listing,
-                    policy,
-                    store,
-                    tuning,
-                    stat_cache,
-                    racy_cutoff,
-                    stat_updates: Vec::new(),
-                    carried: &mut local_carried,
-                    total_bytes: &mut single_bytes,
-                    dirs: std::mem::take(&mut dirs),
-                    symlink_support: symlink_support.clone(),
-                    warnings: Vec::new(),
-                };
+                *reader.total_bytes = 0;
+                let warn_before = reader.warnings.len();
                 // Check total_bytes overflow conservatively using running_bytes
                 // before storing large objects when already over limit.
                 let outcome = capture_one_parallel(
@@ -370,11 +401,11 @@ fn capture_root_parallel(
                     &running_bytes,
                     policy.max_total_bytes,
                 );
-                dirs = reader.dirs;
-                local_stat_updates.extend(reader.stat_updates);
                 match outcome {
                     Ok(Some((entry, observed, file_bytes))) => {
-                        let warning = reader.warnings.into_iter().next();
+                        let warning = (reader.warnings.len() > warn_before)
+                            .then(|| reader.warnings.pop())
+                            .flatten();
                         out.push((
                             idx,
                             SlotOutcome::Ok {
@@ -390,7 +421,7 @@ fn capture_root_parallel(
                         out.push((
                             idx,
                             SlotOutcome::OverLimit {
-                                file_bytes: single_bytes,
+                                file_bytes: *reader.total_bytes,
                                 shown,
                             },
                         ));
@@ -403,6 +434,8 @@ fn capture_root_parallel(
                 }
             }
         }
+        let local_stat_updates = std::mem::take(&mut reader.stat_updates);
+        drop(reader);
         (out, local_carried, local_stat_updates)
     };
 
@@ -558,8 +591,16 @@ fn capture_one_parallel(
             };
             return Ok(Some((Some(entry), before, sig.len)));
         }
-        let read = Spooled::read(&candidate.abs, limit, reader.tuning.spool_memory, || {});
-        let mut spooled = match read {
+        let spool_buf = std::mem::take(&mut reader.spool_buf);
+        let read = Spooled::read_with_bufs(
+            &candidate.abs,
+            limit,
+            reader.tuning.spool_memory,
+            &mut reader.read_buf,
+            spool_buf,
+            || {},
+        );
+        let spooled = match read {
             Ok(spooled) => Some(spooled),
             Err(SpoolError::Vanished) => None,
             Err(SpoolError::TooLarge(size)) => return Err(too_large(size)),
@@ -569,7 +610,7 @@ fn capture_one_parallel(
         let stable = spooled
             .as_ref()
             .is_some_and(|spooled| after == before && spooled.len == sig.len);
-        let Some(spooled) = spooled.as_mut().filter(|_| stable) else {
+        let Some(mut spooled) = spooled.filter(|_| stable) else {
             tracing::debug!(path = %shown, attempt, "file changed while it was read");
             if attempt < READ_ATTEMPTS {
                 reader.carried.read_retries += 1;
@@ -587,6 +628,7 @@ fn capture_one_parallel(
             && reader.symlink_support[index] == Some(false)
         {
             let bytes = spooled.bytes().map_err(io_error)?;
+            reader.spool_buf = spooled.recycle_buf();
             let target = String::from_utf8(bytes).map_err(|e| CaptureError::Symlink {
                 path: shown.clone(),
                 target: String::from_utf8_lossy(e.as_bytes()).into_owned(),
@@ -597,15 +639,20 @@ fn capture_one_parallel(
         }
         if spooled.len <= git::LFS_POINTER_MAX_BYTES
             && let Some((_, repo)) = repo
-            && git::is_lfs_pointer(&spooled.bytes().map_err(io_error)?)
-            && git::has_lfs_filter(&repo.dir, &candidate.rel[candidate.prefix_len..])?
         {
-            return Err(CaptureError::LfsNotHydrated { path: shown });
+            let is_lfs = match spooled.as_slice() {
+                Some(slice) => git::is_lfs_pointer(slice),
+                None => git::is_lfs_pointer(&spooled.bytes().map_err(io_error)?),
+            };
+            if is_lfs && git::has_lfs_filter(&repo.dir, &candidate.rel[candidate.prefix_len..])? {
+                return Err(CaptureError::LfsNotHydrated { path: shown });
+            }
         }
 
         let prev = running_bytes.fetch_add(spooled.len, Ordering::Relaxed);
         if prev.saturating_add(spooled.len) > max_total_bytes {
             *reader.total_bytes = spooled.len;
+            reader.spool_buf = spooled.recycle_buf();
             return Ok(None);
         }
 
@@ -636,10 +683,12 @@ fn capture_one_parallel(
             reader.carried.bytes_stored += len;
         }
         let file_bytes = spooled.len;
-        reader.remember_stat_cache(candidate, &sig, &spooled.digest);
+        let digest = spooled.digest.clone();
+        reader.spool_buf = spooled.recycle_buf();
+        reader.remember_stat_cache(candidate, &sig, &digest);
         let entry = Entry::File {
             path: candidate.rel.clone(),
-            digest: spooled.digest.clone(),
+            digest,
             size: file_bytes,
             executable: sig
                 .executable()
@@ -697,6 +746,8 @@ struct Reader<'a> {
     /// Per repository: whether its checkout uses real symlinks.
     symlink_support: Vec<Option<bool>>,
     warnings: Vec<String>,
+    read_buf: Vec<u8>,
+    spool_buf: Vec<u8>,
 }
 
 impl Reader<'_> {
@@ -820,8 +871,16 @@ impl Reader<'_> {
                     hooks.file_opened(&candidate.abs, &candidate.rel, attempt);
                 }
             };
-            let read = Spooled::read(&candidate.abs, limit, self.tuning.spool_memory, opened);
-            let mut spooled = match read {
+            let spool_buf = std::mem::take(&mut self.spool_buf);
+            let read = Spooled::read_with_bufs(
+                &candidate.abs,
+                limit,
+                self.tuning.spool_memory,
+                &mut self.read_buf,
+                spool_buf,
+                opened,
+            );
+            let spooled = match read {
                 Ok(spooled) => Some(spooled),
                 Err(SpoolError::Vanished) => None,
                 Err(SpoolError::TooLarge(size)) => return Err(too_large(size)),
@@ -831,7 +890,7 @@ impl Reader<'_> {
             let stable = spooled
                 .as_ref()
                 .is_some_and(|spooled| after == before && spooled.len == sig.len);
-            let Some(spooled) = spooled.as_mut().filter(|_| stable) else {
+            let Some(mut spooled) = spooled.filter(|_| stable) else {
                 tracing::debug!(path = %shown, attempt, "file changed while it was read");
                 if attempt < READ_ATTEMPTS {
                     self.carried.read_retries += 1;
@@ -839,7 +898,8 @@ impl Reader<'_> {
                 self.dirs.clear();
                 continue;
             };
-            let entry = self.record(candidate, &shown, &sig, spooled)?;
+            let entry = self.record(candidate, &shown, &sig, &mut spooled)?;
+            self.spool_buf = spooled.recycle_buf();
             return Ok((Some(entry), before));
         }
         Err(CaptureError::FileChanged {
@@ -914,12 +974,16 @@ impl Reader<'_> {
 
         if spooled.len <= git::LFS_POINTER_MAX_BYTES
             && let Some((_, repo)) = repo
-            && git::is_lfs_pointer(&spooled.bytes().map_err(io_error)?)
-            && git::has_lfs_filter(&repo.dir, &candidate.rel[candidate.prefix_len..])?
         {
-            return Err(CaptureError::LfsNotHydrated {
-                path: shown.to_string(),
-            });
+            let is_lfs = match spooled.as_slice() {
+                Some(slice) => git::is_lfs_pointer(slice),
+                None => git::is_lfs_pointer(&spooled.bytes().map_err(io_error)?),
+            };
+            if is_lfs && git::has_lfs_filter(&repo.dir, &candidate.rel[candidate.prefix_len..])? {
+                return Err(CaptureError::LfsNotHydrated {
+                    path: shown.to_string(),
+                });
+            }
         }
 
         *self.total_bytes += spooled.len;
@@ -1184,7 +1248,7 @@ pub(crate) fn tree_facts(manifest: &Manifest) -> (Option<String>, bool, bool) {
             }
         }
     }
-    let case_sensitive_only = !find_collisions(paths.iter().map(Cow::as_ref)).is_empty();
+    let case_sensitive_only = has_collisions(paths.iter().map(Cow::as_ref));
     (windows_incompatible, case_sensitive_only, has_symlinks)
 }
 

@@ -4,10 +4,10 @@ use bella_core::AttemptId;
 use bella_core::ids::Digest;
 use bella_core::store::{ObjectStore, StoreError};
 use bella_store::{FsStore, GcReport, StoreOptions, Verification};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ pub(crate) struct ObjectCache {
     local: FsStore,
     remote: Arc<dyn ObjectStore>,
     pins: Mutex<BTreeMap<AttemptId, BTreeSet<Digest>>>,
+    pins_gen: AtomicU64,
 }
 
 impl ObjectCache {
@@ -39,6 +40,7 @@ impl ObjectCache {
             )?,
             remote,
             pins: Mutex::new(BTreeMap::new()),
+            pins_gen: AtomicU64::new(0),
         })
     }
 
@@ -58,14 +60,15 @@ impl ObjectCache {
 
     /// Protect `digests` from collection for as long as `attempt` is pinned.
     pub(crate) fn pin(&self, attempt: &AttemptId, digests: impl IntoIterator<Item = Digest>) {
-        self.pins()
-            .entry(attempt.clone())
-            .or_default()
-            .extend(digests);
+        let mut pins = self.pins();
+        self.pins_gen.fetch_add(1, Ordering::SeqCst);
+        pins.entry(attempt.clone()).or_default().extend(digests);
     }
 
     pub(crate) fn unpin(&self, attempt: &AttemptId) {
-        self.pins().remove(attempt);
+        let mut pins = self.pins();
+        self.pins_gen.fetch_add(1, Ordering::SeqCst);
+        pins.remove(attempt);
     }
 
     fn is_pinned(&self, digest: &Digest) -> bool {
@@ -76,7 +79,25 @@ impl ObjectCache {
     /// fetched at least `retention` ago. Liveness is checked again
     /// immediately before each delete (see [`FsStore::gc`]).
     pub(crate) fn gc(&self, retention: Duration) -> Result<GcReport, StoreError> {
-        self.local.gc(&|digest| self.is_pinned(digest), retention)
+        let (snap_gen, pinned_snapshot) = {
+            let pins = self.pins();
+            let generation = self.pins_gen.load(Ordering::Acquire);
+            let mut set = HashSet::new();
+            for digests in pins.values() {
+                set.extend(digests.iter().cloned());
+            }
+            (generation, set)
+        };
+        self.local.gc(
+            &|digest| {
+                if self.pins_gen.load(Ordering::Acquire) == snap_gen {
+                    pinned_snapshot.contains(digest)
+                } else {
+                    self.is_pinned(digest)
+                }
+            },
+            retention,
+        )
     }
 
     /// Drop the local copy of `digest` if it no longer verifies, so the
@@ -123,6 +144,15 @@ impl ObjectCache {
     }
 
     fn fetch(&self, digest: &Digest) -> Result<(), StoreError> {
+        if self
+            .remote
+            .fetch_compressed_into(digest, &mut |reader| {
+                self.local.put_compressed(reader, digest)
+            })?
+            .is_some()
+        {
+            return Ok(());
+        }
         let mut reader = self.remote.open(digest)?;
         self.local.put(&mut reader, Some(digest))?;
         Ok(())

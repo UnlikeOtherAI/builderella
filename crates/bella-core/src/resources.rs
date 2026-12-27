@@ -68,8 +68,11 @@ impl ResourceVector {
     pub fn checked_add(&self, other: &Self) -> Option<Self> {
         let mut tokens = self.tokens.clone();
         for (name, count) in &other.tokens {
-            let slot = tokens.entry(name.clone()).or_insert(0);
-            *slot = slot.checked_add(*count)?;
+            if let Some(slot) = tokens.get_mut(name) {
+                *slot = slot.checked_add(*count)?;
+            } else {
+                tokens.insert(name.clone(), *count);
+            }
         }
         Some(Self {
             cpu_milli: self.cpu_milli.checked_add(other.cpu_milli)?,
@@ -83,8 +86,11 @@ impl ResourceVector {
     pub fn saturating_add(&self, other: &Self) -> Self {
         let mut tokens = self.tokens.clone();
         for (name, count) in &other.tokens {
-            let slot = tokens.entry(name.clone()).or_insert(0);
-            *slot = slot.saturating_add(*count);
+            if let Some(slot) = tokens.get_mut(name) {
+                *slot = slot.saturating_add(*count);
+            } else {
+                tokens.insert(name.clone(), *count);
+            }
         }
         Self {
             cpu_milli: self.cpu_milli.saturating_add(other.cpu_milli),
@@ -115,8 +121,11 @@ impl ResourceVector {
     pub fn max(&self, other: &Self) -> Self {
         let mut tokens = self.tokens.clone();
         for (name, count) in &other.tokens {
-            let slot = tokens.entry(name.clone()).or_insert(0);
-            *slot = (*slot).max(*count);
+            if let Some(slot) = tokens.get_mut(name) {
+                *slot = (*slot).max(*count);
+            } else {
+                tokens.insert(name.clone(), *count);
+            }
         }
         Self {
             cpu_milli: self.cpu_milli.max(other.cpu_milli),
@@ -172,9 +181,27 @@ impl ResourceVector {
 
     /// Whether `self.saturating_add(add)` fits within `capacity`, without allocating.
     pub fn sum_fits_within(&self, add: &Self, capacity: &Self) -> bool {
+        self.sum_fits_within_shared(add, capacity, true)
+    }
+
+    /// Like [`sum_fits_within`](Self::sum_fits_within), but when `include_mem_disk`
+    /// is `false`, `add`'s memory and disk are treated as zero (for cross-OS
+    /// physical host sharing where only CPU and tokens are shared). Zero allocations.
+    pub fn sum_fits_within_shared(
+        &self,
+        add: &Self,
+        capacity: &Self,
+        include_mem_disk: bool,
+    ) -> bool {
+        let add_mem = if include_mem_disk {
+            add.memory_bytes
+        } else {
+            0
+        };
+        let add_disk = if include_mem_disk { add.disk_bytes } else { 0 };
         if self.cpu_milli.saturating_add(add.cpu_milli) > capacity.cpu_milli
-            || self.memory_bytes.saturating_add(add.memory_bytes) > capacity.memory_bytes
-            || self.disk_bytes.saturating_add(add.disk_bytes) > capacity.disk_bytes
+            || self.memory_bytes.saturating_add(add_mem) > capacity.memory_bytes
+            || self.disk_bytes.saturating_add(add_disk) > capacity.disk_bytes
         {
             return false;
         }
@@ -182,14 +209,20 @@ impl ResourceVector {
             return true;
         }
         for (name, &a) in &self.tokens {
-            let total = a.saturating_add(add.token(name));
+            let total = if add.tokens.is_empty() {
+                a
+            } else {
+                a.saturating_add(add.token(name))
+            };
             if total > capacity.token(name) {
                 return false;
             }
         }
-        for (name, &b) in &add.tokens {
-            if !self.tokens.contains_key(name) && b > capacity.token(name) {
-                return false;
+        if !add.tokens.is_empty() {
+            for (name, &b) in &add.tokens {
+                if !self.tokens.contains_key(name) && b > capacity.token(name) {
+                    return false;
+                }
             }
         }
         true
@@ -197,9 +230,26 @@ impl ResourceVector {
 
     /// Whether `self` fits within `capacity.saturating_sub(sub)`, without allocating.
     pub fn fits_within_sub(&self, capacity: &Self, sub: &Self) -> bool {
+        self.fits_within_sub_shared(capacity, sub, true)
+    }
+
+    /// Like [`fits_within_sub`](Self::fits_within_sub), treating `self`'s memory
+    /// and disk as zero when `include_mem_disk` is `false`. Zero allocations.
+    pub fn fits_within_sub_shared(
+        &self,
+        capacity: &Self,
+        sub: &Self,
+        include_mem_disk: bool,
+    ) -> bool {
+        let req_mem = if include_mem_disk {
+            self.memory_bytes
+        } else {
+            0
+        };
+        let req_disk = if include_mem_disk { self.disk_bytes } else { 0 };
         if self.cpu_milli > capacity.cpu_milli.saturating_sub(sub.cpu_milli)
-            || self.memory_bytes > capacity.memory_bytes.saturating_sub(sub.memory_bytes)
-            || self.disk_bytes > capacity.disk_bytes.saturating_sub(sub.disk_bytes)
+            || req_mem > capacity.memory_bytes.saturating_sub(sub.memory_bytes)
+            || req_disk > capacity.disk_bytes.saturating_sub(sub.disk_bytes)
         {
             return false;
         }
@@ -215,6 +265,23 @@ impl ResourceVector {
     /// Equivalent to `self.saturating_add(add).first_shortfall(capacity)`,
     /// without cloning `tokens`. Preserves exact BTreeMap key iteration order.
     pub fn sum_first_shortfall(&self, add: &Self, capacity: &Self) -> Option<Shortfall> {
+        self.sum_first_shortfall_shared(add, capacity, true)
+    }
+
+    /// Like [`sum_first_shortfall`](Self::sum_first_shortfall), treating `add`'s
+    /// memory and disk as zero when `include_mem_disk` is `false`.
+    pub fn sum_first_shortfall_shared(
+        &self,
+        add: &Self,
+        capacity: &Self,
+        include_mem_disk: bool,
+    ) -> Option<Shortfall> {
+        let add_mem = if include_mem_disk {
+            add.memory_bytes
+        } else {
+            0
+        };
+        let add_disk = if include_mem_disk { add.disk_bytes } else { 0 };
         let dims = [
             (
                 "cpu",
@@ -223,12 +290,12 @@ impl ResourceVector {
             ),
             (
                 "memory",
-                self.memory_bytes.saturating_add(add.memory_bytes),
+                self.memory_bytes.saturating_add(add_mem),
                 capacity.memory_bytes,
             ),
             (
                 "disk",
-                self.disk_bytes.saturating_add(add.disk_bytes),
+                self.disk_bytes.saturating_add(add_disk),
                 capacity.disk_bytes,
             ),
         ];

@@ -11,7 +11,7 @@ repository.workspace = true
 bella-core.workspace = true
 tracing.workspace = true
 # Builds the bundled zstd C source; no legacy formats or dictionary builder.
-zstd = { version = "0.14", default-features = false }
+zstd.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = "0.2"

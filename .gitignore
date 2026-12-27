@@ -1,6 +1,7 @@
 /target/
 **/target/
 node_modules/
+.npm-cache/
 dashboard/dist/
 .claude/
 .DS_Store

@@ -299,7 +299,9 @@ async fn serve_generation(
     Ok(ended)
 }
 
-/// Apply controller messages in the order they arrive.
+/// Apply controller messages in the order they arrive. Consecutive log
+/// acknowledgements already queued in `rx` are coalesced into one journal
+/// commit, preserving strict ordering against every other message type.
 async fn read(
     core: &Arc<Core>,
     generation: u64,
@@ -309,7 +311,15 @@ async fn read(
     // One at a time, and beside the messages that follow: T3 Code can take
     // seconds to answer.
     let threads = Arc::new(tokio::sync::Mutex::new(()));
-    while let Some(message) = rx.recv().await {
+    let mut pending: Option<ControllerMsg> = None;
+    loop {
+        let message = match pending.take() {
+            Some(msg) => msg,
+            None => match rx.recv().await {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
         let message = match message {
             ControllerMsg::ThreadMessage {
                 id,
@@ -327,6 +337,38 @@ async fn read(
                     // the message is found in the thread.
                     let _ = control.send(WorkerMsg::ThreadMessageResult { id, result });
                 });
+                continue;
+            }
+            ControllerMsg::LogsAcked {
+                attempt_id,
+                step,
+                stream,
+                through_offset,
+            } => {
+                let mut batch = vec![(attempt_id, step, stream, through_offset)];
+                while batch.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(ControllerMsg::LogsAcked {
+                            attempt_id,
+                            step,
+                            stream,
+                            through_offset,
+                        }) => {
+                            batch.push((attempt_id, step, stream, through_offset));
+                        }
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let handler = core.clone();
+                if let Err(error) =
+                    blocking(move || handler.on_logs_acked_batch(generation, &batch)).await
+                {
+                    return error.to_string();
+                }
                 continue;
             }
             message => message,

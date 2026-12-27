@@ -108,6 +108,18 @@ pub trait FleetOps: Send + Sync {
     /// result with `timed_out` set and must not affect the job.
     fn wait(&self, id: &JobId, query: WaitQuery) -> Result<WaitResponse, ApiError>;
 
+    /// Optional abortable long-poll that can wait the full duration in a
+    /// single HTTP request while polling `abandoned()` locally. Returning
+    /// `None` tells the caller to fall back to sliced [`Self::wait`] calls.
+    fn wait_cancellable(
+        &self,
+        _id: &JobId,
+        _query: WaitQuery,
+        _abandoned: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Result<Option<WaitResponse>, ApiError>> {
+        None
+    }
+
     /// One bounded page of log output, at most `query.limit_bytes` of text.
     fn logs(&self, id: &JobId, query: LogQuery) -> Result<LogPage, ApiError>;
 
