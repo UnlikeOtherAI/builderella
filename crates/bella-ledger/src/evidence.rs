@@ -24,10 +24,16 @@ const MAX_SIGNATURES: usize = 64;
 /// One line of output, cleaned of terminal control sequences.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Line {
-    /// Where the log store finds the start of this line.
-    pub cursor: String,
+    /// Where the log store finds the start of this line (`(chunk_id, byte_skip)`).
+    pub cursor: (u64, u64),
     pub stream: LogStream,
     pub text: String,
+}
+
+impl Line {
+    pub(crate) fn cursor_string(&self) -> String {
+        format!("{}.{}", self.cursor.0, self.cursor.1)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -148,42 +154,62 @@ fn hash(text: &str) -> String {
 /// directory, and a bounded length.
 pub(crate) fn clean(raw: &str) -> String {
     let raw = raw.trim_end_matches(['\r', '\n']);
-    let shown = raw.rsplit('\r').find(|s| !s.is_empty()).unwrap_or("");
-    let mut text = String::with_capacity(shown.len().min(4 * MAX_LINE_CHARS));
-    let mut chars = shown.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.next() {
-                Some('[') => {
-                    for c in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&c) {
-                            break;
+    let shown = if raw.contains('\r') {
+        raw.rsplit('\r').find(|s| !s.is_empty()).unwrap_or("")
+    } else {
+        raw
+    };
+    let clean_ascii = shown
+        .as_bytes()
+        .iter()
+        .all(|&b| b == b'\t' || (0x20..0x7f).contains(&b));
+    let stripped: std::borrow::Cow<'_, str> = if clean_ascii {
+        std::borrow::Cow::Borrowed(shown)
+    } else {
+        let mut text = String::with_capacity(shown.len().min(4 * MAX_LINE_CHARS));
+        let mut chars = shown.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\u{1b}' => match chars.next() {
+                    Some('[') => {
+                        for c in chars.by_ref() {
+                            if ('\u{40}'..='\u{7e}').contains(&c) {
+                                break;
+                            }
                         }
                     }
-                }
-                // A title or a link runs to BEL or ESC \.
-                Some(']') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\u{7}' {
-                            break;
-                        }
-                        if c == '\u{1b}' {
-                            chars.next();
-                            break;
+                    // A title or a link runs to BEL or ESC \.
+                    Some(']') => {
+                        while let Some(c) = chars.next() {
+                            if c == '\u{7}' {
+                                break;
+                            }
+                            if c == '\u{1b}' {
+                                chars.next();
+                                break;
+                            }
                         }
                     }
-                }
-                _ => {}
-            },
-            '\t' => text.push('\t'),
-            c if c.is_control() => {}
-            c => text.push(c),
+                    _ => {}
+                },
+                '\t' => text.push('\t'),
+                c if c.is_control() => {}
+                c => text.push(c),
+            }
         }
+        std::borrow::Cow::Owned(text)
+    };
+    let text = without_job_root(&stripped);
+    if text.is_ascii() {
+        return if text.len() > MAX_LINE_CHARS {
+            format!("{}…", &text[..MAX_LINE_CHARS])
+        } else {
+            text.into_owned()
+        };
     }
-    let text = without_job_root(&text);
     match text.char_indices().nth(MAX_LINE_CHARS) {
         Some((end, _)) => format!("{}…", &text[..end]),
-        None => text,
+        None => text.into_owned(),
     }
 }
 
@@ -193,9 +219,12 @@ fn is_separator(b: u8) -> bool {
 
 /// Every job runs in `<work root>/<12 hex digits>/src`, so the same file has
 /// another absolute path in every run.
-fn without_job_root(text: &str) -> String {
+fn without_job_root(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("src") {
+        return std::borrow::Cow::Borrowed(text);
+    }
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
     let mut copied = 0;
     let mut at = 0;
     while at < bytes.len() {
@@ -203,14 +232,20 @@ fn without_job_root(text: &str) -> String {
             at += 1;
             continue;
         };
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
         let start = path_start(&text[copied..at]) + copied;
-        out.push_str(&text[copied..start]);
-        out.push_str("<job>/");
+        buf.push_str(&text[copied..start]);
+        buf.push_str("<job>/");
         copied = end;
         at = end;
     }
-    out.push_str(&text[copied..]);
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    }
 }
 
 /// The end of `/<12 hex digits>/src/` when it starts at `at`. Separators may
@@ -631,7 +666,7 @@ mod tests {
         text.lines()
             .enumerate()
             .map(|(i, line)| Line {
-                cursor: format!("{i}.0"),
+                cursor: (i as u64, 0),
                 stream: LogStream::Stdout,
                 text: clean(line),
             })

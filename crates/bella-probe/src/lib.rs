@@ -199,10 +199,18 @@ pub fn inventory_with(
     executors: Vec<ExecutorInfo>,
     previous: Option<&Inventory>,
 ) -> Inventory {
+    let (hardware, os, capabilities) = std::thread::scope(|scope| {
+        let hw = scope.spawn(hardware);
+        let os = scope.spawn(os_info);
+        let caps = detect_capabilities(options);
+        let hw = hw.join().unwrap_or_else(|_| hardware());
+        let os = os.join().unwrap_or_else(|_| os_info());
+        (hw, os, caps)
+    });
     assemble_inventory(
-        hardware(),
-        os_info(),
-        detect_capabilities(options),
+        hardware,
+        os,
+        capabilities,
         executors,
         worker_version,
         previous,

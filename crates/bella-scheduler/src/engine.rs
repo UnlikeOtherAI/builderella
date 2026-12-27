@@ -5,10 +5,10 @@
 //! projects and sessions by id), so equal inputs give equal outputs however
 //! the caller ordered its vectors.
 
-use crate::eligibility::{
-    Fleet, MachineLoad, held_back_blocker_labeled, load_blocker_labeled, scaled_cpu_milli,
+use crate::eligibility::{Fleet, MachineLoad, held_back_blocker_labeled, load_blocker_labeled};
+use crate::model::{
+    FleetState, PlannedOffer, ProjectState, QueuedJob, Schedule, SchedulerConfig, SharedSchedule,
 };
-use crate::model::{FleetState, PlannedOffer, ProjectState, QueuedJob, Schedule, SchedulerConfig};
 use crate::share::cmp_weighted;
 use crate::units;
 use bella_core::job::{MachineBlocker, Priority, QueueReason, QueueReasonCode as Code};
@@ -18,6 +18,7 @@ use bella_core::resources::ResourceVector;
 use bella_core::{JobId, MachineId, ProjectId, SessionId, UnixMillis};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 const BANDS: usize = 5;
 const INTERACTIVE: usize = 3;
@@ -87,11 +88,31 @@ fn effective_band(
 /// between projects can still change the order inside a band.
 pub(crate) fn queue_position(state: &FleetState, job: &JobId) -> Option<u32> {
     let me = state.queue.iter().find(|queued| queued.id == *job)?;
-    let projects: HashMap<&ProjectId, &ProjectState> =
-        state.projects.iter().map(|p| (&p.id, p)).collect();
+    let any_urgent = state
+        .queue
+        .iter()
+        .any(|q| q.spec.priority == Priority::Urgent);
+    let urgent_projects: HashSet<&ProjectId> = if any_urgent {
+        state
+            .projects
+            .iter()
+            .filter(|p| p.policy.allow_urgent)
+            .map(|p| &p.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let ceiling = band_index(state.config.aging_ceiling).min(INTERACTIVE);
     let band_of = |queued: &QueuedJob| {
-        let project = projects.get(&queued.project).copied();
-        effective_band(&state.config, queued, project, state.now)
+        let mut band = band_index(queued.spec.priority);
+        if band == URGENT && !urgent_projects.contains(&queued.project) {
+            band = INTERACTIVE;
+        }
+        let waited = state.now.0.saturating_sub(queued.queued_at.0);
+        if waited >= state.config.aging_after_ms && band < ceiling {
+            band += 1;
+        }
+        band
     };
     let mine = (band_of(me), me.queued_at, &me.id);
     let ahead = state
@@ -108,22 +129,37 @@ pub(crate) fn queue_position(state: &FleetState, job: &JobId) -> Option<u32> {
 
 /// Compute `queue_position` for every queued job in a single `O(Q log Q + P)` pass.
 pub(crate) fn queue_positions(state: &FleetState) -> HashMap<JobId, u32> {
-    let projects: HashMap<&ProjectId, &ProjectState> =
-        state.projects.iter().map(|p| (&p.id, p)).collect();
+    let any_urgent = state
+        .queue
+        .iter()
+        .any(|q| q.spec.priority == Priority::Urgent);
+    let urgent_projects: HashSet<&ProjectId> = if any_urgent {
+        state
+            .projects
+            .iter()
+            .filter(|p| p.policy.allow_urgent)
+            .map(|p| &p.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let ceiling = band_index(state.config.aging_ceiling).min(INTERACTIVE);
     let mut ordered: Vec<(usize, UnixMillis, &JobId)> = state
         .queue
         .iter()
         .map(|q| {
-            let band = effective_band(
-                &state.config,
-                q,
-                projects.get(&q.project).copied(),
-                state.now,
-            );
+            let mut band = band_index(q.spec.priority);
+            if band == URGENT && !urgent_projects.contains(&q.project) {
+                band = INTERACTIVE;
+            }
+            let waited = state.now.0.saturating_sub(q.queued_at.0);
+            if waited >= state.config.aging_after_ms && band < ceiling {
+                band += 1;
+            }
             (band, q.queued_at, &q.id)
         })
         .collect();
-    ordered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+    ordered.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
     let mut out = HashMap::with_capacity(ordered.len());
     for (idx, (_, _, id)) in ordered.into_iter().enumerate() {
         out.entry(id.clone())
@@ -270,11 +306,29 @@ struct Hold {
     urgent: bool,
 }
 
+/// Per-shape precomputed eligibility and cached immutable standing blockers.
+struct ShapeInfo {
+    sole_machine: Option<usize>,
+    /// Machines passing all shape-level standing checks (`can_accept_standing_shape`).
+    standing_ok: Vec<usize>,
+    /// Non-admitting machines on shared physical hosts whose standing blocker
+    /// can change when a sibling takes an offer.
+    dynamic_non_admitting: Vec<usize>,
+    /// Lazily populated immutable standing blockers per machine index (`None`
+    /// for machines in `standing_ok` or `dynamic_non_admitting`).
+    standing_blockers: Option<Vec<Option<MachineBlocker>>>,
+}
+
 struct Pass<'a> {
     fleet: &'a Fleet<'a>,
     /// Queue time, then id. Index `i < j` iff `(jobs[i].queued_at, &jobs[i].id) < (jobs[j].queued_at, &jobs[j].id)`.
     jobs: Vec<&'a QueuedJob>,
+    /// Dense shape index per job (`0..shapes.len()`).
+    job_shapes: Vec<usize>,
+    shapes: Vec<ShapeInfo>,
     loads: Vec<MachineLoad>,
+    /// Per-machine version bumped whenever that machine's load or hold changes.
+    machine_versions: Vec<u64>,
     /// Dense project table: `0..projects.len()`.
     project_ids: HashMap<&'a ProjectId, usize>,
     projects: Vec<ProjectLoad<'a>>,
@@ -289,37 +343,38 @@ struct Pass<'a> {
     /// The job that has waited longest past the threshold among those that
     /// some machine would have room for in the end. It may always claim one.
     longest_waiting: Option<usize>,
-    /// Cached unplaced `QueueReason` by job shape and whether the job is
-    /// urgent, for the current `(loads, holds)`.
-    /// Cleared whenever an offer or starvation hold changes fleet capacity.
-    reason_cache: HashMap<(JobShapeKey<'a>, bool), QueueReason>,
-    /// For a job only one machine could ever run: that machine.
-    sole_machine: Vec<Option<usize>>,
+    /// Cached unplaced `Arc<QueueReason>` by `(shape_id, urgent)`, tagged with
+    /// the combined version of the machines relevant to that shape.
+    reason_cache: HashMap<(usize, bool), (u64, Arc<QueueReason>)>,
+    /// Reusable scratch buffer for open machine indices in `consider`.
+    open_scratch: Vec<usize>,
     /// Per machine: jobs still waiting that could run nowhere else.
     waiting_only_here: Vec<u32>,
-    out: Schedule,
+    out: SharedSchedule,
 }
 
 fn sorted_unique_jobs(state: &FleetState) -> Vec<&QueuedJob> {
     let mut jobs: Vec<&QueuedJob> = state.queue.iter().collect();
-    jobs.sort_by(|a, b| (a.queued_at, &a.id).cmp(&(b.queued_at, &b.id)));
+    jobs.sort_unstable_by(|a, b| (a.queued_at, &a.id).cmp(&(b.queued_at, &b.id)));
     let mut seen = HashSet::with_capacity(jobs.len());
     jobs.retain(|job| seen.insert(&job.id));
     jobs
 }
 
 pub(crate) fn schedule(state: &FleetState) -> Schedule {
+    schedule_shared(state).into_schedule()
+}
+
+fn schedule_shared(state: &FleetState) -> SharedSchedule {
     let jobs = sorted_unique_jobs(state);
 
     if state.reconciling {
+        let reason = Arc::new(QueueReason::new(Code::ControllerReconciling, RECONCILING));
         let reasons = jobs
             .iter()
-            .map(|job| {
-                let reason = QueueReason::new(Code::ControllerReconciling, RECONCILING);
-                (job.id.clone(), reason)
-            })
+            .map(|job| (job.id.clone(), Arc::clone(&reason)))
             .collect();
-        return Schedule {
+        return SharedSchedule {
             offers: Vec::new(),
             reasons,
         };
@@ -334,30 +389,39 @@ pub(crate) fn schedule(state: &FleetState) -> Schedule {
 pub(crate) fn schedule_and_warnings(
     state: &FleetState,
 ) -> (Schedule, BTreeMap<JobId, Vec<MachineBlocker>>) {
+    let (sched, shared_warnings) = schedule_and_warnings_shared(state);
+    let warnings = shared_warnings
+        .into_iter()
+        .map(|(id, list)| (id, list.to_vec()))
+        .collect();
+    (sched.into_schedule(), warnings)
+}
+
+pub(crate) fn schedule_and_warnings_shared(
+    state: &FleetState,
+) -> (SharedSchedule, BTreeMap<JobId, Arc<[MachineBlocker]>>) {
     let jobs = sorted_unique_jobs(state);
     let fleet = Fleet::new(state);
     let mut warnings = BTreeMap::new();
-    let mut dep_cache: HashMap<JobShapeKey<'_>, Vec<MachineBlocker>> = HashMap::new();
+    let mut dep_cache: HashMap<JobShapeKey<'_>, Arc<[MachineBlocker]>> = HashMap::new();
     for job in &jobs {
         if !job.spec.compatibility.requires.is_empty() {
             let key = job_shape_key(&fleet, job);
             let list = dep_cache
                 .entry(key)
-                .or_insert_with(|| fleet.dependency_warnings(job))
+                .or_insert_with(|| Arc::from(fleet.dependency_warnings(job)))
                 .clone();
             warnings.insert(job.id.clone(), list);
         }
     }
     if state.reconciling {
+        let reason = Arc::new(QueueReason::new(Code::ControllerReconciling, RECONCILING));
         let reasons = jobs
             .iter()
-            .map(|job| {
-                let reason = QueueReason::new(Code::ControllerReconciling, RECONCILING);
-                (job.id.clone(), reason)
-            })
+            .map(|job| (job.id.clone(), Arc::clone(&reason)))
             .collect();
         return (
-            Schedule {
+            SharedSchedule {
                 offers: Vec::new(),
                 reasons,
             },
@@ -384,19 +448,19 @@ pub(crate) fn dependency_warnings_all(state: &FleetState) -> BTreeMap<JobId, Vec
     warnings
 }
 
-fn run_pass<'a>(fleet: &'a Fleet<'a>, jobs: Vec<&'a QueuedJob>) -> Schedule {
+fn run_pass<'a>(fleet: &'a Fleet<'a>, jobs: Vec<&'a QueuedJob>) -> SharedSchedule {
     let mut pass = Pass::new(fleet, jobs);
     let threshold = fleet.state.config.starvation_threshold_ms;
     let (starving, fresh): (Vec<usize>, Vec<usize>) =
         (0..pass.jobs.len()).partition(|&idx| pass.waited_ms(idx) >= threshold);
     pass.longest_waiting = starving.iter().copied().find(|&idx| {
         let job = pass.jobs[idx];
-        (0..fleet.machines.len()).any(|mi| {
-            fleet
-                .standing_blocker_mi(job, mi, Some(&pass.loads[mi]))
-                .is_none()
-                && pass.will_have_room(job, mi)
-        })
+        let shape_id = pass.job_shapes[idx];
+        pass.shapes[shape_id]
+            .standing_ok
+            .iter()
+            .copied()
+            .any(|mi| !fleet.has_standing_blocker_mi(job, mi) && pass.will_have_room(job, mi))
     });
     pass.run(&starving, true);
     pass.run(&fresh, false);
@@ -409,26 +473,46 @@ impl<'a> Pass<'a> {
         let machine_count = fleet.machines.len();
 
         let mut waiting_only_here = vec![0u32; machine_count];
-        let mut sole_machine = Vec::with_capacity(jobs.len());
-        let mut sole_cache: HashMap<JobShapeKey<'a>, Option<usize>> = HashMap::new();
+        let mut job_shapes = Vec::with_capacity(jobs.len());
+        let mut shape_map: HashMap<JobShapeKey<'a>, usize> = HashMap::new();
+        let mut shapes: Vec<ShapeInfo> = Vec::new();
         for job in &jobs {
             let key = job_shape_key(fleet, job);
-            let only = *sole_cache.entry(key).or_insert_with(|| {
-                let mut found = None;
+            let shape_id = *shape_map.entry(key).or_insert_with(|| {
+                let id = shapes.len();
+                let mut sole: Option<usize> = None;
+                let mut multiple = false;
+                let mut standing_ok = Vec::new();
+                let mut dynamic_non_admitting = Vec::new();
                 for mi in 0..machine_count {
-                    if !fleet.is_permanently_blocked(job, mi) {
-                        if found.is_some() {
-                            return None;
+                    if !multiple && !fleet.is_permanently_blocked(job, mi) {
+                        if sole.is_some() {
+                            sole = None;
+                            multiple = true;
+                        } else {
+                            sole = Some(mi);
                         }
-                        found = Some(mi);
+                    }
+                    if fleet.can_accept_standing_shape(job, mi) {
+                        standing_ok.push(mi);
+                    } else if !fleet.machines[mi].admitting
+                        && !fleet.machine_idx[mi].host_group.is_empty()
+                    {
+                        dynamic_non_admitting.push(mi);
                     }
                 }
-                found
+                shapes.push(ShapeInfo {
+                    sole_machine: sole,
+                    standing_ok,
+                    dynamic_non_admitting,
+                    standing_blockers: None,
+                });
+                id
             });
-            if let Some(mi) = only {
+            if let Some(mi) = shapes[shape_id].sole_machine {
                 waiting_only_here[mi] += 1;
             }
-            sole_machine.push(only);
+            job_shapes.push(shape_id);
         }
 
         let mut project_ids: HashMap<&'a ProjectId, usize> =
@@ -490,17 +574,15 @@ impl<'a> Pass<'a> {
         let band_share: [u64; BANDS] =
             std::array::from_fn(|b| fleet.totals.dominant_share(&band_reserved[b]));
 
-        let loads = fleet
-            .machines
-            .iter()
-            .copied()
-            .map(|m| fleet.load(m))
-            .collect();
+        let loads = (0..machine_count).map(|mi| fleet.load_mi(mi)).collect();
 
         Self {
             fleet,
             jobs,
+            job_shapes,
+            shapes,
             loads,
+            machine_versions: vec![0; machine_count],
             project_ids,
             projects,
             session_ids,
@@ -512,10 +594,28 @@ impl<'a> Pass<'a> {
             holds: HashMap::new(),
             longest_waiting: None,
             reason_cache: HashMap::new(),
-            sole_machine,
+            open_scratch: Vec::with_capacity(machine_count),
             waiting_only_here,
-            out: Schedule::default(),
+            out: SharedSchedule::default(),
         }
+    }
+
+    #[inline]
+    fn shape_version(&self, shape_id: usize) -> u64 {
+        let shape = &self.shapes[shape_id];
+        let mut ver = 0u64;
+        for &mi in &shape.standing_ok {
+            ver = ver.wrapping_add(self.machine_versions[mi]);
+        }
+        for &mi in &shape.dynamic_non_admitting {
+            ver = ver.wrapping_add(self.machine_versions[mi]);
+        }
+        ver
+    }
+
+    #[inline]
+    fn bump_machine_version(&mut self, mi: usize) {
+        self.machine_versions[mi] = self.machine_versions[mi].wrapping_add(1);
     }
 
     fn waited_ms(&self, idx: usize) -> u64 {
@@ -726,7 +826,7 @@ impl<'a> Pass<'a> {
     /// Ranking tuple for an open machine; lower is better.
     fn machine_rank_key(
         &self,
-        idx: usize,
+        shape_id: usize,
         job: &QueuedJob,
         mi: usize,
         urgent: bool,
@@ -742,67 +842,14 @@ impl<'a> Pass<'a> {
             _ => false,
         };
         let protected = machine.policy.profile == MachineProfile::ProtectedWorkstation;
-        let own = u32::from(self.sole_machine[idx] == Some(mi));
+        let own = u32::from(self.shapes[shape_id].sole_machine == Some(mi));
         let depended_on = self.waiting_only_here[mi].saturating_sub(own);
         let load = &self.loads[mi];
-        let mut free_cpu = load
-            .capacity
-            .cpu_milli
-            .saturating_sub(load.reserved.cpu_milli);
-        let mut free_mem = load
-            .capacity
-            .memory_bytes
-            .saturating_sub(load.reserved.memory_bytes);
-        let mut free_disk = load
-            .capacity
-            .disk_bytes
-            .saturating_sub(load.reserved.disk_bytes);
-        if let Some(p) = &load.physical {
-            free_cpu = free_cpu.min(p.capacity.cpu_milli.saturating_sub(p.reserved.cpu_milli));
-            if !p.cross_os_guest {
-                free_mem = free_mem.min(
-                    p.capacity
-                        .memory_bytes
-                        .saturating_sub(p.reserved.memory_bytes),
-                );
-                free_disk =
-                    free_disk.min(p.capacity.disk_bytes.saturating_sub(p.reserved.disk_bytes));
-            }
-            free_mem = free_mem.min(p.host_memory_ceiling.saturating_sub(p.all_memory_reserved));
-        }
-        let free_cpu = free_cpu.saturating_sub(peak.cpu_milli);
-        let free_mem = free_mem.saturating_sub(peak.memory_bytes);
-        let free_disk = free_disk.saturating_sub(peak.disk_bytes);
+        let free_cpu = load.free_cpu.saturating_sub(peak.cpu_milli);
+        let free_mem = load.free_mem.saturating_sub(peak.memory_bytes);
+        let free_disk = load.free_disk.saturating_sub(peak.disk_bytes);
         let headroom = fleet.totals.headroom_scalars(free_cpu, free_mem, free_disk);
-        let ratio_bps = |used: u64, cap: u64| -> u64 {
-            if cap == 0 || used == 0 {
-                0
-            } else {
-                u64::try_from((u128::from(used) * 10_000) / u128::from(cap))
-                    .unwrap_or(u64::MAX)
-                    .min(20_000)
-            }
-        };
-        let own_cpu_cap = scaled_cpu_milli(load.capacity.cpu_milli, load.adaptive_cpu_scale_bps);
-        let own_total_cpu = scaled_cpu_milli(load.total_cpu_milli, load.adaptive_cpu_scale_bps);
-        let mut current_load_bps = ratio_bps(load.reserved.cpu_milli, own_cpu_cap)
-            .max(ratio_bps(load.live_cpu_used_milli, own_total_cpu))
-            .max(ratio_bps(
-                load.reserved.memory_bytes,
-                load.capacity.memory_bytes,
-            ));
-        if let Some(p) = &load.physical {
-            let p_cap = scaled_cpu_milli(p.capacity.cpu_milli, p.adaptive_cpu_scale_bps);
-            let p_total = scaled_cpu_milli(p.total_cpu_milli, p.adaptive_cpu_scale_bps);
-            current_load_bps = current_load_bps
-                .max(ratio_bps(p.reserved.cpu_milli, p_cap))
-                .max(ratio_bps(p.live_cpu_used_milli, p_total))
-                .max(ratio_bps(p.all_memory_reserved, p.host_memory_ceiling));
-            if !p.cross_os_guest {
-                current_load_bps = current_load_bps
-                    .max(ratio_bps(p.reserved.memory_bytes, p.capacity.memory_bytes));
-            }
-        }
+        let current_load_bps = load.current_load_bps;
         let spillover_bps = u64::from(fleet.state.config.cpu_spillover_bps);
         let over_spillover = spillover_bps > 0 && current_load_bps >= spillover_bps;
         let saturated_load_bps = if over_spillover { current_load_bps } else { 0 };
@@ -830,49 +877,47 @@ impl<'a> Pass<'a> {
     fn consider(&mut self, idx: usize, band: usize, pi: usize, si: usize, starving: bool) -> bool {
         let job = self.jobs[idx];
         if let Some(reason) = self.gate(job, pi) {
-            self.out.reasons.insert(job.id.clone(), reason);
+            self.out.reasons.insert(job.id.clone(), Arc::new(reason));
             return false;
         }
 
         let fleet = self.fleet;
         let machine_count = fleet.machines.len();
         let urgent = band == URGENT;
+        let shape_id = self.job_shapes[idx];
 
-        // Fast cache hit for non-starving jobs without per-job rejections: if an
-        // equivalent job shape already failed to place under the exact current
-        // fleet loads and holds, neither can this job, and its `QueueReason` is
-        // bit-for-bit identical.
         let cacheable_shape = (!starving
             && job.recently_rejected_by.is_empty()
             && job.history.timed_out_on.is_empty())
-        .then(|| (job_shape_key(fleet, job), urgent));
-        if let Some(shape) = cacheable_shape
-            && let Some(cached) = self.reason_cache.get(&shape)
+        .then_some((shape_id, urgent));
+        let shape_ver = if cacheable_shape.is_some() {
+            self.shape_version(shape_id)
+        } else {
+            0
+        };
+        if let Some(cache_key) = cacheable_shape
+            && let Some((cached_ver, cached)) = self.reason_cache.get(&cache_key)
+            && *cached_ver == shape_ver
         {
-            self.out.reasons.insert(job.id.clone(), cached.clone());
+            self.out.reasons.insert(job.id.clone(), Arc::clone(cached));
             return false;
         }
 
-        // Fast zero-allocation pass: find the best machine that can accept this job right now.
+        // Fast zero-allocation pass: inspect only machines passing shape-level standing checks.
         let mut best: Option<(MachineRankKey, usize)> = None;
         if !urgent && !job.service_ms.is_empty() {
-            let mut open = Vec::new();
+            self.open_scratch.clear();
             let mut any_open_measured = false;
-            for mi in 0..machine_count {
+            for &mi in &self.shapes[shape_id].standing_ok {
                 if self.hold_against(mi, urgent).is_none()
-                    && fleet.can_accept_now(job, mi, &self.loads[mi])
+                    && fleet.can_accept_now_dynamic(job, mi, &self.loads[mi])
                 {
-                    open.push(mi);
+                    self.open_scratch.push(mi);
                     if job.service_ms.contains_key(&fleet.machines[mi].id) {
                         any_open_measured = true;
                     }
                 }
             }
-            // Use measured speed forecasts whenever at least one open candidate
-            // has history; cold candidates inherit the fleet median forecast
-            // across `job.service_ms` so a newly enrolled machine never discards
-            // history for the rest of the fleet and still beats demonstrably
-            // slower machines even while the fastest peer is busy.
             let fallback_ms = if !any_open_measured {
                 None
             } else {
@@ -886,25 +931,25 @@ impl<'a> Pass<'a> {
                 };
                 Some(median)
             };
-            for mi in open {
+            for &mi in &self.open_scratch {
                 let svc = fallback_ms.map(|med| {
                     job.service_ms
                         .get(&fleet.machines[mi].id)
                         .copied()
                         .unwrap_or(med)
                 });
-                let key = self.machine_rank_key(idx, job, mi, urgent, svc);
+                let key = self.machine_rank_key(shape_id, job, mi, urgent, svc);
                 if best.as_ref().is_none_or(|(b, _)| key < *b) {
                     best = Some((key, mi));
                 }
             }
         } else {
-            for mi in 0..machine_count {
+            for &mi in &self.shapes[shape_id].standing_ok {
                 if self.hold_against(mi, urgent).is_some() {
                     continue;
                 }
-                if fleet.can_accept_now(job, mi, &self.loads[mi]) {
-                    let key = self.machine_rank_key(idx, job, mi, urgent, None);
+                if fleet.can_accept_now_dynamic(job, mi, &self.loads[mi]) {
+                    let key = self.machine_rank_key(shape_id, job, mi, urgent, None);
                     if best.as_ref().is_none_or(|(b, _)| key < *b) {
                         best = Some((key, mi));
                     }
@@ -917,16 +962,46 @@ impl<'a> Pass<'a> {
             return true;
         }
 
+        // Lazily populate immutable shape-level standing blockers once per shape.
+        if self.shapes[shape_id].standing_blockers.is_none() {
+            let mut cached_standing = Vec::with_capacity(machine_count);
+            for mi in 0..machine_count {
+                if !fleet.machines[mi].admitting && !fleet.machine_idx[mi].host_group.is_empty() {
+                    cached_standing.push(None);
+                } else {
+                    cached_standing.push(fleet.shape_standing_blocker_mi(
+                        job,
+                        mi,
+                        Some(&self.loads[mi]),
+                    ));
+                }
+            }
+            self.shapes[shape_id].standing_blockers = Some(cached_standing);
+        }
+
         // Slow path: job cannot be placed right now; build exact per-machine blockers.
         let mut blockers = Vec::with_capacity(machine_count);
         let mut holdable = Vec::new();
-        // Hosts this job is only waiting for room on, and those of them that
-        // are kept free already.
         let mut possible: BTreeSet<&MachineId> = BTreeSet::new();
         let mut kept_free: BTreeSet<&MachineId> = BTreeSet::new();
+        let has_job_standing =
+            !job.recently_rejected_by.is_empty() || !job.history.timed_out_on.is_empty();
+
         for (mi, machine) in fleet.machines.iter().enumerate() {
             let m_label = &fleet.machine_idx[mi].label;
-            if let Some(found) = fleet.standing_blocker_mi(job, mi, Some(&self.loads[mi])) {
+            let shape_blocker =
+                if !machine.admitting && !fleet.machine_idx[mi].host_group.is_empty() {
+                    fleet.shape_standing_blocker_mi(job, mi, Some(&self.loads[mi]))
+                } else {
+                    self.shapes[shape_id]
+                        .standing_blockers
+                        .as_ref()
+                        .and_then(|v| v[mi].clone())
+                };
+            if let Some(found) = shape_blocker {
+                blockers.push(found);
+            } else if has_job_standing && let Some(found) = fleet.job_only_standing_blocker(job, mi)
+            {
                 blockers.push(found);
             } else if let Some(found) = load_blocker_labeled(job, machine, m_label, &self.loads[mi])
             {
@@ -955,9 +1030,6 @@ impl<'a> Pass<'a> {
         }
 
         let mut reason = summarize(blockers);
-        // Every machine kept free is one that serves nobody meanwhile, so
-        // jobs that wait together share a third of the machines they could
-        // use instead of stopping all of them at once.
         let may_hold = starving
             && (self.longest_waiting == Some(idx)
                 || kept_free.len() < (possible.len() / HOLD_SHARE).max(1));
@@ -968,8 +1040,19 @@ impl<'a> Pass<'a> {
                 units::duration_ms(waited_ms),
                 fleet.machine_idx[mi].label
             ));
-            for (index, member) in fleet.machines.iter().enumerate() {
-                if member.host() == fleet.machines[mi].host() {
+            let host_group = &fleet.machine_idx[mi].host_group;
+            if host_group.is_empty() {
+                self.holds.insert(
+                    mi,
+                    Hold {
+                        job: job.id.clone(),
+                        waited_ms,
+                        urgent,
+                    },
+                );
+                self.bump_machine_version(mi);
+            } else {
+                for &index in host_group {
                     self.holds.insert(
                         index,
                         Hold {
@@ -978,13 +1061,18 @@ impl<'a> Pass<'a> {
                             urgent,
                         },
                     );
+                    self.bump_machine_version(index);
                 }
             }
-            self.reason_cache.clear();
-        } else if let Some(shape) = cacheable_shape {
-            self.reason_cache.insert(shape, reason.clone());
+            self.out.reasons.insert(job.id.clone(), Arc::new(reason));
+        } else {
+            let shared = Arc::new(reason);
+            if let Some(cache_key) = cacheable_shape {
+                self.reason_cache
+                    .insert(cache_key, (shape_ver, Arc::clone(&shared)));
+            }
+            self.out.reasons.insert(job.id.clone(), shared);
         }
-        self.out.reasons.insert(job.id.clone(), reason);
         false
     }
 
@@ -997,16 +1085,23 @@ impl<'a> Pass<'a> {
         let capacity = load.capacity.clone();
         load.reserved.add_assign_saturating(peak);
         load.held_attempts = load.held_attempts.saturating_add(1);
-        self.reason_cache.clear();
-
-        if load.physical.is_some() {
-            for (member, sibling) in self.fleet.machines.iter().zip(&mut self.loads) {
-                if member.host() == machine.host()
-                    && let Some(p) = &mut sibling.physical
-                {
+        let has_physical = load.physical.is_some();
+        if !has_physical {
+            load.recompute_metrics();
+            self.bump_machine_version(mi);
+        } else {
+            let group = &self.fleet.machine_idx[mi].host_group;
+            for &member_idx in group {
+                let member = self.fleet.machines[member_idx];
+                let sibling = &mut self.loads[member_idx];
+                if let Some(p) = &mut sibling.physical {
                     p.reserved.cpu_milli = p.reserved.cpu_milli.saturating_add(peak.cpu_milli);
                     for (name, count) in &peak.tokens {
-                        *p.reserved.tokens.entry(name.clone()).or_insert(0) += *count;
+                        if let Some(slot) = p.reserved.tokens.get_mut(name) {
+                            *slot += *count;
+                        } else {
+                            p.reserved.tokens.insert(name.clone(), *count);
+                        }
                     }
                     if !p.cross_os_guest && member.platform.os == machine.platform.os {
                         p.reserved.memory_bytes =
@@ -1017,6 +1112,8 @@ impl<'a> Pass<'a> {
                     p.all_memory_reserved = p.all_memory_reserved.saturating_add(peak.memory_bytes);
                     p.attempts = p.attempts.saturating_add(1);
                 }
+                sibling.recompute_metrics();
+                self.bump_machine_version(member_idx);
             }
         }
         let proj = &mut self.projects[pi];
@@ -1036,7 +1133,7 @@ impl<'a> Pass<'a> {
         self.session_attempts[si] += 1;
         self.session_versions[si] += 1;
 
-        if let Some(only) = self.sole_machine[idx] {
+        if let Some(only) = self.shapes[self.job_shapes[idx]].sole_machine {
             self.waiting_only_here[only] = self.waiting_only_here[only].saturating_sub(1);
         }
 
@@ -1049,29 +1146,12 @@ impl<'a> Pass<'a> {
         });
     }
 
-    /// Whether the job fits on a machine once the attempts there that will
-    /// end have ended.
-    ///
-    /// Draining a machine whose current budget is below the request would
-    /// not let the job start, so it goes on serving work that does fit until
-    /// the budget recovers. The same holds for one that lacks the room
-    /// because of attempts that stay ([`crate::MachineState::staying`]).
     fn will_have_room(&self, job: &QueuedJob, mi: usize) -> bool {
         let peak = &job.spec.envelope.peak;
         let load = &self.loads[mi];
         peak.fits_within_sub(&load.capacity, &self.fleet.machines[mi].staying)
             && load.physical.as_ref().is_none_or(|p| {
-                let shared_peak = if p.cross_os_guest {
-                    ResourceVector {
-                        cpu_milli: peak.cpu_milli,
-                        memory_bytes: 0,
-                        disk_bytes: 0,
-                        tokens: peak.tokens.clone(),
-                    }
-                } else {
-                    peak.clone()
-                };
-                shared_peak.fits_within_sub(&p.capacity, &p.staying)
+                peak.fits_within_sub_shared(&p.capacity, &p.staying, !p.cross_os_guest)
                     && peak.memory_bytes
                         <= p.host_memory_ceiling.saturating_sub(p.all_memory_staying)
             })

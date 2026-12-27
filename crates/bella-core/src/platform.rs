@@ -403,6 +403,22 @@ const CAPABILITY_ALIASES: &[Alias] = &[
     ("nextest", "cargo-nextest", None),
 ];
 
+/// Return the canonical probe name for `raw` without allocating in the common
+/// case (already lowercase or matching a known alias).
+pub fn canonical_capability_name(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some((_, canonical, _)) = CAPABILITY_ALIASES
+        .iter()
+        .find(|(alias, ..)| raw.eq_ignore_ascii_case(alias))
+    {
+        return std::borrow::Cow::Borrowed(canonical);
+    }
+    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(raw.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
 impl CapabilityRequirement {
     /// Whether this requirement already uses the name the probe reports.
     pub fn is_canonical(&self) -> bool {

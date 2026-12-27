@@ -290,3 +290,24 @@ pub struct Schedule {
     pub offers: Vec<PlannedOffer>,
     pub reasons: BTreeMap<JobId, QueueReason>,
 }
+
+/// Like [`Schedule`], but shares identical [`QueueReason`] values across jobs
+/// of the same shape via [`Arc`] so large queues avoid duplicating blocker lists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedSchedule {
+    pub offers: Vec<PlannedOffer>,
+    pub reasons: BTreeMap<JobId, Arc<QueueReason>>,
+}
+
+impl SharedSchedule {
+    pub fn into_schedule(self) -> Schedule {
+        Schedule {
+            offers: self.offers,
+            reasons: self
+                .reasons
+                .into_iter()
+                .map(|(id, reason)| (id, Arc::unwrap_or_clone(reason)))
+                .collect(),
+        }
+    }
+}

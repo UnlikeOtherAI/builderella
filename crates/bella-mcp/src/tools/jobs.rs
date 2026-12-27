@@ -332,15 +332,69 @@ pub(super) fn status_output() -> Value {
 pub(super) fn status(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResult {
     let ids: Vec<bella_core::JobId> = serde_json::from_value(arguments["job_ids"].clone())
         .map_err(|_| Failure::Invalid("invalid job id".into()))?;
-    let mut jobs = Vec::new();
-    let mut lines = Vec::new();
-    let mut settled = true;
-    let mut successful = true;
-    for id in ids {
+    let fetched: Vec<Result<JobView, Failure>> = if ids.len() <= 1 {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in &ids {
+            if call.abandoned() {
+                return Err(Failure::Abandoned);
+            }
+            out.push(call.fleet.job(id).map_err(Failure::from));
+        }
+        out
+    } else {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let concurrency = ids.len().min(8);
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        type JobFetchResult = Result<JobView, Failure>;
+        let slots: Vec<Mutex<Option<JobFetchResult>>> =
+            (0..ids.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..concurrency {
+                let next = &next;
+                let stop = &stop;
+                let ids = &ids;
+                let slots = &slots;
+                scope.spawn(move || {
+                    loop {
+                        if stop.load(Ordering::Acquire) || call.abandoned() {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= ids.len() {
+                            break;
+                        }
+                        let res = call.fleet.job(&ids[idx]).map_err(Failure::from);
+                        if res.is_err() {
+                            stop.store(true, Ordering::Release);
+                        }
+                        if let Ok(mut guard) = slots[idx].lock() {
+                            *guard = Some(res);
+                        }
+                    }
+                });
+            }
+        });
         if call.abandoned() {
             return Err(Failure::Abandoned);
         }
-        let job = call.fleet.job(&id)?;
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Err(Failure::Abandoned))
+            })
+            .collect()
+    };
+    let mut jobs = Vec::with_capacity(ids.len());
+    let mut lines = Vec::new();
+    let mut settled = true;
+    let mut successful = true;
+    for (id, job) in ids.into_iter().zip(fetched) {
+        let job = job?;
         settled &= job.is_settled();
         successful &= job.is_settled()
             && job.cleanup == bella_core::job::CleanupState::Released
@@ -864,13 +918,28 @@ pub(super) fn wait(call: &Call<'_>, arguments: &Map<String, Value>) -> ToolResul
     let after_event = count_arg(arguments, "after_event");
     let deadline = Instant::now() + limit;
 
-    // Long-poll in slices so that a withdrawn request stops promptly. A
-    // slice that ends is only that: nothing here ever cancels the job.
+    // Prefer a single abortable HTTP long-poll when supported; fall back to
+    // sliced polls for implementations (e.g. test fakes) without cancellation.
+    // Neither ever cancels the job.
+    let abandoned = || call.abandoned();
     let response = loop {
         if call.abandoned() {
             return Err(Failure::Abandoned);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(result) = call.fleet.wait_cancellable(
+            &id,
+            WaitQuery {
+                timeout_ms: Some(remaining.as_millis().min(u128::from(u64::MAX)) as u64),
+                after_event,
+            },
+            &abandoned,
+        ) {
+            let Some(response) = result? else {
+                return Err(Failure::Abandoned);
+            };
+            break response;
+        }
         let slice = remaining.min(call.config.wait_slice);
         let started = Instant::now();
         let response = call.fleet.wait(

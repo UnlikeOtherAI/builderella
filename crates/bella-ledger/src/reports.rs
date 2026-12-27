@@ -195,7 +195,7 @@ impl Ledger {
                  WHERE a.held = 1 AND j.environment_id IS NULL AND j.cancel_requested = 0
                    AND a.started_at IS NOT NULL AND (?1 - a.started_at) >= ?2
                    AND j.result_cache_key IS NULL
-                   AND (json_type(j.spec, '$.caches') IS NULL OR COALESCE(json_array_length(j.spec, '$.caches'), 0) = 0)
+                   AND j.has_caches = 0
                  ORDER BY j.seq LIMIT 20",
                 params![c.now.0 as i64, UNCACHED_REPORT_MS],
                 |row| {
@@ -212,46 +212,53 @@ impl Ledger {
             )?;
             findings.extend(uncached_running);
 
-            // Detect queued backlogs of >= 2 jobs for the same (project, recipe) so callers
-            // can decide whether older queued builds are superseded and prunable.
-            let queued_groups = all_rows(
+            // Detect queued backlogs of >= 2 jobs for the same (project, recipe) in
+            // one pass instead of running one query per (project, recipe) group.
+            let queued_rows: Vec<(String, String, bella_core::JobId)> = all_rows(
                 c.conn,
-                "SELECT p.name AS project, j.recipe, COUNT(*) AS cnt
+                "SELECT p.name, j.recipe, j.id
                  FROM jobs j JOIN projects p ON p.id = j.project_id
                  WHERE j.phase = 'queued' AND j.cancel_requested = 0
-                 GROUP BY j.project_id, j.recipe
-                 HAVING COUNT(*) >= 2
-                 ORDER BY cnt DESC, p.name, j.recipe",
+                 ORDER BY j.created_at ASC, j.seq ASC",
                 params![],
-                |row| Ok((text(row, 0)?, text(row, 1)?, row.get::<_, i64>(2)?)),
+                |row| Ok((text(row, 0)?, text(row, 1)?, id(row, 2)?)),
             )?;
-            for (project, recipe, cnt) in queued_groups {
-                let ids = all_rows(
-                    c.conn,
-                    "SELECT j.id FROM jobs j JOIN projects p ON p.id = j.project_id
-                     WHERE j.phase = 'queued' AND j.cancel_requested = 0
-                       AND p.name = ?1 AND j.recipe = ?2
-                     ORDER BY j.created_at ASC, j.seq ASC",
-                    params![&project, &recipe],
-                    |row| id::<bella_core::JobId, _>(row, 0),
-                )?;
+            let mut by_group: std::collections::HashMap<(String, String), Vec<bella_core::JobId>> =
+                std::collections::HashMap::new();
+            for (project, recipe, job_id) in queued_rows {
+                by_group.entry((project, recipe)).or_default().push(job_id);
+            }
+            let mut groups: Vec<((String, String), Vec<bella_core::JobId>)> = by_group
+                .into_iter()
+                .filter(|(_, ids)| ids.len() >= 2)
+                .collect();
+            groups.sort_by(|(k_a, ids_a), (k_b, ids_b)| {
+                ids_b
+                    .len()
+                    .cmp(&ids_a.len())
+                    .then_with(|| k_a.0.cmp(&k_b.0))
+                    .then_with(|| k_a.1.cmp(&k_b.1))
+            });
+            for ((project, recipe), ids) in groups {
+                let cnt = ids.len();
                 if let Some(oldest) = ids.first() {
                     let older: Vec<&str> = ids[..ids.len().saturating_sub(1)]
                         .iter()
                         .take(5)
                         .map(bella_core::JobId::as_str)
                         .collect();
+                    let message = format!(
+                        "Project `{project}` has {cnt} queued `{recipe}` jobs. Review whether older jobs ({}) are superseded and cancel obsolete ones with cancel_job.",
+                        older.join(", ")
+                    );
                     findings.push(JobFinding {
                         job_id: oldest.clone(),
-                        project: project.clone(),
-                        recipe: recipe.clone(),
+                        project,
+                        recipe,
                         machine: "queue".into(),
                         attempt_id: None,
                         kind: FindingKind::ProjectQueueBacklog,
-                        message: format!(
-                            "Project `{project}` has {cnt} queued `{recipe}` jobs. Review whether older jobs ({}) are superseded and cancel obsolete ones with cancel_job.",
-                            older.join(", ")
-                        ),
+                        message,
                     });
                 }
             }

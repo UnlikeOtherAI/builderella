@@ -8,14 +8,14 @@ use crate::error::{JournalError, Result};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Marks the file as a worker journal (`BJRN`), so another SQLite database
 /// is never migrated by mistake.
 const APPLICATION_ID: i64 = 0x424A_524E;
 
 /// `(version, statements)`, numbered from 1 without gaps.
-const MIGRATIONS: &[(u32, &str)] = &[(1, V1), (2, V2)];
+const MIGRATIONS: &[(u32, &str)] = &[(1, V1), (2, V2), (3, V3)];
 
 const V1: &str = r#"
 CREATE TABLE identity (
@@ -95,6 +95,29 @@ CREATE INDEX IF NOT EXISTS attempts_active_state
     ON attempts (state) WHERE state != 'released';
 CREATE INDEX IF NOT EXISTS attempts_reportable
     ON attempts (state) WHERE state != 'released' OR acked_event_seq < last_event_seq;
+"#;
+
+const V3: &str = r#"
+CREATE TABLE IF NOT EXISTS attempt_offers (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts (attempt_id) ON DELETE CASCADE,
+    offer      TEXT NOT NULL
+) WITHOUT ROWID;
+
+INSERT OR IGNORE INTO attempt_offers (attempt_id, offer)
+SELECT attempt_id, offer FROM attempts WHERE offer != '';
+
+UPDATE attempts SET offer = '' WHERE offer != '';
+
+ALTER TABLE attempts ADD COLUMN authority_valid_until INTEGER;
+ALTER TABLE attempts ADD COLUMN authority_hard_deadline INTEGER;
+
+UPDATE attempts
+SET authority_valid_until = CAST(json_extract(authority, '$.valid_until') AS INTEGER),
+    authority_hard_deadline = CAST(json_extract(authority, '$.hard_deadline') AS INTEGER)
+WHERE authority IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS attempts_gc
+    ON attempts (released_at) WHERE state = 'released';
 "#;
 
 /// What to do when the stored schema is older than this build's.

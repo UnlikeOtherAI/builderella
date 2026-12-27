@@ -72,6 +72,7 @@ mod object_store;
 mod retry;
 mod spool;
 mod tls;
+#[cfg(feature = "worker-socket")]
 mod worker;
 
 pub use api::{MAX_WAIT, new_idempotency_key};
@@ -83,4 +84,5 @@ pub use object_store::{
     HttpObjectStore, OBJECT_CONTENT_TYPE, OBJECT_LENGTH_HEADER, ObjectStoreOptions,
 };
 pub use retry::RetryPolicy;
+#[cfg(feature = "worker-socket")]
 pub use worker::{WorkerSink, WorkerSocket, WorkerSocketOptions, WorkerStream};

@@ -46,7 +46,7 @@ fn lose(c: &Ctx<'_>, attempt: &AttemptId, reason: &'static str, detail: &str) ->
     Ok(())
 }
 
-fn reconcile(
+pub(crate) fn reconcile(
     c: &Ctx<'_>,
     machine_id: &MachineId,
     boot_id: &BootId,

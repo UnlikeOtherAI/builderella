@@ -265,8 +265,10 @@ pub(crate) fn quarantine(c: &Ctx<'_>, attempt: &AttemptId, reason: &str) -> Resu
     )?;
     exec(
         c.conn,
-        "UPDATE attempts SET phase = 'quarantined', cleanup = 'quarantined' WHERE id = ?1",
-        params![attempt.id.as_str()],
+        "UPDATE attempts SET phase = 'quarantined', cleanup = 'quarantined',
+                quarantine_reason = ?2
+         WHERE id = ?1",
+        params![attempt.id.as_str(), reason],
     )?;
     exec(
         c.conn,
@@ -448,15 +450,26 @@ fn apply_exit(
     if attempt.outcome.is_none() {
         exec(
             c.conn,
-            "UPDATE attempts SET outcome = ?1, usage = ?2, exited_at = ?3 WHERE id = ?4",
-            params![to_json(outcome)?, to_json(usage)?, at, attempt.id.as_str()],
+            "UPDATE attempts SET outcome = ?1, usage = ?2, cpu_time_ms = ?3, exited_at = ?4
+             WHERE id = ?5",
+            params![
+                to_json(outcome)?,
+                to_json(usage)?,
+                crate::db::clamp_int(usage.cpu_time_ms),
+                at,
+                attempt.id.as_str()
+            ],
         )?;
         // A result that will be retried is not the job's result.
         if job.outcome.is_none() && !jobs::will_retry(c, job, outcome)? {
             exec(
                 c.conn,
-                "UPDATE jobs SET outcome = ?1 WHERE id = ?2",
-                params![to_json(outcome)?, job.id.as_str()],
+                "UPDATE jobs SET outcome = ?1, outcome_type = ?2 WHERE id = ?3",
+                params![
+                    to_json(outcome)?,
+                    crate::db::outcome_type_str(outcome),
+                    job.id.as_str()
+                ],
             )?;
         }
     }
@@ -721,7 +734,14 @@ impl Ledger {
     /// `Released` releases it exactly once, see
     /// [`Ledger::record_release`]. `Quarantined` keeps it held.
     pub fn record_attempt_event(&self, event: &AttemptEventMsg) -> Result<EventDisposition> {
-        self.write(|c| record_event(c, event))
+        let disp = self.write(|c| record_event(c, event))?;
+        if matches!(event.event, AttemptEvent::Released { .. }) {
+            self.log_files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evict(event.attempt.attempt_id.as_str());
+        }
+        Ok(disp)
     }
 
     /// Release an attempt's reservation on the worker's proof that its
@@ -738,7 +758,7 @@ impl Ledger {
         attempt: &AttemptRef,
         proof: &ReleaseProof,
     ) -> Result<ReleaseOutcome> {
-        self.write(|c| {
+        let out = self.write(|c| {
             let found = load(c, &attempt.attempt_id)?;
             if attempt.generation != found.generation {
                 return Err(LedgerError::StaleGeneration {
@@ -748,7 +768,14 @@ impl Ledger {
                 });
             }
             release_with_proof(c, &found, proof)
-        })
+        })?;
+        if matches!(out, ReleaseOutcome::Released(_)) {
+            self.log_files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evict(attempt.attempt_id.as_str());
+        }
+        Ok(out)
     }
 
     /// Release a held attempt on an administrator's word that its machine
@@ -822,7 +849,8 @@ impl Ledger {
                     "SELECT COUNT(*) FROM jobs n JOIN jobs o ON o.id=?1
                      WHERE n.id=?2 AND n.seq>o.seq AND o.principal_id=n.principal_id
                        AND o.session_id=n.session_id AND o.project_id=n.project_id AND o.recipe=n.recipe
-                       AND n.spec=o.spec AND n.origin_platform=o.origin_platform
+                       AND COALESCE(n.spec_digest, n.spec)=COALESCE(o.spec_digest, o.spec)
+                       AND n.origin_platform=o.origin_platform
                        AND n.cancel_requested=0 AND (n.outcome IS NULL OR n.outcome=?3)",
                     params![job.as_str(), replacement.as_str(), to_json(&Outcome::Succeeded)?],
                 )?;
@@ -855,7 +883,7 @@ impl Ledger {
     }
 
     pub fn attempt(&self, attempt: &AttemptId) -> Result<AttemptRecord> {
-        self.read(|c| load(c, attempt))
+        self.read_single(|c| load(c, attempt))
     }
 
     /// The attempts whose reservations are held on a machine, oldest first.

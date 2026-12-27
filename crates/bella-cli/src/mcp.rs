@@ -138,6 +138,19 @@ impl FleetOps for Fleet {
             .map_err(|e| e.into_api_error())
     }
 
+    fn wait_cancellable(
+        &self,
+        id: &JobId,
+        query: WaitQuery,
+        abandoned: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Result<Option<WaitResponse>, ApiError>> {
+        Some(
+            self.client
+                .wait_job_cancellable(id, &query, abandoned)
+                .map_err(|e| e.into_api_error()),
+        )
+    }
+
     fn logs(&self, id: &JobId, query: LogQuery) -> Result<LogPage, ApiError> {
         self.client
             .job_logs(id, &query)
@@ -153,11 +166,14 @@ impl FleetOps for Fleet {
         id: &JobId,
         guard: &bella_core::api::SessionCancellation,
     ) -> Result<JobView, ApiError> {
-        work::require_component_support(&self.client).map_err(work::WorkError::into_api_error)?;
-        if guard.build_key.is_some()
-            && self.client.version().map_err(|e| e.into_api_error())?["distributed_builds_v1"]
-                != true
-        {
+        let version = self.client.version().map_err(|e| e.into_api_error())?;
+        if version["component_builds_v1"].as_bool() != Some(true) {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "upgrade the controller to use component builds, result reuse and ownership-checked agent cancellation",
+            ));
+        }
+        if guard.build_key.is_some() && version["distributed_builds_v1"] != true {
             return Err(ApiError::new(
                 ErrorCode::BadRequest,
                 "upgrade the controller before detaching a subscription",
@@ -257,7 +273,7 @@ pub fn run(ctx: &Ctx, args: &McpArgs) -> CliResult<Exit> {
         id: SessionId::generate(),
         label: None,
         agent: Some("mcp".into()),
-        origin_machine: Some(bella_probe::hostname()),
+        origin_machine: Some(crate::ctx::hostname()),
         thread_ref: None,
     });
     let client = BlockingClient::from_client(

@@ -4,14 +4,15 @@ use crate::format::{self, BodyReader, HEADER_LEN, Header};
 use bella_core::ids::DigestWriter;
 use bella_core::store::{ObjectStore, StoreError};
 use bella_core::{Clock, Digest, SystemClock, defaults};
+use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::BuildHasher;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const OBJECTS_DIR: &str = "objects";
@@ -118,6 +119,89 @@ pub enum Repaired {
     Stored,
 }
 
+struct PublishLockState {
+    file: File,
+    shared: usize,
+    exclusive: bool,
+    exclusive_waiters: usize,
+}
+
+/// Refcounted in-process + cross-process advisory lock on `lock`.
+///
+/// Concurrent `put` threads inside one process share a single OS `flock(LOCK_SH)`
+/// without paying `open/flock/unlock/close` per file, while releasing the OS
+/// lock immediately when the last in-process holder drops so another process's
+/// `gc`/`remove` never starves.
+struct PublishLock {
+    state: Mutex<PublishLockState>,
+    changed: Condvar,
+}
+
+impl PublishLock {
+    fn new(file: File) -> Self {
+        Self {
+            state: Mutex::new(PublishLockState {
+                file,
+                shared: 0,
+                exclusive: false,
+                exclusive_waiters: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn acquire_shared(&self) -> io::Result<SharedLock<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while st.exclusive || st.exclusive_waiters > 0 {
+            st = self
+                .changed
+                .wait(st)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if st.shared == 0 {
+            retry_interrupted(|| st.file.lock_shared())?;
+        }
+        st.shared += 1;
+        Ok(SharedLock(self))
+    }
+
+    fn acquire_exclusive(&self) -> io::Result<ExclusiveLock<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.exclusive_waiters += 1;
+        while st.exclusive || st.shared > 0 {
+            st = self
+                .changed
+                .wait(st)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        st.exclusive_waiters -= 1;
+        if let Err(err) = retry_interrupted(|| st.file.lock()) {
+            self.changed.notify_all();
+            return Err(err);
+        }
+        st.exclusive = true;
+        Ok(ExclusiveLock(self))
+    }
+
+    fn release_shared(&self) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.shared -= 1;
+        if st.shared == 0 {
+            let _ = st.file.unlock();
+            if st.exclusive_waiters > 0 {
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    fn release_exclusive(&self) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = st.file.unlock();
+        st.exclusive = false;
+        self.changed.notify_all();
+    }
+}
+
 /// Content-addressed object store in a directory.
 ///
 /// See the [crate documentation](crate) for the layout, the guarantees and
@@ -128,7 +212,7 @@ pub struct FsStore {
     root: PathBuf,
     objects: PathBuf,
     tmp: PathBuf,
-    lock_path: PathBuf,
+    publish_lock: PublishLock,
     max_object_bytes: u64,
     clock: Arc<dyn Clock>,
     durable: bool,
@@ -196,7 +280,8 @@ impl FsStore {
             }
         }
         let lock_path = root.join(LOCK_FILE);
-        OpenOptions::new()
+        let lock_file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
@@ -207,13 +292,13 @@ impl FsStore {
             root,
             objects,
             tmp,
-            lock_path,
+            publish_lock: PublishLock::new(lock_file),
             max_object_bytes: options.max_object_bytes,
             clock: options.clock,
             durable: options.durable,
             temp_seq: AtomicU64::new(0),
             temp_collisions: AtomicU64::new(0),
-            shards_ready: std::array::from_fn(|_| AtomicBool::new(false)),
+            shards_ready: std::array::from_fn(|_| AtomicBool::new(options.durable)),
         };
         // Fails here, not on the first put, if the filesystem has no locks.
         drop(store.lock_shared()?);
@@ -257,6 +342,69 @@ impl FsStore {
         Ok(len)
     }
 
+    /// Fast path for small in-memory stored-format (`BOBJ`) uploads: verifies
+    /// header, length limit, zstd frame, and SHA-256 in memory using a pooled
+    /// decoder, skipping temp-file creation if already stored and otherwise
+    /// writing the verified bytes in one `write_all` call.
+    pub fn put_compressed_bytes(&self, bytes: &[u8], expected: &Digest) -> Result<u64, StoreError> {
+        if bytes.len() < HEADER_LEN {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "stored object is shorter than its header",
+            )));
+        }
+        let mut hdr = [0u8; HEADER_LEN];
+        hdr.copy_from_slice(&bytes[..HEADER_LEN]);
+        let header = Header::parse(&hdr)?;
+        if header.len > self.max_object_bytes {
+            return Err(StoreError::TooLarge {
+                limit: self.max_object_bytes,
+            });
+        }
+        if bytes.len() as u64 > format::max_stored_len(header.len) {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stored object is longer than its encoding allows",
+            )));
+        }
+        let mut hasher = DigestWriter::new();
+        {
+            let mut body = BodyReader::new(io::Cursor::new(&bytes[HEADER_LEN..]), header.len)?;
+            let mut buf = format::checkout_copy_buf();
+            let copy_res = (|| -> Result<(), StoreError> {
+                loop {
+                    match body.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => hasher.update(&buf[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(())
+            })();
+            format::checkin_copy_buf(buf);
+            copy_res?;
+        }
+        let (actual, len) = hasher.finish();
+        if actual != *expected {
+            return Err(StoreError::DigestMismatch {
+                expected: expected.clone(),
+                actual,
+            });
+        }
+        let dst = self.object_path(expected);
+        {
+            let _lock = self.lock_shared()?;
+            if self.refresh_existing(&dst, len)? {
+                return Ok(len);
+            }
+        }
+        let mut temp = self.create_temp()?;
+        temp.file_mut()?.write_all(bytes)?;
+        self.publish(temp, expected, len)?;
+        Ok(len)
+    }
+
     /// Writes a stream in the stored format to a temporary file, checking
     /// that it is well formed and that its content hashes to `expected`.
     fn receive_compressed(
@@ -271,25 +419,32 @@ impl FsStore {
             });
         }
         let mut temp = self.create_temp()?;
-        temp.file_mut()?.write_all(&header.encode())?;
-
         let mut hasher = DigestWriter::new();
         {
+            let mut sink = BufWriter::with_capacity(COPY_CHUNK, temp.file_mut()?);
+            sink.write_all(&header.encode())?;
             let tee = Tee {
                 src: reader,
-                sink: temp.file_mut()?,
+                sink: &mut sink,
                 budget: format::max_stored_len(header.len) - HEADER_LEN as u64,
             };
             let mut body = BodyReader::new(tee, header.len)?;
-            let mut buf = vec![0u8; COPY_CHUNK];
-            loop {
-                match body.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => hasher.update(&buf[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e.into()),
+            let mut buf = format::checkout_copy_buf();
+            let copy_res = (|| -> Result<(), StoreError> {
+                loop {
+                    match body.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => hasher.update(&buf[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(e.into()),
+                    }
                 }
-            }
+                Ok(())
+            })();
+            format::checkin_copy_buf(buf);
+            copy_res?;
+            drop(body);
+            sink.flush()?;
         }
         let (actual, len) = hasher.finish();
         if actual != *expected {
@@ -373,9 +528,8 @@ impl FsStore {
     /// reading the deleted file.
     pub fn remove(&self, digest: &Digest) -> Result<bool, StoreError> {
         let path = self.object_path(digest);
-        let lock = File::open(&self.lock_path)?;
         let removed = {
-            let _held = ExclusiveLock::acquire(&lock)?;
+            let _held = self.publish_lock.acquire_exclusive()?;
             match fs::remove_file(&path) {
                 Ok(()) => true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -386,6 +540,77 @@ impl FsStore {
             self.flush_dir(shard)?;
         }
         Ok(removed)
+    }
+
+    /// Opens an object for verified reading and returns both the reader and
+    /// its recorded uncompressed length in a single `open` syscall.
+    pub fn open_with_size(
+        &self,
+        digest: &Digest,
+    ) -> Result<(Box<dyn Read + Send>, u64), StoreError> {
+        let file = self.open_object(digest)?;
+        let (reader, len) = format::decode(file, digest)?;
+        Ok((Box::new(reader), len))
+    }
+
+    /// Returns the deduplicated subset of `digests` not currently stored,
+    /// preserving first-seen order and fanning out `stat` calls across threads
+    /// for large batches.
+    pub fn contains_many(&self, digests: &[Digest]) -> Result<Vec<Digest>, StoreError> {
+        if digests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique = Vec::with_capacity(digests.len());
+        let mut seen = HashSet::with_capacity(digests.len());
+        for d in digests {
+            if seen.insert(d) {
+                unique.push(d);
+            }
+        }
+        if unique.len() < 128 {
+            let mut missing = Vec::new();
+            for d in unique {
+                if !self.contains(d)? {
+                    missing.push(d.clone());
+                }
+            }
+            return Ok(missing);
+        }
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(unique.len() / 64);
+        let chunk_size = unique.len().div_ceil(threads);
+        let parts: Vec<Result<Vec<Digest>, StoreError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = unique
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || -> Result<Vec<Digest>, StoreError> {
+                        let mut miss = Vec::new();
+                        for d in chunk {
+                            if !self.contains(d)? {
+                                miss.push((*d).clone());
+                            }
+                        }
+                        Ok(miss)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(StoreError::Io(io::Error::other("stat worker panicked")))
+                    })
+                })
+                .collect()
+        });
+        let mut missing = Vec::new();
+        for part in parts {
+            missing.extend(part?);
+        }
+        Ok(missing)
     }
 
     /// Opens the stored bytes of an object, in the
@@ -415,21 +640,23 @@ impl FsStore {
             }
             Err(e) => return Err(e),
         };
-        let mut buf = vec![0u8; COPY_CHUNK];
+        let mut buf = format::checkout_copy_buf();
         let mut len = 0u64;
-        loop {
+        let result = loop {
             match reader.read(&mut buf) {
-                Ok(0) => return Ok(Verification::Valid { len }),
+                Ok(0) => break Ok(Verification::Valid { len }),
                 Ok(n) => len += n as u64,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                    return Ok(Verification::Corrupt {
+                    break Ok(Verification::Corrupt {
                         reason: e.to_string(),
                     });
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => break Err(e.into()),
             }
-        }
+        };
+        format::checkin_copy_buf(buf);
+        result
     }
 
     /// Iterates over the digests of all published objects, in no particular
@@ -480,26 +707,86 @@ impl FsStore {
         is_live: &dyn Fn(&Digest) -> bool,
         grace: Duration,
     ) -> Result<GcReport, StoreError> {
+        const GC_DELETE_BATCH: usize = 256;
         let mut report = GcReport::default();
-        let lock = File::open(&self.lock_path)?;
+        let mut candidates: Vec<(Digest, PathBuf)> = Vec::with_capacity(GC_DELETE_BATCH);
+
+        let flush_candidates =
+            |candidates: &mut Vec<(Digest, PathBuf)>, report: &mut GcReport| -> io::Result<()> {
+                if candidates.is_empty() {
+                    return Ok(());
+                }
+                let _held = self.publish_lock.acquire_exclusive()?;
+                for (digest, path) in candidates.drain(..) {
+                    let outcome = (|| -> io::Result<Collected> {
+                        let Some(meta) = stat(&path)? else {
+                            return Ok(Collected::Gone);
+                        };
+                        if !self.object_is_older_than(&meta, grace)? {
+                            return Ok(Collected::InGrace);
+                        }
+                        if is_live(&digest) {
+                            return Ok(Collected::Live);
+                        }
+                        match fs::remove_file(&path) {
+                            Ok(()) => Ok(Collected::Removed(meta.len())),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Collected::Gone),
+                            Err(e) => Err(e),
+                        }
+                    })();
+                    match outcome {
+                        Ok(Collected::Live) => report.objects_live += 1,
+                        Ok(Collected::InGrace) => report.objects_in_grace += 1,
+                        Ok(Collected::Removed(bytes)) => {
+                            report.objects_removed += 1;
+                            report.bytes_freed += bytes;
+                        }
+                        Ok(Collected::Gone) => {}
+                        Err(error) => {
+                            report.failed += 1;
+                            tracing::warn!(%error, "object store gc could not process an object");
+                        }
+                    }
+                }
+                Ok(())
+            };
 
         for entry in self.walk()? {
-            let outcome = entry
-                .and_then(|(digest, path)| self.collect(&lock, &digest, &path, is_live, grace));
-            match outcome {
-                Ok(Collected::Live) => report.objects_live += 1,
-                Ok(Collected::InGrace) => report.objects_in_grace += 1,
-                Ok(Collected::Removed(bytes)) => {
-                    report.objects_removed += 1;
-                    report.bytes_freed += bytes;
+            match entry {
+                Ok((digest, path)) => {
+                    if is_live(&digest) {
+                        report.objects_live += 1;
+                        continue;
+                    }
+                    match stat(&path).and_then(|meta| match meta {
+                        None => Ok(Some(Collected::Gone)),
+                        Some(meta) if !self.object_is_older_than(&meta, grace)? => {
+                            Ok(Some(Collected::InGrace))
+                        }
+                        Some(_) => Ok(None),
+                    }) {
+                        Ok(Some(Collected::InGrace)) => report.objects_in_grace += 1,
+                        Ok(Some(Collected::Gone)) => {}
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            candidates.push((digest, path));
+                            if candidates.len() >= GC_DELETE_BATCH {
+                                flush_candidates(&mut candidates, &mut report)?;
+                            }
+                        }
+                        Err(error) => {
+                            report.failed += 1;
+                            tracing::warn!(%error, "object store gc could not process an object");
+                        }
+                    }
                 }
-                Ok(Collected::Gone) => {}
                 Err(error) => {
                     report.failed += 1;
                     tracing::warn!(%error, "object store gc could not process an object");
                 }
             }
         }
+        flush_candidates(&mut candidates, &mut report)?;
 
         for entry in fs::read_dir(&self.tmp)? {
             match entry.and_then(|entry| self.collect_temp(&entry.path(), grace)) {
@@ -516,43 +803,6 @@ impl FsStore {
             }
         }
         Ok(report)
-    }
-
-    fn collect(
-        &self,
-        lock: &File,
-        digest: &Digest,
-        path: &Path,
-        is_live: &dyn Fn(&Digest) -> bool,
-        grace: Duration,
-    ) -> io::Result<Collected> {
-        if is_live(digest) {
-            return Ok(Collected::Live);
-        }
-        let Some(meta) = stat(path)? else {
-            return Ok(Collected::Gone);
-        };
-        if !self.object_is_older_than(&meta, grace)? {
-            return Ok(Collected::InGrace);
-        }
-
-        // Publishing and refreshing happen under the shared lock, so from
-        // here until the delete no put can make this object young again.
-        let _held = ExclusiveLock::acquire(lock)?;
-        let Some(meta) = stat(path)? else {
-            return Ok(Collected::Gone);
-        };
-        if !self.object_is_older_than(&meta, grace)? {
-            return Ok(Collected::InGrace);
-        }
-        if is_live(digest) {
-            return Ok(Collected::Live);
-        }
-        match fs::remove_file(path) {
-            Ok(()) => Ok(Collected::Removed(meta.len())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Collected::Gone),
-            Err(e) => Err(e),
-        }
     }
 
     fn collect_temp(&self, path: &Path, grace: Duration) -> io::Result<Collected> {
@@ -592,7 +842,11 @@ impl FsStore {
     }
 
     pub(crate) fn object_path(&self, digest: &Digest) -> PathBuf {
-        self.objects.join(digest.shard()).join(digest.as_str())
+        let mut path = PathBuf::with_capacity(self.objects.as_os_str().len() + 68);
+        path.push(&self.objects);
+        path.push(digest.shard());
+        path.push(digest.as_str());
+        path
     }
 
     fn open_object(&self, digest: &Digest) -> Result<File, StoreError> {
@@ -612,10 +866,8 @@ impl FsStore {
         })
     }
 
-    pub(crate) fn lock_shared(&self) -> io::Result<SharedLock> {
-        let file = File::open(&self.lock_path)?;
-        retry_interrupted(|| file.lock_shared())?;
-        Ok(SharedLock(file))
+    pub(crate) fn lock_shared(&self) -> io::Result<SharedLock<'_>> {
+        self.publish_lock.acquire_shared()
     }
 
     fn check_layout(&self) -> Result<(), StoreError> {
@@ -721,13 +973,24 @@ impl FsStore {
     fn publish(&self, mut temp: TempFile, digest: &Digest, len: u64) -> Result<(), StoreError> {
         let dst = self.object_path(digest);
         self.ensure_shard(digest, &dst)?;
-        self.flush(temp.file_mut()?)?;
+        // Check whether the object already exists before paying `fsync` on a
+        // duplicate temporary file.
+        let mut flushed = false;
+        if !header_matches(&dst, len) {
+            self.flush(temp.file_mut()?)?;
+            flushed = true;
+        }
 
         let renamed = {
             let _lock = self.lock_shared()?;
             if self.refresh_existing(&dst, len)? {
                 false
             } else {
+                // If `header_matches` raced with a concurrent removal, make
+                // sure the file is flushed before publishing.
+                if !flushed {
+                    self.flush(temp.file_mut()?)?;
+                }
                 // The modification time is the publication time by the
                 // store's own clock; gc measures age from it. It is set
                 // under the lock so no collector can see an older one.
@@ -770,11 +1033,10 @@ impl FsStore {
 
         let dst = self.object_path(digest);
         self.flush(temp.file_mut()?)?;
-        let lock = File::open(&self.lock_path)?;
         let outcome = {
             // Exclusive, so that no put, repair or collector touches the
             // object between the check and the rename.
-            let _held = ExclusiveLock::acquire(&lock)?;
+            let _held = self.publish_lock.acquire_exclusive()?;
             let outcome = match self.verify(digest)? {
                 // Another repair got here first.
                 Verification::Valid { .. } if self.refresh_existing(&dst, len)? => {
@@ -874,9 +1136,66 @@ impl ObjectStore for FsStore {
         reader: &mut dyn Read,
         expected: Option<&Digest>,
     ) -> Result<(Digest, u64), StoreError> {
-        let (temp, digest, len) = self.receive(reader, expected)?;
-        self.publish(temp, &digest, len)?;
-        Ok((digest, len))
+        // Fast path for small objects (< 64 KiB): read and hash in memory first.
+        // If already stored, refresh mtime in place without creating a temp file
+        // or compressing at all.
+        let mut buf = format::checkout_copy_buf();
+        let result = (|| -> Result<(Digest, u64), StoreError> {
+            let filled = format::read_full(reader, &mut buf)?;
+            if filled as u64 > self.max_object_bytes {
+                return Err(StoreError::TooLarge {
+                    limit: self.max_object_bytes,
+                });
+            }
+            if filled < format::CHUNK {
+                let plain = &buf[..filled];
+                let digest = Digest::of_bytes(plain);
+                let len = filled as u64;
+                if let Some(expected) = expected
+                    && *expected != digest
+                {
+                    return Err(StoreError::DigestMismatch {
+                        expected: expected.clone(),
+                        actual: digest,
+                    });
+                }
+                let dst = self.object_path(&digest);
+                {
+                    let _lock = self.lock_shared()?;
+                    if self.refresh_existing(&dst, len)? {
+                        return Ok((digest, len));
+                    }
+                }
+                let mut temp = self.create_temp()?;
+                format::encode_small_slice(plain, temp.file_mut()?)?;
+                self.publish(temp, &digest, len)?;
+                return Ok((digest, len));
+            }
+            let mut first = format::checkout_copy_buf();
+            first[..filled].copy_from_slice(&buf[..filled]);
+            let mut temp = self.create_temp()?;
+            let encoded = format::encode_stream_from_first_chunk(
+                &first[..filled],
+                reader,
+                temp.file_mut()?,
+                self.max_object_bytes,
+                &mut buf,
+            );
+            format::checkin_copy_buf(first);
+            let encoded = encoded?;
+            if let Some(expected) = expected
+                && *expected != encoded.digest
+            {
+                return Err(StoreError::DigestMismatch {
+                    expected: expected.clone(),
+                    actual: encoded.digest,
+                });
+            }
+            self.publish(temp, &encoded.digest, encoded.len)?;
+            Ok((encoded.digest, encoded.len))
+        })();
+        format::checkin_copy_buf(buf);
+        result
     }
 
     /// The reader yields exactly the recorded number of bytes and fails with
@@ -1041,13 +1360,13 @@ impl Drop for TempFile {
 
 /// Copies everything read from `src` into `sink`, and fails once more than
 /// `budget` bytes have passed through.
-struct Tee<'a> {
+struct Tee<'a, W: Write> {
     src: &'a mut dyn Read,
-    sink: &'a mut File,
+    sink: &'a mut W,
     budget: u64,
 }
 
-impl Read for Tee<'_> {
+impl<W: Write> Read for Tee<'_, W> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.src.read(buf)?;
         if n as u64 > self.budget {
@@ -1063,27 +1382,20 @@ impl Read for Tee<'_> {
 }
 
 /// Shared hold on the publish lock, released on drop.
-pub(crate) struct SharedLock(File);
+pub(crate) struct SharedLock<'a>(&'a PublishLock);
 
-impl Drop for SharedLock {
+impl Drop for SharedLock<'_> {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        self.0.release_shared();
     }
 }
 
 /// Exclusive hold on the publish lock, released on drop.
-struct ExclusiveLock<'a>(&'a File);
-
-impl<'a> ExclusiveLock<'a> {
-    fn acquire(file: &'a File) -> io::Result<Self> {
-        retry_interrupted(|| file.lock())?;
-        Ok(Self(file))
-    }
-}
+struct ExclusiveLock<'a>(&'a PublishLock);
 
 impl Drop for ExclusiveLock<'_> {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        self.0.release_exclusive();
     }
 }
 

@@ -48,6 +48,7 @@
 
 mod artifacts;
 mod attempts;
+mod compress;
 mod db;
 mod distribution;
 pub use distribution::PendingInputs;
@@ -81,12 +82,14 @@ pub use records::*;
 pub use rusqlite;
 pub use threads::ThreadMail;
 
-use bella_core::ids::{FleetId, JobId, SnapshotId};
+use bella_core::ids::{FleetId, MachineId, ProjectId, SnapshotId};
 use bella_core::job::JobSpec;
+use bella_core::machine::{Inventory, MachinePolicy};
 use bella_core::snapshot::SnapshotMeta;
 use bella_core::{Clock, Digest, UnixMillis};
 use db::Ctx;
 use rusqlite::{Connection, TransactionBehavior};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
@@ -138,6 +141,9 @@ impl ReaderPool {
     }
 }
 
+/// Cached immutable machine inventory and policy keyed by `(inventory_digest, policy_revision)`.
+type MachineStaticCacheEntry = (Digest, u64, Arc<Inventory>, Arc<MachinePolicy>);
+
 /// The controller's durable state. See the crate documentation.
 pub struct Ledger {
     /// The one connection that writes.
@@ -150,14 +156,26 @@ pub struct Ledger {
     /// every chunk.
     log_files: Mutex<logs::LogFilePool>,
     /// Incremented synchronously whenever any principal or machine credential
-    /// is revoked, retired, or renamed, so in-memory auth caches invalidate
-    /// before the next request.
+    /// is created, enrolled, revoked, retired, or renamed, so in-memory auth
+    /// caches (positive and negative) invalidate before the next request.
     auth_generation: AtomicU64,
-    /// Bounded cache of immutable job specs by job ID, avoiding repeated SQLite
-    /// blob reads and JSON deserialization during scheduling and `/explain`.
-    spec_cache: Mutex<HashMap<JobId, Arc<JobSpec>>>,
+    /// Monotonic counter bumped whenever any job finishes, letting profile and
+    /// utilization caches serve hits with zero SQLite queries when unchanged.
+    finished_jobs_version: AtomicU64,
+    /// Highest committed event sequence observed by this process, allowing
+    /// idle event pumps to wake/skip without querying SQLite.
+    latest_event_seq: AtomicU64,
+    /// Bounded cache of immutable job specs keyed by content digest, avoiding
+    /// repeated SQLite blob reads, decompression, and JSON deserialization.
+    spec_cache: Mutex<HashMap<Digest, Arc<JobSpec>>>,
+    /// Cached immutable `(Inventory, MachinePolicy)` per machine keyed by
+    /// `(inventory_digest, policy_revision)`, avoiding repeated 5–25 KB JSON
+    /// reads and deserialization on every dispatch tick.
+    machine_static_cache: Mutex<HashMap<MachineId, MachineStaticCacheEntry>>,
     /// What earlier runs of the same work showed, until another one ends.
-    profile_cache: Mutex<HashMap<Digest, profile::Remembered>>,
+    profile_cache: Mutex<HashMap<profile::ProfileKey, profile::Remembered>>,
+    /// Cached cross-origin utilization histories, invalidated by `finished_jobs_version`.
+    util_cache: Mutex<HashMap<(ProjectId, String), (u64, profile::UtilizationHistory)>>,
     /// Bounded cache of immutable snapshot metadata by snapshot ID.
     snapshot_meta_cache: Mutex<HashMap<SnapshotId, Arc<SnapshotMeta>>>,
     clock: Arc<dyn Clock>,
@@ -214,22 +232,41 @@ impl Ledger {
         conn.busy_timeout(Duration::from_secs(10))?;
         // The ledger uses more distinct statements than the default cache holds.
         conn.set_prepared_statement_cache_capacity(256);
+        if file_backed {
+            let page_count: i64 = conn
+                .pragma_query_value(None, "page_count", |r| r.get(0))
+                .unwrap_or(1);
+            if page_count == 0 {
+                let _ = conn.pragma_update(None, "auto_vacuum", "INCREMENTAL");
+            }
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "cache_size", -16384i64)?;
+        // 8 MiB page cache for the writer; readers share clean pages through
+        // the OS page cache / mmap so each connection stays compact.
+        conn.pragma_update(None, "cache_size", -8192i64)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         if file_backed {
+            conn.pragma_update(None, "journal_size_limit", 67_108_864i64)?;
             conn.pragma_update(None, "mmap_size", 134_217_728i64)?;
         }
         let now = clock.now();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         schema::migrate(&tx, schema::LEDGER, schema::MIGRATIONS)?;
+        schema::backfill_storage(&tx)?;
         let (epoch, fleet_id) = schema::begin_epoch(&tx, now)?;
         tx.commit()?;
+        let _ = conn.pragma_update(None, "optimize", "0x10002");
         let data_version: Option<i64> = conn
             .pragma_query_value(None, "data_version", |r| r.get(0))
             .ok();
+        let initial_event_seq: u64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(0);
         Ok(Self {
             writer: Mutex::new(WriterState {
                 conn,
@@ -239,8 +276,12 @@ impl Ledger {
             readers: None,
             log_files: Mutex::new(logs::LogFilePool::default()),
             auth_generation: AtomicU64::new(0),
+            finished_jobs_version: AtomicU64::new(0),
+            latest_event_seq: AtomicU64::new(initial_event_seq),
             spec_cache: Mutex::new(HashMap::new()),
+            machine_static_cache: Mutex::new(HashMap::new()),
             profile_cache: Mutex::new(HashMap::new()),
+            util_cache: Mutex::new(HashMap::new()),
             snapshot_meta_cache: Mutex::new(HashMap::new()),
             clock,
             epoch,
@@ -262,6 +303,11 @@ impl Ledger {
     /// Monotonic counter bumped whenever any token/machine auth state changes.
     pub fn auth_generation(&self) -> u64 {
         self.auth_generation.load(Ordering::Acquire)
+    }
+
+    /// Highest committed event sequence recorded by this ledger instance.
+    pub fn latest_event_seq(&self) -> u64 {
+        self.latest_event_seq.load(Ordering::Acquire)
     }
 
     pub(crate) fn bump_auth_generation(&self) {
@@ -393,10 +439,20 @@ impl Ledger {
             epoch: self.epoch,
             fleet_id: &self.fleet_id,
             log_dir: self.log_dir.as_deref(),
+            finished_bumped: Cell::new(false),
+            max_event_seq: Cell::new(0),
         };
         let out = f(&ctx)?;
+        let finished = ctx.finished_bumped.get();
+        let max_seq = ctx.max_event_seq.get();
         tx.commit()?;
         state.last_data_version = new_dv;
+        if finished {
+            self.finished_jobs_version.fetch_add(1, Ordering::Release);
+        }
+        if max_seq > 0 {
+            self.latest_event_seq.fetch_max(max_seq, Ordering::Release);
+        }
         Ok(out)
     }
 
@@ -418,10 +474,20 @@ impl Ledger {
             epoch: self.epoch,
             fleet_id: &self.fleet_id,
             log_dir: self.log_dir.as_deref(),
+            finished_bumped: Cell::new(false),
+            max_event_seq: Cell::new(0),
         };
         let out = f(&ctx)?;
+        let finished = ctx.finished_bumped.get();
+        let max_seq = ctx.max_event_seq.get();
         tx.commit()?;
         state.last_data_version = new_dv;
+        if finished {
+            self.finished_jobs_version.fetch_add(1, Ordering::Release);
+        }
+        if max_seq > 0 {
+            self.latest_event_seq.fetch_max(max_seq, Ordering::Release);
+        }
         Ok(out)
     }
 
@@ -436,6 +502,8 @@ impl Ledger {
             epoch: self.epoch,
             fleet_id: &self.fleet_id,
             log_dir: self.log_dir.as_deref(),
+            finished_bumped: Cell::new(false),
+            max_event_seq: Cell::new(0),
         };
         f(&ctx)
     }
@@ -452,9 +520,174 @@ impl Ledger {
             epoch: self.epoch,
             fleet_id: &self.fleet_id,
             log_dir: self.log_dir.as_deref(),
+            finished_bumped: Cell::new(false),
+            max_event_seq: Cell::new(0),
         };
         f(&ctx)
     }
+
+    /// Run a read-only closure with direct access to a pooled SQLite reader
+    /// connection, for sibling crates (`bella-cloud`) sharing this database.
+    #[track_caller]
+    pub fn with_read<T, E>(
+        &self,
+        f: impl FnOnce(&Connection) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<LedgerError>,
+    {
+        let conn = self.reader();
+        f(&conn)
+    }
+
+    /// Periodic database housekeeping: prune expired pairing codes, stale
+    /// failure history beyond retention, old events, old finished logs, and
+    /// reclaim freed pages via incremental vacuum + `PRAGMA optimize`.
+    pub fn maintenance(&self, retention: RetentionPolicy) -> Result<MaintenanceReport> {
+        let now = self.clock.now();
+        let mut report = MaintenanceReport::default();
+        let cutoff = |d: Duration| {
+            crate::db::clamp_int(
+                now.0
+                    .saturating_sub(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            )
+        };
+        let pairing_before = cutoff(retention.pairing_codes);
+        let events_before = cutoff(retention.events);
+        let logs_before = cutoff(retention.finished_logs);
+        let failures_before = cutoff(retention.failures);
+
+        let log_dir = self.log_dir.clone();
+        let mut removed_attempts: Vec<String> = Vec::new();
+
+        self.write_relaxed(|c| {
+            report.pairing_codes_pruned = db::exec(
+                c.conn,
+                "DELETE FROM pairing_codes
+                 WHERE (consumed_at IS NOT NULL AND consumed_at < ?1)
+                    OR expires_at < ?1",
+                rusqlite::params![pairing_before],
+            )? as u64;
+
+            // Keep the newest event row so `MAX(seq)` never regresses.
+            report.events_pruned = db::exec(
+                c.conn,
+                "DELETE FROM events
+                 WHERE at < ?1 AND seq < COALESCE((SELECT MAX(seq) FROM events), 0)",
+                rusqlite::params![events_before],
+            )? as u64;
+
+            // Prune failure history older than retention unless still referenced by a failure_note.
+            let old_failures = db::all_rows(
+                c.conn,
+                "SELECT f.job_id FROM job_failures f
+                 WHERE f.finished_at < ?1
+                   AND NOT EXISTS (SELECT 1 FROM failure_notes n WHERE n.job_id = f.job_id)
+                 LIMIT 1000",
+                rusqlite::params![failures_before],
+                |r| db::text(r, 0),
+            )?;
+            if !old_failures.is_empty() {
+                let ids_json = db::to_json(&old_failures)?;
+                db::exec(
+                    c.conn,
+                    "DELETE FROM job_error_signatures
+                     WHERE job_id IN (SELECT value FROM json_each(?1))",
+                    rusqlite::params![&ids_json],
+                )?;
+                report.failures_pruned = db::exec(
+                    c.conn,
+                    "DELETE FROM job_failures
+                     WHERE job_id IN (SELECT value FROM json_each(?1))",
+                    rusqlite::params![&ids_json],
+                )? as u64;
+            }
+
+            // Prune log chunks and streams for old finished attempts.
+            let old_attempts = db::all_rows(
+                c.conn,
+                "SELECT a.id FROM attempts a
+                 JOIN jobs j ON j.id = a.job_id
+                 WHERE j.phase = 'finished' AND j.updated_at < ?1
+                   AND a.held = 0
+                   AND EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = a.id)
+                 LIMIT 500",
+                rusqlite::params![logs_before],
+                |r| db::text(r, 0),
+            )?;
+            if !old_attempts.is_empty() {
+                let ids_json = db::to_json(&old_attempts)?;
+                report.log_chunks_pruned = db::exec(
+                    c.conn,
+                    "DELETE FROM log_chunks
+                     WHERE attempt_id IN (SELECT value FROM json_each(?1))",
+                    rusqlite::params![&ids_json],
+                )? as u64;
+                db::exec(
+                    c.conn,
+                    "DELETE FROM log_streams
+                     WHERE attempt_id IN (SELECT value FROM json_each(?1))",
+                    rusqlite::params![&ids_json],
+                )?;
+                removed_attempts = old_attempts;
+            }
+            Ok(())
+        })?;
+
+        if !removed_attempts.is_empty() {
+            {
+                let mut pool = self
+                    .log_files
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for aid in &removed_attempts {
+                    pool.evict(aid);
+                }
+            }
+            if let Some(dir) = log_dir {
+                for aid in &removed_attempts {
+                    let _ = std::fs::remove_file(dir.join(format!("{aid}.log")));
+                }
+            }
+        }
+
+        // Reclaim freed pages incrementally and refresh planner statistics.
+        {
+            let state = self.lock_writer();
+            let _ = state.conn.pragma_update(None, "incremental_vacuum", 128i64);
+            let _ = state.conn.pragma_update(None, "optimize", "0x10002");
+        }
+        Ok(report)
+    }
+}
+
+/// Retention windows used by [`Ledger::maintenance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub pairing_codes: Duration,
+    pub events: Duration,
+    pub finished_logs: Duration,
+    pub failures: Duration,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            pairing_codes: Duration::from_secs(24 * 3600),
+            events: Duration::from_secs(14 * 24 * 3600),
+            finished_logs: Duration::from_secs(30 * 24 * 3600),
+            failures: Duration::from_secs(30 * 24 * 3600),
+        }
+    }
+}
+
+/// Summary of rows removed by [`Ledger::maintenance`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    pub pairing_codes_pruned: u64,
+    pub events_pruned: u64,
+    pub failures_pruned: u64,
+    pub log_chunks_pruned: u64,
 }
 
 /// Read-only connections next to the writing one.
@@ -467,7 +700,9 @@ fn open_reader(path: &Path) -> Result<Connection> {
     conn.set_prepared_statement_cache_capacity(256);
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "cache_size", -16384i64)?;
+    // 2 MiB private cache per reader (8 * 2 MiB = 16 MiB vs 128 MiB before);
+    // shared mmap + OS page cache serves clean pages across all connections.
+    conn.pragma_update(None, "cache_size", -2048i64)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "mmap_size", 134_217_728i64)?;
     Ok(conn)

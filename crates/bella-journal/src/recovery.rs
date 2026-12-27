@@ -5,7 +5,7 @@ use crate::attempt::{
     AttemptRecord, ExpiryReason, attempt_id_from_db, authority_expiry, generation_from_db,
     runs_under_authority,
 };
-use crate::codec::{from_text, opt_from_json, time_to_db, to_text};
+use crate::codec::{from_text, local_attempt_state_str, opt_from_json, time_to_db};
 use crate::error::{JournalError, Result};
 use crate::tx::JournalTx;
 use bella_core::protocol::{AttemptRef, ExecutionAuthority, LocalAttemptState};
@@ -111,7 +111,7 @@ impl JournalTx<'_> {
     pub fn recover(&self, current_boot: &BootId) -> Result<Vec<RecoveredAttempt>> {
         let survivors = self.all(
             "SELECT attempt_id, boot_id, active_boot_id, state, expires_at, scope IS NOT NULL \
-             FROM attempts ORDER BY rowid",
+             FROM attempts WHERE state != 'released' ORDER BY rowid",
             params![],
             |row| {
                 Ok(Survivor {
@@ -125,7 +125,7 @@ impl JournalTx<'_> {
             },
         )?;
         let now = time_to_db(self.now);
-        let lost = to_text(&LocalAttemptState::LostAcrossBoot, "attempt state")?;
+        let lost = local_attempt_state_str(LocalAttemptState::LostAcrossBoot);
         let mut recovered = Vec::new();
         for survivor in survivors {
             let found_state: LocalAttemptState = from_text(&survivor.state, "attempt state")?;
@@ -194,8 +194,8 @@ impl JournalTx<'_> {
     pub(crate) fn has_expirable(&self, now: UnixMillis) -> Result<bool> {
         self.require_boot()?;
         let mut stmt = self.db(self.conn.prepare_cached(
-            "SELECT state, expires_at, authority FROM attempts \
-                 WHERE state != 'released' ORDER BY rowid",
+            "SELECT state, expires_at, authority_valid_until, authority_hard_deadline, authority \
+             FROM attempts WHERE state != 'released' ORDER BY rowid",
         ))?;
         let mut rows = self.db(stmt.query(params![]))?;
         let now_db = time_to_db(now);
@@ -216,7 +216,16 @@ impl JournalTx<'_> {
             if !runs_under_authority(state) {
                 continue;
             }
-            let auth_ref = self.db(row.get_ref(2))?;
+            let valid_until: Option<i64> = self.db(row.get(2))?;
+            let hard_deadline: Option<i64> = self.db(row.get(3))?;
+            // Fast path: pure integer deadline check (zero JSON parsing or policy lookup).
+            if let (Some(vu), Some(hd)) = (valid_until, hard_deadline)
+                && now_db < hd
+                && now_db < vu
+            {
+                continue;
+            }
+            let auth_ref = self.db(row.get_ref(4))?;
             let Some(auth_str) = (match auth_ref {
                 rusqlite::types::ValueRef::Null => None,
                 rusqlite::types::ValueRef::Text(_) => Some(
@@ -238,9 +247,6 @@ impl JournalTx<'_> {
             };
             let authority: ExecutionAuthority =
                 crate::codec::from_json(auth_str, "execution authority")?;
-            // Fast path: if `now` is strictly before both `hard_deadline` and
-            // `valid_until`, the attempt cannot possibly be expired regardless
-            // of `max_disconnected_secs`, so skip loading `identity.policy`.
             if now < authority.hard_deadline && now < authority.valid_until {
                 continue;
             }
@@ -340,8 +346,28 @@ impl JournalTx<'_> {
             params![id],
         )?;
         self.exec("DELETE FROM log_offsets WHERE attempt_id = ?1", params![id])?;
+        self.exec(
+            "DELETE FROM attempt_offers WHERE attempt_id = ?1",
+            params![id],
+        )?;
         self.exec("DELETE FROM attempts WHERE attempt_id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// Fast read-only pre-check for [`Self::garbage_collect`] using the
+    /// `attempts_gc` partial index.
+    pub(crate) fn has_garbage(&self, now: UnixMillis, keep: Duration) -> Result<bool> {
+        let found = self.one(
+            "SELECT 1 FROM attempts AS a \
+             WHERE a.state = 'released' AND a.released_at IS NOT NULL AND a.released_at <= ?1 \
+               AND a.acked_event_seq >= a.last_event_seq \
+               AND NOT EXISTS (SELECT 1 FROM log_offsets AS l \
+               WHERE l.attempt_id = a.attempt_id AND l.acked < l.produced) \
+             LIMIT 1",
+            params![time_to_db(now.minus(keep))],
+            |_| Ok(()),
+        )?;
+        Ok(found.is_some())
     }
 
     /// Removes attempts that are finished in every respect: released more
@@ -352,15 +378,14 @@ impl JournalTx<'_> {
     /// files. An attempt the controller still owes an acknowledgement for
     /// is kept, however old.
     pub fn garbage_collect(&self, now: UnixMillis, keep: Duration) -> Result<Vec<AttemptId>> {
-        let released = to_text(&LocalAttemptState::Released, "attempt state")?;
         let ids = self.all(
             "SELECT attempt_id FROM attempts AS a \
-             WHERE a.state = ?1 AND a.acked_event_seq >= a.last_event_seq \
-             AND a.released_at IS NOT NULL AND a.released_at <= ?2 \
-             AND NOT EXISTS (SELECT 1 FROM log_offsets AS l \
-             WHERE l.attempt_id = a.attempt_id AND l.acked < l.produced) \
+             WHERE a.state = 'released' AND a.released_at IS NOT NULL AND a.released_at <= ?1 \
+               AND a.acked_event_seq >= a.last_event_seq \
+               AND NOT EXISTS (SELECT 1 FROM log_offsets AS l \
+               WHERE l.attempt_id = a.attempt_id AND l.acked < l.produced) \
              ORDER BY a.rowid",
-            params![released, time_to_db(now.minus(keep))],
+            params![time_to_db(now.minus(keep))],
             |row| row.get::<_, String>(0),
         )?;
         let mut removed = Vec::with_capacity(ids.len());

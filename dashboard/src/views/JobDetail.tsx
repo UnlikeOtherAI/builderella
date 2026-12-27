@@ -3,7 +3,7 @@
 
 import { useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
-import { useArtifacts, useCancelJob, useJob, useNow, useWhoAmI } from '../api/hooks';
+import { useArtifacts, useCancelJob, useJob, useAdaptiveNow, useNow, useWhoAmI } from '../api/hooks';
 import type { ArtifactView, AttemptView, JobView, StepView } from '../api/schemas';
 import { JobStatus } from '../components/bits';
 import { CacheBadge, CacheMountSummary, OptimizationCallout } from '../components/OptimizationBits';
@@ -69,7 +69,7 @@ export function JobDetailView() {
 }
 
 function LiveAgo({ at }: { at: number }) {
-  const now = useNow(1000);
+  const now = useAdaptiveNow(at);
   return <Ago at={at} now={now} />;
 }
 
@@ -78,17 +78,16 @@ function JobBody({ job }: { job: JobView }) {
   const asked = params.get('tab');
   const tab: JobTab = (JOB_TABS as readonly string[]).includes(asked ?? '') ? (asked as JobTab) : 'overview';
   const running = job.phase !== 'finished' && job.phase !== 'quarantined';
+  const settled = job.phase === 'finished' && job.cleanup === 'released';
   const [follow, setFollow] = useState(running);
   const [logStep, setLogStep] = useState('');
   const current = currentAttempt(job);
-  const artifacts = useArtifacts(job.id);
-  const stepNames = useMemo(
-    () =>
-      job.spec
-        ? job.spec.steps.map((step) => step.name)
-        : [...new Set(job.attempts.flatMap((attempt) => attempt.steps.map((step) => step.name)))],
-    [job.spec, job.attempts],
-  );
+  const artifacts = useArtifacts(job.id, settled);
+  const rawSteps = job.spec
+    ? job.spec.steps.map((step) => step.name)
+    : [...new Set(job.attempts.flatMap((attempt) => attempt.steps.map((step) => step.name)))];
+  const stepsKey = rawSteps.join('\0');
+  const stepNames = useMemo(() => (stepsKey ? stepsKey.split('\0') : []), [stepsKey]);
 
   const select = (next: string) => {
     const merged = new URLSearchParams(params);
@@ -159,8 +158,8 @@ function JobBody({ job }: { job: JobView }) {
         }))}
       />
       <TabPanel idBase="job" id={tab}>
-        {tab === 'overview' ? <LiveOverviewTab job={job} /> : null}
-        {tab === 'steps' ? <LiveStepsTab job={job} onDetails={() => select('details')} /> : null}
+        {tab === 'overview' ? <LiveOverviewTab job={job} settled={settled} /> : null}
+        {tab === 'steps' ? <LiveStepsTab job={job} settled={settled} onDetails={() => select('details')} /> : null}
         {tab === 'log' ? (
           <Card flush>
             <div className="card-body">
@@ -187,24 +186,24 @@ function JobBody({ job }: { job: JobView }) {
           </Card>
         ) : null}
         {tab === 'artifacts' ? <ArtifactsTab job={job} artifacts={artifacts} /> : null}
-        {tab === 'details' ? <LiveDetailsTab job={job} /> : null}
+        {tab === 'details' ? <LiveDetailsTab job={job} settled={settled} /> : null}
       </TabPanel>
     </>
   );
 }
 
-function LiveOverviewTab({ job }: { job: JobView }) {
-  const now = useNow(1000);
+function LiveOverviewTab({ job, settled }: { job: JobView; settled: boolean }) {
+  const now = useNow(settled ? 60_000 : 1000);
   return <OverviewTab job={job} now={now} />;
 }
 
-function LiveStepsTab({ job, onDetails }: { job: JobView; onDetails: () => void }) {
-  const now = useNow(1000);
+function LiveStepsTab({ job, settled, onDetails }: { job: JobView; settled: boolean; onDetails: () => void }) {
+  const now = useNow(1000, !settled);
   return <StepsTab job={job} now={now} onDetails={onDetails} />;
 }
 
-function LiveDetailsTab({ job }: { job: JobView }) {
-  const now = useNow(1000);
+function LiveDetailsTab({ job, settled }: { job: JobView; settled: boolean }) {
+  const now = useNow(settled ? 60_000 : 1000);
   return <DetailsTab job={job} now={now} />;
 }
 
@@ -519,8 +518,11 @@ function StepsTab({ job, now, onDetails }: { job: JobView; now: number; onDetail
 // --------------------------------------------------------------- artifacts
 
 function ArtifactsTab({ job, artifacts }: { job: JobView; artifacts: ReturnType<typeof useArtifacts> }) {
-  const generationOf = (artifact: ArtifactView) =>
-    job.attempts.find((attempt) => attempt.id === artifact.attempt_id)?.generation;
+  const generationByAttempt = useMemo(
+    () => new Map(job.attempts.map((attempt) => [attempt.id, attempt.generation])),
+    [job.attempts],
+  );
+  const generationOf = (artifact: ArtifactView) => generationByAttempt.get(artifact.attempt_id);
   return (
     <Card flush>
       <Loadable query={artifacts} what="artifacts">
@@ -584,7 +586,10 @@ function ArtifactsTab({ job, artifacts }: { job: JobView; artifacts: ReturnType<
 // ----------------------------------------------------------------- details
 
 function DetailsTab({ job, now }: { job: JobView; now: number }) {
-  const attempts = [...job.attempts].sort((a, b) => b.generation - a.generation);
+  const attempts = useMemo(
+    () => [...job.attempts].sort((a, b) => b.generation - a.generation),
+    [job.attempts],
+  );
   const current = currentAttempt(job);
   const status = jobStatus(job);
   return (

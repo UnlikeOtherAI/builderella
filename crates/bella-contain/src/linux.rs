@@ -963,7 +963,7 @@ impl Scope for CgroupScope {
     fn terminate(&mut self) -> Result<(), ContainError> {
         self.thaw();
         let start = Instant::now();
-        let mut signalled: Vec<u32> = Vec::new();
+        let mut signalled: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut quiet = 0;
         loop {
             let pids = match self.pids() {
@@ -976,9 +976,8 @@ impl Scope for CgroupScope {
             }
             let mut found_new = false;
             for pid in pids {
-                if !signalled.contains(&pid) {
+                if signalled.insert(pid) {
                     self.signal_member(pid, libc::SIGTERM)?;
-                    signalled.push(pid);
                     found_new = true;
                 }
             }
@@ -1362,13 +1361,15 @@ fn write_ctl(path: &Path, value: &str) -> io::Result<()> {
 /// briefly because a process that just died may not be accounted yet.
 fn remove_cgroup(dir: &Path) -> io::Result<()> {
     let mut attempts = 0;
+    let mut pause = Duration::from_millis(2);
     loop {
         match fs::remove_dir(dir) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) if error.raw_os_error() == Some(libc::EBUSY) && attempts < 5 => {
                 attempts += 1;
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(10));
             }
             Err(error) => return Err(error),
         }

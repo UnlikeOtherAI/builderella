@@ -443,13 +443,38 @@ impl Driver {
                 },
                 outgoing = self.out_rx.recv(), if accepting => match outgoing {
                     Some(outgoing) => {
-                        if outgoing.message.is_close() {
+                        let is_close = outgoing.message.is_close();
+                        if is_close {
                             self.closing.get_or_insert_with(Instant::now);
                             self.awaiting_pong = None;
                             self.senders_open = false;
                             self.out_rx.close();
                         }
                         self.queue.push_back(outgoing);
+                        // Drain already-queued frames so bursts flush in one
+                        // WebSocket/TLS write instead of one flush per frame.
+                        if !is_close {
+                            while self.queue.len() < OUTBOUND_QUEUE {
+                                match self.out_rx.try_recv() {
+                                    Ok(next) => {
+                                        if next.message.is_close() {
+                                            self.closing.get_or_insert_with(Instant::now);
+                                            self.awaiting_pong = None;
+                                            self.senders_open = false;
+                                            self.out_rx.close();
+                                            self.queue.push_back(next);
+                                            break;
+                                        }
+                                        self.queue.push_back(next);
+                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        self.senders_open = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                     None => self.senders_open = false,
                 },

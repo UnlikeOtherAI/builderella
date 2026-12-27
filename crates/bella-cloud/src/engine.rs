@@ -47,6 +47,12 @@ use std::sync::{Mutex, PoisonError};
 /// implementations here cover a bare connection.
 pub trait Database {
     fn transact(&self, work: &mut dyn FnMut(&Transaction<'_>) -> Result<()>) -> Result<()>;
+
+    /// Run read-only queries without acquiring a SQLite write lock.
+    /// Defaults to [`Database::transact`] for custom implementations.
+    fn read(&self, work: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
+        self.transact(&mut |tx| work(tx))
+    }
 }
 
 impl Database for Connection {
@@ -58,12 +64,21 @@ impl Database for Connection {
         tx.commit()?;
         Ok(())
     }
+
+    fn read(&self, work: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
+        work(self)
+    }
 }
 
 impl Database for Mutex<Connection> {
     fn transact(&self, work: &mut dyn FnMut(&Transaction<'_>) -> Result<()>) -> Result<()> {
         let conn = self.lock().unwrap_or_else(PoisonError::into_inner);
         Database::transact(&*conn, work)
+    }
+
+    fn read(&self, work: &mut dyn FnMut(&Connection) -> Result<()>) -> Result<()> {
+        let conn = self.lock().unwrap_or_else(PoisonError::into_inner);
+        Database::read(&*conn, work)
     }
 }
 
@@ -75,6 +90,16 @@ pub fn run<T>(db: &dyn Database, mut work: impl FnMut(&Transaction<'_>) -> Resul
         Ok(())
     })?;
     output.ok_or_else(|| CloudError::Invalid("the transaction body did not run".to_string()))
+}
+
+/// Runs read-only `work` on `db` without taking a write lock.
+pub fn run_read<T>(db: &dyn Database, mut work: impl FnMut(&Connection) -> Result<T>) -> Result<T> {
+    let mut output = None;
+    db.read(&mut |conn: &Connection| {
+        output = Some(work(conn)?);
+        Ok(())
+    })?;
+    output.ok_or_else(|| CloudError::Invalid("the read body did not run".to_string()))
 }
 
 /// Who is acting. The role comes from the controller's token check.
@@ -400,35 +425,48 @@ pub struct SweepReport {
 
 /// Everything that still costs or may cost money for `provider`, as of `now`.
 pub fn exposure(conn: &Connection, provider: &str, now: UnixMillis) -> Result<Exposure> {
+    let unsettled = intent::list_unsettled(conn, provider)?;
     let mut intents = Vec::new();
     let mut held_micros = 0u64;
     let mut accrued_micros = 0u64;
     let mut hourly_total = 0u64;
-    for open in intent::list_unsettled(conn, provider)? {
-        let hold = money::hold(conn, &open.id)?.filter(|hold| hold.released_at.is_none());
-        let resources = intent::live_resources(conn, &open.id)?;
-        if hold.is_none() && resources.is_empty() {
-            continue;
+    if !unsettled.is_empty() {
+        let money_map = money::money_rows_for_unsettled(conn, provider)?;
+        let mut resources_map = intent::resources_for_unsettled(conn, provider)?;
+        for open in unsettled {
+            let mrow = money_map.get(&open.id);
+            let hold = mrow
+                .map(|r| &r.hold)
+                .filter(|hold| hold.released_at.is_none());
+            let all_resources = resources_map.remove(&open.id).unwrap_or_default();
+            let live: Vec<TrackedResource> = all_resources
+                .iter()
+                .filter(|r| r.gone_at.is_none())
+                .cloned()
+                .collect();
+            if hold.is_none() && live.is_empty() {
+                continue;
+            }
+            let accrued = money::accrued_with_resources(&open, mrow, &all_resources, now)?;
+            let mut hourly_micros = 0u64;
+            for resource in &live {
+                hourly_micros = add(hourly_micros, resource.hourly_micros)?;
+            }
+            let hold_micros = hold.map(|hold| hold.amount_micros).unwrap_or(0);
+            held_micros = add(held_micros, hold_micros)?;
+            accrued_micros = add(accrued_micros, accrued.micros)?;
+            hourly_total = add(hourly_total, hourly_micros)?;
+            intents.push(IntentExposure {
+                intent: open.id,
+                project: open.project,
+                state: open.state,
+                reason: open.reason,
+                hold_micros,
+                accrued,
+                hourly_micros,
+                resources: live,
+            });
         }
-        let accrued = money::accrued(conn, &open.id, now)?;
-        let mut hourly_micros = 0u64;
-        for resource in &resources {
-            hourly_micros = add(hourly_micros, resource.hourly_micros)?;
-        }
-        let hold_micros = hold.map(|hold| hold.amount_micros).unwrap_or(0);
-        held_micros = add(held_micros, hold_micros)?;
-        accrued_micros = add(accrued_micros, accrued.micros)?;
-        hourly_total = add(hourly_total, hourly_micros)?;
-        intents.push(IntentExposure {
-            intent: open.id,
-            project: open.project,
-            state: open.state,
-            reason: open.reason,
-            hold_micros,
-            accrued,
-            hourly_micros,
-            resources,
-        });
     }
     let orphans = intent::open_orphans(conn, provider)?;
     for orphan in &orphans {
@@ -532,6 +570,10 @@ impl<'a> Engine<'a> {
         run(self.db, work)
     }
 
+    fn read<T>(&self, work: impl FnMut(&Connection) -> Result<T>) -> Result<T> {
+        run_read(self.db, work)
+    }
+
     fn carries_fleet_label(&self, resource: &OwnedResource) -> bool {
         resource.labels.get(LABEL_FLEET).map(String::as_str) == Some(self.fleet.as_str())
     }
@@ -556,18 +598,18 @@ impl<'a> Engine<'a> {
 
     /// The intention as stored.
     pub fn intent(&self, id: &CloudIntentId) -> Result<Intent> {
-        self.tx(|tx| intent::get_intent(tx, id))
+        self.read(|conn| intent::get_intent(conn, id))
     }
 
     /// The intention's history, oldest first.
     pub fn events(&self, id: &CloudIntentId) -> Result<Vec<IntentEvent>> {
-        self.tx(|tx| intent::events(tx, id))
+        self.read(|conn| intent::events(conn, id))
     }
 
     /// The hold, the accrued estimate and the reported actual of an intention.
     pub fn money(&self, id: &CloudIntentId) -> Result<Money> {
         let now = self.clock.now();
-        self.tx(|tx| money::money(tx, id, now))
+        self.read(|conn| money::money(conn, id, now))
     }
 
     /// Sets an allowance. Administrators only; see [`money::set_allowance`].
@@ -579,12 +621,9 @@ impl<'a> Engine<'a> {
     /// How every allowance stands right now.
     pub fn budgets(&self) -> Result<Vec<Budget>> {
         let now = self.clock.now();
-        self.tx(|tx| {
-            let mut budgets = Vec::new();
-            for allowance in money::allowances(tx)? {
-                budgets.push(money::budget(tx, &allowance, now)?);
-            }
-            Ok(budgets)
+        self.read(|conn| {
+            let allowances = money::allowances(conn)?;
+            money::budgets_for_all(conn, &allowances, now)
         })
     }
 
@@ -1473,10 +1512,10 @@ impl<'a> Engine<'a> {
     }
 
     fn termination(&self, id: &CloudIntentId, notes: Vec<String>) -> Result<Termination> {
-        self.tx(|tx| {
+        self.read(|conn| {
             Ok(Termination {
-                intent: intent::get_intent(tx, id)?,
-                remaining: intent::live_resources(tx, id)?,
+                intent: intent::get_intent(conn, id)?,
+                remaining: intent::live_resources(conn, id)?,
                 notes: notes.clone(),
             })
         })
@@ -1675,10 +1714,10 @@ impl<'a> Engine<'a> {
     pub fn retry_verdict(&self, id: &CloudIntentId) -> Result<RetryVerdict> {
         let now = self.clock.now();
         let failed = self.intent(id)?;
-        let (attempts_used, attempts_allowed) = self.tx(|tx| {
+        let (attempts_used, attempts_allowed) = self.read(|conn| {
             Ok((
-                intent::chain_attempts(tx, &failed.chain)?,
-                money::max_attempts_for(tx, &failed.project)?,
+                intent::chain_attempts(conn, &failed.chain)?,
+                money::max_attempts_for(conn, &failed.project)?,
             ))
         })?;
         let mut blockers = Vec::new();
@@ -1710,9 +1749,9 @@ impl<'a> Engine<'a> {
                 }),
                 Ok(quote) => {
                     let config = self.config.money();
-                    let checked = self.tx(|tx| {
+                    let checked = self.read(|conn| {
                         money::check_admission(
-                            tx,
+                            conn,
                             &AdmissionRequest {
                                 project: &failed.project,
                                 preset: &failed.preset,
@@ -1831,7 +1870,7 @@ impl<'a> Engine<'a> {
         for resource in &owned {
             listed.insert(resource.id.clone());
             let known = match &resource.intent_id {
-                Some(intent_id) => self.tx(|tx| intent::find_intent(tx, intent_id))?,
+                Some(intent_id) => self.read(|conn| intent::find_intent(conn, intent_id))?,
                 None => None,
             };
             if known
@@ -1913,7 +1952,7 @@ impl<'a> Engine<'a> {
         let mut interruptions = Vec::new();
         let mut orphans = Vec::new();
         let mut problems = Vec::new();
-        let open = self.tx(|tx| intent::list_unsettled(tx, &self.provider_name))?;
+        let open = self.read(|conn| intent::list_unsettled(conn, &self.provider_name))?;
         for seen in &open {
             if let Some(interruption) = self.sweep_one(seen, now, &mut problems)? {
                 interruptions.push(interruption);
@@ -1942,7 +1981,7 @@ impl<'a> Engine<'a> {
     /// intention with a hold or a resource, and every open orphan.
     pub fn exposure(&self) -> Result<Exposure> {
         let now = self.clock.now();
-        self.tx(|tx| exposure(tx, &self.provider_name, now))
+        self.read(|conn| exposure(conn, &self.provider_name, now))
     }
 
     /// The overflow policy's view of this provider: capacity that is
@@ -1957,7 +1996,8 @@ impl<'a> Engine<'a> {
         history_since: UnixMillis,
     ) -> Result<(Vec<PendingOrActive>, LaunchHistory)> {
         let capabilities = self.provider.capabilities();
-        let intents = self.tx(|tx| intent::list_intents(tx, &self.provider_name))?;
+        let intents =
+            self.read(|conn| intent::list_for_overflow(conn, &self.provider_name, history_since))?;
         let mut capacity = Vec::new();
         let mut launches = Vec::new();
         for current in &intents {

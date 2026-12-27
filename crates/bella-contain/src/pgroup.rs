@@ -384,10 +384,20 @@ struct Known {
     cpu_ns: u64,
 }
 
+enum TagOutcome {
+    /// Environment was read and either did or did not carry `BELLA_SCOPE`.
+    Known(bool),
+    /// Environment could not be read on `attempts` consecutive polls (for
+    /// example macOS SIP-protected binaries). After 2 consecutive unreadable
+    /// polls with unchanged `(start_time, comm)`, treat as permanently
+    /// untagged until the process execs or `destroy()` clears the cache.
+    Unreadable(u8),
+}
+
 struct TagSeen {
     start_time: u64,
     comm: [u8; 16],
-    tagged: bool,
+    outcome: TagOutcome,
 }
 
 /// Result of one read of the process table.
@@ -550,9 +560,9 @@ impl State {
         let own_session = unsafe { libc::getsid(0) };
 
         let mut by_pid: HashMap<i32, usize> = HashMap::with_capacity(procs.len());
-        let mut by_parent: HashMap<i32, Vec<usize>> = HashMap::new();
-        let mut by_group: HashMap<i32, Vec<usize>> = HashMap::new();
-        let mut by_session: HashMap<i32, Vec<usize>> = HashMap::new();
+        let mut by_parent: HashMap<i32, Vec<usize>> = HashMap::with_capacity(procs.len() / 2);
+        let mut by_group: HashMap<i32, Vec<usize>> = HashMap::with_capacity(procs.len() / 2);
+        let mut by_session: HashMap<i32, Vec<usize>> = HashMap::with_capacity(procs.len() / 4);
         for (index, proc) in procs.iter().enumerate() {
             by_pid.insert(proc.pid, index);
             by_parent.entry(proc.ppid).or_default().push(index);
@@ -614,26 +624,42 @@ impl State {
             let cached = self
                 .tag_cache
                 .get(&proc.pid)
-                .filter(|seen| seen.start_time == proc.start_time && seen.comm == proc.comm)
-                .map(|seen| seen.tagged);
-            let tagged = match cached {
-                Some(tagged) => tagged,
-                // An unreadable environment is not cached: the process may
-                // be in the middle of an exec.
-                None => match sys::has_tag(proc.pid, &self.tag, &mut self.env_buf) {
-                    Some(tagged) => {
-                        self.tag_cache.insert(
-                            proc.pid,
-                            TagSeen {
-                                start_time: proc.start_time,
-                                comm: proc.comm,
-                                tagged,
-                            },
-                        );
-                        tagged
+                .filter(|seen| seen.start_time == proc.start_time && seen.comm == proc.comm);
+            let tagged = match cached.map(|seen| &seen.outcome) {
+                Some(TagOutcome::Known(tagged)) => *tagged,
+                Some(TagOutcome::Unreadable(attempts)) if *attempts >= 2 => false,
+                prev => {
+                    let prev_unreadable = match prev {
+                        Some(TagOutcome::Unreadable(n)) => *n,
+                        _ => 0,
+                    };
+                    match sys::has_tag(proc.pid, &self.tag, &mut self.env_buf) {
+                        Some(tagged) => {
+                            self.tag_cache.insert(
+                                proc.pid,
+                                TagSeen {
+                                    start_time: proc.start_time,
+                                    comm: proc.comm,
+                                    outcome: TagOutcome::Known(tagged),
+                                },
+                            );
+                            tagged
+                        }
+                        None => {
+                            self.tag_cache.insert(
+                                proc.pid,
+                                TagSeen {
+                                    start_time: proc.start_time,
+                                    comm: proc.comm,
+                                    outcome: TagOutcome::Unreadable(
+                                        prev_unreadable.saturating_add(1),
+                                    ),
+                                },
+                            );
+                            false
+                        }
                     }
-                    None => false,
-                },
+                }
             };
             if tagged {
                 walk.add(index, BY_TAG);
@@ -641,6 +667,11 @@ impl State {
         }
         walk.run();
         self.tag_cache.retain(|pid, _| by_pid.contains_key(pid));
+        // Don't pin a huge (up to 1 MiB on macOS) env buffer for the entire
+        // lifetime of the scope after a single oversized process was scanned.
+        if self.env_buf.capacity() > 64 * 1024 {
+            self.env_buf = Vec::new();
+        }
 
         let mut census = Census {
             alive: Vec::new(),
@@ -1556,6 +1587,14 @@ mod sys {
         ) -> libc::c_int;
     }
 
+    fn own_euid() -> u32 {
+        static EUID: OnceLock<u32> = OnceLock::new();
+        *EUID.get_or_init(|| {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            unsafe { libc::geteuid() }
+        })
+    }
+
     /// Every process this user may inspect. Processes of other users and
     /// zombies are not returned by the kernel.
     pub fn list() -> io::Result<Vec<ProcInfo>> {
@@ -1564,6 +1603,7 @@ mod sys {
         if count <= 0 {
             return Err(io::Error::last_os_error());
         }
+        let euid = own_euid();
         let mut capacity = usize::try_from(count).unwrap_or(0) + 256;
         loop {
             let mut pids = vec![0 as libc::pid_t; capacity];
@@ -1584,12 +1624,16 @@ mod sys {
             return Ok(pids
                 .into_iter()
                 .filter(|pid| *pid > 0)
-                .filter_map(info)
+                .filter_map(|pid| info_filtered(pid, Some(euid)))
                 .collect());
         }
     }
 
     pub fn info(pid: i32) -> Option<ProcInfo> {
+        info_filtered(pid, None)
+    }
+
+    fn info_filtered(pid: i32, filter_euid: Option<u32>) -> Option<ProcInfo> {
         // SAFETY: proc_bsdinfo is a plain C structure of integers and
         // character arrays, for which all-zero is valid.
         let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -1599,6 +1643,16 @@ mod sys {
             libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bsd).cast(), size)
         };
         if written != size {
+            return None;
+        }
+        // When running unprivileged, processes owned by another user (neither
+        // effective nor real UID matches ours) cannot be signalled or inspected
+        // by this worker; skip `getsid` and exclude them from the scan.
+        if let Some(euid) = filter_euid
+            && euid != 0
+            && bsd.pbi_uid != euid
+            && bsd.pbi_ruid != euid
+        {
             return None;
         }
         Some(ProcInfo {
@@ -1642,28 +1696,40 @@ mod sys {
         })
     }
 
+    /// Initial buffer for `KERN_PROCARGS2`; grows to `arg_max()` only on `ENOMEM`.
+    const INITIAL_PROCARGS_BYTES: usize = 16 * 1024;
+
     /// Does the environment the process was started with contain `tag`?
     /// `None` when it cannot be read.
     pub fn has_tag(pid: i32, tag: &[u8], buf: &mut Vec<u8>) -> Option<bool> {
-        buf.resize(arg_max(), 0);
+        let max = arg_max();
+        if buf.len() < INITIAL_PROCARGS_BYTES.min(max) {
+            buf.resize(INITIAL_PROCARGS_BYTES.min(max), 0);
+        }
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-        let mut len = buf.len();
-        // SAFETY: `buf` is valid for `len` bytes and the kernel writes at
-        // most that many, updating `len` to what it wrote.
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                buf.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
+        loop {
+            let mut len = buf.len();
+            // SAFETY: `buf` is valid for `len` bytes and the kernel writes at
+            // most that many, updating `len` to what it wrote.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 {
+                return Some(procargs_env_contains(buf.get(..len)?, tag));
+            }
+            if io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) && buf.len() < max {
+                buf.resize(max, 0);
+                continue;
+            }
             return None;
         }
-        Some(procargs_env_contains(buf.get(..len)?, tag))
     }
 
     /// `KERN_PROCARGS2` layout: argc, executable path, NUL padding, argc
@@ -1826,14 +1892,29 @@ mod sys {
         })
     }
 
+    fn read_stat_into(pid: i32, path_buf: &mut String, data_buf: &mut Vec<u8>) -> Option<Stat> {
+        use std::fmt::Write as _;
+        path_buf.clear();
+        let _ = write!(path_buf, "/proc/{pid}/stat");
+        data_buf.clear();
+        std::fs::File::open(path_buf.as_str())
+            .ok()?
+            .read_to_end(data_buf)
+            .ok()?;
+        parse_stat(&String::from_utf8_lossy(data_buf))
+    }
+
     fn read_stat(pid: i32) -> Option<Stat> {
-        let bytes = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-        parse_stat(&String::from_utf8_lossy(&bytes))
+        let mut path_buf = String::with_capacity(24);
+        let mut data_buf = Vec::with_capacity(256);
+        read_stat_into(pid, &mut path_buf, &mut data_buf)
     }
 
     /// Every process in this PID namespace, zombies included.
     pub fn list() -> io::Result<Vec<ProcInfo>> {
         let mut procs = Vec::new();
+        let mut path_buf = String::with_capacity(24);
+        let mut data_buf = Vec::with_capacity(512);
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
             let Some(pid) = entry
@@ -1843,7 +1924,7 @@ mod sys {
             else {
                 continue;
             };
-            if let Some(stat) = read_stat(pid) {
+            if let Some(stat) = read_stat_into(pid, &mut path_buf, &mut data_buf) {
                 procs.push(stat.info);
             }
         }
@@ -1874,18 +1955,26 @@ mod sys {
         u64::try_from(value).ok().filter(|value| *value > 0)
     }
 
+    fn ticks_per_second() -> u64 {
+        static TICKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *TICKS.get_or_init(|| sysconf(libc::_SC_CLK_TCK).unwrap_or(100))
+    }
+
+    fn page_size() -> u64 {
+        static PAGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *PAGE.get_or_init(|| sysconf(libc::_SC_PAGESIZE).unwrap_or(4096))
+    }
+
     /// CPU time of the process and of the children it has waited for, and
     /// its resident set size.
     pub fn usage(pid: i32) -> Option<ProcUsage> {
         let stat = read_stat(pid)?;
-        let ticks_per_second = sysconf(libc::_SC_CLK_TCK).unwrap_or(100);
-        let cpu_ns = u128::from(stat.cpu_ticks) * 1_000_000_000 / u128::from(ticks_per_second);
+        let cpu_ns = u128::from(stat.cpu_ticks) * 1_000_000_000 / u128::from(ticks_per_second());
         let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
         let resident_pages: u64 = statm.split_ascii_whitespace().nth(1)?.parse().ok()?;
-        let page_size = sysconf(libc::_SC_PAGESIZE).unwrap_or(4096);
         Some(ProcUsage {
             cpu_ns: u64::try_from(cpu_ns).unwrap_or(u64::MAX),
-            memory_bytes: resident_pages.saturating_mul(page_size),
+            memory_bytes: resident_pages.saturating_mul(page_size()),
             memory_peak_bytes: 0,
         })
     }
