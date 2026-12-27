@@ -68,6 +68,19 @@ export function logReducer(state: LogState, action: LogAction): LogState {
     case 'error':
       return { ...state, loading: false, error: action.error };
     case 'page': {
+      if (
+        !action.tail &&
+        action.page.entries.length === 0 &&
+        state.loaded &&
+        state.cursor === action.page.next_cursor &&
+        state.complete === action.page.complete &&
+        state.truncated === (state.truncated || action.page.truncated) &&
+        !state.lastHadOutput &&
+        !state.loading &&
+        state.error === null
+      ) {
+        return state;
+      }
       const base = action.tail ? { ...initialLogState, startedAtTail: true } : state;
       let key = base.nextKey;
       const added = action.page.entries.map((entry) => ({
@@ -76,7 +89,7 @@ export function logReducer(state: LogState, action: LogAction): LogState {
         stream: entry.stream,
         text: sanitizeLogText(entry.text),
       }));
-      const all = [...base.lines, ...added];
+      const all = added.length === 0 ? base.lines : [...base.lines, ...added];
       const overflow = Math.max(all.length - MAX_LINES, 0);
       return {
         ...base,
@@ -97,6 +110,17 @@ export function logReducer(state: LogState, action: LogAction): LogState {
 }
 
 const STREAM_LABEL: Record<string, string> = { stdout: 'out', stderr: 'err', system: 'worker' };
+
+const LogLineRow = memo(function LogLineRow({ line }: { line: Line }) {
+  return (
+    <div className={`log-line log-${line.stream}`}>
+      <span className="log-meta">
+        {line.step} {STREAM_LABEL[line.stream] ?? line.stream}
+      </span>
+      <pre>{line.text}</pre>
+    </div>
+  );
+});
 
 export const LogViewer = memo(function LogViewer({
   jobId,
@@ -119,17 +143,19 @@ export const LogViewer = memo(function LogViewer({
   const [state, dispatch] = useReducer(logReducer, initialLogState);
   const generation = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
+  const polling = useRef(false);
   const box = useRef<HTMLDivElement>(null);
   const cursor = useRef<string | undefined>(undefined);
   cursor.current = state.cursor;
 
   const load = useCallback(
-    async (mode: 'next' | 'tail') => {
+    async (mode: 'next' | 'tail', silent = false) => {
       inFlight.current?.abort();
       const controller = new AbortController();
       inFlight.current = controller;
+      polling.current = true;
       const mine = generation.current;
-      dispatch({ type: 'loading' });
+      if (!silent) dispatch({ type: 'loading' });
       try {
         const page = await api.logs(
           jobId,
@@ -142,10 +168,12 @@ export const LogViewer = memo(function LogViewer({
           controller.signal,
         );
         if (generation.current === mine && !controller.signal.aborted) {
+          polling.current = false;
           dispatch({ type: 'page', page, tail: mode === 'tail' });
         }
       } catch (error) {
         if (generation.current === mine && !controller.signal.aborted) {
+          polling.current = false;
           dispatch({ type: 'error', error });
         }
       }
@@ -164,15 +192,49 @@ export const LogViewer = memo(function LogViewer({
     };
   }, [load]);
 
-  // Following: keep asking for the next page until the log is complete.
+  // Following: keep asking for the next page silently until the log is complete,
+  // pausing while the browser tab is hidden.
   const waiting = follow && state.loaded && !state.complete && !state.loading && !state.error;
   useEffect(() => {
     if (!waiting) return;
-    const timer = setTimeout(
-      () => void load('next'),
-      state.lastHadOutput ? FOLLOW_BUSY_MS : FOLLOW_IDLE_MS,
-    );
-    return () => clearTimeout(timer);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelled = false;
+    const delay = state.lastHadOutput ? FOLLOW_BUSY_MS : FOLLOW_IDLE_MS;
+
+    const schedule = () => {
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      timer = setTimeout(async () => {
+        timer = undefined;
+        if (cancelled) return;
+        await load('next', true);
+        // When an idle poll returns 0 entries, reducer returns the same state
+        // reference so this effect does not re-run; reschedule the next poll.
+        if (!cancelled) schedule();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      } else if (timer === undefined && !polling.current) {
+        schedule();
+      }
+    };
+
+    schedule();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
   }, [waiting, state.lastHadOutput, state.nextKey, load]);
 
   useEffect(() => {
@@ -218,12 +280,7 @@ export const LogViewer = memo(function LogViewer({
           </p>
         ) : null}
         {state.lines.map((line) => (
-          <div key={line.key} className={`log-line log-${line.stream}`}>
-            <span className="log-meta">
-              {line.step} {STREAM_LABEL[line.stream] ?? line.stream}
-            </span>
-            <pre>{line.text}</pre>
-          </div>
+          <LogLineRow key={line.key} line={line} />
         ))}
         {state.loaded && state.lines.length === 0 && !state.error ? (
           <p className="log-marker">

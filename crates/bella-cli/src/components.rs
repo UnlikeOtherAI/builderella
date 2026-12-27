@@ -6,6 +6,7 @@ use bella_core::api::{JobView, ListJobsQuery};
 use bella_core::job::{JobPhase, JobSpec};
 use bella_core::snapshot::{Manifest, RootManifest};
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 pub(super) fn includes(root: &str, path: &str) -> bool {
     path == root
@@ -16,59 +17,72 @@ pub(super) fn includes(root: &str, path: &str) -> bool {
 
 /// Fast prefix index over declared component input paths.
 ///
-/// Sorts inputs once so membership tests run in `O(log I)` via binary search
-/// instead of scanning every input linearly, and records which inputs matched
-/// at least one entry.
+/// Indexes exact input strings in a hash table so membership tests run in
+/// `O(path depth)` with zero allocations instead of scanning inputs linearly,
+/// and records every input that matched at least one entry.
 pub struct InputMatcher<'a> {
-    /// `(input_str, original_index)` sorted lexicographically.
-    sorted: Vec<(&'a str, usize)>,
+    /// Maps an input string to its first original index in `inputs`.
+    exact: HashMap<&'a str, usize>,
+    /// Linked list of duplicate original indices sharing the same input string.
+    dup_next: Vec<Option<usize>>,
+    /// Byte length of the longest declared input.
+    max_len: usize,
 }
 
 impl<'a> InputMatcher<'a> {
     pub fn new(inputs: &'a [String]) -> Self {
-        let mut sorted: Vec<(&'a str, usize)> = inputs
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.as_str(), i))
-            .collect();
-        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        Self { sorted }
+        let mut exact = HashMap::with_capacity(inputs.len());
+        let mut dup_next = vec![None; inputs.len()];
+        let mut max_len = 0usize;
+        for (i, s) in inputs.iter().enumerate() {
+            let s = s.as_str();
+            max_len = max_len.max(s.len());
+            if let Some(prev) = exact.insert(s, i) {
+                dup_next[i] = Some(prev);
+            }
+        }
+        Self {
+            exact,
+            dup_next,
+            max_len,
+        }
+    }
+
+    #[inline]
+    fn mark(&self, mut idx: usize, matched: &mut [bool]) {
+        loop {
+            matched[idx] = true;
+            match self.dup_next[idx] {
+                Some(prev) => idx = prev,
+                None => break,
+            }
+        }
     }
 
     /// Returns whether `path` is covered by at least one input, marking every
     /// matching input in `matched`.
     #[inline]
     pub fn check(&self, path: &str, matched: &mut [bool]) -> bool {
-        // Binary search for the first input strictly greater than `path`.
-        // Any prefix of `path` must appear before `pos` in lexicographic order.
-        let pos = self.sorted.partition_point(|(inp, _)| *inp <= path);
+        if self.exact.is_empty() {
+            return false;
+        }
         let mut keep = false;
-        // Walk backwards only while the input could still be a prefix of `path`.
-        // Because inputs can nest (e.g. `a` and `a/b`), keep checking matching
-        // ancestors, stopping as soon as the first path segment differs.
-        let mut i = pos;
-        while i > 0 {
-            i -= 1;
-            let (inp, orig_idx) = self.sorted[i];
-            if includes(inp, path) {
-                matched[orig_idx] = true;
+        let bytes = path.as_bytes();
+        let limit = bytes.len().min(self.max_len + 1);
+        for (i, &b) in bytes[..limit].iter().enumerate() {
+            if b == b'/'
+                && i <= self.max_len
+                && let Some(&idx) = self.exact.get(&path[..i])
+            {
+                self.mark(idx, matched);
                 keep = true;
-            } else {
-                // If `inp` shares no common prefix with `path` at the first byte
-                // where they differ, an earlier lexicographic string can only be
-                // a prefix of `path` if `inp` itself started with a shorter prefix
-                // of `path` (e.g., `a/b/c` vs `a/b-other` when `a` is earlier).
-                // Stop once `inp` does not start with the first byte of `path`.
-                let first_diff = inp
-                    .as_bytes()
-                    .iter()
-                    .zip(path.as_bytes())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                if first_diff == 0 {
-                    break;
-                }
             }
+        }
+        if path.len() <= self.max_len
+            && let Some(&idx) = self.exact.get(path)
+        {
+            self.mark(idx, matched);
+            keep = true;
         }
         keep
     }
@@ -76,16 +90,17 @@ impl<'a> InputMatcher<'a> {
     /// Returns whether `path` is covered by any input (without tracking coverage).
     #[inline]
     pub fn matches(&self, path: &str) -> bool {
-        let pos = self.sorted.partition_point(|(inp, _)| *inp <= path);
-        let mut i = pos;
-        while i > 0 {
-            i -= 1;
-            let (inp, _) = self.sorted[i];
-            if includes(inp, path) {
+        if self.exact.is_empty() {
+            return false;
+        }
+        if path.len() <= self.max_len && self.exact.contains_key(path) {
+            return true;
+        }
+        let bytes = path.as_bytes();
+        let limit = bytes.len().min(self.max_len + 1);
+        for (i, &b) in bytes[..limit].iter().enumerate() {
+            if b == b'/' && i <= self.max_len && self.exact.contains_key(&path[..i]) {
                 return true;
-            }
-            if inp.as_bytes().first() != path.as_bytes().first() {
-                break;
             }
         }
         false
@@ -156,47 +171,57 @@ pub fn scope_from(source: &Manifest, inputs: &[String]) -> Result<Manifest, Work
         if is_dot {
             // `root.entries` is sorted lexicographically by `entry.path()`, so
             // for each input `p` both exact match `p` and descendants `p/...`
-            // form contiguous slices found via O(log N) binary search.
-            let mut indices: Vec<usize> = Vec::new();
-            let mut sorted = true;
-            let mut last = 0usize;
+            // form contiguous ranges found via O(log N) binary search.
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(inputs.len() * 2);
+            let mut slash = String::new();
             for (orig_idx, prefix) in inputs.iter().enumerate() {
                 if let Ok(idx) = root.entries.binary_search_by(|e| e.path().cmp(prefix)) {
                     matched[orig_idx] = true;
-                    if !indices.is_empty() && idx <= last {
-                        sorted = false;
-                    }
-                    last = idx;
-                    indices.push(idx);
+                    ranges.push((idx, idx + 1));
                 }
-                let mut slash = String::with_capacity(prefix.len() + 1);
+                slash.clear();
+                slash.reserve(prefix.len() + 1);
                 slash.push_str(prefix);
                 slash.push('/');
                 let start = root.entries.partition_point(|e| e.path() < slash.as_str());
-                let mut i = start;
-                while i < root.entries.len() && root.entries[i].path().starts_with(slash.as_str()) {
+                let len =
+                    root.entries[start..].partition_point(|e| e.path().starts_with(slash.as_str()));
+                if len > 0 {
                     matched[orig_idx] = true;
-                    if !indices.is_empty() && i <= last {
-                        sorted = false;
-                    }
-                    last = i;
-                    indices.push(i);
-                    i += 1;
+                    ranges.push((start, start + len));
                 }
             }
-            if !sorted {
-                indices.sort_unstable();
-                indices.dedup();
-            }
-            entries.reserve(indices.len());
-            for idx in indices {
-                entries.push(root.entries[idx].clone());
+            if !ranges.is_empty() {
+                ranges.sort_unstable_by_key(|&(start, _)| start);
+                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+                let mut total = 0usize;
+                for (start, end) in ranges {
+                    if let Some(last) = merged.last_mut()
+                        && start <= last.1
+                    {
+                        if end > last.1 {
+                            total += end - last.1;
+                            last.1 = end;
+                        }
+                    } else {
+                        total += end - start;
+                        merged.push((start, end));
+                    }
+                }
+                entries.reserve(total);
+                for (start, end) in merged {
+                    entries.extend_from_slice(&root.entries[start..end]);
+                }
             }
         } else {
             let matcher = non_dot_matcher.get_or_insert_with(|| InputMatcher::new(inputs));
+            let mut path_buf = String::new();
             for entry in &root.entries {
-                let path = format!("{}/{}", root.mount, entry.path());
-                if matcher.check(&path, &mut matched) {
+                path_buf.clear();
+                path_buf.push_str(&root.mount);
+                path_buf.push('/');
+                path_buf.push_str(entry.path());
+                if matcher.check(&path_buf, &mut matched) {
                     entries.push(entry.clone());
                 }
             }
@@ -254,6 +279,18 @@ pub fn related(
     let Ok(jobs) = jobs else {
         return vec!["Active job comparison unavailable.".into()];
     };
+    related_from_jobs(&jobs, spec, submitted, session)
+}
+
+pub fn related_from_jobs(
+    jobs: &[JobView],
+    spec: &JobSpec,
+    submitted: Option<&JobView>,
+    session: Option<&bella_core::api::SessionInfo>,
+) -> Vec<String> {
+    if spec.recipe == "(ad-hoc)" {
+        return Vec::new();
+    }
     let mut notes = Vec::new();
     for job in jobs
         .iter()

@@ -56,6 +56,9 @@ pub(crate) fn emit(
     data: Value,
 ) -> Result<u64> {
     let seq = append(c.conn, c.now, entity, entity_id, job_id, kind, &data)?;
+    if seq > c.max_event_seq.get() {
+        c.max_event_seq.set(seq);
+    }
     if let Some(job_id) = job_id {
         exec(
             c.conn,
@@ -102,7 +105,7 @@ impl Ledger {
     /// `limit` (capped at 10 000). Replaying from the last sequence seen
     /// never misses a transition.
     pub fn events_after(&self, seq: u64, limit: u32) -> Result<Vec<EventRecord>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 "SELECT seq, at, entity, entity_id, job_id, kind, data FROM events
@@ -115,7 +118,7 @@ impl Ledger {
 
     /// Like [`Ledger::events_after`], restricted to events about one job.
     pub fn job_events_after(&self, job: &JobId, seq: u64, limit: u32) -> Result<Vec<EventRecord>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 "SELECT seq, at, entity, entity_id, job_id, kind, data FROM events
@@ -128,7 +131,7 @@ impl Ledger {
 
     /// Sequence of the newest event, or 0 when there is none.
     pub fn last_event_seq(&self) -> Result<u64> {
-        self.read(|c| {
+        self.read_single(|c| {
             let seq = opt_row(c.conn, "SELECT MAX(seq) FROM events", params![], |row| {
                 crate::db::opt_uint(row, 0)
             })?;
@@ -150,14 +153,13 @@ impl Ledger {
     ) -> rusqlite::Result<u64> {
         let seq = append(tx, at, entity, entity_id, job_id, kind, data)?;
         if let Some(job_id) = job_id {
-            tx.execute(
-                "UPDATE jobs SET last_event = ?1, updated_at = ?2 WHERE id = ?3",
-                params![
-                    i64::try_from(seq).unwrap_or(i64::MAX),
-                    ms(at),
-                    job_id.as_str()
-                ],
-            )?;
+            let mut stmt = tx
+                .prepare_cached("UPDATE jobs SET last_event = ?1, updated_at = ?2 WHERE id = ?3")?;
+            stmt.execute(params![
+                i64::try_from(seq).unwrap_or(i64::MAX),
+                ms(at),
+                job_id.as_str()
+            ])?;
         }
         Ok(seq)
     }

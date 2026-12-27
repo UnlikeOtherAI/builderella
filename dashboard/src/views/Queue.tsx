@@ -283,16 +283,22 @@ function InProgress({
   // job list only adds times and the jobs still uploading their snapshot.
   const active = useJobs({ active: true, limit: ACTIVE_LIMIT });
   const activity = useActivity();
-  const now = useNow(1000);
-  const rows = fleet.data ? attemptRows(fleet.data, active.data, activity.phases) : undefined;
+  const rows = useMemo(
+    () => (fleet.data ? attemptRows(fleet.data, active.data, activity.phases) : undefined),
+    [fleet.data, active.data, activity.phases],
+  );
   const held = rows ? [...rows.launching, ...rows.running] : [];
   const capturing = (active.data ?? []).filter((job) => job.phase === 'capturing');
-  const priorityOf = new Map((active.data ?? []).map((job) => [job.id, job.priority]));
+  const priorityOf = useMemo(
+    () => new Map((active.data ?? []).map((job) => [job.id, job.priority])),
+    [active.data],
+  );
   const shownHeld = held.filter((row) =>
     keep({ project_name: row.attempt.project_name, priority: priorityOf.get(row.attempt.job_id) ?? '' }),
   );
   const shownCapturing = capturing.filter(keep);
   const total = shownHeld.length + shownCapturing.length;
+  const now = useNow(1000, total > 0);
   return (
     <Card
       flush

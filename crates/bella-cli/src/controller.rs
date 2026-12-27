@@ -1,17 +1,22 @@
 //! `bella controller run` and `bella controller pair`.
 
 use crate::cli::{ControllerRunArgs, PairArgs};
-use crate::ctx::{Ctx, runtime, shutdown_signal};
+use crate::ctx::Ctx;
+#[cfg(feature = "controller")]
+use crate::ctx::{controller_runtime, shutdown_signal};
 use crate::error::{CliError, CliResult, Exit};
 use crate::output::utc;
+#[cfg(feature = "controller")]
 use bella_controller::{
     ADMIN_TOKEN_FILE, AlertConfig, Controller, ControllerConfig, ControllerHandle, Tls,
 };
 use bella_core::api::CreatePairingCodeRequest;
 use bella_recipe::units::parse_duration_secs;
 use serde_json::json;
+#[cfg(feature = "controller")]
 use std::path::Path;
 
+#[cfg(feature = "controller")]
 fn config(args: &ControllerRunArgs) -> CliResult<ControllerConfig> {
     let data_dir = std::path::absolute(&args.data_dir).map_err(|error| {
         CliError::local(format!("--data-dir {}: {error}", args.data_dir.display()))
@@ -50,6 +55,7 @@ fn config(args: &ControllerRunArgs) -> CliResult<ControllerConfig> {
 
 /// The signing key, read from a file so that it stays out of the process
 /// list and shell history. Surrounding whitespace is not part of it.
+#[cfg(feature = "controller")]
 fn alert_secret(path: &Path) -> CliResult<Vec<u8>> {
     let text = std::fs::read(path).map_err(|error| {
         CliError::local(format!("--alert-secret-file {}: {error}", path.display()))
@@ -66,6 +72,7 @@ fn alert_secret(path: &Path) -> CliResult<Vec<u8>> {
 
 /// Tell the operator what is running, and hand out the bootstrap token on
 /// the first start only.
+#[cfg(feature = "controller")]
 fn announce(ctx: &Ctx, handle: &ControllerHandle, args: &ControllerRunArgs) -> CliResult<()> {
     let url = handle.public_url();
     let fingerprint = handle.fingerprint.map(|fp| fp.to_string());
@@ -123,6 +130,7 @@ fn announce(ctx: &Ctx, handle: &ControllerHandle, args: &ControllerRunArgs) -> C
 
 /// Write `{"url", "fingerprint"}` so that a script can find the controller.
 /// Written to a temporary name and renamed, so a reader never sees half.
+#[cfg(feature = "controller")]
 fn write_ready_file(path: &Path, url: &str, fingerprint: Option<&str>) -> CliResult<()> {
     let body = serde_json::to_vec_pretty(&json!({ "url": url, "fingerprint": fingerprint }))
         .map_err(|error| CliError::local(error.to_string()))?;
@@ -137,13 +145,14 @@ fn write_ready_file(path: &Path, url: &str, fingerprint: Option<&str>) -> CliRes
         })
 }
 
+#[cfg(feature = "controller")]
 pub fn run(ctx: &Ctx, args: &ControllerRunArgs) -> CliResult<Exit> {
     #[cfg(windows)]
     if bella_service::running_as_service() {
         return run_as_windows_service(args.clone());
     }
     let config = config(args)?;
-    runtime()?.block_on(async {
+    controller_runtime()?.block_on(async {
         let handle = Controller::start(config)
             .await
             .map_err(|error| CliError::local(format!("the controller could not start: {error}")))?;
@@ -155,15 +164,23 @@ pub fn run(ctx: &Ctx, args: &ControllerRunArgs) -> CliResult<Exit> {
     })
 }
 
+#[cfg(not(feature = "controller"))]
+pub fn run(_ctx: &Ctx, _args: &ControllerRunArgs) -> CliResult<Exit> {
+    Err(CliError::local(
+        "this slim `bella` build does not include the controller; run a controller-enabled build \
+         on the controller host",
+    ))
+}
+
 /// The controller under the Windows Service Control Manager: no console,
 /// the stop request comes as a [`bella_service::ShutdownSignal`].
-#[cfg(windows)]
+#[cfg(all(windows, feature = "controller"))]
 fn run_as_windows_service(args: ControllerRunArgs) -> CliResult<Exit> {
     let name = std::env::var(bella_service::ENV_SERVICE_NAME)
         .unwrap_or_else(|_| bella_service::Role::Controller.default_name().to_string());
     bella_service::run_as_service(&name, move |signal| -> Result<(), String> {
         let config = config(&args).map_err(|error| error.message)?;
-        let rt = runtime().map_err(|error| error.message)?;
+        let rt = controller_runtime().map_err(|error| error.message)?;
         rt.block_on(async {
             let handle = Controller::start(config)
                 .await

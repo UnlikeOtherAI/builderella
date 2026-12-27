@@ -125,12 +125,13 @@ mod units;
 pub use eligibility::effective_capacity;
 pub use model::{
     BandWeights, FleetState, HeldAttempt, MachineState, OfferSetback, PlannedOffer, ProjectState,
-    QueuedJob, RunHistory, Schedule, SchedulerConfig,
+    QueuedJob, RunHistory, Schedule, SchedulerConfig, SharedSchedule,
 };
 
 use bella_core::job::{MachineBlocker, QueueReason, QueueReasonCode};
 use bella_core::{JobId, MachineId};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// Decide which queued jobs to offer to which machines.
 ///
@@ -157,9 +158,35 @@ pub fn schedule_and_warnings(
     engine::schedule_and_warnings(state)
 }
 
+/// Like [`schedule_and_warnings`], returning shared [`Arc`] reasons and
+/// dependency warning slices to avoid deep cloning across identical job shapes.
+pub fn schedule_and_warnings_shared(
+    state: &FleetState,
+) -> (SharedSchedule, BTreeMap<JobId, Arc<[MachineBlocker]>>) {
+    engine::schedule_and_warnings_shared(state)
+}
+
 /// Declared dependencies that prevent otherwise compatible workers from taking this job.
 pub fn dependency_warnings(state: &FleetState, job: &QueuedJob) -> Vec<MachineBlocker> {
-    eligibility::Fleet::new(state).dependency_warnings(job)
+    eligibility::Fleet::new_single(state).dependency_warnings(job)
+}
+
+/// Compute both [`dependency_warnings`] and [`placement_reason`] for one job
+/// while indexing the fleet only once.
+pub fn dependency_warnings_and_placement_reason(
+    state: &FleetState,
+    job: &QueuedJob,
+) -> (Vec<MachineBlocker>, Option<QueueReason>) {
+    eligibility::dependency_warnings_and_placement_reason(state, job)
+}
+
+/// Evaluate a batch of jobs against the same [`FleetState`], building the
+/// indexed fleet and machine loads only once.
+pub fn evaluate_batch(
+    state: &FleetState,
+    jobs: &[QueuedJob],
+) -> Vec<Vec<(MachineId, Result<(), MachineBlocker>)>> {
+    eligibility::evaluate_batch(state, jobs)
 }
 
 /// Compute [`dependency_warnings`] for every queued job that declares

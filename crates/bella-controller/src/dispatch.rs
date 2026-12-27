@@ -11,13 +11,15 @@ use crate::fleet::fleet_state;
 use crate::state::App;
 use crate::warnings;
 use bella_core::UnixMillis;
-use bella_core::ids::{JobId, MachineId};
+use bella_core::ids::{Digest, JobId, MachineId, ProjectId};
 use bella_core::job::{QueueReason, QueueReasonCode};
+use bella_core::platform::Platform;
 use bella_core::protocol::ControllerCommand;
 use bella_ledger::profile::ad_hoc_command_signature;
-use bella_ledger::{Ledger, LedgerError};
+use bella_ledger::{Ledger, LedgerError, OfferRecord, OfferRequest};
 use bella_scheduler::{FleetState, OfferSetback, PlannedOffer, QueuedJob, RunHistory};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -41,7 +43,7 @@ pub(crate) async fn run(app: App) {
     let mut tick = tokio::time::interval(app.tuning.scheduler_tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Reasons as last written, so an unchanged queue costs no write.
-    let mut written: HashMap<JobId, QueueReason> = HashMap::new();
+    let mut written: HashMap<JobId, Arc<QueueReason>> = HashMap::new();
     let mut reports = HashMap::new();
     // Jobs observed as permanently unrunnable (`no_compatible_machine`), seeded
     // from any already recorded in the ledger before restart so long-stuck jobs
@@ -98,31 +100,40 @@ async fn recover(app: &App) -> Result<(), LedgerError> {
     Ok(())
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct HistoryKey {
+    project: ProjectId,
+    recipe: String,
+    commands: Option<Digest>,
+    origin: Platform,
+    memory_bytes: u64,
+    cpu_milli: u64,
+    timeout_secs: u64,
+}
+
 /// Give each queued job what earlier runs of the same work show: how long
 /// it takes, where it runs out of time and how much it really uses. The
 /// reads are bounded, and a job without history is placed as before.
 pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
     let mut queue = std::mem::take(&mut state.queue);
-    let mut profiles = HashMap::new();
-    for job in &mut queue {
+    let mut profiles: HashMap<HistoryKey, bella_ledger::Profile> = HashMap::new();
+    let mut to_grow: Vec<(usize, u64)> = Vec::new();
+    for (idx, job) in queue.iter_mut().enumerate() {
         // Every bare command carries the same recipe name, so its steps tell
         // it apart.
         let commands = job
             .spec
             .is_ad_hoc()
             .then(|| ad_hoc_command_signature(&job.spec));
-        let Ok(bytes) = serde_json::to_vec(&(
-            &job.project,
-            &job.spec.recipe,
+        let key = HistoryKey {
+            project: job.project.clone(),
+            recipe: job.spec.recipe.clone(),
             commands,
-            job.origin_platform,
-            job.spec.envelope.peak.memory_bytes,
-            job.spec.envelope.peak.cpu_milli,
-            job.spec.timeout_secs,
-        )) else {
-            continue;
+            origin: job.origin_platform,
+            memory_bytes: job.spec.envelope.peak.memory_bytes,
+            cpu_milli: job.spec.envelope.peak.cpu_milli,
+            timeout_secs: job.spec.timeout_secs,
         };
-        let key = bella_core::Digest::of_bytes(&bytes);
         if profiles.len() >= MAX_PROFILES && !profiles.contains_key(&key) {
             continue;
         }
@@ -140,12 +151,8 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
         if let Some(seen) = profile.suggested_memory_bytes
             && seen > declared
         {
-            let grown = within_every_machine(state, job, seen);
-            if grown > declared {
-                let spec = std::sync::Arc::make_mut(&mut job.spec);
-                spec.envelope.peak.memory_bytes = grown;
-                spec.envelope.maximum.memory_bytes = spec.envelope.maximum.memory_bytes.max(grown);
-            }
+            to_grow.push((idx, seen));
+            continue;
         }
         // Apply historical memory and CPU right-sizing only on first
         // attempts; retries always receive the full declared reservation.
@@ -155,42 +162,75 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
         if let Some(sized_mem) = profile.suggested_memory_bytes
             && sized_mem < job.spec.envelope.peak.memory_bytes
         {
-            let spec = std::sync::Arc::make_mut(&mut job.spec);
+            let spec = Arc::make_mut(&mut job.spec);
             spec.envelope.peak.memory_bytes = sized_mem;
             spec.envelope.initial.memory_bytes = spec.envelope.initial.memory_bytes.min(sized_mem);
         }
         if let Some(sized_cpu) = profile.suggested_cpu_milli
             && sized_cpu < job.spec.envelope.peak.cpu_milli
         {
-            let spec = std::sync::Arc::make_mut(&mut job.spec);
+            let spec = Arc::make_mut(&mut job.spec);
             spec.envelope.peak.cpu_milli = sized_cpu;
             spec.envelope.initial.cpu_milli = spec.envelope.initial.cpu_milli.min(sized_cpu);
         }
     }
+    if !to_grow.is_empty() {
+        let grow_jobs: Vec<QueuedJob> = to_grow.iter().map(|&(i, _)| queue[i].clone()).collect();
+        let verdicts = bella_scheduler::evaluate_batch(state, &grow_jobs);
+        for ((idx, seen), eval) in to_grow.into_iter().zip(verdicts) {
+            let job = &mut queue[idx];
+            let declared = job.spec.envelope.peak.memory_bytes;
+            let possible: HashSet<MachineId> = eval
+                .into_iter()
+                .filter(|(_, verdict)| !matches!(verdict, Err(blocker) if blocker.permanent))
+                .map(|(id, _)| id)
+                .collect();
+            let grown = state
+                .machines
+                .iter()
+                .filter(|machine| possible.contains(&machine.id))
+                .map(|machine| {
+                    most_for_one(
+                        machine.managed_ceiling.memory_bytes,
+                        machine.effective_budget.as_ref().map(|b| b.memory_bytes),
+                        declared,
+                    )
+                })
+                .min()
+                .map_or(0, |smallest| seen.min(smallest));
+            if grown > declared {
+                let spec = Arc::make_mut(&mut job.spec);
+                spec.envelope.peak.memory_bytes = grown;
+                spec.envelope.maximum.memory_bytes = spec.envelope.maximum.memory_bytes.max(grown);
+            }
+            if job.attempts_made == 0 {
+                // CPU right-sizing still applies even when memory grew.
+                let commands = job
+                    .spec
+                    .is_ad_hoc()
+                    .then(|| ad_hoc_command_signature(&job.spec));
+                let key = HistoryKey {
+                    project: job.project.clone(),
+                    recipe: job.spec.recipe.clone(),
+                    commands,
+                    origin: job.origin_platform,
+                    memory_bytes: declared,
+                    cpu_milli: job.spec.envelope.peak.cpu_milli,
+                    timeout_secs: job.spec.timeout_secs,
+                };
+                if let Some(profile) = profiles.get(&key)
+                    && let Some(sized_cpu) = profile.suggested_cpu_milli
+                    && sized_cpu < job.spec.envelope.peak.cpu_milli
+                {
+                    let spec = Arc::make_mut(&mut job.spec);
+                    spec.envelope.peak.cpu_milli = sized_cpu;
+                    spec.envelope.initial.cpu_milli =
+                        spec.envelope.initial.cpu_milli.min(sized_cpu);
+                }
+            }
+        }
+    }
     state.queue = queue;
-}
-
-/// As much of `wanted` memory as every machine has that could take the job
-/// as it was declared: reserving more must not take a machine away from it.
-fn within_every_machine(state: &FleetState, job: &QueuedJob, wanted: u64) -> u64 {
-    let possible: HashSet<MachineId> = bella_scheduler::evaluate(state, job)
-        .into_iter()
-        .filter(|(_, verdict)| !matches!(verdict, Err(blocker) if blocker.permanent))
-        .map(|(id, _)| id)
-        .collect();
-    state
-        .machines
-        .iter()
-        .filter(|machine| possible.contains(&machine.id))
-        .map(|machine| {
-            most_for_one(
-                machine.managed_ceiling.memory_bytes,
-                machine.effective_budget.as_ref().map(|b| b.memory_bytes),
-                job.spec.envelope.peak.memory_bytes,
-            )
-        })
-        .min()
-        .map_or(0, |smallest| wanted.min(smallest))
 }
 
 /// The memory one job can have on a machine: what is granted at the moment,
@@ -204,11 +244,18 @@ fn most_for_one(ceiling: u64, budget: Option<u64>, declared: u64) -> u64 {
 
 async fn pass(
     app: &App,
-    written: &mut HashMap<JobId, QueueReason>,
-    reports: &mut HashMap<JobId, Vec<bella_core::job::MachineBlocker>>,
+    written: &mut HashMap<JobId, Arc<QueueReason>>,
+    reports: &mut HashMap<JobId, Arc<[bella_core::job::MachineBlocker]>>,
     never_runnable_since: &mut HashMap<JobId, UnixMillis>,
 ) -> Result<(), LedgerError> {
     crate::http::snapshots::advance_builds(app).await?;
+    // O(1) index probe avoids loading fleet/machines/projects when idle.
+    if !app.db(Ledger::has_queued_jobs).await? {
+        written.clear();
+        reports.clear();
+        never_runnable_since.clear();
+        return Ok(());
+    }
     let shared = app.clone();
     let state = app
         .db(move |ledger| {
@@ -231,7 +278,7 @@ async fn pass(
     let pass_now = state.now;
     // Run CPU scheduling outside the SQLite reader pool so DB readers stay free.
     let (schedule, current_reports_bt) =
-        tokio::task::spawn_blocking(move || bella_scheduler::schedule_and_warnings(&state))
+        tokio::task::spawn_blocking(move || bella_scheduler::schedule_and_warnings_shared(&state))
             .await
             .map_err(|join| {
                 LedgerError::Io(std::io::Error::other(format!(
@@ -242,12 +289,12 @@ async fn pass(
     let mut updates = Vec::new();
     for (id, warnings) in &current_reports_bt {
         let changed = match reports.get(id) {
-            Some(prev) => prev != warnings,
+            Some(prev) => !Arc::ptr_eq(prev, warnings) && prev.as_ref() != warnings.as_ref(),
             // Avoid a spurious startup write for queued jobs whose warnings are empty.
             None => !warnings.is_empty(),
         };
         if changed {
-            updates.push((id.clone(), warnings.clone()));
+            updates.push((id.clone(), warnings.to_vec()));
         }
     }
     if !updates.is_empty()
@@ -260,16 +307,20 @@ async fn pass(
     reports.clear();
     reports.extend(current_reports_bt);
 
-    let changed: Vec<(JobId, QueueReason)> = schedule
+    let changed: Vec<(JobId, Arc<QueueReason>)> = schedule
         .reasons
         .iter()
-        .filter(|(job, reason)| written.get(*job) != Some(*reason))
-        .map(|(job, reason)| (job.clone(), reason.clone()))
+        .filter(|(job, reason)| {
+            written
+                .get(*job)
+                .is_none_or(|prev| !Arc::ptr_eq(prev, reason) && prev.as_ref() != reason.as_ref())
+        })
+        .map(|(job, reason)| (job.clone(), Arc::clone(reason)))
         .collect();
     if !changed.is_empty() {
         let updated = app
             .db(move |ledger| {
-                ledger.set_queue_reasons(&changed)?;
+                ledger.set_queue_reasons_shared(&changed)?;
                 Ok(changed)
             })
             .await?;
@@ -335,49 +386,62 @@ async fn pass(
         never_runnable_since.clear();
     }
 
-    let mut offered = false;
-    for planned in schedule.offers {
-        offered |= offer(app, planned).await;
-    }
+    let offered = offer_batch(app, schedule.offers).await;
     if offered {
         app.events.touch();
     }
     Ok(())
 }
 
-/// Reserve and send one planned offer. Returns whether a reservation was
-/// made. A refusal by the ledger (a capacity race, a machine that is no
-/// longer reconciled, a job cancelled meanwhile) leaves the job queued for
-/// the next pass.
-async fn offer(app: &App, planned: PlannedOffer) -> bool {
+/// Reserve and send planned offers in one durable ledger transaction (1 fsync
+/// instead of one per offer), isolating individual capacity/state races behind
+/// SQLite savepoints.
+async fn offer_batch(app: &App, planned: Vec<PlannedOffer>) -> bool {
+    if planned.is_empty() {
+        return false;
+    }
     let expires_at = app.now().plus(app.tuning.offer_expiry);
-    let PlannedOffer {
-        job_id,
-        machine_id,
-        reservation,
-        capacity,
-        max_concurrent,
-    } = planned;
-    let (job, machine) = (job_id.clone(), machine_id.clone());
-    let reserved = app
-        .db(move |ledger| {
-            ledger.create_offer(
-                &job,
-                &machine,
-                &reservation,
-                &capacity,
-                max_concurrent,
-                expires_at,
-            )
+    let requests: Vec<OfferRequest> = planned
+        .into_iter()
+        .map(|p| OfferRequest {
+            job_id: p.job_id,
+            machine_id: p.machine_id,
+            reservation: p.reservation,
+            capacity: p.capacity,
+            max_concurrent: p.max_concurrent,
+            expires_at,
         })
-        .await;
-    let record = match reserved {
-        Ok(record) => record,
+        .collect();
+    let req_meta: Vec<(JobId, MachineId)> = requests
+        .iter()
+        .map(|r| (r.job_id.clone(), r.machine_id.clone()))
+        .collect();
+    let results = match app
+        .db(move |ledger| ledger.create_offers_batch(&requests))
+        .await
+    {
+        Ok(results) => results,
         Err(error) => {
-            debug!(%job_id, %machine_id, %error, "offer not reserved; the job stays queued");
+            warn!(%error, "offer batch transaction failed");
             return false;
         }
     };
+    let mut any_reserved = false;
+    for ((job_id, machine_id), res) in req_meta.into_iter().zip(results) {
+        match res {
+            Ok(record) => {
+                any_reserved = true;
+                deliver_offer(app, record).await;
+            }
+            Err(error) => {
+                debug!(%job_id, %machine_id, %error, "offer not reserved; the job stays queued");
+            }
+        }
+    }
+    any_reserved
+}
+
+async fn deliver_offer(app: &App, record: OfferRecord) {
     info!(
         job_id = %record.job_id,
         attempt_id = %record.attempt.attempt_id,
@@ -415,7 +479,6 @@ async fn offer(app: &App, planned: PlannedOffer) -> bool {
         app.note_rejection(&record.job_id, &record.machine_id, OfferSetback::NotSent);
         app.kick_dispatch();
     }
-    true
 }
 
 #[cfg(test)]

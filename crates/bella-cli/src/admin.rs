@@ -22,6 +22,11 @@ use serde_json::json;
 use std::io::Read;
 use std::path::Path;
 
+#[cfg(feature = "controller")]
+use bella_controller::ADMIN_TOKEN_FILE;
+#[cfg(not(feature = "controller"))]
+const ADMIN_TOKEN_FILE: &str = "admin-token";
+
 pub fn profile(profile: Profile) -> MachineProfile {
     match profile {
         Profile::ProtectedWorkstation => MachineProfile::ProtectedWorkstation,
@@ -70,7 +75,7 @@ pub fn login(ctx: &Ctx, args: &LoginArgs) -> CliResult<Exit> {
         let Some(data_dir) = &args.data_dir else {
             return Err(CliError::local("--local needs --data-dir"));
         };
-        let token = read_token_file(&data_dir.join(bella_controller::ADMIN_TOKEN_FILE))?
+        let token = read_token_file(&data_dir.join(ADMIN_TOKEN_FILE))?
             .trim()
             .to_string();
         let identity = ServerIdentity::load(&data_dir.join("tls")).map_err(|error| {

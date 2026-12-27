@@ -57,6 +57,35 @@ impl Seg {
             Seg::Toks(toks) => toks_match(toks, component),
         }
     }
+
+    fn matches_ascii_icase(&self, component: &str) -> bool {
+        match self {
+            Seg::Any => true,
+            Seg::Literal(text) => text.eq_ignore_ascii_case(component),
+            Seg::Prefix(text) => {
+                component.len() >= text.len()
+                    && component.as_bytes()[..text.len()].eq_ignore_ascii_case(text.as_bytes())
+            }
+            Seg::Suffix(text) => {
+                component.len() >= text.len()
+                    && component.as_bytes()[component.len() - text.len()..]
+                        .eq_ignore_ascii_case(text.as_bytes())
+            }
+            Seg::Toks(toks) => {
+                let mut stack = [0u8; 256];
+                if component.len() <= stack.len() {
+                    for (dst, &b) in stack.iter_mut().zip(component.as_bytes()) {
+                        *dst = b.to_ascii_lowercase();
+                    }
+                    // SAFETY: lowercasing ASCII bytes keeps valid UTF-8.
+                    let lowered = std::str::from_utf8(&stack[..component.len()]).unwrap_or("");
+                    toks_match(toks, lowered)
+                } else {
+                    toks_match(toks, &component.to_ascii_lowercase())
+                }
+            }
+        }
+    }
 }
 
 fn fold_char(c: char) -> char {
@@ -275,6 +304,22 @@ impl Pattern {
         parts.map(|parts| parts.join("/"))
     }
 
+    /// Leading literal directory/file prefix of an anchored pattern, for
+    /// scoping `git ls-files --ignored -- <pathspec>`.
+    pub(crate) fn anchored_literal_prefix(&self) -> Option<String> {
+        if !self.anchored {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for seg in &self.segs {
+            match seg {
+                Seg::Literal(text) => parts.push(text.as_str()),
+                _ => break,
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("/"))
+    }
+
     /// The pattern, compared without case folding, matches `rel` or one of
     /// its parent directories.
     pub(crate) fn covers(&self, rel: &str) -> bool {
@@ -350,8 +395,16 @@ impl PatternSet {
         }
         let folded;
         let rel = if self.fold_case {
-            folded = fold(rel);
-            folded.as_str()
+            if rel.is_ascii() && !rel.bytes().any(|b| b.is_ascii_uppercase()) {
+                rel
+            } else {
+                folded = if rel.is_ascii() {
+                    rel.to_ascii_lowercase()
+                } else {
+                    fold(rel)
+                };
+                folded.as_str()
+            }
         } else {
             rel
         };
@@ -385,16 +438,23 @@ impl PatternSet {
         }
         if self.all_unanchored {
             // Fast path for unanchored sets (such as default secret patterns):
-            // inspect only the basename and fold only the basename when case-folding.
+            // inspect only the basename and match ASCII case-insensitively
+            // without heap allocation.
             let base = rel.rsplit('/').next().unwrap_or(rel);
-            let folded;
-            let name = if self.fold_case {
-                folded = fold(base);
-                folded.as_str()
-            } else {
-                base
-            };
-            return self.patterns.iter().find(|p| p.segs[0].matches(name));
+            if !self.fold_case {
+                return self.patterns.iter().find(|p| p.segs[0].matches(base));
+            }
+            if base.is_ascii() {
+                return self
+                    .patterns
+                    .iter()
+                    .find(|p| p.segs[0].matches_ascii_icase(base));
+            }
+            let folded = fold(base);
+            return self
+                .patterns
+                .iter()
+                .find(|p| p.segs[0].matches(folded.as_str()));
         }
         self.find(rel, Pattern::matches_file)
     }

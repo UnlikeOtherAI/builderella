@@ -182,6 +182,19 @@ pub struct PendingInputs {
 }
 
 impl Ledger {
+    /// Fast probe for whether any unresolved cross-worker build input exists.
+    pub fn has_pending_build_inputs(&self) -> Result<bool> {
+        self.read_single(|c| {
+            Ok(opt_row(
+                c.conn,
+                "SELECT 1 FROM build_inputs WHERE resolved = 0 LIMIT 1",
+                params![],
+                |_| Ok(()),
+            )?
+            .is_some())
+        })
+    }
+
     /// Select work only once its inputs have settled, or immediately on a failed edge.
     pub fn pending_inputs(&self) -> Result<Vec<PendingInputs>> {
         const READY: &str = "SELECT j.id,p.name,j.snapshot_id

@@ -6,8 +6,8 @@ name = "builderella"
 [recipes.check]
 description = "CI's Rust gate on Windows: rustfmt, clippy with warnings as errors, the whole test suite"
 hosts = ["windows"]
-cpu = 12
-memory = "24GiB"
+cpu = 6
+memory = "12GiB"
 disk = "30GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -88,26 +88,28 @@ run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build -j 1 --release --locked -p be
 [recipes.release-windows]
 description = "Release build of the bella binary for Windows"
 hosts = ["windows"]
-cpu = 6
-memory = "8GiB"
+cpu = 4
+memory = "4GiB"
 disk = "20GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/release/bella.exe"]
-run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 6 --release --locked -p bella-cli; exit $LASTEXITCODE"
+run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 4 --release --locked -p bella-cli; exit $LASTEXITCODE"
 
 [recipes.dashboard]
 description = "CI's dashboard gate: install, typecheck, unit tests and production build"
 hosts = ["any"]
 requires = ["node>=22.12", "npm"]
-cpu = 4
-memory = "8GiB"
+cpu = 2
+memory = "3GiB"
 disk = "5GiB"
 timeout = "20m"
 cwd = "dashboard"
+caches = [{ name = "dashboard-npm-cache", path = "dashboard/.npm-cache", scope = "recipe" }]
+env = { npm_config_cache = ".npm-cache" }
 artifacts = ["dashboard/dist/**"]
 steps = [
-  { name = "install", run = "npm ci" },
+  { name = "install", run = "npm ci --prefer-offline --no-audit --no-fund" },
   { name = "typecheck", needs = ["install"], run = "npm run typecheck" },
   { name = "test", needs = ["install"], run = "npm test -- --run" },
   { name = "build", needs = ["typecheck", "test"], run = "npm run build" },
@@ -128,10 +130,10 @@ run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nice -n 
 description = "Release bella for Intel macOS (the controller host) with the dashboard embedded"
 hosts = ["macos-x86_64"]
 cpu = 2
-memory = "4GiB"
+memory = "2GiB"
 disk = "10GiB"
 timeout = "90m"
-caches = [{ name = "cargo-target", path = "target", scope = "project" }]
+caches = [{ name = "cargo-target", path = "target", scope = "project" }, { name = "dashboard-npm-cache", path = ".npm-cache", scope = "project" }]
 artifacts = ["target/release/bella"]
 steps = [
   { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-x64.tar.gz; curl -fsSLO --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/$f; curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-x64 .node" },
@@ -143,10 +145,10 @@ steps = [
 description = "Cross-compile release bella for Intel macOS (12.0+) with embedded dashboard on Apple Silicon"
 hosts = ["macos-aarch64"]
 cpu = 2
-memory = "4GiB"
+memory = "2GiB"
 disk = "12GiB"
 timeout = "45m"
-caches = [{ name = "cargo-target", path = "target", scope = "project" }]
+caches = [{ name = "cargo-target", path = "target", scope = "project" }, { name = "dashboard-npm-cache", path = ".npm-cache", scope = "project" }]
 artifacts = ["target/x86_64-apple-darwin/release/bella"]
 steps = [
   { name = "node", run = "set -eu; v=v22.12.0; f=node-$v-darwin-arm64.tar.gz; curl -fsSLO --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/$f; curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://nodejs.org/dist/$v/SHASUMS256.txt | grep \" $f$\" | shasum -a 256 -c -; tar xzf $f; mv node-$v-darwin-arm64 .node" },
@@ -159,7 +161,7 @@ description = "Verify the Linux worker against a delegated cgroup v2 hierarchy"
 hosts = ["linux"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 2
-memory = "3GiB"
+memory = "2GiB"
 disk = "8GiB"
 timeout = "30m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -207,3 +209,71 @@ timeout = "30m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/debug/bella"]
 run = ["cargo", "build", "--locked", "-j", "4", "-p", "bella-cli"]
+
+[recipes.release-client-linux]
+description = "Ultra-minimal client & MCP bella binary for Linux (no controller, worker, advisor, or SQLite)"
+hosts = ["linux"]
+requires = ["rust>=1.89", "cargo"]
+cpu = 2
+memory = "2GiB"
+disk = "10GiB"
+timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
+artifacts = ["target/release-slim/bella"]
+run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build -j 2 --profile release-slim --locked -p bella-cli --no-default-features"
+
+[recipes.release-worker-linux]
+description = "Compact worker & client bella binary for Linux (no controller or advisor)"
+hosts = ["linux"]
+requires = ["rust>=1.89", "cargo"]
+cpu = 2
+memory = "2GiB"
+disk = "10GiB"
+timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
+artifacts = ["target/release-slim/bella"]
+run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build -j 2 --profile release-slim --locked -p bella-cli --no-default-features --features worker"
+
+[recipes.release-client-macos-arm64]
+description = "Ultra-minimal client & MCP bella binary for Apple-silicon macOS (no controller, worker, advisor, or SQLite)"
+hosts = ["macos-aarch64"]
+cpu = 2
+memory = "4GiB"
+disk = "10GiB"
+timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
+artifacts = ["target/release-slim/bella"]
+run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nice -n 10 cargo build --profile release-slim --locked -j 2 -p bella-cli --no-default-features"
+
+[recipes.release-worker-macos-arm64]
+description = "Compact worker & client bella binary for Apple-silicon macOS (no controller or advisor)"
+hosts = ["macos-aarch64"]
+cpu = 2
+memory = "4GiB"
+disk = "10GiB"
+timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
+artifacts = ["target/release-slim/bella"]
+run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nice -n 10 cargo build --profile release-slim --locked -j 2 -p bella-cli --no-default-features --features worker"
+
+[recipes.release-client-windows]
+description = "Ultra-minimal client & MCP bella binary for Windows (no controller, worker, advisor, or SQLite)"
+hosts = ["windows"]
+cpu = 6
+memory = "8GiB"
+disk = "20GiB"
+timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
+artifacts = ["target/release-slim/bella.exe"]
+run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 6 --profile release-slim --locked -p bella-cli --no-default-features; exit $LASTEXITCODE"
+
+[recipes.release-worker-windows]
+description = "Compact worker & client bella binary for Windows (no controller or advisor)"
+hosts = ["windows"]
+cpu = 6
+memory = "8GiB"
+disk = "20GiB"
+timeout = "60m"
+caches = [{ name = "cargo-target", path = "target", scope = "project" }]
+artifacts = ["target/release-slim/bella.exe"]
+run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 6 --profile release-slim --locked -p bella-cli --no-default-features --features worker; exit $LASTEXITCODE"

@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use bella_core::api::{MissingObjectsRequest, MissingObjectsResponse};
 use bella_core::store::{ObjectStore, StoreError};
 use bella_core::{Digest, ErrorCode};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use std::io::{self, Read};
@@ -104,6 +104,69 @@ pub(crate) async fn upload(
     let encoding = encoding(&headers)?;
     let declared = declared_length(&headers);
     let mut stream = body.into_data_stream();
+    let idle = app.tuning.upload_idle_timeout;
+
+    // Fast path for small uploads (<= 256 KiB): collect asynchronously and
+    // verify+publish in one blocking call without StreamReader/SyncIoBridge
+    // thread hops or a separate `contains` blocking round-trip.
+    const SMALL_UPLOAD_BYTES: u64 = 256 * 1024;
+    if let Some(len) = declared
+        && len <= SMALL_UPLOAD_BYTES
+    {
+        let mut buf = Vec::with_capacity(len as usize);
+        while let Some(chunk) = tokio::time::timeout(idle, stream.next())
+            .await
+            .map_err(|_| {
+                upload_failure(StoreError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no data arrived for too long",
+                )))
+            })?
+        {
+            let chunk = chunk.map_err(|error| {
+                upload_failure(StoreError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    error,
+                )))
+            })?;
+            if (buf.len() + chunk.len()) as u64 > SMALL_UPLOAD_BYTES + 1024 {
+                return Err(Failure::bad_request(
+                    "upload body exceeded declared content-length",
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let _permit = app
+            .object_io_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Failure::internal("object I/O semaphore closed"))?;
+        app.blocking(move |app| {
+            if app.store.contains(&digest)? {
+                return Ok(());
+            }
+            if encoding == Encoding::Raw && (buf.len() as u64) > app.tuning.max_object_bytes {
+                return Err(Failure::new(
+                    ErrorCode::TooLarge,
+                    format!(
+                        "object exceeds the {}-byte limit",
+                        app.tuning.max_object_bytes
+                    ),
+                ));
+            }
+            let stored = match encoding {
+                Encoding::Stored => app.store.put_compressed_bytes(&buf, &digest).map(|_| ()),
+                Encoding::Raw => app
+                    .store
+                    .put(&mut io::Cursor::new(&buf), Some(&digest))
+                    .map(|_| ()),
+            };
+            stored.map_err(upload_failure)
+        })
+        .await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
 
     let known = digest.clone();
     if app
@@ -137,7 +200,6 @@ pub(crate) async fn upload(
         ));
     }
 
-    let idle = app.tuning.upload_idle_timeout;
     let chunks = futures_util::stream::unfold(stream, move |mut stream| async move {
         let item = match tokio::time::timeout(idle, stream.next()).await {
             Ok(Some(Ok(chunk))) => Ok(chunk),
@@ -150,6 +212,12 @@ pub(crate) async fn upload(
         };
         Some((item, stream))
     });
+    let _permit = app
+        .object_io_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Failure::internal("object I/O semaphore closed"))?;
     let reader = StreamReader::new(Box::pin(chunks));
     app.blocking(move |app| {
         let mut reader = SyncIoBridge::new(reader);
@@ -202,8 +270,9 @@ fn fill(reader: &mut dyn Read, buffer: &mut [u8]) -> io::Result<usize> {
 /// receive all of a corrupt object as if it were sound.
 fn pump_verified(mut reader: Box<dyn Read + Send>, sender: mpsc::Sender<io::Result<Bytes>>) {
     let mut held: Option<Bytes> = None;
-    let mut buffer = vec![0u8; CHUNK];
+    let mut buffer = BytesMut::with_capacity(CHUNK);
     loop {
+        buffer.resize(CHUNK, 0);
         match fill(reader.as_mut(), &mut buffer) {
             Ok(0) => {
                 if let Some(last) = held.take() {
@@ -212,7 +281,8 @@ fn pump_verified(mut reader: Box<dyn Read + Send>, sender: mpsc::Sender<io::Resu
                 return;
             }
             Ok(n) => {
-                let chunk = Bytes::copy_from_slice(&buffer[..n]);
+                let chunk = buffer.split_to(n).freeze();
+                buffer.clear();
                 if let Some(previous) = held.replace(chunk)
                     && sender.blocking_send(Ok(previous)).is_err()
                 {
@@ -236,17 +306,20 @@ pub(crate) async fn download(
 ) -> ApiResult<Response> {
     let digest: Digest = parse_id(&digest)?;
     if query.raw()? {
+        let permit = app
+            .object_io_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Failure::internal("object I/O semaphore closed"))?;
         let (reader, length) = app
-            .blocking(move |app| {
-                let length = app
-                    .store
-                    .size(&digest)?
-                    .ok_or_else(|| StoreError::NotFound(digest.clone()))?;
-                Ok((app.store.open(&digest)?, length))
-            })
+            .blocking(move |app| Ok(app.store.open_with_size(&digest)?))
             .await?;
         let (sender, mut receiver) = mpsc::channel(4);
-        tokio::task::spawn_blocking(move || pump_verified(reader, sender));
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            pump_verified(reader, sender);
+        });
         let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
             receiver.poll_recv(cx)
         }));
@@ -303,7 +376,7 @@ pub(crate) async fn missing(
         ));
     }
     let missing = app
-        .blocking(move |app| crate::sweeps::missing_objects(app.store.as_ref(), request.digests))
+        .blocking(move |app| Ok(app.store.contains_many(&request.digests)?))
         .await?;
     Ok(Json(MissingObjectsResponse { missing }))
 }

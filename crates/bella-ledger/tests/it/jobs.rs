@@ -608,6 +608,28 @@ fn a11_session_replacement_allows_matching_adhoc_and_rejects_unrelated_command()
         |r: &bella_core::api::SubmitJobRequest| f.ledger.submit_job(&f.dev, None, r).unwrap().id;
     let old = send(&make_req("pnpm check", 6));
     let unrelated = send(&make_req("pnpm e2e", 6));
+    let mut diff_job_env = make_req("pnpm check", 4);
+    diff_job_env
+        .spec
+        .env
+        .insert("TARGET".into(), "mobile".into());
+    let different_job_env = send(&diff_job_env);
+    let mut diff_step_env = make_req("pnpm check", 4);
+    diff_step_env.spec.steps[0]
+        .env
+        .insert("MODE".into(), "release".into());
+    let different_step_env = send(&diff_step_env);
+    let mut diff_compat = make_req("pnpm check", 4);
+    diff_compat
+        .spec
+        .compatibility
+        .requires
+        .push(bella_core::platform::CapabilityRequirement {
+            name: "docker".into(),
+            version: None,
+            attributes: Default::default(),
+        });
+    let different_compat = send(&diff_compat);
     let newer_resized = send(&make_req("pnpm check", 4));
 
     let cancel = |job: &JobId, replacement: &JobId, confirmed: bool| {
@@ -620,9 +642,13 @@ fn a11_session_replacement_allows_matching_adhoc_and_rejects_unrelated_command()
         f.ledger.cancel_for_principal(job, &f.dev, Some(&guard))
     };
 
-    // Unconfirmed consumers or an unrelated ad-hoc command are refused.
+    // Unconfirmed consumers, unrelated commands, or execution-affecting env /
+    // compatibility changes are refused as replacements.
     assert!(cancel(&old, &newer_resized, false).is_err());
     assert!(cancel(&old, &unrelated, true).is_err());
+    assert!(cancel(&old, &different_job_env, true).is_err());
+    assert!(cancel(&old, &different_step_env, true).is_err());
+    assert!(cancel(&old, &different_compat, true).is_err());
     assert!(!f.ledger.job(&old).unwrap().cancel_requested);
 
     // Same ad-hoc command from the same session cancels the superseded job,

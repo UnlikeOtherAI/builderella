@@ -3,7 +3,7 @@
 //! public web PKI.
 
 use crate::error::ClientError;
-use bella_net::{ALPN_HTTP11, ControllerUrl, Fingerprint};
+use bella_net::{ALPN_H2, ALPN_HTTP11, ControllerUrl, Fingerprint};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -11,17 +11,32 @@ use std::sync::Arc;
 
 /// The TLS configuration for a controller URL, or `None` for plain HTTP.
 ///
-/// An `https` URL without a fingerprint is refused, because the only other
-/// way to accept a certificate would be the public web PKI, which a fleet
-/// certificate is not part of. A fingerprint given with an `http` URL is
-/// refused as well: the caller expects a pinned connection and would get an
-/// unauthenticated one.
-///
-/// The configuration offers `http/1.1` only, which both the REST client and
-/// the WebSocket upgrade use.
+/// Offers `http/1.1` only, required for WebSocket upgrades (`WorkerSocket`).
+#[cfg(any(feature = "worker-socket", test))]
 pub(crate) fn pinned_config(
     url: &ControllerUrl,
     fingerprint: Option<&Fingerprint>,
+) -> Result<Option<Arc<rustls::ClientConfig>>, ClientError> {
+    pinned_config_alpn(url, fingerprint, vec![ALPN_HTTP11.to_vec()])
+}
+
+/// The TLS configuration for HTTP REST/object clients, preferring HTTP/2
+/// multiplexing over a single TLS connection with HTTP/1.1 fallback.
+pub(crate) fn pinned_config_http(
+    url: &ControllerUrl,
+    fingerprint: Option<&Fingerprint>,
+) -> Result<Option<Arc<rustls::ClientConfig>>, ClientError> {
+    pinned_config_alpn(
+        url,
+        fingerprint,
+        vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()],
+    )
+}
+
+fn pinned_config_alpn(
+    url: &ControllerUrl,
+    fingerprint: Option<&Fingerprint>,
+    alpn: Vec<Vec<u8>>,
 ) -> Result<Option<Arc<rustls::ClientConfig>>, ClientError> {
     match (url.is_tls(), fingerprint) {
         (true, None) => Err(ClientError::Tls {
@@ -43,7 +58,7 @@ pub(crate) fn pinned_config(
                     message: e.to_string(),
                 })?;
             let mut config = (*pinned).clone();
-            config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+            config.alpn_protocols = alpn;
             Ok(Some(Arc::new(config)))
         }
     }

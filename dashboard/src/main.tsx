@@ -24,7 +24,7 @@ if (isMock) {
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      staleTime: 2000,
+      staleTime: 3000,
       // Only a failure to reach the controller is worth repeating; an error
       // answer or an unexpected shape will not change by asking again.
       retry: (failures, error) => error instanceof NetworkError && failures < 2,

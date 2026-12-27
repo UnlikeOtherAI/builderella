@@ -10,16 +10,81 @@
 use crate::warnings;
 use bella_core::UnixMillis;
 use bella_core::api::{
-    CacheStatus, JobView, OptimizationCode, OptimizationHint, OptimizationSeverity, SubmissionKind,
-    Warning, WarningCode, WarningScope,
+    CacheStatus, JobView, OptimizationCode, OptimizationHint, OptimizationSeverity, QueueEntry,
+    SubmissionKind, Warning, WarningCode, WarningScope,
 };
 use bella_core::defaults::{GIB, MIB};
 use bella_core::ids::JobId;
 use bella_core::job::{JobPhase, Outcome};
 use bella_core::platform::PlacementChoice;
 use bella_core::resources::ResourceVector;
-use bella_ledger::UtilizationHistory;
+use bella_ledger::{QueuedWarningSummary, UtilizationHistory};
 use std::collections::BTreeMap;
+
+/// Common projection for queued items scanned by [`queue_backlog_items`],
+/// avoiding full `JobView` loads or clones in `/fleet`, `/queue`, `/explain`,
+/// and `POST /jobs`.
+pub(crate) trait QueuedSummary {
+    fn job_id(&self) -> &JobId;
+    fn project_name(&self) -> &str;
+    fn recipe(&self) -> &str;
+    fn is_active_queued(&self) -> bool;
+    fn created_at(&self) -> UnixMillis;
+}
+
+impl QueuedSummary for JobView {
+    fn job_id(&self) -> &JobId {
+        &self.id
+    }
+    fn project_name(&self) -> &str {
+        &self.project_name
+    }
+    fn recipe(&self) -> &str {
+        &self.recipe
+    }
+    fn is_active_queued(&self) -> bool {
+        self.phase == JobPhase::Queued && !self.cancel_requested
+    }
+    fn created_at(&self) -> UnixMillis {
+        self.created_at
+    }
+}
+
+impl QueuedSummary for QueueEntry {
+    fn job_id(&self) -> &JobId {
+        &self.job.id
+    }
+    fn project_name(&self) -> &str {
+        &self.job.project_name
+    }
+    fn recipe(&self) -> &str {
+        &self.job.recipe
+    }
+    fn is_active_queued(&self) -> bool {
+        self.job.phase == JobPhase::Queued && !self.job.cancel_requested
+    }
+    fn created_at(&self) -> UnixMillis {
+        self.job.created_at
+    }
+}
+
+impl QueuedSummary for QueuedWarningSummary {
+    fn job_id(&self) -> &JobId {
+        &self.id
+    }
+    fn project_name(&self) -> &str {
+        &self.project_name
+    }
+    fn recipe(&self) -> &str {
+        &self.recipe
+    }
+    fn is_active_queued(&self) -> bool {
+        !self.cancel_requested
+    }
+    fn created_at(&self) -> UnixMillis {
+        self.created_at
+    }
+}
 
 /// Minimum memory reservation (2 GiB) before flagging under-utilization.
 const OVERRESERVED_MEM_MIN_BYTES: u64 = 2 * GIB;
@@ -464,29 +529,31 @@ pub(crate) fn annotate_submit_history(job: &mut JobView, history: &UtilizationHi
 /// Builderella never cancels queued jobs automatically; these hints and
 /// warnings give humans and coding LLMs the exact older job IDs to review and
 /// optionally prune with `cancel_job` / `bella cancel`.
+#[cfg(test)]
 pub(crate) fn queue_backlog(
     queued: &[JobView],
     now: UnixMillis,
 ) -> (Vec<OptimizationHint>, Vec<Warning>) {
-    let active: Vec<&JobView> = queued
-        .iter()
-        .filter(|j| j.phase == JobPhase::Queued && !j.cancel_requested)
-        .collect();
+    queue_backlog_items(queued, now)
+}
+
+pub(crate) fn queue_backlog_items<T: QueuedSummary>(
+    queued: &[T],
+    now: UnixMillis,
+) -> (Vec<OptimizationHint>, Vec<Warning>) {
+    let active: Vec<&T> = queued.iter().filter(|j| j.is_active_queued()).collect();
     if active.len() < RECIPE_BACKLOG_THRESHOLD {
         return (Vec::new(), Vec::new());
     }
 
-    let mut by_project_recipe: BTreeMap<(&str, &str), Vec<&JobView>> = BTreeMap::new();
-    let mut by_project: BTreeMap<&str, Vec<&JobView>> = BTreeMap::new();
+    let mut by_project_recipe: BTreeMap<(&str, &str), Vec<&T>> = BTreeMap::new();
+    let mut by_project: BTreeMap<&str, Vec<&T>> = BTreeMap::new();
     for job in &active {
         by_project_recipe
-            .entry((job.project_name.as_str(), job.recipe.as_str()))
+            .entry((job.project_name(), job.recipe()))
             .or_default()
             .push(*job);
-        by_project
-            .entry(job.project_name.as_str())
-            .or_default()
-            .push(*job);
+        by_project.entry(job.project_name()).or_default().push(*job);
     }
 
     let mut hints = Vec::new();
@@ -497,13 +564,13 @@ pub(crate) fn queue_backlog(
         if jobs.len() < RECIPE_BACKLOG_THRESHOLD {
             continue;
         }
-        jobs.sort_by_key(|j| (j.created_at, j.id.as_str()));
+        jobs.sort_by_key(|j| (j.created_at(), j.job_id().as_str()));
         let oldest = jobs[0];
         let older_ids: Vec<JobId> = jobs[..jobs.len() - 1]
             .iter()
-            .map(|j| j.id.clone())
+            .map(|j| j.job_id().clone())
             .collect();
-        let wait_str = warnings::duration(now.since(oldest.created_at));
+        let wait_str = warnings::duration(now.since(oldest.created_at()));
         let recipe_label = if recipe.is_empty() || recipe == "(ad-hoc)" {
             "ad-hoc".to_string()
         } else {
@@ -531,7 +598,7 @@ pub(crate) fn queue_backlog(
             fix: Some(action),
             jobs: older_ids,
             machines: Vec::new(),
-            since: Some(oldest.created_at),
+            since: Some(oldest.created_at()),
         });
         projects_reported_by_recipe.insert(project);
     }
@@ -543,17 +610,17 @@ pub(crate) fn queue_backlog(
         // Only emit a separate project-wide hint if the project has queued work
         // spanning multiple recipes (so we don't duplicate a single-recipe backlog).
         let unique_recipes: std::collections::BTreeSet<&str> =
-            jobs.iter().map(|j| j.recipe.as_str()).collect();
+            jobs.iter().map(|j| j.recipe()).collect();
         if unique_recipes.len() <= 1 && projects_reported_by_recipe.contains(project) {
             continue;
         }
-        jobs.sort_by_key(|j| (j.created_at, j.id.as_str()));
+        jobs.sort_by_key(|j| (j.created_at(), j.job_id().as_str()));
         let oldest = jobs[0];
         let older_ids: Vec<JobId> = jobs[..jobs.len() - 1]
             .iter()
-            .map(|j| j.id.clone())
+            .map(|j| j.job_id().clone())
             .collect();
-        let wait_str = warnings::duration(now.since(oldest.created_at));
+        let wait_str = warnings::duration(now.since(oldest.created_at()));
         let message = format!(
             "Project `{project}` has {} jobs queued across {} recipes (oldest waiting {wait_str}); oldest queued: {}.",
             jobs.len(),
@@ -576,7 +643,7 @@ pub(crate) fn queue_backlog(
             fix: Some(action),
             jobs: older_ids,
             machines: Vec::new(),
-            since: Some(oldest.created_at),
+            since: Some(oldest.created_at()),
         });
     }
 

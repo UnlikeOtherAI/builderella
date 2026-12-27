@@ -986,7 +986,7 @@ pub fn download_artifact(
     }
     match client
         .object_store()
-        .fetch_raw_to_file(&artifact.digest, &target)
+        .fetch_to_file(&artifact.digest, &target)
     {
         Ok(_) => Ok(target),
         Err(bella_core::store::StoreError::Io(error))
@@ -1036,10 +1036,53 @@ pub fn artifacts(ctx: &Ctx, args: &ArtifactsArgs) -> CliResult<Exit> {
     let job = client.job(&id)?;
     std::fs::create_dir_all(dest)
         .map_err(|error| CliError::local(format!("cannot create {}: {error}", dest.display())))?;
+    let items = newest_artifacts(&job, listed);
+    type DownloadResult = Result<PathBuf, (bool, String)>;
+    let results: Vec<DownloadResult> = if items.len() <= 1 {
+        items
+            .iter()
+            .map(|artifact| download_artifact(&client, dest, artifact))
+            .collect()
+    } else {
+        let concurrency = items.len().min(8);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<DownloadResult>>> = (0..items.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|scope| {
+            for _ in 0..concurrency {
+                let next = &next;
+                let items = &items;
+                let slots = &slots;
+                let client = &client;
+                scope.spawn(move || {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        let res = download_artifact(client, dest, &items[idx]);
+                        if let Ok(mut guard) = slots[idx].lock() {
+                            *guard = Some(res);
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| Err((false, "download worker failed".into())))
+            })
+            .collect()
+    };
     let mut written = Vec::new();
     let mut failures = Vec::new();
-    for artifact in newest_artifacts(&job, listed) {
-        match download_artifact(&client, dest, &artifact) {
+    for (artifact, result) in items.into_iter().zip(results) {
+        match result {
             Ok(path) => {
                 if !ctx.out.json {
                     crate::output::print_line(&path.display().to_string());
