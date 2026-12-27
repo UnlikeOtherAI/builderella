@@ -1108,7 +1108,7 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
 
     // Run 3: when the caller follows the advice and lowers cpu/memory, neither
     // over-reservation hint fires.
-    let mut right_sized = oversized;
+    let mut right_sized = oversized.clone();
     right_sized.envelope = ResourceEnvelope::fixed(ResourceVector::new(1000, 2 * GIB, 0));
     let third = harness.submit(&developer, "app", right_sized).await;
     assert!(
@@ -1118,6 +1118,42 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
         )),
         "right-sized submission should not warn: {:?}",
         third.optimization_hints
+    );
+
+    // Run 4: opting out with `auto_size = false` suppresses downward
+    // over-reservation hints even when recent warm runs used much less memory/CPU.
+    let mut fixed_headroom = oversized;
+    fixed_headroom.auto_size = false;
+    let fourth = harness
+        .submit(&developer, "app", fixed_headroom.clone())
+        .await;
+    assert!(
+        !fourth.optimization_hints.iter().any(|h| matches!(
+            h.code,
+            OptimizationCode::OverreservedMemory | OptimizationCode::OverreservedCpu
+        )),
+        "auto_size=false submission should not warn: {:?}",
+        fourth.optimization_hints
+    );
+    let plan_no_auto: PlanResponse = developer
+        .post(
+            "/plan",
+            &PlanRequest {
+                project: "app".into(),
+                spec: fixed_headroom,
+                origin_platform: Platform {
+                    os: Os::Macos,
+                    arch: Arch::Aarch64,
+                },
+            },
+        )
+        .await;
+    assert!(
+        !plan_no_auto.advice.iter().any(|line| {
+            line.contains("Over-reserved memory") || line.contains("Under-utilized CPU")
+        }),
+        "auto_size=false plan should not emit shrink advice: {:?}",
+        plan_no_auto.advice
     );
 }
 

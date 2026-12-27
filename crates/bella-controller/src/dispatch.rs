@@ -154,9 +154,10 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
             to_grow.push((idx, seen));
             continue;
         }
-        // Apply historical memory and CPU right-sizing only on first
-        // attempts; retries always receive the full declared reservation.
-        if job.attempts_made > 0 {
+        // Apply historical downward memory and CPU right-sizing only on first
+        // attempts when the recipe permits automatic sizing; retries and
+        // `auto_size = false` recipes always receive the full declared reservation.
+        if job.attempts_made > 0 || !job.spec.auto_size {
             continue;
         }
         if let Some(sized_mem) = profile.suggested_memory_bytes

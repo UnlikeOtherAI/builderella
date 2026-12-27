@@ -208,6 +208,7 @@ pub fn resolve(
         environment: found.environment,
         env: found.env.clone(),
         caches: found.caches.clone(),
+        auto_size: found.auto_size,
         parallelism: found.parallelism,
         warnings: found.warnings.clone(),
     };
@@ -282,6 +283,7 @@ pub fn ad_hoc(
         environment: None,
         env: BTreeMap::new(),
         caches: Vec::new(),
+        auto_size: true,
         parallelism: None,
         warnings: Vec::new(),
     };
@@ -310,6 +312,7 @@ struct Draft {
     environment: Option<LeaseSpec>,
     env: BTreeMap<String, String>,
     caches: Vec<CacheMount>,
+    auto_size: bool,
     parallelism: Option<u32>,
     warnings: Vec<Issue>,
 }
@@ -569,6 +572,7 @@ fn finalize(
             environment,
             env,
             caches: draft.caches,
+            auto_size: draft.auto_size,
             disconnected_continuation_secs,
             parallelism,
         },

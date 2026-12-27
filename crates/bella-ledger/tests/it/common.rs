@@ -147,6 +147,7 @@ pub fn spec() -> JobSpec {
         environment: None,
         env: Default::default(),
         caches: Vec::new(),
+        auto_size: true,
         disconnected_continuation_secs: 120,
         parallelism: None,
     }

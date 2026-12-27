@@ -219,6 +219,8 @@ until its cleanup is confirmed. Declare what the job needs at its busiest.
 | `tokens` | table of counts | Countable things a machine has a fixed number of, such as `{ "ios-simulator" = 1 }` or `{ gpu = 1 }`. |
 | `max_cpu`, `max_memory`, `max_disk` | number, size, size | How far the job may ask to grow while running. Defaults to the reservation: no growth. Must not be below it. |
 | `parallelism` | whole number, at least 1 | Suggested build parallelism, given to the steps as `BELLA_JOBS`. It is a hint to your build tool and separate from `cpu`. |
+| `auto_size` | boolean | Default `true`. Allows Builderella to shrink over-reserved first-attempt CPU/memory based on the maximum of recent clean runs (skipping warm-only cached runs and bimodal warm/cold workloads). Set `false` for recipes whose cold builds need guaranteed full headroom and should not emit downward sizing advice. |
+| `caches` | array of tables | Persistent worker-local exclusive cache slots: `{ name, path?, scope?, mode?, env? }`. `scope` is `"project"` (default) or `"recipe"`. `mode` is `"move"` (default, moves the slot into `path` inside the workspace) or `"fixed"` (keeps the slot at a short, stable canonical path that never changes across attempts, for tools like Unreal UBT or CMake). Every acquired slot is exported as `BELLA_CACHE_<UPPER_NAME>` plus `env` if set; `mode = "fixed"` with `path` also links the slot into the workspace via junction (Windows) or symlink (Unix). |
 
 A recipe that declares no `cpu` or no `memory` reserves none, and gets a
 warning: the scheduler would be free to place it on a machine that has no
@@ -238,6 +240,21 @@ An app that needs 2 GiB and stays up while a test step needs 6 GiB therefore
 reserves 8 GiB, so starting the app can never use up the memory its own
 tests need. If the steps add up to more than the recipe-level numbers, the
 steps win and you get a warning pointing at the number that is too small.
+
+```toml
+[project]
+name = "game-app"
+
+[recipes.windows-game]
+hosts = ["windows-x86_64"]
+cpu = 16
+memory = "32GiB"
+auto_size = false
+caches = [
+  { name = "ue-slot", mode = "fixed", env = "GAME_BUILD_SLOT", scope = "recipe" }
+]
+run = "powershell -File tools/build.ps1"
+```
 
 ### How it is scheduled
 

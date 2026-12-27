@@ -351,6 +351,7 @@ mod tests {
             cache_status: None,
             optimization_hints: Vec::new(),
             pinned_machine: None,
+            auto_size: true,
             id: JobId::derive(b"job-reserves"),
             project_id: ProjectId::derive(b"proj-reserves"),
             project_name: "demo".into(),

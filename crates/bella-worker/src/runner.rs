@@ -498,6 +498,8 @@ struct Run<'a> {
     monitor: Option<JoinHandle<()>>,
     /// Shared persistent `(tool_cache_dir, project_cache_dir)` for steps.
     shared_caches: Option<(PathBuf, PathBuf)>,
+    /// Environment variables pointing steps at acquired workspace cache slots.
+    cache_env: BTreeMap<String, PathBuf>,
 }
 
 impl<'a> Run<'a> {
@@ -524,6 +526,7 @@ impl<'a> Run<'a> {
             late: false,
             monitor: None,
             shared_caches,
+            cache_env: BTreeMap::new(),
             offer,
         }
     }
@@ -752,6 +755,7 @@ impl<'a> Run<'a> {
                     ),
                 );
             }
+            self.cache_env = acquired.env_vars;
             self.handle
                 .set_cache_state(acquired.warm, acquired.cold, acquired.mounted_paths);
         }
@@ -945,7 +949,10 @@ impl<'a> Run<'a> {
                 &self.src,
                 &self.tmp,
                 &step.env,
-                shared_caches,
+                env::StepCaches {
+                    shared: shared_caches,
+                    mounts: &self.cache_env,
+                },
             ),
         };
         let (spawned, identity) = loop {

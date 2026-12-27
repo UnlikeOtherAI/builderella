@@ -2247,6 +2247,7 @@ pub(crate) mod tests_support {
                 environment: None,
                 env: BTreeMap::new(),
                 caches: vec![],
+                auto_size: true,
                 disconnected_continuation_secs: 0,
                 parallelism: None,
             },

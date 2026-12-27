@@ -122,6 +122,7 @@ fn make_offer(i: usize, boot_time: UnixMillis) -> Offer {
         environment: None,
         env: BTreeMap::new(),
         caches: Vec::new(),
+        auto_size: true,
         disconnected_continuation_secs: 0,
         parallelism: None,
     };

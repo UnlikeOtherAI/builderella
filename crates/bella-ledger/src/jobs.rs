@@ -257,7 +257,7 @@ const JOB_VIEW_NO_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_nam
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     j.has_caches, j.pinned_machine \
+     j.has_caches, j.pinned_machine, j.auto_size \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
@@ -265,7 +265,7 @@ const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_n
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     j.has_caches, j.pinned_machine, \
+     j.has_caches, j.pinned_machine, j.auto_size, \
      j.spec, js.spec \
      FROM jobs j JOIN projects p ON p.id = j.project_id \
      LEFT JOIN job_specs js ON js.digest = j.spec_digest";
@@ -275,7 +275,7 @@ const JOB_VIEW_QUEUED: &str = "SELECT j.id, j.project_id, p.name AS project_name
      j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
      j.environment_id, j.last_event, j.dependency_warnings, \
      (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     j.has_caches, j.pinned_machine, \
+     j.has_caches, j.pinned_machine, j.auto_size, \
      j.queued_at \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
@@ -294,6 +294,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let result_cacheable = flag(row, 19)?;
     let has_caches = flag(row, 20)?;
     let pinned_machine: Option<String> = row.get(21)?;
+    let auto_size = flag(row, 22)?;
     Ok(JobView {
         failure_help: None,
         failure_errors: None,
@@ -302,6 +303,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         cache_status: Some(initial_cache_status(result_cacheable, has_caches)),
         optimization_hints: Vec::new(),
         pinned_machine,
+        auto_size,
         id: id(row, 0)?,
         project_id: id(row, 1)?,
         project_name: text(row, 2)?,
@@ -328,8 +330,8 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         dependency_warnings: json(row, 18)?,
         warnings: Vec::new(),
         spec: if with_spec {
-            let raw = row.get_ref(22)?.as_str().ok();
-            let blob = row.get_ref(23)?.as_blob().ok();
+            let raw = row.get_ref(23)?.as_str().ok();
+            let blob = row.get_ref(24)?.as_blob().ok();
             Some(decode_spec_blob(raw, blob)?)
         } else {
             None
@@ -477,7 +479,7 @@ pub(crate) fn queued_views(c: &Ctx<'_>) -> Result<Vec<(bella_core::UnixMillis, J
         c.conn,
         &format!("{JOB_VIEW_QUEUED} WHERE j.phase = 'queued' ORDER BY j.seq"),
         params![],
-        |row| Ok((time(row, 22)?, view_from(row, false)?)),
+        |row| Ok((time(row, 23)?, view_from(row, false)?)),
     )?;
     let mut queued_at = Vec::with_capacity(rows.len());
     let mut views = Vec::with_capacity(rows.len());
@@ -731,12 +733,12 @@ fn submit(
         c.conn,
         "INSERT INTO jobs
              (id, project_id, principal_id, session_id, session, snapshot_id, origin_platform,
-              recipe, priority, spec, spec_digest, has_caches, pinned_machine, work_key,
-              placement_compat_digest, timeout_secs, has_thread, queue_reason,
+              recipe, priority, spec, spec_digest, has_caches, pinned_machine, auto_size,
+              work_key, placement_compat_digest, timeout_secs, has_thread, queue_reason,
               envelope, retry_class, max_attempts, max_log_bytes, phase,
               cleanup, created_at, queued_at, updated_at, dependency_warnings, result_cache_key)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, 'queued', 'not_started', ?22, ?22, ?22, ?23, ?24)",
+                 ?18, ?19, ?20, ?21, ?22, 'queued', 'not_started', ?23, ?23, ?23, ?24, ?25)",
         params![
             job.as_str(),
             project.id.as_str(),
@@ -753,6 +755,7 @@ fn submit(
             spec_digest.as_str(),
             has_caches,
             pinned_machine.as_deref(),
+            spec.auto_size,
             work_key,
             pc_digest.as_str(),
             clamp_int(spec.timeout_secs),
@@ -793,6 +796,7 @@ fn submit(
             cache_status: Some(initial_cache_status(cache_key.is_some(), has_caches)),
             optimization_hints: Vec::new(),
             pinned_machine,
+            auto_size: spec.auto_size,
             id: job,
             project_id: project.id,
             project_name: project.name,

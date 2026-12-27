@@ -412,6 +412,14 @@ impl OptimizationHint {
     }
 }
 
+fn default_auto_size() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobView {
     /// Advisory only. A log hint never changes admission, inventory or outcome.
@@ -438,6 +446,10 @@ pub struct JobView {
     /// populated even on list views that omit `spec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_machine: Option<String>,
+    /// Whether automatic historical downward right-sizing is enabled for this job
+    /// (default `true`; omitted from JSON when `true`), populated even on list views.
+    #[serde(default = "default_auto_size", skip_serializing_if = "is_true")]
+    pub auto_size: bool,
     pub id: JobId,
     pub project_id: ProjectId,
     pub project_name: String,
