@@ -134,8 +134,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle,
     ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, GENERIC_READ,
-    GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-    SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    SetHandleInformation, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -144,7 +144,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
     GetConsoleMode, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
-    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
 };
 use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 use windows_sys::Win32::System::JobObjects::{
@@ -1075,6 +1075,15 @@ fn inheritable() -> SECURITY_ATTRIBUTES {
 
 /// An inheritable read handle to the `NUL` device.
 fn open_nul() -> Result<OwnedHandle, ContainError> {
+    open_nul_with(GENERIC_READ)
+}
+
+/// An inheritable read/write handle to the `NUL` device.
+fn open_nul_rw() -> Result<OwnedHandle, ContainError> {
+    open_nul_with(GENERIC_READ | GENERIC_WRITE)
+}
+
+fn open_nul_with(access: u32) -> Result<OwnedHandle, ContainError> {
     let name = wide("NUL");
     let attributes = inheritable();
     // SAFETY: `name` is NUL-terminated and `attributes` is a valid structure;
@@ -1082,7 +1091,7 @@ fn open_nul() -> Result<OwnedHandle, ContainError> {
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
-            GENERIC_READ,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             &attributes,
             OPEN_EXISTING,
@@ -1634,29 +1643,12 @@ impl JobScope {
         }
         Ok(report)
     }
-}
 
-impl Scope for JobScope {
-    fn limit_hits(&self) -> Result<Option<crate::LimitHits>, ContainError> {
-        match self.limit_events() {
-            Ok(events) => Ok(Some(crate::LimitHits {
-                memory: events.memory_limit_hits,
-                processes: events.process_limit_hits,
-            })),
-            Err(ContainError::Unsupported(_)) => Ok(None),
-            Err(other) => Err(other),
-        }
-    }
-
-    fn identity(&self) -> ScopeIdentity {
-        ScopeIdentity {
-            kind: ScopeKind::WindowsJob,
-            name: self.name.clone(),
-            detail: self.object_name.clone(),
-        }
-    }
-
-    fn spawn(&mut self, spec: &ProcessSpec) -> Result<Spawned, ContainError> {
+    fn spawn_inner(
+        &mut self,
+        spec: &ProcessSpec,
+        piped: bool,
+    ) -> Result<WinSpawnInner, ContainError> {
         let mut line = wide(&command_line(&spec.argv)?);
         let program = spec.argv[0].clone();
         self.ensure_keeper()?;
@@ -1670,9 +1662,22 @@ impl Scope for JobScope {
         let environment = environment_block(&spec.env)?;
         let cwd = wide_path(&spec.cwd)?;
 
-        let stdin = open_nul()?;
-        let (stdout_read, stdout_write) = pipe()?;
-        let (stderr_read, stderr_write) = pipe()?;
+        let (stdin, stdout_write, stderr_write, read_ends) = if piped {
+            let stdin = open_nul()?;
+            let (stdout_read, stdout_write) = pipe()?;
+            let (stderr_read, stderr_write) = pipe()?;
+            (
+                stdin,
+                stdout_write,
+                stderr_write,
+                Some((stdout_read, stderr_read)),
+            )
+        } else {
+            let nul_in = open_nul()?;
+            let nul_out = open_nul_rw()?;
+            let nul_err = open_nul_rw()?;
+            (nul_in, nul_out, nul_err, None)
+        };
         let mut attributes =
             AttributeList::with_handles(&[raw(&stdin), raw(&stdout_write), raw(&stderr_write)])?;
         let startup = STARTUPINFOEXW {
@@ -1741,14 +1746,172 @@ impl Scope for JobScope {
             pid: info.dwProcessId,
             process: Arc::clone(&process),
         });
-        Ok(Spawned {
-            child: Box::new(JobChild {
+        Ok((
+            Box::new(JobChild {
                 pid: info.dwProcessId,
                 process,
             }),
+            read_ends,
+        ))
+    }
+}
+
+type WinSpawnInner = (Box<dyn Child>, Option<(OwnedHandle, OwnedHandle)>);
+
+// ---------------------------------------------------------------------------
+// Direct spawn and console-control helpers for detached step shims
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct DirectKillerInner {
+    process: Arc<OwnedHandle>,
+    exited: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DirectKillerInner {
+    pub(crate) fn mark_exited(&self) {
+        self.exited.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn terminate(&self) {
+        self.kill();
+    }
+
+    pub(crate) fn kill(&self) {
+        if !self.exited.load(Ordering::SeqCst) {
+            // SAFETY: `self.process` is an open process handle pinned by Arc.
+            unsafe { TerminateProcess(raw(&self.process), KILL_EXIT_CODE) };
+        }
+    }
+}
+
+unsafe extern "system" fn ignore_ctrl_handler(_ctrl_type: u32) -> i32 {
+    1
+}
+
+pub(crate) fn ignore_termination_signals() {
+    // SAFETY: `ignore_ctrl_handler` matches the Win32 `PHANDLER_ROUTINE`
+    // signature and remains valid for the lifetime of the process.
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_handler), 1);
+    }
+}
+
+/// Spawn `spec` directly inside the caller's existing job object, sharing its
+/// windowless console so `CTRL_BREAK_EVENT` on the shim's console reaches the
+/// child while the shim ignores it.
+pub(crate) fn spawn_direct(spec: &ProcessSpec) -> Result<crate::DirectSpawned, ContainError> {
+    let mut line = wide(&command_line(&spec.argv)?);
+    let program = spec.argv[0].clone();
+    if !spec.cwd.is_absolute() {
+        return Err(ContainError::Other(format!(
+            "working directory `{}` is not absolute",
+            spec.cwd.display()
+        )));
+    }
+    let application = wide_path(&resolve_program(&program, &spec.cwd, &spec.env)?)?;
+    let environment = environment_block(&spec.env)?;
+    let cwd = wide_path(&spec.cwd)?;
+
+    let stdin = open_nul()?;
+    let (stdout_read, stdout_write) = pipe()?;
+    let (stderr_read, stderr_write) = pipe()?;
+    let mut attributes =
+        AttributeList::with_handles(&[raw(&stdin), raw(&stdout_write), raw(&stderr_write)])?;
+    let startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: size_of::<STARTUPINFOEXW>() as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: raw(&stdin),
+            hStdOutput: raw(&stdout_write),
+            hStdError: raw(&stderr_write),
+            ..Default::default()
+        },
+        lpAttributeList: attributes.as_mut_ptr(),
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    let flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    // SAFETY: every pointer refers to a live, NUL-terminated or correctly
+    // sized buffer; `line` is mutable as CreateProcessW requires; the
+    // startup structure is the extended form announced by
+    // EXTENDED_STARTUPINFO_PRESENT and its attribute list is initialised.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            flags,
+            environment.as_ptr().cast(),
+            cwd.as_ptr(),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    };
+    if created == 0 {
+        return Err(ContainError::Spawn {
+            program,
+            source: io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: CreateProcessW succeeded, so both handles are ours to close.
+    let (process, thread) = unsafe { (Arc::new(owned(info.hProcess)), owned(info.hThread)) };
+    drop((attributes, stdin, stdout_write, stderr_write, thread));
+
+    Ok(crate::DirectSpawned {
+        child: Box::new(JobChild {
+            pid: info.dwProcessId,
+            process: Arc::clone(&process),
+        }),
+        stdout: Box::new(PipeReader(stdout_read)),
+        stderr: Box::new(PipeReader(stderr_read)),
+        killer: crate::DirectKiller {
+            inner: DirectKillerInner {
+                process,
+                exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        },
+    })
+}
+
+impl Scope for JobScope {
+    fn limit_hits(&self) -> Result<Option<crate::LimitHits>, ContainError> {
+        match self.limit_events() {
+            Ok(events) => Ok(Some(crate::LimitHits {
+                memory: events.memory_limit_hits,
+                processes: events.process_limit_hits,
+            })),
+            Err(ContainError::Unsupported(_)) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+
+    fn identity(&self) -> ScopeIdentity {
+        ScopeIdentity {
+            kind: ScopeKind::WindowsJob,
+            name: self.name.clone(),
+            detail: self.object_name.clone(),
+        }
+    }
+
+    fn spawn(&mut self, spec: &ProcessSpec) -> Result<Spawned, ContainError> {
+        let (child, pipes) = self.spawn_inner(spec, true)?;
+        let Some((stdout_read, stderr_read)) = pipes else {
+            return Err(ContainError::Other(
+                "the child was started without output pipes".to_string(),
+            ));
+        };
+        Ok(Spawned {
+            child,
             stdout: Box::new(PipeReader(stdout_read)),
             stderr: Box::new(PipeReader(stderr_read)),
         })
+    }
+
+    fn spawn_detached(&mut self, spec: &ProcessSpec) -> Result<Box<dyn Child>, ContainError> {
+        let (child, _) = self.spawn_inner(spec, false)?;
+        Ok(child)
     }
 
     /// CPU time covers every process that was ever a member. Peak memory is
@@ -1786,6 +1949,10 @@ impl Scope for JobScope {
             0 => Membership::Empty,
             alive => Membership::Alive(alive),
         })
+    }
+
+    fn contains_pid(&self, pid: u32) -> Result<bool, ContainError> {
+        Ok(process_ids(self.handle())?.contains(&pid))
     }
 
     fn set_limits(&mut self, limits: &Limits) -> Result<(), ContainError> {

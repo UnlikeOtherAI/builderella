@@ -73,6 +73,7 @@ mod readiness;
 mod reclaim;
 mod runner;
 mod selftest;
+pub mod shim;
 mod spool;
 mod threads;
 mod workspace_cache;
@@ -244,6 +245,11 @@ pub struct Hooks {
     pub inventory: Option<Inventory>,
     /// Boot id used instead of `bella_probe::boot_id()`.
     pub boot_id: Option<BootId>,
+    /// Command prefix (for example `[current_exe, "__step-shim"]`) used to run
+    /// steps inside a detached shim so running attempts survive worker
+    /// restarts and upgrades. `None` spawns step processes directly under the
+    /// daemon (legacy v0.1 behaviour).
+    pub shim_command: Option<Vec<String>>,
 }
 
 /// Everything [`run`] needs.

@@ -10,9 +10,11 @@ use crate::collect;
 use crate::core::{AttemptHandle, Core, StopReason, describe_incompatibilities, scope_limits};
 use crate::env;
 use crate::readiness;
+use crate::shim::{
+    self, AttemptResumeState, RESUME_STATE_VERSION, ShimExit, ShimSpec, StepShimMeta,
+};
 use crate::spool::{AttemptLogs, LogWatch, Pump};
 use bella_contain::{Child, ExitInfo, LimitHits, Limits, Membership, ProcessSpec};
-use bella_core::AttemptId;
 use bella_core::ids::Digest;
 use bella_core::job::{CleanupState, CommandSpec, Outcome, ReadinessProbe, StepKind, StepSpec};
 use bella_core::machine::MachinePolicy;
@@ -22,6 +24,7 @@ use bella_core::protocol::{
 };
 use bella_core::snapshot::Manifest;
 use bella_core::store::{ObjectStore, StoreError};
+use bella_core::{AttemptId, UnixMillis};
 use bella_journal::{AttemptRecord, JournalError, JournalTx};
 use bella_materialize::MaterializeError;
 use std::collections::BTreeMap;
@@ -55,6 +58,10 @@ const DISK_CHECK_REST: u32 = 50;
 /// A step that did nothing for less than this is not reported as idle.
 const IDLE_REPORTED: Duration = Duration::from_secs(60);
 
+/// Grace for a shim's exit file to become visible once its PID disappears from
+/// the containment scope before treating the shim as forcibly killed.
+const SHIM_EXIT_GRACE: Duration = Duration::from_millis(250);
+
 /// Start the runner thread of an attempt whose start permit is fresh.
 pub(crate) fn launch(core: &Arc<Core>, handle: Arc<AttemptHandle>) {
     let name = format!("bella-run-{}", short_id(handle.id()));
@@ -63,7 +70,11 @@ pub(crate) fn launch(core: &Arc<Core>, handle: Arc<AttemptHandle>) {
     let spawned = std::thread::Builder::new().name(name).spawn(move || {
         let mut run = Run::new(&thread_core, &thread_handle);
         let outcome = run.execute();
-        run.conclude(outcome);
+        if run.is_detaching() {
+            run.detach();
+        } else {
+            run.conclude(outcome);
+        }
         thread_handle.busy.store(false, Ordering::SeqCst);
     });
     match spawned {
@@ -73,6 +84,178 @@ pub(crate) fn launch(core: &Arc<Core>, handle: Arc<AttemptHandle>) {
             let mut run = Run::new(core, &handle);
             run.conclude(Outcome::InfraInterrupted {
                 detail: format!("the worker could not start a thread for the attempt: {error}"),
+            });
+            handle.busy.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Resume a same-boot attempt that was running under detached step shims
+/// before the worker daemon restarted.
+pub(crate) fn resume(core: &Arc<Core>, record: AttemptRecord, resume_state: AttemptResumeState) {
+    let attempt = record.attempt.clone();
+    let spool_dir = core.logs.attempt_dir(&attempt.attempt_id);
+    let policy = core.policy();
+    let limits = scope_limits(
+        &record.offer.reservation,
+        &policy,
+        &core.inventory.borrow().hardware,
+    );
+
+    // Re-adopt the containment scope (if one was journaled).
+    let adopted_scope = match &record.scope {
+        Some(identity) => match core.containment.adopt(identity) {
+            Ok(Some(mut scope)) => {
+                let _ = scope.set_limits(&limits);
+                Some(scope)
+            }
+            Ok(None) => {
+                // On Windows a scope dropped cleanly between steps (0 active
+                // processes) ends its keeper. Check whether any step was still
+                // active without a recorded exit file; if so, the scope died
+                // unexpectedly and we must interrupt and clean up.
+                let active_without_exit = record.steps.iter().any(|(step, info)| {
+                    matches!(info.state, StepState::Running | StepState::Ready)
+                        && shim::read_step_exit(&shim::step_exit_path(&spool_dir, step)).is_none()
+                });
+                if active_without_exit {
+                    recover(
+                        core,
+                        record,
+                        "the worker restarted while the attempt was running, and its containment scope was no longer alive",
+                        None,
+                    );
+                    return;
+                }
+                None
+            }
+            Err(error) => {
+                tracing::warn!(attempt = %attempt.attempt_id, %error, "could not re-adopt scope for live resume; falling back to recovery");
+                recover(
+                    core,
+                    record,
+                    "the worker restarted while the attempt was running; its scope could not be re-adopted, so it was stopped",
+                    None,
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let handle = AttemptHandle::new(record.offer.clone(), record.state);
+    handle.busy.store(true, Ordering::SeqCst);
+    handle.resumable.store(true, Ordering::SeqCst);
+    if resume_state.started {
+        handle.mark_started(UnixMillis(resume_state.started_at_ms));
+    }
+    *handle
+        .scope
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = adopted_scope;
+    core.cache
+        .pin(handle.id(), [handle.offer.manifest_digest.clone()]);
+    let restored_caches =
+        core.workspace_caches
+            .restore(handle.id(), &resume_state.caches, &record.offer.spec.caches);
+    let restored_cache_env = if resume_state.cache_env.is_empty() {
+        restored_caches.env_vars
+    } else {
+        resume_state.cache_env.clone()
+    };
+    handle.set_cache_state(
+        restored_caches.warm,
+        restored_caches.cold,
+        restored_caches.mounted_paths,
+    );
+    if let Some(authority) = &record.authority {
+        core.sync_shim_deadline(handle.id(), authority);
+    }
+    let logs = core.logs.open_live(
+        &attempt,
+        &core.journal,
+        record.offer.spec.outputs.max_log_bytes,
+    );
+    core.insert_handle(handle.clone());
+    if record.last_event_seq > record.acked_event_seq {
+        core.events_pending(handle.id());
+    }
+
+    let name = format!("bella-resume-{}", short_id(handle.id()));
+    let thread_core = core.clone();
+    let thread_handle = handle.clone();
+    let spawned = std::thread::Builder::new().name(name).spawn(move || {
+        let mut run = Run::from_resume(
+            &thread_core,
+            &thread_handle,
+            &record,
+            resume_state,
+            restored_cache_env,
+            logs,
+        );
+        let outcome = run.execute_resumed(record.state);
+        if run.is_detaching() {
+            run.detach();
+        } else {
+            run.conclude(outcome);
+        }
+        thread_handle.busy.store(false, Ordering::SeqCst);
+    });
+    if let Err(error) = spawned {
+        tracing::error!(attempt = %attempt.attempt_id, %error, "could not spawn resume thread");
+        let mut run = Run::new(core, &handle);
+        run.conclude(Outcome::InfraInterrupted {
+            detail: format!("the worker could not start a thread to resume the attempt: {error}"),
+        });
+        handle.busy.store(false, Ordering::SeqCst);
+    } else if let Ok(thread) = spawned {
+        core.adopt_thread(thread);
+    }
+}
+
+/// Resume a same-boot attempt that was authorised or preparing before any
+/// containment scope or process was created.
+pub(crate) fn resume_unspawned(core: &Arc<Core>, record: AttemptRecord) {
+    let handle = AttemptHandle::new(record.offer.clone(), record.state);
+    handle.busy.store(true, Ordering::SeqCst);
+    handle.resumable.store(true, Ordering::SeqCst);
+    core.cache
+        .pin(handle.id(), [handle.offer.manifest_digest.clone()]);
+    if let Some(authority) = &record.authority {
+        core.sync_shim_deadline(handle.id(), authority);
+    }
+    core.insert_handle(handle.clone());
+    if record.last_event_seq > record.acked_event_seq {
+        core.events_pending(handle.id());
+    }
+
+    let name = format!("bella-resume-{}", short_id(handle.id()));
+    let thread_core = core.clone();
+    let thread_handle = handle.clone();
+    let spawned = std::thread::Builder::new().name(name).spawn(move || {
+        let mut run = Run::new(&thread_core, &thread_handle);
+        if let Some(workspace) = &record.workspace {
+            let ws = PathBuf::from(workspace);
+            run.src = ws.join("src");
+            run.tmp = ws.join("tmp");
+            run.workspace = ws;
+        }
+        let outcome = run.execute_resumed_unspawned(record.state);
+        if run.is_detaching() {
+            run.detach();
+        } else {
+            run.conclude(outcome);
+        }
+        thread_handle.busy.store(false, Ordering::SeqCst);
+    });
+    match spawned {
+        Ok(thread) => core.adopt_thread(thread),
+        Err(error) => {
+            let mut run = Run::new(core, &handle);
+            run.conclude(Outcome::InfraInterrupted {
+                detail: format!(
+                    "the worker could not start a thread to resume the attempt: {error}"
+                ),
             });
             handle.busy.store(false, Ordering::SeqCst);
         }
@@ -308,8 +491,12 @@ fn cleanup_pass(
     };
     drop(guard);
 
-    // With the scope empty every pipe reaches its end.
+    // With the scope empty every pipe reaches its end; also tell any
+    // file-tailing pumps (from detached shims) to drain to EOF and exit.
     let deadline = Instant::now() + REAP_LIMIT;
+    for pump in pumps {
+        pump.finish_tail(None);
+    }
     for pump in pumps {
         pump.wait_until(deadline);
     }
@@ -450,15 +637,132 @@ pub(crate) fn finish_cleanup(
     core.heartbeat_wake.notify_one();
 }
 
+struct ShimmedProcess {
+    meta: StepShimMeta,
+    direct_child: Option<Box<dyn Child>>,
+    stdout_pump: usize,
+    stderr_pump: usize,
+    exited: Option<ShimExit>,
+    missing_since: Option<Instant>,
+}
+
+enum ProcessPoll {
+    Running,
+    Exited {
+        exit: ExitInfo,
+        shim_exit: Option<ShimExit>,
+        vanished: bool,
+    },
+}
+
+enum StepProcess {
+    Direct(Box<dyn Child>),
+    Shimmed(Box<ShimmedProcess>),
+}
+
+impl StepProcess {
+    fn try_poll(&mut self, handle: &AttemptHandle) -> Result<ProcessPoll, String> {
+        match self {
+            StepProcess::Direct(child) => match child.try_wait() {
+                Ok(Some(exit)) => Ok(ProcessPoll::Exited {
+                    exit,
+                    shim_exit: None,
+                    vanished: false,
+                }),
+                Ok(None) => Ok(ProcessPoll::Running),
+                Err(error) => Err(error.to_string()),
+            },
+            StepProcess::Shimmed(shimmed) => {
+                if let Some(exit) = &shimmed.exited {
+                    return Ok(ProcessPoll::Exited {
+                        exit: exit.exit_info(),
+                        shim_exit: Some(exit.clone()),
+                        vanished: false,
+                    });
+                }
+                if let Some(child) = shimmed.direct_child.as_mut() {
+                    let _ = child.try_wait();
+                }
+                if let Some(exit) = shim::read_step_exit(&shimmed.meta.exit_path) {
+                    shimmed.exited = Some(exit.clone());
+                    return Ok(ProcessPoll::Exited {
+                        exit: exit.exit_info(),
+                        shim_exit: Some(exit),
+                        vanished: false,
+                    });
+                }
+                let alive = {
+                    let guard = handle
+                        .scope
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match guard.as_ref() {
+                        Some(scope) => scope.contains_pid(shimmed.meta.shim_pid).unwrap_or(true),
+                        None => false,
+                    }
+                };
+                if alive {
+                    shimmed.missing_since = None;
+                    return Ok(ProcessPoll::Running);
+                }
+                // Re-check exit file immediately after observing the PID gone
+                // to close the race between writing `exit.json` and exiting.
+                if let Some(exit) = shim::read_step_exit(&shimmed.meta.exit_path) {
+                    shimmed.exited = Some(exit.clone());
+                    return Ok(ProcessPoll::Exited {
+                        exit: exit.exit_info(),
+                        shim_exit: Some(exit),
+                        vanished: false,
+                    });
+                }
+                let since = *shimmed.missing_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= SHIM_EXIT_GRACE {
+                    return Ok(ProcessPoll::Exited {
+                        exit: ExitInfo {
+                            code: None,
+                            signal: Some(9),
+                        },
+                        shim_exit: None,
+                        vanished: true,
+                    });
+                }
+                Ok(ProcessPoll::Running)
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        match self {
+            StepProcess::Direct(child) => reap(child.as_mut()),
+            StepProcess::Shimmed(shimmed) => {
+                if let Some(child) = shimmed.direct_child.as_mut() {
+                    reap(child.as_mut());
+                }
+            }
+        }
+    }
+
+    fn activity_path(&self) -> Option<&Path> {
+        match self {
+            StepProcess::Direct(_) => None,
+            StepProcess::Shimmed(shimmed) => Some(&shimmed.meta.activity_path),
+        }
+    }
+}
+
 struct Service {
     name: String,
-    child: Box<dyn Child>,
+    process: StepProcess,
     alive: bool,
 }
 
 /// How waiting for a foreground process ended.
 enum End {
-    Exit(ExitInfo),
+    Exit {
+        exit: ExitInfo,
+        shim_exit: Option<ShimExit>,
+        vanished: bool,
+    },
     Stop,
     /// Past its time limit, and nothing has moved for `idle_secs`.
     Hung {
@@ -531,12 +835,166 @@ impl<'a> Run<'a> {
         }
     }
 
+    fn from_resume(
+        core: &'a Arc<Core>,
+        handle: &'a Arc<AttemptHandle>,
+        record: &AttemptRecord,
+        resume_state: AttemptResumeState,
+        cache_env: BTreeMap<String, PathBuf>,
+        logs: Arc<AttemptLogs>,
+    ) -> Self {
+        let offer = handle.offer.clone();
+        let workspace = record
+            .workspace
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| core.work_root.join(short_id(handle.id())));
+        let shared_caches = resume_state
+            .shared_caches
+            .or_else(|| core.workspace_caches.ensure_shared_dirs(&offer.project_id));
+        let states: BTreeMap<String, StepState> = record
+            .steps
+            .iter()
+            .map(|(k, v)| (k.clone(), v.state))
+            .collect();
+        let failure = resume_state.failure.or_else(|| {
+            record.steps.iter().find_map(|(step, rec)| {
+                let is_cleanup = offer
+                    .spec
+                    .steps
+                    .iter()
+                    .find(|s| s.name == *step)
+                    .is_some_and(|s| s.kind == StepKind::Cleanup);
+                if is_cleanup {
+                    return None;
+                }
+                match rec.state {
+                    StepState::Failed => Some(Outcome::Failed {
+                        step: Some(step.clone()),
+                        exit_code: rec.exit_code,
+                    }),
+                    StepState::TimedOut => Some(Outcome::TimedOut {
+                        step: Some(step.clone()),
+                    }),
+                    _ => None,
+                }
+            })
+        });
+        let now_ms = core.clock.now().0;
+        let elapsed_secs = now_ms.saturating_sub(resume_state.started_at_ms) / 1000;
+        let remaining_secs = offer.spec.timeout_secs.saturating_sub(elapsed_secs);
+        Self {
+            core,
+            handle,
+            attempt: handle.attempt.clone(),
+            policy: core.policy(),
+            logs: Some(logs),
+            src: workspace.join("src"),
+            tmp: workspace.join("tmp"),
+            workspace,
+            materialized: resume_state.materialized,
+            states,
+            services: Vec::new(),
+            pumps: Vec::new(),
+            failure,
+            started: resume_state.started,
+            job_deadline: Instant::now() + Duration::from_secs(remaining_secs),
+            late: elapsed_secs >= offer.spec.timeout_secs,
+            monitor: None,
+            shared_caches,
+            cache_env,
+            offer,
+        }
+    }
+
     fn id(&self) -> &AttemptId {
         &self.attempt.attempt_id
     }
 
     fn stopped(&self) -> bool {
         self.handle.stop_reason().is_some()
+    }
+
+    fn is_detaching(&self) -> bool {
+        self.handle.is_detaching()
+    }
+
+    fn spool_dir(&self) -> PathBuf {
+        self.core.logs.attempt_dir(self.id())
+    }
+
+    fn save_resume_state(&self) {
+        if self.core.shim_command.is_none() {
+            return;
+        }
+        let started_at_ms = self
+            .handle
+            .started_at()
+            .unwrap_or_else(|| self.core.clock.now())
+            .0;
+        let state = AttemptResumeState {
+            version: RESUME_STATE_VERSION,
+            materialized: self.materialized,
+            started: self.started,
+            started_at_ms,
+            caches: self.core.workspace_caches.saved_leases(self.id()),
+            cache_env: self.cache_env.clone(),
+            shared_caches: self.shared_caches.clone(),
+            failure: self.failure.clone(),
+        };
+        if let Err(error) = shim::save_attempt_state(&self.spool_dir(), &state) {
+            tracing::warn!(attempt = %self.id(), %error, "could not persist attempt resume state");
+        }
+    }
+
+    /// Detach cleanly during a daemon upgrade/restart without stopping the
+    /// containment scope, removing the workspace, or releasing caches.
+    fn detach(&mut self) {
+        self.save_resume_state();
+        for pump in &self.pumps {
+            pump.detach();
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for pump in &self.pumps {
+            pump.wait_until(deadline);
+        }
+        self.handle.mark_done();
+        if let Some(monitor) = self.monitor.take() {
+            let _ = monitor.join();
+        }
+        // Dropping `self` leaves `handle.scope` (owned by `Core` until exit)
+        // untouched; its OS drop leaves live scopes and Windows keepers alive.
+    }
+
+    /// Ensure the attempt has a live containment scope before spawning a step
+    /// (creates a fresh one if an earlier empty scope vanished across restart).
+    fn ensure_scope(&mut self) -> Result<(), String> {
+        {
+            let guard = self
+                .handle
+                .scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let limits = self.limits();
+        let scope = self
+            .core
+            .containment
+            .create(&scope_name(self.id()), &limits)
+            .map_err(|error| format!("a containment scope could not be created: {error}"))?;
+        let identity = scope.identity();
+        *self
+            .handle
+            .scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scope);
+        let id = self.id().clone();
+        self.journal(|tx| tx.set_scope(&id, &identity))
+            .map_err(|()| "the journal refused to record the scope".to_string())?;
+        Ok(())
     }
 
     fn limits(&self) -> Limits {
@@ -638,6 +1096,7 @@ impl<'a> Run<'a> {
     fn fail(&mut self, outcome: Outcome) {
         if self.failure.is_none() {
             self.failure = Some(outcome);
+            self.save_resume_state();
         }
     }
 
@@ -723,6 +1182,7 @@ impl<'a> Run<'a> {
             return Err(stop_outcome(self.handle));
         }
         self.handle.mark_started(self.core.clock.now());
+        self.save_resume_state();
         self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
 
         if let Err(outcome) = self.materialize() {
@@ -759,6 +1219,7 @@ impl<'a> Run<'a> {
             self.handle
                 .set_cache_state(acquired.warm, acquired.cold, acquired.mounted_paths);
         }
+        self.save_resume_state();
         if self.stopped() {
             return Err(stop_outcome(self.handle));
         }
@@ -917,16 +1378,18 @@ impl<'a> Run<'a> {
 
     // --------------------------------------------------------------- steps
 
-    /// Start one process of the attempt inside its scope. The scope's
-    /// identity is journaled again afterwards, because an adapter may
-    /// record the new process in it.
+    /// Start one process of the attempt inside its scope. When detached step
+    /// shims are configured and `use_shim` is true, launches the process under
+    /// a detached shim whose stdout/stderr survive worker restarts.
     fn spawn(
         &mut self,
         step: &StepSpec,
         command: &CommandSpec,
         capture: bool,
+        use_shim: bool,
         watch: Option<(&str, &Arc<AtomicBool>)>,
-    ) -> Result<Box<dyn Child>, String> {
+    ) -> Result<StepProcess, String> {
+        self.ensure_scope()?;
         let argv = env::resolve_command(command)?;
         let cwd = env::step_cwd(&self.src, step.cwd.as_deref())?;
         if !cwd.is_dir() {
@@ -955,6 +1418,12 @@ impl<'a> Run<'a> {
                 },
             ),
         };
+        if use_shim
+            && capture
+            && let Some(shim_cmd) = self.core.shim_command.clone()
+        {
+            return self.spawn_shimmed(step, spec, shim_cmd, watch);
+        }
         let (spawned, identity) = loop {
             let mut guard = self
                 .handle
@@ -983,6 +1452,7 @@ impl<'a> Run<'a> {
         let _ = self.journal(|tx| tx.set_scope(&id, &identity));
         if !self.started {
             self.started = true;
+            self.save_resume_state();
             let _ = self.core.emit(
                 &self.attempt,
                 AttemptEvent::Started {
@@ -1006,7 +1476,222 @@ impl<'a> Run<'a> {
             spawned.stderr,
             watch.as_ref().map(watcher),
         ));
-        Ok(spawned.child)
+        Ok(StepProcess::Direct(spawned.child))
+    }
+
+    fn spawn_shimmed(
+        &mut self,
+        step: &StepSpec,
+        real_spec: ProcessSpec,
+        mut shim_argv: Vec<String>,
+        watch: Option<(&str, &Arc<AtomicBool>)>,
+    ) -> Result<StepProcess, String> {
+        let spool_dir = self.spool_dir();
+        let stdout_path = shim::step_stdout_path(&spool_dir, &step.name);
+        let stderr_path = shim::step_stderr_path(&spool_dir, &step.name);
+        let exit_path = shim::step_exit_path(&spool_dir, &step.name);
+        let activity_path = shim::step_activity_path(&spool_dir, &step.name);
+        let _ = std::fs::remove_file(&exit_path);
+        let _ = std::fs::remove_file(&activity_path);
+        let _ = std::fs::remove_file(&stdout_path);
+        let _ = std::fs::remove_file(&stderr_path);
+
+        let wall_clock = self.core.uses_wall_clock();
+        let hard_deadline_ms = if wall_clock {
+            self.core
+                .journal
+                .attempt(self.id())
+                .ok()
+                .flatten()
+                .and_then(|rec| rec.authority)
+                .map(|auth| auth.hard_deadline.0)
+        } else {
+            None
+        };
+        let deadline_path = wall_clock.then(|| shim::deadline_file_path(&spool_dir));
+        let max_log_bytes = self
+            .logs
+            .as_ref()
+            .map_or(self.offer.spec.outputs.max_log_bytes, |logs| {
+                logs.remaining_allowance()
+            });
+
+        let shim_spec = ShimSpec {
+            argv: real_spec.argv,
+            cwd: real_spec.cwd,
+            env: real_spec.env,
+            stdout_path: stdout_path.clone(),
+            stderr_path: stderr_path.clone(),
+            exit_path: exit_path.clone(),
+            activity_path: activity_path.clone(),
+            deadline_path,
+            max_log_bytes,
+            hard_deadline_ms,
+        };
+        let spec_path = shim::save_step_spec(&spool_dir, &step.name, &shim_spec)
+            .map_err(|error| format!("could not write step shim spec: {error}"))?;
+        shim_argv.push(spec_path.to_string_lossy().into_owned());
+
+        let shim_proc_spec = ProcessSpec {
+            argv: shim_argv,
+            cwd: self.tmp.clone(),
+            env: self.core.system_env.clone(),
+        };
+        let (child, identity) = loop {
+            let mut guard = self
+                .handle
+                .scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let scope = guard
+                .as_mut()
+                .ok_or_else(|| "the attempt has no containment scope".to_string())?;
+            if self.handle.is_paused() {
+                if self.handle.state() == LocalAttemptState::Running && !self.stopped() {
+                    drop(guard);
+                    self.handle.sleep(self.core.tuning.poll_interval);
+                    continue;
+                }
+                self.handle
+                    .hold(scope.as_mut(), false)
+                    .map_err(|error| error.to_string())?;
+            }
+            let child = scope
+                .spawn_detached(&shim_proc_spec)
+                .map_err(|error| error.to_string())?;
+            break (child, scope.identity());
+        };
+        let id = self.id().clone();
+        let _ = self.journal(|tx| tx.set_scope(&id, &identity));
+        if !self.started {
+            self.started = true;
+            self.save_resume_state();
+            let _ = self.core.emit(
+                &self.attempt,
+                AttemptEvent::Started {
+                    scope: identity.clone(),
+                },
+            );
+        }
+
+        let meta = StepShimMeta {
+            step: step.name.clone(),
+            is_service: step.kind == StepKind::Service,
+            shim_pid: child.pid(),
+            stdout_path,
+            stderr_path,
+            exit_path,
+            activity_path,
+            started_at_ms: self.core.clock.now().0,
+        };
+        let _ = shim::save_step_meta(&spool_dir, &meta);
+
+        let (stdout_pump, stderr_pump) = self.attach_tail_pumps(&meta, watch);
+        Ok(StepProcess::Shimmed(Box::new(ShimmedProcess {
+            meta,
+            direct_child: Some(child),
+            stdout_pump,
+            stderr_pump,
+            exited: None,
+            missing_since: None,
+        })))
+    }
+
+    fn attach_tail_pumps(
+        &mut self,
+        meta: &StepShimMeta,
+        watch: Option<(&str, &Arc<AtomicBool>)>,
+    ) -> (usize, usize) {
+        let logs = self.logs.clone();
+        let out_offset = logs
+            .as_ref()
+            .map_or(0, |l| l.stream_produced(&meta.step, LogStream::Stdout));
+        let err_offset = logs
+            .as_ref()
+            .map_or(0, |l| l.stream_produced(&meta.step, LogStream::Stderr));
+        let watcher = |found: &(&str, &Arc<AtomicBool>)| LogWatch::new(found.0, found.1.clone());
+        let stdout_pump = self.pumps.len();
+        self.pumps.push(Pump::tail_file(
+            logs.clone(),
+            &meta.step,
+            LogStream::Stdout,
+            meta.stdout_path.clone(),
+            out_offset,
+            watch.as_ref().map(watcher),
+        ));
+        let stderr_pump = self.pumps.len();
+        self.pumps.push(Pump::tail_file(
+            logs,
+            &meta.step,
+            LogStream::Stderr,
+            meta.stderr_path.clone(),
+            err_offset,
+            watch.as_ref().map(watcher),
+        ));
+        (stdout_pump, stderr_pump)
+    }
+
+    fn reattach_shimmed(
+        &mut self,
+        meta: StepShimMeta,
+        watch: Option<(&str, &Arc<AtomicBool>)>,
+    ) -> StepProcess {
+        let (stdout_pump, stderr_pump) = self.attach_tail_pumps(&meta, watch);
+        StepProcess::Shimmed(Box::new(ShimmedProcess {
+            meta,
+            direct_child: None,
+            stdout_pump,
+            stderr_pump,
+            exited: None,
+            missing_since: None,
+        }))
+    }
+
+    /// Finish draining the pumps of `process` once it has exited and clean up
+    /// temporary shim raw stream files.
+    fn finish_process_pumps(&self, process: &StepProcess, shim_exit: Option<&ShimExit>) {
+        let deadline = Instant::now() + self.core.tuning.log_drain_grace;
+        match process {
+            StepProcess::Direct(_) => self.drain_last_pumps(),
+            StepProcess::Shimmed(shimmed) => {
+                if let Some(exit) = shim_exit {
+                    if let Some(pump) = self.pumps.get(shimmed.stdout_pump) {
+                        pump.finish_tail(Some(exit.stdout_bytes));
+                    }
+                    if let Some(pump) = self.pumps.get(shimmed.stderr_pump) {
+                        pump.finish_tail(Some(exit.stderr_bytes));
+                    }
+                    if let Some(logs) = &self.logs {
+                        logs.note_external_received(
+                            &shimmed.meta.step,
+                            LogStream::Stdout,
+                            exit.stdout_received,
+                        );
+                        logs.note_external_received(
+                            &shimmed.meta.step,
+                            LogStream::Stderr,
+                            exit.stderr_received,
+                        );
+                    }
+                } else {
+                    if let Some(pump) = self.pumps.get(shimmed.stdout_pump) {
+                        pump.finish_tail(None);
+                    }
+                    if let Some(pump) = self.pumps.get(shimmed.stderr_pump) {
+                        pump.finish_tail(None);
+                    }
+                }
+                if let Some(pump) = self.pumps.get(shimmed.stdout_pump) {
+                    pump.wait_until(deadline);
+                }
+                if let Some(pump) = self.pumps.get(shimmed.stderr_pump) {
+                    pump.wait_until(deadline);
+                }
+                let _ = std::fs::remove_file(&shimmed.meta.stdout_path);
+                let _ = std::fs::remove_file(&shimmed.meta.stderr_path);
+                let _ = std::fs::remove_file(&shimmed.meta.activity_path);
+            }
+        }
     }
 
     /// Wait for the output pipes of the process started last to reach
@@ -1039,7 +1724,7 @@ impl<'a> Run<'a> {
             .iter_mut()
             .filter(|service| service.alive)
             .map(|service| {
-                reap(service.child.as_mut());
+                service.process.reap();
                 service.alive = false;
                 service.name.clone()
             })
@@ -1053,7 +1738,7 @@ impl<'a> Run<'a> {
     fn poll_services(&mut self) {
         let mut ended = Vec::new();
         for service in self.services.iter_mut().filter(|service| service.alive) {
-            if let Ok(Some(exit)) = service.child.try_wait() {
+            if let Ok(ProcessPoll::Exited { exit, .. }) = service.process.try_poll(self.handle) {
                 service.alive = false;
                 ended.push((service.name.clone(), exit_code(&exit)));
             }
@@ -1085,25 +1770,73 @@ impl<'a> Run<'a> {
         if running.is_ok() {
             self.handle.set_state(LocalAttemptState::Running);
             self.core.heartbeat_wake.notify_one();
-            let steps = self.offer.spec.steps.clone();
-            for step in steps.iter().filter(|step| step.kind != StepKind::Cleanup) {
-                if self.stopped() {
-                    break;
-                }
-                self.poll_services();
-                if !self.dependencies_met(step) {
-                    let _ = self.set_step(&step.name, StepState::Skipped, None);
-                    continue;
-                }
-                if step.kind == StepKind::Service {
-                    self.start_service(step);
-                } else {
-                    self.run_task(step, None);
-                }
+            self.run_remaining_steps();
+        }
+        if !self.is_detaching() {
+            self.skip_unreached(false);
+        }
+    }
+
+    fn run_remaining_steps(&mut self) {
+        let steps = self.offer.spec.steps.clone();
+        let spool_dir = self.spool_dir();
+        for step in steps.iter().filter(|step| step.kind != StepKind::Cleanup) {
+            if self.stopped() {
+                break;
             }
             self.poll_services();
+            match self.states.get(&step.name).copied() {
+                Some(
+                    StepState::Succeeded
+                    | StepState::Failed
+                    | StepState::TimedOut
+                    | StepState::Stopped
+                    | StepState::Skipped
+                    | StepState::Ready,
+                ) => continue,
+                Some(StepState::Running) => {
+                    if let Some(meta) = shim::load_step_meta(&spool_dir, &step.name) {
+                        if step.kind == StepKind::Service {
+                            let found = Arc::new(AtomicBool::new(false));
+                            let watch =
+                                match step.readiness.as_ref().map(|readiness| &readiness.probe) {
+                                    Some(ReadinessProbe::LogLine { contains }) => {
+                                        Some((contains.as_str(), &found))
+                                    }
+                                    _ => None,
+                                };
+                            let process = self.reattach_shimmed(meta, watch);
+                            self.await_service_readiness(step, process, found);
+                        } else {
+                            let mut process = self.reattach_shimmed(meta, None);
+                            self.finish_task(step, &mut process, None);
+                        }
+                        continue;
+                    }
+                    // Step was marked Running in the journal before its shim
+                    // started; launch it now without duplicating the event.
+                    if step.kind == StepKind::Service {
+                        self.start_service_process(step);
+                    } else {
+                        self.start_task_process(step, None);
+                    }
+                    continue;
+                }
+                Some(StepState::Pending) | None => {}
+            }
+            if !self.dependencies_met(step) {
+                let _ = self.set_step(&step.name, StepState::Skipped, None);
+                continue;
+            }
+            if step.kind == StepKind::Service {
+                self.start_service(step);
+            } else {
+                self.run_task(step, None);
+            }
         }
-        self.skip_unreached(false);
+        if !self.is_detaching() {
+            self.poll_services();
+        }
     }
 
     /// Give every step that never ran a final state.
@@ -1151,15 +1884,25 @@ impl<'a> Run<'a> {
     /// did, and stopping it throws that away. So a limit alone stops
     /// nothing; only a step that is past it and has neither printed anything
     /// nor used CPU for a while is taken to hang.
-    fn wait(&mut self, child: &mut dyn Child, step: &StepSpec, budget: Option<Instant>) -> End {
+    fn wait(&mut self, process: &mut StepProcess, step: &StepSpec, budget: Option<Instant>) -> End {
         let started = Instant::now();
         let poll = self.core.tuning.poll_interval;
         if let Some(end) = budget {
             loop {
-                match child.try_wait() {
-                    Ok(Some(exit)) => return End::Exit(exit),
-                    Ok(None) => {}
-                    Err(error) => return End::WaitFailed(error.to_string()),
+                match process.try_poll(self.handle) {
+                    Ok(ProcessPoll::Exited {
+                        exit,
+                        shim_exit,
+                        vanished,
+                    }) => {
+                        return End::Exit {
+                            exit,
+                            shim_exit,
+                            vanished,
+                        };
+                    }
+                    Ok(ProcessPoll::Running) => {}
+                    Err(error) => return End::WaitFailed(error),
                 }
                 let now = Instant::now();
                 if let Some(limit) = step.timeout_secs
@@ -1201,15 +1944,33 @@ impl<'a> Run<'a> {
         let mut recent_cpu_milli: u64 = 0;
         let steady_poll = poll.max(Duration::from_millis(100));
         loop {
-            match child.try_wait() {
-                Ok(Some(exit)) => return End::Exit(exit),
-                Ok(None) => {}
-                Err(error) => return End::WaitFailed(error.to_string()),
+            match process.try_poll(self.handle) {
+                Ok(ProcessPoll::Exited {
+                    exit,
+                    shim_exit,
+                    vanished,
+                }) => {
+                    return End::Exit {
+                        exit,
+                        shim_exit,
+                        vanished,
+                    };
+                }
+                Ok(ProcessPoll::Running) => {}
+                Err(error) => return End::WaitFailed(error),
             }
             if self.stopped() {
                 return End::Stop;
             }
             let now = Instant::now();
+            if now >= next_sample
+                && let Some(activity_path) = process.activity_path()
+                && let Some((out_recv, err_recv)) = shim::read_activity(activity_path)
+                && let Some(logs) = &self.logs
+            {
+                logs.note_external_received(name, LogStream::Stdout, out_recv);
+                logs.note_external_received(name, LogStream::Stderr, err_recv);
+            }
             let output_bytes = self.step_output_bytes(name);
             if output_bytes > last_output_bytes || self.handle.is_paused() {
                 last_output_bytes = output_bytes;
@@ -1285,12 +2046,17 @@ impl<'a> Run<'a> {
 
     /// Run a task, test or cleanup step to completion.
     fn run_task(&mut self, step: &StepSpec, budget: Option<Instant>) {
-        let name = step.name.as_str();
-        if self.set_step(name, StepState::Running, None).is_err() {
+        if self.set_step(&step.name, StepState::Running, None).is_err() {
             return;
         }
-        let mut child = match self.spawn(step, &step.command, true, None) {
-            Ok(child) => child,
+        self.start_task_process(step, budget);
+    }
+
+    fn start_task_process(&mut self, step: &StepSpec, budget: Option<Instant>) {
+        let name = step.name.as_str();
+        let use_shim = budget.is_none();
+        let mut process = match self.spawn(step, &step.command, true, use_shim, None) {
+            Ok(process) => process,
             Err(reason) => {
                 self.note(name, &format!("the step could not be started: {reason}"));
                 let _ = self.set_step(name, StepState::Failed, None);
@@ -1303,11 +2069,44 @@ impl<'a> Run<'a> {
                 return;
             }
         };
-        let end = self.wait(child.as_mut(), step, budget);
+        self.finish_task(step, &mut process, budget);
+    }
+
+    fn finish_task(&mut self, step: &StepSpec, process: &mut StepProcess, budget: Option<Instant>) {
+        let name = step.name.as_str();
+        let end = self.wait(process, step, budget);
         self.handle.idle_ms.store(0, Ordering::SeqCst);
         match end {
-            End::Exit(exit) => {
-                self.drain_last_pumps();
+            End::Exit {
+                exit,
+                shim_exit,
+                vanished,
+            } => {
+                self.finish_process_pumps(process, shim_exit.as_ref());
+                if let Some(error) = shim_exit.as_ref().and_then(|s| s.spawn_error.as_deref()) {
+                    self.note(name, &format!("the step could not be started: {error}"));
+                    let _ = self.set_step(name, StepState::Failed, None);
+                    if budget.is_none() {
+                        self.fail(Outcome::Failed {
+                            step: Some(name.to_string()),
+                            exit_code: None,
+                        });
+                    }
+                    return;
+                }
+                if shim_exit.as_ref().is_some_and(|s| s.deadline_stopped) {
+                    let reason = self.authority_reason();
+                    self.handle.request_stop(reason, None);
+                    self.stop_scope(self.grace());
+                    let _ = self.set_step(name, StepState::Stopped, None);
+                    return;
+                }
+                if vanished {
+                    self.note(
+                        name,
+                        "the step's supervisor exited unexpectedly without recording an exit status",
+                    );
+                }
                 let code = exit_code(&exit);
                 if exit.success() {
                     let _ = self.set_step(name, StepState::Succeeded, code);
@@ -1327,8 +2126,8 @@ impl<'a> Run<'a> {
                     &format!("the cleanup step was stopped after {limit} s"),
                 );
                 self.stop_scope(self.grace());
-                reap(child.as_mut());
-                self.drain_last_pumps();
+                process.reap();
+                self.finish_process_pumps(process, None);
                 let _ = self.set_step(name, StepState::TimedOut, None);
             }
             End::Hung {
@@ -1346,17 +2145,20 @@ impl<'a> Run<'a> {
                     ),
                 );
                 self.stop_scope(self.grace());
-                reap(child.as_mut());
-                self.drain_last_pumps();
+                process.reap();
+                self.finish_process_pumps(process, None);
                 let _ = self.set_step(name, StepState::TimedOut, None);
                 self.fail(Outcome::TimedOut {
                     step: Some(name.to_string()),
                 });
             }
             End::Stop => {
+                if self.is_detaching() {
+                    return;
+                }
                 self.stop_scope(self.grace());
-                reap(child.as_mut());
-                self.drain_last_pumps();
+                process.reap();
+                self.finish_process_pumps(process, None);
                 let _ = self.set_step(name, StepState::Stopped, None);
             }
             End::WaitFailed(error) => {
@@ -1365,6 +2167,7 @@ impl<'a> Run<'a> {
                     &format!("the step's process could not be waited for: {error}"),
                 );
                 self.stop_scope(self.grace());
+                self.finish_process_pumps(process, None);
                 let _ = self.set_step(name, StepState::Failed, None);
                 if budget.is_none() {
                     self.fail(Outcome::Failed {
@@ -1378,17 +2181,21 @@ impl<'a> Run<'a> {
 
     /// Start a service and wait for its readiness probe.
     fn start_service(&mut self, step: &StepSpec) {
-        let name = step.name.as_str();
-        if self.set_step(name, StepState::Running, None).is_err() {
+        if self.set_step(&step.name, StepState::Running, None).is_err() {
             return;
         }
+        self.start_service_process(step);
+    }
+
+    fn start_service_process(&mut self, step: &StepSpec) {
+        let name = step.name.as_str();
         let found = Arc::new(AtomicBool::new(false));
         let watch = match step.readiness.as_ref().map(|readiness| &readiness.probe) {
             Some(ReadinessProbe::LogLine { contains }) => Some((contains.as_str(), &found)),
             _ => None,
         };
-        let mut child = match self.spawn(step, &step.command, true, watch) {
-            Ok(child) => child,
+        let process = match self.spawn(step, &step.command, true, true, watch) {
+            Ok(process) => process,
             Err(reason) => {
                 self.note(name, &format!("the service could not be started: {reason}"));
                 let _ = self.set_step(name, StepState::Failed, None);
@@ -1399,13 +2206,25 @@ impl<'a> Run<'a> {
                 return;
             }
         };
+        self.await_service_readiness(step, process, found);
+    }
 
+    fn await_service_readiness(
+        &mut self,
+        step: &StepSpec,
+        mut process: StepProcess,
+        found: Arc<AtomicBool>,
+    ) {
+        let name = step.name.as_str();
         if let Some(readiness) = &step.readiness {
             let mut deadline = Instant::now() + Duration::from_secs(readiness.timeout_secs);
             let interval = Duration::from_millis(readiness.interval_ms.max(10));
             loop {
-                if let Ok(Some(exit)) = child.try_wait() {
-                    self.drain_last_pumps();
+                if let Ok(ProcessPoll::Exited {
+                    exit, shim_exit, ..
+                }) = process.try_poll(self.handle)
+                {
+                    self.finish_process_pumps(&process, shim_exit.as_ref());
                     let code = exit_code(&exit);
                     self.note(name, "the service exited before it became ready");
                     let _ = self.set_step(name, StepState::Failed, code);
@@ -1435,8 +2254,12 @@ impl<'a> Run<'a> {
                     break;
                 }
                 if self.stopped() {
+                    if self.is_detaching() {
+                        return;
+                    }
                     self.stop_scope(self.grace());
-                    reap(child.as_mut());
+                    process.reap();
+                    self.finish_process_pumps(&process, None);
                     let _ = self.set_step(name, StepState::Stopped, None);
                     return;
                 }
@@ -1450,7 +2273,8 @@ impl<'a> Run<'a> {
                         ),
                     );
                     self.stop_scope(self.grace());
-                    reap(child.as_mut());
+                    process.reap();
+                    self.finish_process_pumps(&process, None);
                     let _ = self.set_step(name, StepState::TimedOut, None);
                     self.fail(Outcome::TimedOut {
                         step: Some(name.to_string()),
@@ -1463,14 +2287,14 @@ impl<'a> Run<'a> {
         if self.set_step(name, StepState::Ready, None).is_ok() {
             self.services.push(Service {
                 name: name.to_string(),
-                child,
+                process,
                 alive: true,
             });
         } else {
             // A stop arrived; the scope is stopped by the caller's path.
             self.services.push(Service {
                 name: name.to_string(),
-                child,
+                process,
                 alive: true,
             });
         }
@@ -1478,14 +2302,14 @@ impl<'a> Run<'a> {
 
     /// Run a readiness command inside the scope. Ready means exit status 0.
     fn probe_command(&mut self, step: &StepSpec, command: &CommandSpec, deadline: Instant) -> bool {
-        let Ok(mut child) = self.spawn(step, command, false, None) else {
+        let Ok(mut process) = self.spawn(step, command, false, false, None) else {
             return false;
         };
         let end = deadline.min(Instant::now() + PROBE_COMMAND_LIMIT);
         loop {
-            match child.try_wait() {
-                Ok(Some(exit)) => return exit.success(),
-                Ok(None) => {}
+            match process.try_poll(self.handle) {
+                Ok(ProcessPoll::Exited { exit, .. }) => return exit.success(),
+                Ok(ProcessPoll::Running) => {}
                 Err(_) => return false,
             }
             if self.stopped() || Instant::now() >= end {
@@ -1531,6 +2355,10 @@ impl<'a> Run<'a> {
         {
             return;
         }
+        self.wait_environment_held();
+    }
+
+    fn wait_environment_held(&mut self) {
         let poll = self.core.tuning.poll_interval * 4;
         while !self.stopped() && !self.handle.environment_finished() {
             self.poll_services();
@@ -1538,6 +2366,33 @@ impl<'a> Run<'a> {
                 break;
             }
             self.handle.sleep(poll);
+        }
+    }
+
+    /// Re-attach all background services already marked `Ready` in the journal
+    /// so we keep monitoring their shims and tailing their logs after restart.
+    fn reattach_ready_services(&mut self) {
+        let spool_dir = self.spool_dir();
+        let ready_steps: Vec<String> = self
+            .offer
+            .spec
+            .steps
+            .iter()
+            .filter(|step| {
+                step.kind == StepKind::Service
+                    && self.states.get(&step.name) == Some(&StepState::Ready)
+            })
+            .map(|step| step.name.clone())
+            .collect();
+        for step_name in ready_steps {
+            if let Some(meta) = shim::load_step_meta(&spool_dir, &step_name) {
+                let process = self.reattach_shimmed(meta, None);
+                self.services.push(Service {
+                    name: step_name,
+                    process,
+                    alive: true,
+                });
+            }
         }
     }
 
@@ -1553,6 +2408,10 @@ impl<'a> Run<'a> {
         {
             return;
         }
+        self.collect_outputs();
+    }
+
+    fn collect_outputs(&mut self) {
         let outputs = self.offer.spec.outputs.clone();
         let mut planned_used = 0u64;
         // Unique files to upload (indexed by order of first discovery), plus
@@ -1705,8 +2564,193 @@ impl<'a> Run<'a> {
         if let Err(outcome) = self.prepare() {
             return outcome;
         }
+        if self.is_detaching() {
+            return Outcome::Succeeded;
+        }
         self.run_steps();
+        if self.is_detaching() {
+            return Outcome::Succeeded;
+        }
         self.hold_environment();
+        if self.is_detaching() {
+            return Outcome::Succeeded;
+        }
+        self.finish_after_steps()
+    }
+
+    /// Continue a resumed attempt from the journal state it was in before
+    /// the worker daemon restarted.
+    fn execute_resumed(&mut self, state: LocalAttemptState) -> Outcome {
+        self.note(
+            SYSTEM_STEP,
+            "worker restarted; re-attached to running attempt seamlessly",
+        );
+        self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
+        match state {
+            LocalAttemptState::StartAuthorized | LocalAttemptState::Preparing => {
+                if !self.materialized {
+                    if let Err(outcome) = self.finish_preparing_after_restart() {
+                        return outcome;
+                    }
+                    if self.is_detaching() {
+                        return Outcome::Succeeded;
+                    }
+                }
+                self.run_steps();
+                if self.is_detaching() {
+                    return Outcome::Succeeded;
+                }
+                self.hold_environment();
+                if self.is_detaching() {
+                    return Outcome::Succeeded;
+                }
+                self.finish_after_steps()
+            }
+            LocalAttemptState::Running => {
+                self.reattach_ready_services();
+                self.run_remaining_steps();
+                if self.is_detaching() {
+                    return Outcome::Succeeded;
+                }
+                self.skip_unreached(false);
+                self.hold_environment();
+                if self.is_detaching() {
+                    return Outcome::Succeeded;
+                }
+                self.finish_after_steps()
+            }
+            LocalAttemptState::EnvironmentHeld => {
+                self.reattach_ready_services();
+                self.wait_environment_held();
+                if self.is_detaching() {
+                    return Outcome::Succeeded;
+                }
+                self.finish_after_steps()
+            }
+            LocalAttemptState::Collecting => {
+                let outcome = match self.handle.stop_reason() {
+                    Some(reason) => reason.outcome(),
+                    None => self.failure.clone().unwrap_or(Outcome::Succeeded),
+                };
+                self.stop_scope(self.grace());
+                if !self.stopped() {
+                    self.collect_outputs();
+                }
+                outcome
+            }
+            _ => self.failure.clone().unwrap_or(Outcome::Succeeded),
+        }
+    }
+
+    /// Continue an unspawned attempt (`StartAuthorized` or `Preparing` before
+    /// any scope existed) after a worker restart.
+    fn execute_resumed_unspawned(&mut self, state: LocalAttemptState) -> Outcome {
+        if state == LocalAttemptState::StartAuthorized {
+            return self.execute();
+        }
+        // Already in `Preparing` in the journal: reopen/create spool, clean any
+        // partial workspace, create scope, materialize, and continue normally.
+        let outputs = &self.offer.spec.outputs;
+        self.logs = Some(self.core.logs.open_live(
+            &self.attempt,
+            &self.core.journal,
+            outputs.max_log_bytes,
+        ));
+        self.note(
+            SYSTEM_STEP,
+            "worker restarted while preparing; resuming attempt seamlessly",
+        );
+        if let Err(detail) = self.check_spec() {
+            return Outcome::Rejected { detail };
+        }
+        if let Err(outcome) = self.finish_preparing_after_restart() {
+            return outcome;
+        }
+        if self.is_detaching() {
+            return Outcome::Succeeded;
+        }
+        self.run_steps();
+        if self.is_detaching() {
+            return Outcome::Succeeded;
+        }
+        self.hold_environment();
+        if self.is_detaching() {
+            return Outcome::Succeeded;
+        }
+        self.finish_after_steps()
+    }
+
+    fn finish_preparing_after_restart(&mut self) -> Result<(), Outcome> {
+        let stop_outcome = |handle: &AttemptHandle| {
+            handle
+                .stop_reason()
+                .map(|reason| reason.outcome())
+                .unwrap_or(Outcome::Cancelled)
+        };
+        if self.workspace.exists() {
+            let _ = bella_materialize::remove_tree(&self.workspace);
+        }
+        let workspace = self.workspace.to_string_lossy().into_owned();
+        let id = self.id().clone();
+        if self
+            .journal(|tx| tx.set_workspace(&id, &workspace))
+            .is_err()
+        {
+            return Err(stop_outcome(self.handle));
+        }
+        if let Err(error) = std::fs::create_dir_all(&self.tmp) {
+            return Err(Outcome::InfraInterrupted {
+                detail: format!("the workspace could not be created: {error}"),
+            });
+        }
+        if let Err(detail) = self.ensure_scope() {
+            return Err(Outcome::InfraInterrupted { detail });
+        }
+        self.handle.mark_started(self.core.clock.now());
+        self.save_resume_state();
+        if self.monitor.is_none() {
+            self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
+        }
+        if let Err(outcome) = self.materialize() {
+            return Err(if self.stopped() {
+                stop_outcome(self.handle)
+            } else {
+                outcome
+            });
+        }
+        self.materialized = true;
+        if !self.offer.spec.caches.is_empty() {
+            let acquired = self.core.workspace_caches.acquire(
+                self.id(),
+                &self.offer.project_id,
+                &self.offer.spec.recipe,
+                &self.src,
+                &self.offer.spec.caches,
+            );
+            for note in &acquired.notes {
+                self.note(SYSTEM_STEP, note);
+            }
+            if !acquired.warm.is_empty() || !acquired.cold.is_empty() {
+                self.note(
+                    SYSTEM_STEP,
+                    &format!(
+                        "workspace caches: warm=[{}], cold=[{}]",
+                        acquired.warm.join(", "),
+                        acquired.cold.join(", ")
+                    ),
+                );
+            }
+            self.handle
+                .set_cache_state(acquired.warm, acquired.cold, acquired.mounted_paths);
+        }
+        self.save_resume_state();
+        if self.stopped() {
+            return Err(stop_outcome(self.handle));
+        }
+        Ok(())
+    }
+
+    fn finish_after_steps(&mut self) -> Outcome {
         // The outcome is decided by what the steps did, or by what stopped
         // them. Nothing after this point changes it.
         let outcome = match self.handle.stop_reason() {
@@ -1741,6 +2785,7 @@ impl<'a> Run<'a> {
     /// Report the outcome, run the cleanup steps and release or quarantine
     /// the attempt.
     fn conclude(&mut self, mut outcome: Outcome) {
+        self.handle.resumable.store(false, Ordering::SeqCst);
         let (usage, hits) = self.measure();
         if matches!(outcome, Outcome::Failed { .. })
             && let Some(hits) = hits

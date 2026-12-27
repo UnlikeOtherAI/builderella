@@ -138,14 +138,14 @@ fn a11_cancel_of_a_running_job_ends_after_the_workers_cleanup() {
     assert!(machine["attempts"].as_array().unwrap().is_empty());
 }
 
-/// A16/A17-style worker restart end to end: a worker killed mid-job leaves
-/// its attempt held, not released; once it starts again it stops the old
-/// process, reports the attempt interrupted and proves the release. The
-/// retry runs only after that, so the job never runs twice at once.
+/// A16/A17-style worker crash + restart end to end: a worker killed mid-job
+/// leaves its attempt held, not released; once it starts again it re-adopts the
+/// running step shim seamlessly without losing the work, finishes attempt 1
+/// with `succeeded`, and only then releases its reservation.
 #[test]
 fn a16_a_worker_killed_mid_job_releases_the_attempt_only_after_its_restart() {
     let mut fleet = Fleet::start(Options::default());
-    let (id, _) = start_gated_job(&fleet, "restart", 2);
+    let (id, finish) = start_gated_job(&fleet, "restart", 2);
 
     fleet.kill_worker(0);
     // Without the worker, nothing can prove the process is gone: the
@@ -163,29 +163,141 @@ fn a16_a_worker_killed_mid_job_releases_the_attempt_only_after_its_restart() {
     assert_eq!(machine["attempts"][0]["job_id"], id.as_str(), "{machine}");
 
     fleet.start_worker(0);
+    fleet.wait_for_connected(1);
+    std::fs::write(&finish, b"finish").unwrap();
+
     let waited = fleet.bella(&["--json", "wait", &id, "--timeout", "2m"]);
+    assert_eq!(waited.code, 0, "{}\n{}", waited.stderr, fleet.daemon_logs());
     let job = waited.json()["job"].clone();
     let attempts = started_attempts(&job);
     assert_eq!(
-        attempts[0]["outcome"]["type"], "infra_interrupted",
-        "the first attempt was interrupted: {job}"
+        attempts.len(),
+        1,
+        "resumed attempt completed without retry: {job}"
     );
-    let first_released = attempts[0]["released_at"]
-        .as_u64()
-        .expect("the first attempt was released");
-    if let Some(second) = attempts.get(1) {
-        let second_offered = second["offered_at"].as_u64().unwrap();
-        assert!(
-            second_offered >= first_released,
-            "the retry was offered only after the first attempt's release: {job}"
-        );
-        assert_eq!(waited.code, 0, "the retry succeeded: {job}");
-        assert_eq!(job["outcome"]["type"], "succeeded");
-    } else {
-        assert_eq!(waited.code, 1, "{job}");
-        assert_eq!(job["outcome"]["type"], "infra_interrupted");
-    }
+    assert_eq!(attempts[0]["outcome"]["type"], "succeeded", "{job}");
+    assert!(attempts[0]["released_at"].is_u64(), "{job}");
+    assert_eq!(job["outcome"]["type"], "succeeded");
     assert_eq!(job["cleanup"], "released");
+}
+
+/// Zero-interruption worker upgrade end to end: gracefully stopping and
+/// restarting `bella worker run` while a multi-step job is executing leaves
+/// step 1 alive under its detached shim, captures output produced before and
+/// during the restart without loss or duplication, advances to step 2 on
+/// restart, and finishes attempt 1 with `succeeded`.
+#[test]
+fn worker_graceful_restart_preserves_running_job_and_all_output() {
+    let mut fleet = Fleet::start(Options::default());
+    let started = fleet.path().join("upgrade-started");
+    let finish = fleet.path().join("upgrade-finish");
+    let step1_cmd = script(
+        r#"echo before-upgrade-line
+echo ready > "$START_MARKER" || exit 1
+while ! test -f "$FINISH_MARKER"; do sleep 1; done
+echo during-upgrade-line"#,
+        "upgrade1.cmd",
+    );
+    let step2_cmd = script(r#"echo after-upgrade-line"#, "upgrade2.cmd");
+    let batch1 = concat!(
+        "@echo off\r\n",
+        "echo before-upgrade-line\r\n",
+        ">\"%START_MARKER%\" echo ready\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        ":wait\r\n",
+        "if exist \"%FINISH_MARKER%\" goto done\r\n",
+        "ping -n 2 127.0.0.1 >nul\r\n",
+        "goto wait\r\n",
+        ":done\r\n",
+        "echo during-upgrade-line\r\n",
+    );
+    let batch2 = "@echo off\r\necho after-upgrade-line\r\n";
+    let recipe = format!(
+        r#"[project]
+name = "live-upgrade"
+
+[recipes.upgrade]
+description = "multi-step job surviving worker restart"
+cpu = 1
+memory = "256MiB"
+timeout = "2m"
+env = {{ START_MARKER = {start}, FINISH_MARKER = {fin} }}
+
+[[recipes.upgrade.steps]]
+name = "first"
+kind = "task"
+run = {step1_cmd}
+
+[[recipes.upgrade.steps]]
+name = "second"
+kind = "task"
+needs = ["first"]
+run = {step2_cmd}
+"#,
+        start = toml_str(started.to_str().unwrap()),
+        fin = toml_str(finish.to_str().unwrap()),
+    );
+    let repo = fleet.repo(
+        "live-upgrade",
+        &[
+            ("builderella.toml", &recipe),
+            ("upgrade1.cmd", batch1),
+            ("upgrade2.cmd", batch2),
+        ],
+    );
+    let id = submit(&fleet, &repo);
+    eventually(
+        "step 1 to start and emit before-upgrade-line",
+        PATIENCE,
+        || {
+            if !started.exists() {
+                return None;
+            }
+            let logs = fleet.bella(&["logs", &id]);
+            logs.stdout.contains("before-upgrade-line").then_some(())
+        },
+    );
+
+    // Stop the worker cleanly (simulating a service upgrade), let step 1
+    // print and exit while the worker is down, then start the worker again.
+    fleet.stop_worker(0);
+    std::fs::write(&finish, b"go").unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    fleet.start_worker(0);
+    fleet.wait_for_connected(1);
+
+    let waited = fleet.bella(&["--json", "wait", &id, "--timeout", "2m"]);
+    assert_eq!(waited.code, 0, "{}\n{}", waited.stderr, fleet.daemon_logs());
+    let job = waited.json()["job"].clone();
+    let attempts = started_attempts(&job);
+    assert_eq!(
+        attempts.len(),
+        1,
+        "worker restart must not create a second attempt: {job}"
+    );
+    assert_eq!(job["outcome"]["type"], "succeeded", "{job}");
+    assert_eq!(job["cleanup"], "released", "{job}");
+
+    let logs = fleet.bella(&["logs", &id]);
+    assert_eq!(logs.code, 0, "{}", logs.stderr);
+    assert_eq!(
+        logs.stdout.matches("before-upgrade-line").count(),
+        1,
+        "logs={}",
+        logs.stdout
+    );
+    assert_eq!(
+        logs.stdout.matches("during-upgrade-line").count(),
+        1,
+        "logs={}",
+        logs.stdout
+    );
+    assert_eq!(
+        logs.stdout.matches("after-upgrade-line").count(),
+        1,
+        "logs={}",
+        logs.stdout
+    );
 }
 
 /// A60 end to end: the controller restarts while a worker is connected and

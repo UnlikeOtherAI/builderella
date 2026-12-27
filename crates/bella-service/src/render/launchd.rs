@@ -5,8 +5,9 @@
 //! spaces the restarts and `ExitTimeOut` is how long launchd waits after
 //! `SIGTERM` before `SIGKILL`.
 //!
-//! macOS containment is advisory (process groups): attempts that outlive a
-//! stopped worker are dealt with by the worker's recovery when it starts again.
+//! macOS containment is advisory (process groups). Worker LaunchAgents set
+//! `AbandonProcessGroup=true` so restarting or upgrading the worker leaves
+//! running attempt step shims alive for the restarted daemon to re-adopt.
 
 use crate::render::Rendered;
 use crate::spec::invalid;
@@ -91,6 +92,9 @@ pub(crate) fn render(spec: &ServiceSpec) -> Result<Rendered, ServiceError> {
         THROTTLE_SEC,
         STOP_TIMEOUT.as_secs()
     );
+    if spec.role == Role::Worker {
+        plist.push_str("\t<key>AbandonProcessGroup</key>\n\t<true/>\n");
+    }
     let logs = paths.log_dir.trim_end_matches('/');
     string(
         &mut plist,

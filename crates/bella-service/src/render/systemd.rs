@@ -1,15 +1,13 @@
 //! systemd units.
 //!
-//! # Stopping: `KillMode=mixed`
+//! # Stopping: `KillMode=process` (worker) vs `KillMode=mixed` (controller)
 //!
-//! A stop sends `SIGTERM` to the main process only; whatever is still in the
-//! unit's cgroup after the main process has exited, or after `TimeoutStopSec`,
-//! is killed. The default, `control-group`, would signal every attempt scope
-//! at the same moment as the worker and so break its ordered cleanup. With
-//! `process`, attempts would outlive a stopped or crashed worker with nobody
-//! enforcing their deadlines; v0.1 recovery stops leftover scopes when the
-//! worker starts again anyway (their output pipes cannot be recovered), so
-//! keeping them alive would gain nothing.
+//! For the worker, `KillMode=process` sends `SIGTERM` only to the worker daemon
+//! itself and leaves attempt sub-cgroups and their detached step shims alive so
+//! upgrades and restarts never interrupt running builds. Each shim enforces the
+//! attempt's execution-authority deadline on its own if the worker does not
+//! return, and the restarted worker re-adopts every live scope and log stream.
+//! For the controller, `KillMode=mixed` cleans up the unit's cgroup on stop.
 //!
 //! # The worker unit
 //!
@@ -88,9 +86,13 @@ pub(crate) fn render(spec: &ServiceSpec) -> Result<Rendered, ServiceError> {
     if let Some(account) = &spec.account {
         line(&mut unit, "User", &specifiers(account));
     }
+    let kill_mode = match spec.role {
+        Role::Worker => "process",
+        Role::Controller => "mixed",
+    };
     let _ = write!(
         unit,
-        "Restart=on-failure\nRestartSec={RESTART_SEC}\nKillMode=mixed\nTimeoutStopSec={}\n",
+        "Restart=on-failure\nRestartSec={RESTART_SEC}\nKillMode={kill_mode}\nTimeoutStopSec={}\n",
         STOP_TIMEOUT.as_secs()
     );
     if spec.role == Role::Worker {

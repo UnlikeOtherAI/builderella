@@ -12,6 +12,7 @@
 use bella_core::job::{CacheMount, CacheMountMode, CacheScope};
 use bella_core::snapshot::validate_rel_path;
 use bella_core::{AttemptId, Digest, ProjectId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,8 +26,22 @@ const SLOTS_DIR: &str = "slots";
 const FIXED_DIR: &str = "f";
 const LAST_USED_MARKER: &str = ".bella-last-used";
 
+/// Serializable cache slot lease persisted across worker daemon restarts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SavedCacheLease {
+    pub name: String,
+    pub warm: bool,
+    #[serde(default)]
+    pub mode: CacheMountMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<PathBuf>,
+    pub slot_path: PathBuf,
+}
+
 #[derive(Clone, Debug)]
 struct LeasedMount {
+    name: String,
+    warm: bool,
     mode: CacheMountMode,
     /// Target path inside the attempt's materialized workspace (`<src>/<mount.path>`),
     /// if the cache was moved or linked into the workspace.
@@ -230,6 +245,8 @@ impl WorkspaceCachePool {
                 acquired.cold.push(mount.name.clone());
             }
             leased.push(LeasedMount {
+                name: mount.name.clone(),
+                warm,
                 mode: mount.mode,
                 workspace_path: target,
                 slot_path,
@@ -244,6 +261,84 @@ impl WorkspaceCachePool {
                 .or_default()
                 .extend(leased);
         }
+        acquired
+    }
+
+    /// Snapshot the active cache slot leases held by `attempt_id` so a
+    /// restarted worker can restore them before admitting new work.
+    pub(crate) fn saved_leases(&self, attempt_id: &AttemptId) -> Vec<SavedCacheLease> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .by_attempt
+            .get(attempt_id)
+            .map(|mounts| {
+                mounts
+                    .iter()
+                    .map(|m| SavedCacheLease {
+                        name: m.name.clone(),
+                        warm: m.warm,
+                        mode: m.mode,
+                        workspace_path: m.workspace_path.clone(),
+                        slot_path: m.slot_path.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Re-register cache slot leases owned by a resumed attempt after worker
+    /// restart so no other attempt steals the slots and cleanup returns them.
+    pub(crate) fn restore(
+        &self,
+        attempt_id: &AttemptId,
+        leases: &[SavedCacheLease],
+        mounts: &[CacheMount],
+    ) -> AcquiredCaches {
+        let mut acquired = AcquiredCaches::default();
+        if leases.is_empty() {
+            return acquired;
+        }
+        let mut restored = Vec::with_capacity(leases.len());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for lease in leases {
+            state
+                .leased_slots
+                .insert(lease.slot_path.clone(), attempt_id.clone());
+            if lease.warm {
+                acquired.warm.push(lease.name.clone());
+            } else {
+                acquired.cold.push(lease.name.clone());
+            }
+            if let Some(workspace_path) = &lease.workspace_path {
+                acquired.mounted_paths.push(workspace_path.clone());
+            }
+            let exposed_path = match lease.mode {
+                CacheMountMode::Move => lease
+                    .workspace_path
+                    .as_ref()
+                    .unwrap_or(&lease.slot_path)
+                    .clone(),
+                CacheMountMode::Fixed => lease.slot_path.clone(),
+            };
+            acquired
+                .env_vars
+                .insert(cache_env_key(&lease.name), exposed_path.clone());
+            if let Some(custom_env) = mounts
+                .iter()
+                .find(|m| m.name == lease.name)
+                .and_then(|m| m.env.as_ref())
+            {
+                acquired.env_vars.insert(custom_env.clone(), exposed_path);
+            }
+            restored.push(LeasedMount {
+                name: lease.name.clone(),
+                warm: lease.warm,
+                mode: lease.mode,
+                workspace_path: lease.workspace_path.clone(),
+                slot_path: lease.slot_path.clone(),
+            });
+        }
+        state.by_attempt.insert(attempt_id.clone(), restored);
         acquired
     }
 
@@ -682,5 +777,41 @@ mod tests {
         pool.gc(Duration::ZERO);
         assert!(!slot1.exists());
         assert!(!int1.exists());
+    }
+
+    #[test]
+    fn saved_leases_and_restore_preserve_fixed_and_move_cache_env() {
+        let work = tempfile::tempdir().unwrap();
+        let pool1 = WorkspaceCachePool::new(work.path());
+        let project = ProjectId::derive(b"resume-proj");
+        let mounts = vec![
+            CacheMount {
+                name: "cargo-target".into(),
+                path: "target".into(),
+                scope: CacheScope::Project,
+                mode: CacheMountMode::Move,
+                env: None,
+            },
+            CacheMount {
+                name: "ue-slot".into(),
+                path: String::new(),
+                scope: CacheScope::Recipe,
+                mode: CacheMountMode::Fixed,
+                env: Some("CUSTOM_SLOT".into()),
+            },
+        ];
+        let a1 = AttemptId::derive(b"att-resume");
+        let src = work.path().join("ws/src");
+        fs::create_dir_all(&src).unwrap();
+        let acq = pool1.acquire(&a1, &project, "build", &src, &mounts);
+        let saved = pool1.saved_leases(&a1);
+        let json = serde_json::to_vec(&saved).unwrap();
+        let decoded: Vec<SavedCacheLease> = serde_json::from_slice(&json).unwrap();
+
+        let pool2 = WorkspaceCachePool::new(work.path());
+        let restored = pool2.restore(&a1, &decoded, &mounts);
+        assert_eq!(restored.env_vars, acq.env_vars);
+        assert_eq!(restored.mounted_paths, acq.mounted_paths);
+        pool2.release(&a1, true);
     }
 }

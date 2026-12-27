@@ -234,3 +234,210 @@ fn an_expired_offer_is_dropped_at_startup() {
     assert_eq!(record.state, LocalAttemptState::Released);
     assert!(h.journal().held_resources().unwrap().memory_bytes == 0);
 }
+
+#[test]
+fn shimmed_multi_step_job_survives_worker_restart_and_completes_next_step() {
+    let mut h = Harness::with(Options {
+        use_shim: true,
+        ..Options::default()
+    });
+    h.start_connected();
+
+    let started1 = h.outside("step1.started");
+    let finish1 = h.outside("step1.finish");
+    let mut step2 = helper("second", "lines|2|0");
+    step2.depends_on = vec!["first".to_string()];
+    let offer = h.launch(spec(vec![
+        helper(
+            "first",
+            &format!("gate|{started1}|{finish1}|before-restart|during-restart"),
+        ),
+        step2,
+    ]));
+    let id = offer.attempt.attempt_id.clone();
+
+    h.ctl
+        .wait("step1 to start and print before-restart", |ctl| {
+            (std::path::Path::new(&started1).exists()
+                && ctl
+                    .log(&id, "first", bella_core::protocol::LogStream::Stdout)
+                    .contains("before-restart"))
+            .then_some(())
+        });
+
+    // Graceful restart: worker detaches without killing step1.
+    let stop_started = Instant::now();
+    h.stop().unwrap();
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(10),
+        "detach should be fast"
+    );
+    let mid_record = h.journal().attempt(&id).unwrap().unwrap();
+    assert_eq!(mid_record.state, LocalAttemptState::Running);
+    assert!(mid_record.outcome.is_none());
+
+    // Let step1 finish while the worker daemon is completely stopped!
+    std::fs::write(&finish1, b"go").unwrap();
+    let exit_file = h
+        .data_dir()
+        .join(bella_worker::SPOOL_DIR)
+        .join(id.as_str())
+        .join("shims")
+        .join("step-first.exit.json");
+    wait_until("shim to record step1 exit while worker is down", || {
+        exit_file.exists()
+    });
+
+    // Restart worker: it re-adopts the attempt, drains `during-restart`,
+    // advances to `second`, and finishes with Outcome::Succeeded.
+    let hello = h.start_connected();
+    assert!(
+        hello
+            .attempts
+            .iter()
+            .any(|report| report.attempt == offer.attempt
+                && report.state != LocalAttemptState::Released),
+        "restarted worker reports live resumed attempt: {:?}",
+        hello.attempts
+    );
+    let proof = h.ctl.wait_released(&id);
+    assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
+    assert_eq!(h.ctl.outcome(&id), Some(Outcome::Succeeded));
+
+    let first_log = h
+        .ctl
+        .log(&id, "first", bella_core::protocol::LogStream::Stdout);
+    assert_eq!(
+        first_log.matches("before-restart").count(),
+        1,
+        "first_log={first_log:?}"
+    );
+    assert_eq!(
+        first_log.matches("during-restart").count(),
+        1,
+        "first_log={first_log:?}"
+    );
+    let second_log = h
+        .ctl
+        .log(&id, "second", bella_core::protocol::LogStream::Stdout);
+    assert!(
+        second_log.contains("line 0000") && second_log.contains("line 0001"),
+        "second_log={second_log:?}"
+    );
+    h.assert_no_workspaces();
+}
+
+#[test]
+fn shimmed_running_step_keeps_running_across_restart_and_finishes_after() {
+    let mut h = Harness::with(Options {
+        use_shim: true,
+        ..Options::default()
+    });
+    h.start_connected();
+
+    let started = h.outside("live.started");
+    let finish = h.outside("live.finish");
+    let offer = h.launch(spec(vec![helper(
+        "work",
+        &format!("gate|{started}|{finish}|alpha-line|omega-line"),
+    )]));
+    let id = offer.attempt.attempt_id.clone();
+
+    h.ctl.wait("work to print alpha-line", |ctl| {
+        (std::path::Path::new(&started).exists()
+            && ctl
+                .log(&id, "work", bella_core::protocol::LogStream::Stdout)
+                .contains("alpha-line"))
+        .then_some(())
+    });
+
+    // Restart while the step is still actively running.
+    h.stop().unwrap();
+    let hello = h.start_connected();
+    assert!(
+        hello
+            .attempts
+            .iter()
+            .any(|report| report.attempt == offer.attempt
+                && report.state == LocalAttemptState::Running),
+        "{:?}",
+        hello.attempts
+    );
+
+    // Release the step AFTER the new worker has re-attached.
+    std::fs::write(&finish, b"done").unwrap();
+    let proof = h.ctl.wait_released(&id);
+    assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
+    assert_eq!(h.ctl.outcome(&id), Some(Outcome::Succeeded));
+
+    let log = h
+        .ctl
+        .log(&id, "work", bella_core::protocol::LogStream::Stdout);
+    assert_eq!(log.matches("alpha-line").count(), 1, "log={log:?}");
+    assert_eq!(log.matches("omega-line").count(), 1, "log={log:?}");
+}
+
+#[test]
+fn shimmed_service_and_held_environment_survive_worker_restart() {
+    let mut h = Harness::with(Options {
+        use_shim: true,
+        ..Options::default()
+    });
+    h.start_connected();
+
+    let port = free_port();
+    let mut svc = helper("api", &format!("listen|{port}"));
+    svc.kind = bella_core::job::StepKind::Service;
+    svc.ports = vec![port];
+    svc.readiness = Some(bella_core::job::Readiness {
+        probe: bella_core::job::ReadinessProbe::Tcp { port },
+        timeout_secs: 20,
+        interval_ms: 50,
+    });
+    let mut job = spec(vec![svc]);
+    job.environment = Some(bella_core::job::LeaseSpec::default());
+    let offer = h.launch(job);
+    let id = offer.attempt.attempt_id.clone();
+
+    h.ctl.wait("environment to become ready", |ctl| {
+        ctl.events_of(&id)
+            .iter()
+            .any(|ev| {
+                matches!(
+                    ev,
+                    bella_core::protocol::AttemptEvent::EnvironmentReady { .. }
+                )
+            })
+            .then_some(())
+    });
+
+    // Restart worker while environment is held.
+    h.stop().unwrap();
+    let hello = h.start_connected();
+    assert!(
+        hello
+            .attempts
+            .iter()
+            .any(|report| report.attempt == offer.attempt
+                && report.state == LocalAttemptState::EnvironmentHeld),
+        "{:?}",
+        hello.attempts
+    );
+
+    // Service must STILL be serving HTTP 200 on the same port after restart.
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(),
+        "service stayed alive across worker restart"
+    );
+
+    let cmd = h
+        .ctl
+        .command(bella_core::protocol::ControllerCommand::FinishEnvironment {
+            attempt: offer.attempt.clone(),
+            reason: "done".to_string(),
+        });
+    assert_eq!(h.ctl.wait_ack(&cmd), CommandResult::Applied);
+    let proof = h.ctl.wait_released(&id);
+    assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
+    assert_eq!(h.ctl.outcome(&id), Some(Outcome::Succeeded));
+}
