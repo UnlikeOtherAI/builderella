@@ -243,7 +243,7 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
         }
     }
 
-    let auto_size = job.auto_size && job.spec.as_ref().is_none_or(|s| s.auto_size);
+    let auto_size = job.auto_size && job.spec.as_ref().is_none_or(|s| s.sizes_automatically());
 
     // 2. Memory and CPU over-reservation detection.
     if let Some(attempt) = current
@@ -551,7 +551,7 @@ pub(crate) fn annotate_submit_history(job: &mut JobView, history: &UtilizationHi
         || is_cancelled_or_rejected
         || is_service_env
         || !job.auto_size
-        || job.spec.as_ref().is_some_and(|s| !s.auto_size)
+        || job.spec.as_ref().is_some_and(|s| !s.sizes_automatically())
         || matches!(
             job.submission,
             Some(SubmissionKind::ReusedSuccess | SubmissionKind::JoinedRunning)

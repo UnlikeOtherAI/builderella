@@ -1120,6 +1120,38 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
         third.optimization_hints
     );
 
+    // A recipe that requires `docker` builds inside the Docker daemon, where
+    // the worker cannot measure it: the same history gives no shrink advice.
+    let mut in_docker = oversized.clone();
+    in_docker
+        .compatibility
+        .requires
+        .push(bella_core::platform::CapabilityRequirement {
+            name: "docker".into(),
+            version: None,
+            attributes: Default::default(),
+        });
+    let plan_docker: PlanResponse = developer
+        .post(
+            "/plan",
+            &PlanRequest {
+                project: "app".into(),
+                spec: in_docker,
+                origin_platform: Platform {
+                    os: Os::Macos,
+                    arch: Arch::Aarch64,
+                },
+            },
+        )
+        .await;
+    assert!(
+        !plan_docker.advice.iter().any(|line| {
+            line.contains("Over-reserved memory") || line.contains("Under-utilized CPU")
+        }),
+        "docker plan should not emit shrink advice: {:?}",
+        plan_docker.advice
+    );
+
     // Run 4: opting out with `auto_size = false` suppresses downward
     // over-reservation hints even when recent warm runs used much less memory/CPU.
     let mut fixed_headroom = oversized;

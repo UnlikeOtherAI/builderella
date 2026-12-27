@@ -410,6 +410,14 @@ impl JobSpec {
     pub fn is_ad_hoc(&self) -> bool {
         self.recipe.is_empty() || self.recipe == AD_HOC_RECIPE
     }
+
+    /// Whether Builderella may shrink this job's reservation from measured
+    /// usage, or advise doing so: the recipe allows it (`auto_size`) and the
+    /// measurements cover the work. Jobs that require `docker` do their work
+    /// inside the Docker daemon, where the worker cannot measure it.
+    pub fn sizes_automatically(&self) -> bool {
+        self.auto_size && !self.compatibility.delegates_work_to_daemon()
+    }
 }
 
 /// How a worker's report starts when it stopped an attempt that was within
@@ -531,6 +539,22 @@ impl QueueReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_work_is_never_sized_from_measured_usage() {
+        use crate::platform::CapabilityRequirement;
+        let requirement = |name: &str| CapabilityRequirement {
+            name: name.into(),
+            version: None,
+            attributes: BTreeMap::new(),
+        };
+        let mut compatibility = Compatibility::default();
+        assert!(!compatibility.delegates_work_to_daemon());
+        compatibility.requires = vec![requirement("git"), requirement("node")];
+        assert!(!compatibility.delegates_work_to_daemon());
+        compatibility.requires.push(requirement("Docker"));
+        assert!(compatibility.delegates_work_to_daemon());
+    }
 
     #[test]
     fn priority_orders_by_urgency() {
