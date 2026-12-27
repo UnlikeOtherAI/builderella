@@ -269,7 +269,7 @@ pub(crate) async fn submit(
                 warnings::for_fleet_summaries(&queued, &machines, Some(&view.id), now, &thresholds);
             view.warnings.extend(fleet_warnings);
             optimize::annotate_job(&mut view, now);
-            if spec.auto_size
+            if spec.sizes_automatically()
                 && view.current_attempt().is_none()
                 && !matches!(
                     view.submission,
@@ -855,7 +855,7 @@ pub(crate) async fn plan(
             }
             let profile=app.ledger.execution_profile(&job.project,&job.spec,origin_platform).unwrap_or_default();
             let mut advice=profile.advice;
-            if job.spec.auto_size
+            if job.spec.sizes_automatically()
                 && let Ok(history) = app.ledger.utilization_history(&job.project, &job.spec)
             {
                 for hint in optimize::submit_history_hints(

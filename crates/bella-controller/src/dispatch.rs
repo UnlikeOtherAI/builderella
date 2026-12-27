@@ -155,9 +155,10 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
             continue;
         }
         // Apply historical downward memory and CPU right-sizing only on first
-        // attempts when the recipe permits automatic sizing; retries and
-        // `auto_size = false` recipes always receive the full declared reservation.
-        if job.attempts_made > 0 || !job.spec.auto_size {
+        // attempts when the recipe permits automatic sizing; retries,
+        // `auto_size = false` recipes and jobs whose work runs in a daemon
+        // (`docker`) always receive the full declared reservation.
+        if job.attempts_made > 0 || !job.spec.sizes_automatically() {
             continue;
         }
         if let Some(sized_mem) = profile.suggested_memory_bytes
@@ -204,7 +205,7 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
                 spec.envelope.peak.memory_bytes = grown;
                 spec.envelope.maximum.memory_bytes = spec.envelope.maximum.memory_bytes.max(grown);
             }
-            if job.attempts_made == 0 {
+            if job.attempts_made == 0 && job.spec.sizes_automatically() {
                 // CPU right-sizing still applies even when memory grew.
                 let commands = job
                     .spec
