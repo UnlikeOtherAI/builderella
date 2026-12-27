@@ -221,7 +221,7 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
 
     let auto_size = job.auto_size && job.spec.as_ref().is_none_or(|s| s.sizes_automatically());
 
-    // 2. Memory and CPU over-reservation detection.
+    // 2. Resource and runtime guidance.
     if let Some(attempt) = current
         && let Some(usage) = attempt.usage.as_ref()
         && let Some(started_at) = attempt.started_at
@@ -233,13 +233,17 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
         // (downward right-sizing) or more (historical growth) than that.
         // Never blame the recipe for memory Builderella itself added above
         // what the recipe declared.
+        // A run waiting on a lock or stopped by an error can miss its expensive phase.
+        let can_recommend_smaller = auto_size
+            && attempt.exited_at.is_some()
+            && matches!(job.outcome, Some(Outcome::Succeeded));
         let declared = job.envelope.peak.memory_bytes;
         let res_mem = if declared > 0 {
             attempt.reserved.memory_bytes.min(declared)
         } else {
             attempt.reserved.memory_bytes
         };
-        if auto_size
+        if can_recommend_smaller
             && wall_ms >= MEM_EFFICIENCY_MIN_WALL_MS
             && res_mem >= OVERRESERVED_MEM_MIN_BYTES
             && usage.memory_peak_bytes > 0
@@ -323,7 +327,7 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
         } else {
             attempt.reserved.cpu_milli
         };
-        if auto_size
+        if can_recommend_smaller
             && wall_ms >= CPU_EFFICIENCY_MIN_WALL_MS
             && res_cpu >= OVERRESERVED_CPU_MIN_MILLI
             && usage.cpu_time_ms > 0
@@ -821,19 +825,17 @@ mod tests {
     }
 
     #[test]
-    fn flags_uncached_and_overreserved_cpu_and_memory() {
-        let mut job = make_job("a", "Nessie", "admin-build", "finished", 60_000);
+    fn only_successful_runs_get_downward_sizing_hints() {
+        let mut job = make_job("a", "Nessie", "admin-build", "executing", 60_000);
         job.cache_status = Some(CacheStatus::Uncached);
-        job.outcome = Some(Outcome::Succeeded);
-        job.cleanup = CleanupState::Released;
         job.attempts.push(AttemptView {
             id: AttemptId::derive(b"att"),
             generation: 1,
             machine_id: MachineId::derive(b"m"),
             machine_name: "server1".into(),
-            phase: JobPhase::Finished,
-            outcome: Some(Outcome::Succeeded),
-            cleanup: CleanupState::Released,
+            phase: JobPhase::Executing,
+            outcome: None,
+            cleanup: CleanupState::NotStarted,
             uncertain: false,
             start_committed: true,
             reserved: ResourceVector::new(8000, 8 * GIB, 0),
@@ -847,14 +849,48 @@ mod tests {
             }),
             offered_at: UnixMillis(NOW - 50_000),
             started_at: Some(UnixMillis(NOW - 45_000)),
-            exited_at: Some(UnixMillis(NOW - 5_000)),
-            released_at: Some(UnixMillis(NOW - 4_000)),
+            exited_at: None,
+            released_at: None,
             release_reason: None,
             rejection_detail: None,
             quarantine_reason: None,
             steps: vec![],
         });
 
+        annotate_job(&mut job, UnixMillis(NOW));
+        assert!(
+            !job.optimization_hints.iter().any(|hint| matches!(
+                hint.code,
+                OptimizationCode::OverreservedMemory | OptimizationCode::OverreservedCpu
+            )),
+            "partial usage cannot justify cutting the reservation"
+        );
+
+        let failure = Outcome::Failed {
+            step: Some("compile".into()),
+            exit_code: Some(1),
+        };
+        job.phase = JobPhase::Finished;
+        job.outcome = Some(failure.clone());
+        job.cleanup = CleanupState::Released;
+        let attempt = &mut job.attempts[0];
+        attempt.phase = JobPhase::Finished;
+        attempt.outcome = Some(failure);
+        attempt.cleanup = CleanupState::Released;
+        attempt.exited_at = Some(UnixMillis(NOW - 5_000));
+        attempt.released_at = Some(UnixMillis(NOW - 4_000));
+
+        annotate_job(&mut job, UnixMillis(NOW));
+        assert!(
+            !job.optimization_hints.iter().any(|hint| matches!(
+                hint.code,
+                OptimizationCode::OverreservedMemory | OptimizationCode::OverreservedCpu
+            )),
+            "a failed run may have skipped expensive work"
+        );
+
+        job.outcome = Some(Outcome::Succeeded);
+        job.attempts[0].outcome = Some(Outcome::Succeeded);
         annotate_job(&mut job, UnixMillis(NOW));
         let codes: Vec<_> = job.optimization_hints.iter().map(|h| h.code).collect();
         let cache_hint = job
