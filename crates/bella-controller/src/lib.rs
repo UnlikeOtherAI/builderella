@@ -281,20 +281,39 @@ fn public_url(
 /// polls. It also looks on a timer, so an event written without a wake-up
 /// is delayed, never lost.
 async fn pump_events(app: App) {
-    let mut position = match app.db(|ledger| ledger.last_event_seq()).await {
-        Ok(seq) => seq,
-        Err(error) => {
-            warn!(%error, "could not read the event position");
-            0
-        }
-    };
+    let mut position = app.ledger.latest_event_seq();
     loop {
-        tokio::select! {
-            () = app.shutdown.cancelled() => return,
-            () = app.events.wait_for_touch() => {}
-            () = tokio::time::sleep(app.tuning.event_poll_interval) => {}
+        if !app.events.has_subscribers() {
+            // Reset floor and re-check so a subscriber attaching concurrently
+            // either prevents sleep or sets `idle_floor` before waking us.
+            app.events.reset_idle_floor();
+            if !app.events.has_subscribers() {
+                tokio::select! {
+                    () = app.shutdown.cancelled() => return,
+                    () = app.events.wait_for_touch() => {}
+                }
+                if !app.events.has_subscribers() {
+                    continue;
+                }
+                let floor = app.events.take_idle_floor();
+                if floor != u64::MAX {
+                    position = position.max(floor);
+                }
+            }
+        } else {
+            tokio::select! {
+                () = app.shutdown.cancelled() => return,
+                () = app.events.wait_for_touch() => {}
+                () = tokio::time::sleep(app.tuning.event_poll_interval) => {}
+            }
+            if !app.events.has_subscribers() {
+                continue;
+            }
         }
         loop {
+            if !app.events.has_subscribers() {
+                break;
+            }
             let after = position;
             match app.db(move |ledger| ledger.events_after(after, 1000)).await {
                 Ok(events) if events.is_empty() => break,

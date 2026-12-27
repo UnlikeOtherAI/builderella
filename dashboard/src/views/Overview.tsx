@@ -233,7 +233,8 @@ function Headlines({
     () => (fleet.data ? attemptRows(fleet.data, active.data, phases) : undefined),
     [fleet.data, active.data, phases],
   );
-  const now = useNow(5000);
+  const hasWaiting = (queue.data?.entries.length ?? 0) > 0;
+  const now = useNow(hasWaiting ? 5000 : 30_000);
   const machines = fleet.data?.machines ?? [];
   const statuses = machines.map(machineStatus).filter((status) => status.key !== 'retired');
   const online = statuses.filter(isOnline).length;
@@ -415,7 +416,7 @@ function Elapsed({ since, now }: { since: Since | null; now: number }) {
 export const NOW_SHOWN = 6;
 
 function NowList({ rows, jobs }: { rows: AttemptRow[]; jobs: JobView[] | undefined }) {
-  const now = useNow(1000);
+  const now = useNow(1000, rows.length > 0);
   const jobById = useMemo(() => new Map((jobs ?? []).map((job) => [job.id, job])), [jobs]);
   if (rows.length === 0) {
     return (
@@ -465,7 +466,7 @@ function NowList({ rows, jobs }: { rows: AttemptRow[]; jobs: JobView[] | undefin
 }
 
 function QueuePreview({ queue, readAt }: { queue: QueueView; readAt: number }) {
-  useNow(1000);
+  useNow(1000, queue.entries.length > 0);
   if (queue.entries.length === 0) {
     return (
       <Empty title="Nothing is waiting" icon="queue">
@@ -569,21 +570,23 @@ function ActivityFeed({
   const [all, setAll] = useState(false);
   const shown = all ? events : events.slice(0, ACTIVITY_SHOWN);
 
-  const machines = new Map((fleet?.machines ?? []).map((m) => [m.id, m.name]));
-  const recipes = new Map<string, string>();
-  for (const event of events) {
-    const recipe = (event.data as { recipe?: unknown } | null | undefined)?.recipe;
-    if (event.job_id && typeof recipe === 'string') recipes.set(event.job_id, recipe);
-  }
-  for (const job of jobs ?? []) recipes.set(job.id, job.recipe);
-  for (const entry of queue?.entries ?? []) recipes.set(entry.job.id, entry.job.recipe);
-  for (const machine of fleet?.machines ?? []) {
-    for (const attempt of machine.attempts) recipes.set(attempt.job_id, attempt.recipe);
-  }
-  const names: Names = {
-    machine: (id) => machines.get(id) ?? shortId(id),
-    recipe: (id) => recipes.get(id),
-  };
+  const names: Names = useMemo(() => {
+    const machines = new Map((fleet?.machines ?? []).map((m) => [m.id, m.name]));
+    const recipes = new Map<string, string>();
+    for (const event of events) {
+      const recipe = (event.data as { recipe?: unknown } | null | undefined)?.recipe;
+      if (event.job_id && typeof recipe === 'string') recipes.set(event.job_id, recipe);
+    }
+    for (const job of jobs ?? []) recipes.set(job.id, job.recipe);
+    for (const entry of queue?.entries ?? []) recipes.set(entry.job.id, entry.job.recipe);
+    for (const machine of fleet?.machines ?? []) {
+      for (const attempt of machine.attempts) recipes.set(attempt.job_id, attempt.recipe);
+    }
+    return {
+      machine: (id) => machines.get(id) ?? shortId(id),
+      recipe: (id) => recipes.get(id),
+    };
+  }, [fleet, jobs, queue, events]);
 
   const down = live.status !== 'open' && live.status !== 'connecting';
   return (

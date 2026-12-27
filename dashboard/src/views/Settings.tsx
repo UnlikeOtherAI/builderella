@@ -533,10 +533,10 @@ function MachineForm({
 
 function AddMachineSection({ admin }: { admin: boolean }) {
   const create = useCreatePairingCode();
-  const now = useNow(1000);
   const [profile, setProfile] = useState<string>('dedicated_builder');
   const [minutes, setMinutes] = useState<number | null>(null);
   const code = create.data;
+  const now = useNow(1000, code !== undefined);
   const remaining = code ? code.expires_at - now : 0;
   const command = code ? `bella worker enroll ${shellQuote(code.enrollment)}` : '';
   const minutesProblem =

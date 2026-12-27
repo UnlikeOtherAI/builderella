@@ -71,4 +71,5 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub use format::shrink_pools;
 pub use store::{FsStore, GcReport, ObjectIter, Repaired, StoreOptions, StoreStats, Verification};

@@ -128,7 +128,7 @@ impl Ledger {
     /// Create a principal identified by the hash of its bearer token.
     /// A hash already used by a principal or machine is a conflict.
     pub fn create_principal(&self, name: &str, role: Role, token_hash: &str) -> Result<Principal> {
-        self.write(|c| {
+        let principal = self.write(|c| {
             if name.trim().is_empty() {
                 return Err(LedgerError::Invalid("empty principal name".into()));
             }
@@ -161,16 +161,18 @@ impl Ledger {
                 json!({ "name": name, "role": role }),
             )?;
             Ok(principal)
-        })
+        })?;
+        self.bump_auth_generation();
+        Ok(principal)
     }
 
     pub fn principal(&self, principal: &PrincipalId) -> Result<Principal> {
-        self.read(|c| load_principal(c, principal))
+        self.read_single(|c| load_principal(c, principal))
     }
 
     /// Every principal, oldest first, including revoked ones.
     pub fn principals(&self) -> Result<Vec<Principal>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 &format!("SELECT {PRINCIPAL_COLUMNS} FROM principals ORDER BY created_at, id"),

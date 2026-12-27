@@ -200,7 +200,7 @@ pub fn verify_tree(manifest: &Manifest, dest: &Path) -> Result<(), Vec<TreeMisma
                 found.push(TreeMismatch::Extra { path: rel });
                 continue;
             };
-            seen.insert(expected_path.as_str());
+            seen.insert(expected_path.as_ref());
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(error) => {
@@ -253,8 +253,10 @@ pub fn verify_tree(manifest: &Manifest, dest: &Path) -> Result<(), Vec<TreeMisma
     }
 
     for path in tree.nodes.keys() {
-        if !seen.contains(path.as_str()) {
-            found.push(TreeMismatch::Missing { path: path.clone() });
+        if !seen.contains(path.as_ref()) {
+            found.push(TreeMismatch::Missing {
+                path: path.to_string(),
+            });
         }
     }
     if found.is_empty() {

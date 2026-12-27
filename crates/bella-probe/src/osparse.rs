@@ -59,17 +59,17 @@ pub fn managed_cpu_milli(
 /// time by the kernel and is not added again.
 pub fn proc_stat_cpu(text: &str) -> Option<CpuTimes> {
     let line = text.lines().find(|line| line.starts_with("cpu "))?;
-    let fields: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .take(8)
-        .map(|field| field.parse().ok())
-        .collect::<Option<_>>()?;
-    if fields.len() < 4 {
+    let mut fields = [0u64; 8];
+    let mut count = 0usize;
+    for field in line.split_whitespace().skip(1).take(8) {
+        fields[count] = field.parse().ok()?;
+        count += 1;
+    }
+    if count < 4 {
         return None;
     }
-    let total: u64 = fields.iter().sum();
-    let idle = fields[3] + fields.get(4).copied().unwrap_or(0);
+    let total: u64 = fields[..count].iter().sum();
+    let idle = fields[3] + if count > 4 { fields[4] } else { 0 };
     Some(CpuTimes {
         busy: total - idle,
         total,
@@ -123,9 +123,18 @@ impl MemInfo {
 
 /// Parse Linux `/proc/meminfo`. `None` without a `MemTotal` line.
 pub fn meminfo(text: &str) -> Option<MemInfo> {
-    let field = |name: &str| -> Option<u64> {
-        text.lines().find_map(|line| {
-            let rest = line.strip_prefix(name)?.strip_prefix(':')?;
+    let mut total = None;
+    let mut available = None;
+    let mut free = 0u64;
+    let mut buffers = 0u64;
+    let mut cached = 0u64;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let parse_val = || -> Option<u64> {
             let mut parts = rest.split_whitespace();
             let value: u64 = parts.next()?.parse().ok()?;
             // Values are in kibibytes; a line without a unit is in bytes.
@@ -133,16 +142,46 @@ pub fn meminfo(text: &str) -> Option<MemInfo> {
                 Some("kB") => value * 1024,
                 _ => value,
             })
-        })
-    };
+        };
+        match key {
+            "MemTotal" => total = parse_val(),
+            "MemAvailable" => available = parse_val(),
+            "MemFree" => {
+                if let Some(v) = parse_val() {
+                    free = v;
+                }
+            }
+            "Buffers" => {
+                if let Some(v) = parse_val() {
+                    buffers = v;
+                }
+            }
+            "Cached" => {
+                if let Some(v) = parse_val() {
+                    cached = v;
+                }
+            }
+            "SwapTotal" => {
+                if let Some(v) = parse_val() {
+                    swap_total = v;
+                }
+            }
+            "SwapFree" => {
+                if let Some(v) = parse_val() {
+                    swap_free = v;
+                }
+            }
+            _ => {}
+        }
+    }
     Some(MemInfo {
-        total: field("MemTotal")?,
-        available: field("MemAvailable"),
-        free: field("MemFree").unwrap_or(0),
-        buffers: field("Buffers").unwrap_or(0),
-        cached: field("Cached").unwrap_or(0),
-        swap_total: field("SwapTotal").unwrap_or(0),
-        swap_free: field("SwapFree").unwrap_or(0),
+        total: total?,
+        available,
+        free,
+        buffers,
+        cached,
+        swap_total,
+        swap_free,
     })
 }
 

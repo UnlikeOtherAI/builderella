@@ -10,7 +10,7 @@ use crate::events::emit;
 use crate::jobs::{self, JobRow};
 use crate::{
     AttemptRecord, AttemptTarget, AuthorityDue, Ledger, LedgerError, OfferRecord,
-    OfferReplyOutcome, Result, RevokeOutcome, StartPermit, machines, projects,
+    OfferReplyOutcome, OfferRequest, Result, RevokeOutcome, StartPermit, machines, projects,
 };
 use bella_core::UnixMillis;
 use bella_core::api::EntityKind;
@@ -32,12 +32,12 @@ fn shortfall(
     request: &ResourceVector,
     capacity: &ResourceVector,
 ) -> Option<Shortfall> {
-    let over = |dimension: String, held: u64, requested: u64, capacity: u64| {
+    let over = |dimension: &str, held: u64, requested: u64, capacity: u64| {
         let fits = held
             .checked_add(requested)
             .is_some_and(|total| total <= capacity);
         (!fits).then(|| Shortfall {
-            dimension,
+            dimension: dimension.to_string(),
             requested,
             available: capacity.saturating_sub(held),
         })
@@ -58,20 +58,24 @@ fn shortfall(
         ),
     ];
     for (name, held, requested, capacity) in fixed {
-        if let Some(found) = over(name.to_string(), held, requested, capacity) {
+        if let Some(found) = over(name, held, requested, capacity) {
             return Some(found);
         }
     }
+    if held.tokens.is_empty() && request.tokens.is_empty() {
+        return None;
+    }
     let names: BTreeSet<&String> = held.tokens.keys().chain(request.tokens.keys()).collect();
     for name in names {
-        let found = over(
-            format!("token:{name}"),
-            held.token(name),
-            request.token(name),
-            capacity.token(name),
-        );
-        if found.is_some() {
-            return found;
+        let h = held.token(name);
+        let r = request.token(name);
+        let c = capacity.token(name);
+        if h.checked_add(r).is_none_or(|total| total > c) {
+            return Some(Shortfall {
+                dimension: format!("token:{name}"),
+                requested: r,
+                available: c.saturating_sub(h),
+            });
         }
     }
     None
@@ -342,9 +346,9 @@ fn create_offer(
         c.conn,
         "INSERT INTO attempts
              (id, job_id, generation, machine_id, phase, cleanup, reserved, held,
-              policy_revision, offer_epoch, offered_at, offer_expires_at, cache_inventory)
+              policy_revision, offer_epoch, offered_at, offer_expires_at, cache_inventory_digest)
          VALUES (?1, ?2, ?3, ?4, 'offered', 'not_started', ?5, 1, ?6, ?7, ?8, ?9,
-                 (SELECT inventory FROM machines WHERE id=?4))",
+                 (SELECT inventory_digest FROM machines WHERE id=?4))",
         params![
             attempt.attempt_id.as_str(),
             job_id.as_str(),
@@ -735,6 +739,45 @@ impl Ledger {
                 max_concurrent,
                 expires_at,
             )
+        })
+    }
+
+    /// Commit multiple planned offers in one durable `synchronous=FULL`
+    /// transaction, isolating each offer behind a SQLite `SAVEPOINT` so a
+    /// capacity race on one offer rolls back only that offer.
+    pub fn create_offers_batch(
+        &self,
+        requests: &[OfferRequest],
+    ) -> Result<Vec<Result<OfferRecord>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.write(|c| {
+            let mut results = Vec::with_capacity(requests.len());
+            for req in requests {
+                c.conn.execute_batch("SAVEPOINT offer_item")?;
+                match create_offer(
+                    c,
+                    &req.job_id,
+                    &req.machine_id,
+                    &req.reservation,
+                    &req.capacity,
+                    req.max_concurrent,
+                    req.expires_at,
+                ) {
+                    Ok(record) => {
+                        c.conn.execute_batch("RELEASE SAVEPOINT offer_item")?;
+                        results.push(Ok(record));
+                    }
+                    Err(err) => {
+                        c.conn.execute_batch(
+                            "ROLLBACK TO SAVEPOINT offer_item; RELEASE SAVEPOINT offer_item",
+                        )?;
+                        results.push(Err(err));
+                    }
+                }
+            }
+            Ok(results)
         })
     }
 

@@ -73,7 +73,7 @@ impl Searched {
             step: self.step.clone(),
             errors: u32::try_from(self.evidence.errors.len()).unwrap_or(u32::MAX),
             first_line: first as u64 + 1,
-            first_cursor: self.lines[first].cursor.clone(),
+            first_cursor: self.lines[first].cursor_string(),
         })
     }
 }
@@ -316,19 +316,20 @@ pub(crate) fn matches(
 
 /// Whether the work succeeded between two finished jobs.
 fn passed(c: &Ctx<'_>, project: &str, work: &Work, after: u64, before: u64) -> Result<bool> {
+    let adhoc_key = work.steps.as_ref().map(|_| work.key.as_str());
     Ok(count(
         c.conn,
         "SELECT COUNT(*) FROM jobs
          WHERE project_id = ?1 AND recipe = ?2 AND phase = 'finished'
            AND finished_seq > ?3 AND finished_seq < ?4 AND outcome = ?5
-           AND (?6 IS NULL OR json_extract(spec, '$.steps') = ?6)",
+           AND (?6 IS NULL OR work_key = ?6)",
         params![
             project,
             work.recipe,
             int(after)?,
             int(before)?,
             to_json(&Outcome::Succeeded)?,
-            work.steps
+            adhoc_key
         ],
     )? > 0)
 }
@@ -340,6 +341,7 @@ pub(crate) fn passed_elsewhere(
     job: &JobView,
     work: &Work,
 ) -> Result<Option<PassedElsewhere>> {
+    let adhoc_key = work.steps.as_ref().map(|_| work.key.as_str());
     opt_row(
         c.conn,
         "SELECT j.id, m.name FROM jobs j
@@ -348,7 +350,7 @@ pub(crate) fn passed_elsewhere(
          WHERE j.project_id = ?1 AND j.recipe = ?2 AND j.phase = 'finished'
            AND j.snapshot_id = ?3 AND j.outcome = ?4
            AND (?5 IS NULL OR a.machine_id <> ?5)
-           AND (?6 IS NULL OR json_extract(j.spec, '$.steps') = ?6)
+           AND (?6 IS NULL OR j.work_key = ?6)
          ORDER BY j.finished_seq DESC LIMIT 1",
         params![
             job.project_id.as_str(),
@@ -356,7 +358,7 @@ pub(crate) fn passed_elsewhere(
             job.snapshot_id.digest().as_str(),
             to_json(&Outcome::Succeeded)?,
             job.current_attempt().map(|a| a.machine_id.as_str()),
-            work.steps
+            adhoc_key
         ],
         |row| {
             Ok(PassedElsewhere {
@@ -601,6 +603,11 @@ impl Ledger {
                     )?;
                 }
             }
+            exec(
+                c.conn,
+                "UPDATE jobs SET needs_failure_index = 0 WHERE id = ?1 AND needs_failure_index = 1",
+                params![job.as_str()],
+            )?;
             Ok(new)
         })
     }
@@ -609,14 +616,11 @@ impl Ledger {
     /// first: those that finished under an earlier version, or while the
     /// controller was stopping.
     pub fn unindexed_failures(&self, limit: u32) -> Result<Vec<JobId>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 "SELECT j.id FROM jobs j
-                 WHERE j.phase = 'finished' AND j.generation > 0 AND j.updated_at >= ?1
-                   AND json_extract(j.outcome, '$.type')
-                       IN ('failed', 'timed_out', 'resource_exhausted')
-                   AND NOT EXISTS (SELECT 1 FROM job_failures f WHERE f.job_id = j.id)
+                 WHERE j.needs_failure_index = 1 AND j.updated_at >= ?1
                  ORDER BY j.seq DESC LIMIT ?2",
                 params![oldest_compared(c), limit],
                 |row| id(row, 0),
@@ -652,7 +656,7 @@ impl Ledger {
                     .evidence
                     .first
                     .or(found.evidence.quoted.first().copied())
-                    .map(|index| found.lines[index].cursor.clone())
+                    .map(|index| found.lines[index].cursor_string())
                     .unwrap_or_default(),
                 summary: found.summary(),
                 lines: found
@@ -780,7 +784,7 @@ fn same_source_failed(
         "SELECT f.job_id, m.name FROM job_failures f JOIN machines m ON m.id = f.machine_id
          JOIN jobs j ON j.id = f.job_id
          WHERE f.project_id = ?1 AND f.work_key = ?2 AND f.snapshot_id = ?3
-           AND f.finished_at >= ?4 AND json_extract(j.outcome, '$.type') = 'failed'
+           AND f.finished_at >= ?4 AND j.outcome_type = 'failed'
          ORDER BY f.finished_seq DESC LIMIT 1",
         params![
             project,

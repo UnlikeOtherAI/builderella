@@ -11,6 +11,7 @@ use crate::tx::JournalTx;
 use bella_core::AttemptId;
 use bella_core::protocol::LogStream;
 use rusqlite::params;
+use std::collections::{HashMap, HashSet};
 
 /// Where one log stream stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -209,26 +210,99 @@ impl JournalTx<'_> {
         Ok(offsets)
     }
 
-    /// Records multiple produced offsets in one transaction.
+    /// Records multiple produced offsets in one transaction, coalescing
+    /// repeated updates to the same `(attempt, step, stream)` into one read
+    /// and one write while preserving exact per-entry validation and results.
     pub fn record_log_produced_batch(
         &self,
         entries: &[(&AttemptId, &str, LogStream, u64)],
     ) -> Result<Vec<LogOffsets>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut checked_attempts: HashSet<&str> = HashSet::new();
+        // (offsets, dirty)
+        let mut state: HashMap<(&str, &str, LogStream), (LogOffsets, bool)> = HashMap::new();
+        let mut keys_order: Vec<(&AttemptId, &str, LogStream)> = Vec::new();
         let mut out = Vec::with_capacity(entries.len());
+
         for &(attempt, step, stream, produced) in entries {
-            out.push(self.record_log_produced(attempt, step, stream, produced)?);
+            if checked_attempts.insert(attempt.as_str()) {
+                self.require_attempt(attempt)?;
+            }
+            let key = (attempt.as_str(), step, stream);
+            let (offsets, dirty) = match state.get_mut(&key) {
+                Some(entry) => entry,
+                None => {
+                    let cur = self.read_offsets(attempt, step, stream)?;
+                    keys_order.push((attempt, step, stream));
+                    state.entry(key).or_insert((cur, false))
+                }
+            };
+            if produced > offsets.produced {
+                if offsets.truncated {
+                    return Err(JournalError::LogTruncated {
+                        attempt: attempt.clone(),
+                        step: step.to_owned(),
+                        produced: offsets.produced,
+                    });
+                }
+                offsets.produced = produced;
+                *dirty = true;
+            }
+            out.push(*offsets);
+        }
+        for (attempt, step, stream) in keys_order {
+            if let Some(&(offsets, true)) = state.get(&(attempt.as_str(), step, stream)) {
+                self.write_offsets(attempt, step, stream, offsets)?;
+            }
         }
         Ok(out)
     }
 
-    /// Records multiple controller acknowledgements in one transaction.
+    /// Records multiple controller acknowledgements in one transaction,
+    /// coalescing repeated updates to the same `(attempt, step, stream)`.
     pub fn ack_log_batch(
         &self,
         entries: &[(&AttemptId, &str, LogStream, u64)],
     ) -> Result<Vec<LogOffsets>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut checked_attempts: HashSet<&str> = HashSet::new();
+        let mut state: HashMap<(&str, &str, LogStream), (LogOffsets, bool)> = HashMap::new();
+        let mut keys_order: Vec<(&AttemptId, &str, LogStream)> = Vec::new();
         let mut out = Vec::with_capacity(entries.len());
+
         for &(attempt, step, stream, through_offset) in entries {
-            out.push(self.ack_log(attempt, step, stream, through_offset)?);
+            if checked_attempts.insert(attempt.as_str()) {
+                self.require_attempt(attempt)?;
+            }
+            let key = (attempt.as_str(), step, stream);
+            let (offsets, dirty) = match state.get_mut(&key) {
+                Some(entry) => entry,
+                None => {
+                    let cur = self.read_offsets(attempt, step, stream)?;
+                    keys_order.push((attempt, step, stream));
+                    state.entry(key).or_insert((cur, false))
+                }
+            };
+            if through_offset > offsets.produced {
+                return Err(JournalError::AckBeyondProduced {
+                    produced: offsets.produced,
+                    acknowledged: through_offset,
+                });
+            }
+            if through_offset > offsets.acked {
+                offsets.acked = through_offset;
+                *dirty = true;
+            }
+            out.push(*offsets);
+        }
+        for (attempt, step, stream) in keys_order {
+            if let Some(&(offsets, true)) = state.get(&(attempt.as_str(), step, stream)) {
+                self.write_offsets(attempt, step, stream, offsets)?;
+            }
         }
         Ok(out)
     }

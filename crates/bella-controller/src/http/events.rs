@@ -143,7 +143,7 @@ pub(crate) async fn stream(
     };
     // Subscribed before the starting point is read and before any replay,
     // so nothing recorded in between is missed.
-    let live = app.events.subscribe();
+    let live = app.subscribe_events();
     let start = match after {
         Some(after) => after,
         // Only events from now on: start at the newest one recorded.

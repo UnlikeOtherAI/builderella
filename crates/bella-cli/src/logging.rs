@@ -14,7 +14,7 @@ pub fn init(verbose: u8, default: &str) {
     let level = levels[(base + verbose as usize).min(levels.len() - 1)];
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
 
-    #[cfg(windows)]
+    #[cfg(all(windows, any(feature = "controller", feature = "worker")))]
     if bella_service::running_as_service()
         && let Some(dir) = bella_service::service_log_dir()
     {
@@ -34,7 +34,7 @@ pub fn init(verbose: u8, default: &str) {
         .try_init();
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, any(feature = "controller", feature = "worker")))]
 mod daily {
     //! One log file per UTC day: `bella-YYYY-MM-DD.log` in the service's
     //! log directory, appended to.

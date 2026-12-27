@@ -22,7 +22,7 @@ use bella_core::platform::{
 };
 use bella_core::resources::ResourceVector;
 use bella_core::{MachineId, ProjectId};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The total a machine can hold right now: the static ceiling, narrowed by
 /// the worker's current protection budget. With a budget this is exactly
@@ -103,6 +103,12 @@ pub(crate) struct MachineLoad {
     pub total_cpu_milli: u64,
     pub adaptive_cpu_scale_bps: u16,
     pub adaptive_memory_scale_bps: u16,
+    /// Precomputed headroom before subtracting a candidate job's peak.
+    pub free_cpu: u64,
+    pub free_mem: u64,
+    pub free_disk: u64,
+    /// Precomputed utilization ratio in basis points (`0..=20_000`).
+    pub current_load_bps: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -133,9 +139,20 @@ impl MachineState {
     }
 }
 
+#[inline]
+fn ratio_bps(used: u64, cap: u64) -> u64 {
+    if cap == 0 || used == 0 {
+        0
+    } else {
+        u64::try_from((u128::from(used) * 10_000) / u128::from(cap))
+            .unwrap_or(u64::MAX)
+            .min(20_000)
+    }
+}
+
 impl MachineLoad {
     pub(crate) fn of(machine: &MachineState) -> Self {
-        Self {
+        let mut load = Self {
             physical: None,
             capacity: effective_capacity(
                 &machine.managed_ceiling,
@@ -147,7 +164,67 @@ impl MachineLoad {
             total_cpu_milli: total_cpu_milli(machine),
             adaptive_cpu_scale_bps: normalized_scale_bps(machine.adaptive_cpu_scale_bps),
             adaptive_memory_scale_bps: normalized_scale_bps(machine.adaptive_memory_scale_bps),
+            free_cpu: 0,
+            free_mem: 0,
+            free_disk: 0,
+            current_load_bps: 0,
+        };
+        load.recompute_metrics();
+        load
+    }
+
+    pub(crate) fn recompute_metrics(&mut self) {
+        let mut free_cpu = self
+            .capacity
+            .cpu_milli
+            .saturating_sub(self.reserved.cpu_milli);
+        let mut free_mem = self
+            .capacity
+            .memory_bytes
+            .saturating_sub(self.reserved.memory_bytes);
+        let mut free_disk = self
+            .capacity
+            .disk_bytes
+            .saturating_sub(self.reserved.disk_bytes);
+
+        let own_cpu_cap = scaled_cpu_milli(self.capacity.cpu_milli, self.adaptive_cpu_scale_bps);
+        let own_total_cpu = scaled_cpu_milli(self.total_cpu_milli, self.adaptive_cpu_scale_bps);
+        let mut current_load_bps = ratio_bps(self.reserved.cpu_milli, own_cpu_cap)
+            .max(ratio_bps(self.live_cpu_used_milli, own_total_cpu))
+            .max(ratio_bps(
+                self.reserved.memory_bytes,
+                self.capacity.memory_bytes,
+            ));
+
+        if let Some(p) = &self.physical {
+            free_cpu = free_cpu.min(p.capacity.cpu_milli.saturating_sub(p.reserved.cpu_milli));
+            if !p.cross_os_guest {
+                free_mem = free_mem.min(
+                    p.capacity
+                        .memory_bytes
+                        .saturating_sub(p.reserved.memory_bytes),
+                );
+                free_disk =
+                    free_disk.min(p.capacity.disk_bytes.saturating_sub(p.reserved.disk_bytes));
+            }
+            free_mem = free_mem.min(p.host_memory_ceiling.saturating_sub(p.all_memory_reserved));
+
+            let p_cap = scaled_cpu_milli(p.capacity.cpu_milli, p.adaptive_cpu_scale_bps);
+            let p_total = scaled_cpu_milli(p.total_cpu_milli, p.adaptive_cpu_scale_bps);
+            current_load_bps = current_load_bps
+                .max(ratio_bps(p.reserved.cpu_milli, p_cap))
+                .max(ratio_bps(p.live_cpu_used_milli, p_total))
+                .max(ratio_bps(p.all_memory_reserved, p.host_memory_ceiling));
+            if !p.cross_os_guest {
+                current_load_bps = current_load_bps
+                    .max(ratio_bps(p.reserved.memory_bytes, p.capacity.memory_bytes));
+            }
         }
+
+        self.free_cpu = free_cpu;
+        self.free_mem = free_mem;
+        self.free_disk = free_disk;
+        self.current_load_bps = current_load_bps;
     }
 
     /// The learned memory cap that keeps `want` more bytes from being
@@ -197,15 +274,46 @@ pub(crate) enum PinMatch {
     Shared(usize),
 }
 
+/// Inline single-capability bucket avoiding heap `Vec` for the common 1-per-name case.
+pub(crate) enum CapBucket<'a> {
+    One(&'a Capability),
+    Many(Vec<&'a Capability>),
+}
+
+impl<'a> CapBucket<'a> {
+    #[inline]
+    fn push(&mut self, cap: &'a Capability) {
+        match self {
+            CapBucket::One(first) => {
+                let first = *first;
+                *self = CapBucket::Many(vec![first, cap]);
+            }
+            CapBucket::Many(vec) => vec.push(cap),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[&'a Capability] {
+        match self {
+            CapBucket::One(cap) => std::slice::from_ref(cap),
+            CapBucket::Many(vec) => vec.as_slice(),
+        }
+    }
+}
+
 /// Precomputed per-machine lookup tables built once per scheduling pass.
 pub(crate) struct MachineIndex<'a> {
     pub label: String,
-    pub caps_by_name: HashMap<&'a str, Vec<&'a Capability>>,
+    pub caps_by_name: HashMap<&'a str, CapBucket<'a>>,
     pub builds_disabled: bool,
     pub dep_warning_eligible: bool,
     /// Machine-global temporary blocker that applies regardless of which job
     /// is evaluated (everything between capability checks and `!admitting`).
     pub global_temp: Option<(Code, String)>,
+    /// Index of `machine.policy.physical_host` in `Fleet::machines`, if present.
+    pub parent_idx: Option<usize>,
+    /// Indices of all machines sharing `machine.host()`, empty when standalone.
+    pub host_group: Vec<usize>,
 }
 
 /// Pre-evaluated capability mismatch on one machine.
@@ -225,7 +333,7 @@ pub(crate) struct Fleet<'a> {
     pub totals: Totals,
     name_counts: HashMap<&'a str, usize>,
     /// Every capability name any machine reports, in any state.
-    pub capability_names: BTreeSet<&'a str>,
+    pub capability_names: HashSet<&'a str>,
     /// Pre-evaluated capability requirements across all `machines` for every
     /// distinct requirement appearing in `state.queue`.
     cap_cache: HashMap<&'a CapabilityRequirement, Vec<Option<CachedCap>>>,
@@ -303,7 +411,7 @@ fn mismatch_is_permanent(mismatch: &CapabilityMismatch) -> bool {
 /// at all is not "not installed": the requirement names a capability the
 /// workers never probe for, often a typo or another tool's name for it.
 fn mismatch_message(
-    known: &BTreeSet<&str>,
+    known: &HashSet<&str>,
     requirement: &CapabilityRequirement,
     mismatch: &CapabilityMismatch,
 ) -> String {
@@ -316,23 +424,24 @@ fn mismatch_message(
 }
 
 /// The explanation for a required capability name that no machine reports.
-pub(crate) fn unknown_capability(known: &BTreeSet<&str>, name: &str) -> String {
+pub(crate) fn unknown_capability(known: &HashSet<&str>, name: &str) -> String {
     let mut message = format!("no machine in this fleet reports a capability named `{name}`");
-    if let Some(close) = closest_name(name, known.iter().copied()) {
+    let ordered: BTreeSet<&str> = known.iter().copied().collect();
+    if let Some(close) = closest_name(name, ordered.iter().copied()) {
         message.push_str(&format!("; did you mean `{close}`?"));
     }
     message
 }
 
 fn evaluate_cap_cached(
-    known: &BTreeSet<&str>,
+    known: &HashSet<&str>,
     requirement: &CapabilityRequirement,
     mi_idx: &MachineIndex<'_>,
 ) -> Option<CachedCap> {
     let cands = mi_idx
         .caps_by_name
         .get(requirement.name.as_str())
-        .map(Vec::as_slice)
+        .map(CapBucket::as_slice)
         .unwrap_or(&[]);
     let Err(mismatch) = requirement.check_candidates(cands) else {
         return None;
@@ -459,21 +568,65 @@ fn compute_global_temp(machine: &MachineState, stale_telemetry_ms: u64) -> Optio
 
 impl<'a> Fleet<'a> {
     pub(crate) fn new(state: &'a FleetState) -> Self {
+        Self::build(state, true)
+    }
+
+    /// Build a fleet index without eagerly pre-evaluating `state.queue`'s
+    /// capability requirements (for single-job `evaluate`/`dependency_warnings`).
+    pub(crate) fn new_single(state: &'a FleetState) -> Self {
+        Self::build(state, false)
+    }
+
+    fn build(state: &'a FleetState, cache_queue_caps: bool) -> Self {
         let mut machines: Vec<&MachineState> = state.machines.iter().collect();
         machines.sort_by(|a, b| a.id.cmp(&b.id));
         machines.dedup_by(|later, earlier| later.id == earlier.id);
 
+        let mut id_to_idx: HashMap<&'a MachineId, usize> = HashMap::with_capacity(machines.len());
+        let mut any_guest = false;
+        for (mi, &machine) in machines.iter().enumerate() {
+            id_to_idx.insert(&machine.id, mi);
+            if machine.policy.physical_host.is_some() {
+                any_guest = true;
+            }
+        }
+
+        let mut shared_groups: HashMap<&'a MachineId, Vec<usize>> = HashMap::new();
+        if any_guest {
+            let mut has_guest_for_host: HashSet<&'a MachineId> = HashSet::new();
+            for &m in &machines {
+                if let Some(parent) = &m.policy.physical_host {
+                    has_guest_for_host.insert(parent);
+                }
+            }
+            for (mi, &m) in machines.iter().enumerate() {
+                let host = m.host();
+                if has_guest_for_host.contains(host) {
+                    shared_groups.entry(host).or_default().push(mi);
+                }
+            }
+        }
+
         let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(machines.len());
         let mut machine_idx = Vec::with_capacity(machines.len());
+        let mut capability_names: HashSet<&'a str> = HashSet::with_capacity(32);
         let stale_ms = state.config.stale_telemetry_ms;
 
         for &machine in &machines {
             *name_counts.entry(machine.name.as_str()).or_insert(0) += 1;
 
-            let mut caps_by_name: HashMap<&'a str, Vec<&'a Capability>> =
+            let mut caps_by_name: HashMap<&'a str, CapBucket<'a>> =
                 HashMap::with_capacity(machine.capabilities.len());
             for cap in &machine.capabilities {
-                caps_by_name.entry(cap.name.as_str()).or_default().push(cap);
+                capability_names.insert(cap.name.as_str());
+                match caps_by_name.entry(cap.name.as_str()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(CapBucket::One(cap));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        slot.get_mut().push(cap);
+                    }
+                }
             }
 
             let builds_disabled =
@@ -486,6 +639,19 @@ impl<'a> Fleet<'a> {
                     .any(|f| matches!(f, Flag::Unreachable | Flag::Stale | Flag::Sleeping))
                 && machine.telemetry_age_ms.is_some_and(|age| age <= stale_ms);
             let global_temp = compute_global_temp(machine, stale_ms);
+            let parent_idx = machine
+                .policy
+                .physical_host
+                .as_ref()
+                .and_then(|parent| id_to_idx.get(parent).copied());
+            let host_group = if any_guest {
+                shared_groups
+                    .get(machine.host())
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
             machine_idx.push(MachineIndex {
                 label: label(machine),
@@ -493,6 +659,8 @@ impl<'a> Fleet<'a> {
                 builds_disabled,
                 dep_warning_eligible,
                 global_temp,
+                parent_idx,
+                host_group,
             });
         }
 
@@ -504,20 +672,18 @@ impl<'a> Fleet<'a> {
         let totals = Totals::of(&machines);
         let any_project_restriction = machines.iter().any(|m| m.policy.allowed_projects.is_some());
 
-        let capability_names: BTreeSet<&'a str> = machine_idx
-            .iter()
-            .flat_map(|index| index.caps_by_name.keys().copied())
-            .collect();
         let mut cap_cache: HashMap<&'a CapabilityRequirement, Vec<Option<CachedCap>>> =
             HashMap::new();
-        for job in &state.queue {
-            for req in &job.spec.compatibility.requires {
-                cap_cache.entry(req).or_insert_with(|| {
-                    machine_idx
-                        .iter()
-                        .map(|mi_idx| evaluate_cap_cached(&capability_names, req, mi_idx))
-                        .collect()
-                });
+        if cache_queue_caps {
+            for job in &state.queue {
+                for req in &job.spec.compatibility.requires {
+                    cap_cache.entry(req).or_insert_with(|| {
+                        machine_idx
+                            .iter()
+                            .map(|mi_idx| evaluate_cap_cached(&capability_names, req, mi_idx))
+                            .collect()
+                    });
+                }
             }
         }
 
@@ -563,11 +729,19 @@ impl<'a> Fleet<'a> {
         }
     }
 
-    pub(crate) fn load(&self, machine: &MachineState) -> MachineLoad {
+    pub(crate) fn load_mi(&self, mi: usize) -> MachineLoad {
+        let machine = self.machines[mi];
         let mut load = MachineLoad::of(machine);
-        let Some(host) = self.machines.iter().find(|m| &m.id == machine.host()) else {
+        let group_members = &self.machine_idx[mi].host_group;
+        if group_members.is_empty() {
             return load;
+        }
+        let host_idx = match self.machine_idx[mi].parent_idx {
+            Some(p) => p,
+            None if machine.policy.physical_host.is_some() => return load,
+            None => mi,
         };
+        let host = self.machines[host_idx];
         let host_os = host.platform.os;
         let machine_os = machine.platform.os;
         let cross_os_guest = machine.policy.physical_host.is_some() && machine_os != host_os;
@@ -597,11 +771,10 @@ impl<'a> Fleet<'a> {
             all_memory_staying: 0,
             host_memory_ceiling: host.managed_ceiling.memory_bytes,
         };
-        let mut shared = false;
         let mut guest_live_cpu = 0u64;
-        for member in self.machines.iter().filter(|m| m.host() == machine.host()) {
+        for &member_idx in group_members {
+            let member = self.machines[member_idx];
             if member.policy.physical_host.is_some() {
-                shared = true;
                 guest_live_cpu = guest_live_cpu.saturating_add(member.live_cpu_used_milli);
             }
             group.reserved.cpu_milli = group
@@ -613,10 +786,18 @@ impl<'a> Fleet<'a> {
                 .cpu_milli
                 .saturating_add(member.staying.cpu_milli);
             for (name, count) in &member.reserved.tokens {
-                *group.reserved.tokens.entry(name.clone()).or_insert(0) += *count;
+                if let Some(slot) = group.reserved.tokens.get_mut(name) {
+                    *slot += *count;
+                } else {
+                    group.reserved.tokens.insert(name.clone(), *count);
+                }
             }
             for (name, count) in &member.staying.tokens {
-                *group.staying.tokens.entry(name.clone()).or_insert(0) += *count;
+                if let Some(slot) = group.staying.tokens.get_mut(name) {
+                    *slot += *count;
+                } else {
+                    group.staying.tokens.insert(name.clone(), *count);
+                }
             }
             if !cross_os_guest && member.platform.os == machine_os {
                 group.reserved.memory_bytes = group
@@ -645,7 +826,8 @@ impl<'a> Fleet<'a> {
             group.attempts = group.attempts.saturating_add(member.held_attempts);
         }
         group.live_cpu_used_milli = group.live_cpu_used_milli.max(guest_live_cpu);
-        load.physical = shared.then_some(group);
+        load.physical = Some(group);
+        load.recompute_metrics();
         load
     }
 
@@ -675,13 +857,14 @@ impl<'a> Fleet<'a> {
             || host_has_blocking_flag
     }
 
-    fn physical_host_permanently_blocked(&self, job: &QueuedJob, machine: &MachineState) -> bool {
-        let Some(parent) = &machine.policy.physical_host else {
+    fn physical_host_permanently_blocked(&self, job: &QueuedJob, mi: usize) -> bool {
+        if self.machines[mi].policy.physical_host.is_none() {
+            return false;
+        }
+        let Some(host_idx) = self.machine_idx[mi].parent_idx else {
             return false;
         };
-        let Some(host) = self.machines.iter().find(|m| &m.id == parent) else {
-            return false;
-        };
+        let host = self.machines[host_idx];
         !host.policy.accept_builds
             || host
                 .policy
@@ -691,13 +874,15 @@ impl<'a> Fleet<'a> {
             || !job.spec.envelope.peak.fits_within(&host.managed_ceiling)
     }
 
-    fn physical_host_blocked(&self, job: &QueuedJob, machine: &MachineState) -> bool {
-        let Some(parent) = &machine.policy.physical_host else {
+    fn physical_host_blocked(&self, job: &QueuedJob, mi: usize) -> bool {
+        let machine = self.machines[mi];
+        if machine.policy.physical_host.is_none() {
             return false;
-        };
-        let Some(host) = self.machines.iter().find(|m| &m.id == parent) else {
+        }
+        let Some(host_idx) = self.machine_idx[mi].parent_idx else {
             return true;
         };
+        let host = self.machines[host_idx];
         if !host.policy.accept_builds
             || host
                 .policy
@@ -809,9 +994,7 @@ impl<'a> Fleet<'a> {
 
     /// Zero-allocation check: whether `machine` has any permanent blocker for `job`.
     pub(crate) fn is_permanently_blocked(&self, job: &QueuedJob, mi: usize) -> bool {
-        if self.is_host_blocked(job, mi)
-            || self.physical_host_permanently_blocked(job, self.machines[mi])
-        {
+        if self.is_host_blocked(job, mi) || self.physical_host_permanently_blocked(job, mi) {
             return true;
         }
         for requirement in &job.spec.compatibility.requires {
@@ -823,7 +1006,7 @@ impl<'a> Fleet<'a> {
                 let cands = self.machine_idx[mi]
                     .caps_by_name
                     .get(requirement.name.as_str())
-                    .map(Vec::as_slice)
+                    .map(CapBucket::as_slice)
                     .unwrap_or(&[]);
                 if requirement.evaluate_candidates(cands) == Some(true) {
                     return true;
@@ -833,35 +1016,60 @@ impl<'a> Fleet<'a> {
         false
     }
 
-    /// Fast, zero-allocation admission check: can machine `mi` accept `job`
-    /// right now given its current `load`? (Caller checks starvation holds.)
-    pub(crate) fn can_accept_now(&self, job: &QueuedJob, mi: usize, load: &MachineLoad) -> bool {
+    /// Zero-allocation shape-level standing eligibility check: whether machine
+    /// `mi` passes all standing checks that depend only on `(shape, machine)`
+    /// (independent of current reservations, per-job rejections, or timeout history).
+    pub(crate) fn can_accept_standing_shape(&self, job: &QueuedJob, mi: usize) -> bool {
         let idx = &self.machine_idx[mi];
         let machine = self.machines[mi];
         if idx.global_temp.is_some() || !machine.admitting {
             return false;
         }
+        if self.is_host_blocked(job, mi) || self.physical_host_blocked(job, mi) {
+            return false;
+        }
+        for requirement in &job.spec.compatibility.requires {
+            if let Some(cached) = self.cap_cache.get(requirement) {
+                if cached[mi].is_some() {
+                    return false;
+                }
+            } else {
+                let cands = idx
+                    .caps_by_name
+                    .get(requirement.name.as_str())
+                    .map(CapBucket::as_slice)
+                    .unwrap_or(&[]);
+                if !cands.iter().any(|c| requirement.matches_one(c)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Fast, zero-allocation dynamic + per-job admission check, assuming
+    /// [`can_accept_standing_shape`](Self::can_accept_standing_shape) is already `true`.
+    pub(crate) fn can_accept_now_dynamic(
+        &self,
+        job: &QueuedJob,
+        mi: usize,
+        load: &MachineLoad,
+    ) -> bool {
+        let machine = self.machines[mi];
         if let Some(max) = machine.policy.max_concurrent_attempts
             && load.held_attempts >= max
         {
             return false;
         }
+        let peak = &job.spec.envelope.peak;
         if let Some(p) = &load.physical {
             if p.limit.is_some_and(|limit| p.attempts >= limit) {
                 return false;
             }
-            let peak = &job.spec.envelope.peak;
-            let shared_peak = if p.cross_os_guest {
-                ResourceVector {
-                    cpu_milli: peak.cpu_milli,
-                    memory_bytes: 0,
-                    disk_bytes: 0,
-                    tokens: peak.tokens.clone(),
-                }
-            } else {
-                peak.clone()
-            };
-            if !p.reserved.sum_fits_within(&shared_peak, &p.capacity) {
+            if !p
+                .reserved
+                .sum_fits_within_shared(peak, &p.capacity, !p.cross_os_guest)
+            {
                 return false;
             }
             if p.all_memory_reserved.saturating_add(peak.memory_bytes) > p.host_memory_ceiling {
@@ -874,50 +1082,20 @@ impl<'a> Fleet<'a> {
                 }
             }
         }
-        if !load
-            .reserved
-            .sum_fits_within(&job.spec.envelope.peak, &load.capacity)
-        {
+        if !load.reserved.sum_fits_within(peak, &load.capacity) {
             return false;
         }
         if load.held_attempts > 0 && load.adaptive_cpu_scale_bps < 10_000 {
             let cap = scaled_cpu_milli(load.capacity.cpu_milli, load.adaptive_cpu_scale_bps);
-            if load
-                .reserved
-                .cpu_milli
-                .saturating_add(job.spec.envelope.peak.cpu_milli)
-                > cap
-            {
+            if load.reserved.cpu_milli.saturating_add(peak.cpu_milli) > cap {
                 return false;
             }
         }
-        if load
-            .learned_memory_block(job.spec.envelope.peak.memory_bytes)
-            .is_some()
-        {
+        if load.learned_memory_block(peak.memory_bytes).is_some() {
             return false;
         }
-        if self.is_host_blocked(job, mi) || self.physical_host_blocked(job, machine) {
+        if !job.history.timed_out_on.is_empty() && self.avoided_after_timeouts(job, mi).is_some() {
             return false;
-        }
-        if self.avoided_after_timeouts(job, mi).is_some() {
-            return false;
-        }
-        for requirement in &job.spec.compatibility.requires {
-            if let Some(cached) = self.cap_cache.get(requirement) {
-                if cached[mi].is_some() {
-                    return false;
-                }
-            } else {
-                let cands = idx
-                    .caps_by_name
-                    .get(requirement.name.as_str())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if !cands.iter().any(|c| requirement.matches_one(c)) {
-                    return false;
-                }
-            }
         }
         if !job.recently_rejected_by.is_empty() {
             let now = self.state.now;
@@ -930,6 +1108,224 @@ impl<'a> Fleet<'a> {
             }
         }
         true
+    }
+
+    /// Zero-allocation check: whether `standing_blocker_mi` would return `Some`.
+    pub(crate) fn has_standing_blocker_mi(&self, job: &QueuedJob, mi: usize) -> bool {
+        if !self.can_accept_standing_shape(job, mi) {
+            return true;
+        }
+        if !job.recently_rejected_by.is_empty() {
+            let now = self.state.now;
+            let machine = self.machines[mi];
+            if job
+                .recently_rejected_by
+                .iter()
+                .any(|(id, until, _)| *id == machine.id && *until > now)
+            {
+                return true;
+            }
+        }
+        !job.history.timed_out_on.is_empty() && self.avoided_after_timeouts(job, mi).is_some()
+    }
+
+    /// Per-job standing blockers only (`recently_rejected_by` and `avoided_after_timeouts`),
+    /// assuming shape-level standing blockers are absent.
+    pub(crate) fn job_only_standing_blocker(
+        &self,
+        job: &QueuedJob,
+        mi: usize,
+    ) -> Option<MachineBlocker> {
+        let machine = self.machines[mi];
+        let idx = &self.machine_idx[mi];
+        if !job.recently_rejected_by.is_empty() {
+            let now = self.state.now;
+            let avoid = job
+                .recently_rejected_by
+                .iter()
+                .filter(|(id, until, _)| *id == machine.id && *until > now)
+                .max_by_key(|(_, until, _)| *until);
+            if let Some((_, until, setback)) = avoid {
+                return Some(blocker_labeled(
+                    &idx.label,
+                    Code::OfferRejected,
+                    false,
+                    format!(
+                        "{}; it is offered here again in {}",
+                        setback.describe(),
+                        units::duration_ms(until.0.saturating_sub(now.0))
+                    ),
+                ));
+            }
+        }
+        if !job.history.timed_out_on.is_empty()
+            && let Some(timeouts) = self.avoided_after_timeouts(job, mi)
+        {
+            return Some(blocker_labeled(
+                &idx.label,
+                Code::WaitingForCapacity,
+                false,
+                format!(
+                    "the last {timeouts} runs of this work here hit the time limit; waiting for \
+                     a machine that has completed it"
+                ),
+            ));
+        }
+        None
+    }
+
+    /// Shape-level standing blocker (everything before per-job rejections/timeouts).
+    pub(crate) fn shape_standing_blocker_mi(
+        &self,
+        job: &QueuedJob,
+        mi: usize,
+        initial_load: Option<&MachineLoad>,
+    ) -> Option<MachineBlocker> {
+        let machine = self.machines[mi];
+        let idx = &self.machine_idx[mi];
+        if let Some(found) = self.host_blocker(job, mi) {
+            return Some(found);
+        }
+        let mut physical_temp_blocker: Option<MachineBlocker> = None;
+        if machine.policy.physical_host.is_some() {
+            let Some(host_idx) = idx.parent_idx else {
+                physical_temp_blocker = Some(blocker_labeled(
+                    &idx.label,
+                    Code::MachineUnreachable,
+                    false,
+                    "physical host is unavailable",
+                ));
+                return self.shape_standing_blocker_after_host(
+                    job,
+                    mi,
+                    initial_load,
+                    physical_temp_blocker,
+                );
+            };
+            let host = self.machines[host_idx];
+            if !host.policy.accept_builds
+                || host
+                    .policy
+                    .allowed_projects
+                    .as_ref()
+                    .is_some_and(|p| !p.contains(&job.project))
+            {
+                return Some(blocker_labeled(
+                    &idx.label,
+                    Code::ProjectNotAllowed,
+                    true,
+                    "physical host policy excludes this job",
+                ));
+            }
+            if !job.spec.envelope.peak.fits_within(&host.managed_ceiling) {
+                return Some(blocker_labeled(
+                    &idx.label,
+                    Code::MachineTooSmall,
+                    true,
+                    "request exceeds the physical host ceiling",
+                ));
+            }
+            if self.host_blocks_guest(host, machine) {
+                physical_temp_blocker = Some(blocker_labeled(
+                    &idx.label,
+                    Code::ForegroundProtection,
+                    false,
+                    format!(
+                        "physical host {} has no fresh, admitting budget",
+                        self.machine_idx[host_idx].label
+                    ),
+                ));
+            }
+        }
+        self.shape_standing_blocker_after_host(job, mi, initial_load, physical_temp_blocker)
+    }
+
+    fn shape_standing_blocker_after_host(
+        &self,
+        job: &QueuedJob,
+        mi: usize,
+        initial_load: Option<&MachineLoad>,
+        physical_temp_blocker: Option<MachineBlocker>,
+    ) -> Option<MachineBlocker> {
+        let machine = self.machines[mi];
+        let idx = &self.machine_idx[mi];
+
+        let mut first_temp_msg: Option<std::borrow::Cow<'_, str>> = None;
+        for requirement in &job.spec.compatibility.requires {
+            if let Some(cached) = self.cap_cache.get(requirement) {
+                if let Some(c) = &cached[mi] {
+                    if c.permanent {
+                        return Some(blocker_labeled(
+                            &idx.label,
+                            Code::MissingCapability,
+                            true,
+                            c.message.clone(),
+                        ));
+                    }
+                    if first_temp_msg.is_none() {
+                        first_temp_msg = Some(std::borrow::Cow::Borrowed(c.message.as_str()));
+                    }
+                }
+            } else {
+                let cands = idx
+                    .caps_by_name
+                    .get(requirement.name.as_str())
+                    .map(CapBucket::as_slice)
+                    .unwrap_or(&[]);
+                if let Err(mismatch) = requirement.check_candidates(cands) {
+                    if mismatch_is_permanent(&mismatch) {
+                        return Some(blocker_labeled(
+                            &idx.label,
+                            Code::MissingCapability,
+                            true,
+                            mismatch_message(&self.capability_names, requirement, &mismatch),
+                        ));
+                    }
+                    if first_temp_msg.is_none() {
+                        first_temp_msg = Some(std::borrow::Cow::Owned(mismatch.to_string()));
+                    }
+                }
+            }
+        }
+
+        if let Some(blocker) = physical_temp_blocker {
+            return Some(blocker);
+        }
+
+        if let Some(msg) = first_temp_msg {
+            return Some(blocker_labeled(
+                &idx.label,
+                Code::MissingCapability,
+                false,
+                msg.into_owned(),
+            ));
+        }
+
+        if let Some((code, msg)) = &idx.global_temp {
+            return Some(blocker_labeled(&idx.label, *code, false, msg.clone()));
+        }
+
+        if !machine.admitting {
+            let owned_load;
+            let load_ref = match initial_load {
+                Some(l) => l,
+                None => {
+                    owned_load = MachineLoad::of(machine);
+                    &owned_load
+                }
+            };
+            if let Some(load) = load_blocker_labeled(job, machine, &idx.label, load_ref) {
+                return Some(load);
+            }
+            return Some(blocker_labeled(
+                &idx.label,
+                Code::ForegroundProtection,
+                false,
+                "its worker is holding back new work to protect what the machine itself is running",
+            ));
+        }
+
+        None
     }
 
     /// How many times in a row this work ran out of time on machine `mi`,
@@ -966,188 +1362,8 @@ impl<'a> Fleet<'a> {
         mi: usize,
         initial_load: Option<&MachineLoad>,
     ) -> Option<MachineBlocker> {
-        let machine = self.machines[mi];
-        let idx = &self.machine_idx[mi];
-        if let Some(found) = self.host_blocker(job, mi) {
-            return Some(found);
-        }
-        let mut physical_temp_blocker: Option<MachineBlocker> = None;
-        if let Some(parent) = &machine.policy.physical_host {
-            let Some(host) = self.machines.iter().find(|m| &m.id == parent) else {
-                physical_temp_blocker = Some(blocker_labeled(
-                    &idx.label,
-                    Code::MachineUnreachable,
-                    false,
-                    "physical host is unavailable",
-                ));
-                // Check capability requirements below so permanent blockers still win.
-                return self.standing_blocker_after_host(
-                    job,
-                    mi,
-                    initial_load,
-                    physical_temp_blocker,
-                );
-            };
-            if !host.policy.accept_builds
-                || host
-                    .policy
-                    .allowed_projects
-                    .as_ref()
-                    .is_some_and(|p| !p.contains(&job.project))
-            {
-                return Some(blocker_labeled(
-                    &idx.label,
-                    Code::ProjectNotAllowed,
-                    true,
-                    "physical host policy excludes this job",
-                ));
-            }
-            if !job.spec.envelope.peak.fits_within(&host.managed_ceiling) {
-                return Some(blocker_labeled(
-                    &idx.label,
-                    Code::MachineTooSmall,
-                    true,
-                    "request exceeds the physical host ceiling",
-                ));
-            }
-            if self.host_blocks_guest(host, machine) {
-                physical_temp_blocker = Some(blocker_labeled(
-                    &idx.label,
-                    Code::ForegroundProtection,
-                    false,
-                    format!(
-                        "physical host {} has no fresh, admitting budget",
-                        label(host)
-                    ),
-                ));
-            }
-        }
-        self.standing_blocker_after_host(job, mi, initial_load, physical_temp_blocker)
-    }
-
-    fn standing_blocker_after_host(
-        &self,
-        job: &QueuedJob,
-        mi: usize,
-        initial_load: Option<&MachineLoad>,
-        physical_temp_blocker: Option<MachineBlocker>,
-    ) -> Option<MachineBlocker> {
-        let machine = self.machines[mi];
-        let idx = &self.machine_idx[mi];
-
-        // Single pass over capability requirements: return immediately on the
-        // first permanent mismatch, remembering the first temporary mismatch.
-        let mut first_temp_msg: Option<std::borrow::Cow<'_, str>> = None;
-        for requirement in &job.spec.compatibility.requires {
-            if let Some(cached) = self.cap_cache.get(requirement) {
-                if let Some(c) = &cached[mi] {
-                    if c.permanent {
-                        return Some(blocker_labeled(
-                            &idx.label,
-                            Code::MissingCapability,
-                            true,
-                            c.message.clone(),
-                        ));
-                    }
-                    if first_temp_msg.is_none() {
-                        first_temp_msg = Some(std::borrow::Cow::Borrowed(c.message.as_str()));
-                    }
-                }
-            } else {
-                let cands = idx
-                    .caps_by_name
-                    .get(requirement.name.as_str())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if let Err(mismatch) = requirement.check_candidates(cands) {
-                    if mismatch_is_permanent(&mismatch) {
-                        return Some(blocker_labeled(
-                            &idx.label,
-                            Code::MissingCapability,
-                            true,
-                            mismatch_message(&self.capability_names, requirement, &mismatch),
-                        ));
-                    }
-                    if first_temp_msg.is_none() {
-                        first_temp_msg = Some(std::borrow::Cow::Owned(mismatch.to_string()));
-                    }
-                }
-            }
-        }
-
-        if let Some(blocker) = physical_temp_blocker {
-            return Some(blocker);
-        }
-
-        if let Some(msg) = first_temp_msg {
-            return Some(blocker_labeled(
-                &idx.label,
-                Code::MissingCapability,
-                false,
-                msg.into_owned(),
-            ));
-        }
-
-        if let Some((code, msg)) = &idx.global_temp {
-            return Some(blocker_labeled(&idx.label, *code, false, msg.clone()));
-        }
-
-        if !machine.admitting {
-            // The heartbeat says only that the worker refuses new work. When
-            // its own job-count limit or the live budget explains the refusal
-            // for this job, name that, with its numbers.
-            let owned_load;
-            let load_ref = match initial_load {
-                Some(l) => l,
-                None => {
-                    owned_load = MachineLoad::of(machine);
-                    &owned_load
-                }
-            };
-            if let Some(load) = load_blocker_labeled(job, machine, &idx.label, load_ref) {
-                return Some(load);
-            }
-            return Some(blocker_labeled(
-                &idx.label,
-                Code::ForegroundProtection,
-                false,
-                "its worker is holding back new work to protect what the machine itself is running",
-            ));
-        }
-
-        if !job.recently_rejected_by.is_empty() {
-            let now = self.state.now;
-            let avoid = job
-                .recently_rejected_by
-                .iter()
-                .filter(|(id, until, _)| *id == machine.id && *until > now)
-                .max_by_key(|(_, until, _)| *until);
-            if let Some((_, until, setback)) = avoid {
-                return Some(blocker_labeled(
-                    &idx.label,
-                    Code::OfferRejected,
-                    false,
-                    format!(
-                        "{}; it is offered here again in {}",
-                        setback.describe(),
-                        units::duration_ms(until.0.saturating_sub(now.0))
-                    ),
-                ));
-            }
-        }
-        if let Some(timeouts) = self.avoided_after_timeouts(job, mi) {
-            return Some(blocker_labeled(
-                &idx.label,
-                Code::WaitingForCapacity,
-                false,
-                format!(
-                    "the last {timeouts} runs of this work here hit the time limit; waiting for \
-                     a machine that has completed it"
-                ),
-            ));
-        }
-
-        None
+        self.shape_standing_blocker_mi(job, mi, initial_load)
+            .or_else(|| self.job_only_standing_blocker(job, mi))
     }
 
     fn host_blocker(&self, job: &QueuedJob, mi: usize) -> Option<MachineBlocker> {
@@ -1390,7 +1606,7 @@ impl<'a> Fleet<'a> {
                 let cands = idx
                     .caps_by_name
                     .get(requirement.name.as_str())
-                    .map(Vec::as_slice)
+                    .map(CapBucket::as_slice)
                     .unwrap_or(&[]);
                 if let Err(mismatch) = requirement.check_candidates(cands) {
                     let mut message =
@@ -1457,25 +1673,23 @@ pub(crate) fn load_blocker_labeled(
                 "physical host concurrency limit reached",
             ));
         }
-        let shared_peak = if p.cross_os_guest {
-            ResourceVector {
-                cpu_milli: peak.cpu_milli,
-                memory_bytes: 0,
-                disk_bytes: 0,
-                tokens: peak.tokens.clone(),
-            }
-        } else {
-            peak.clone()
-        };
-        if let Some(short) = p.reserved.sum_first_shortfall(&shared_peak, &p.capacity) {
+        if let Some(short) =
+            p.reserved
+                .sum_first_shortfall_shared(peak, &p.capacity, !p.cross_os_guest)
+        {
             let dim = short.dimension.as_str();
+            let wanted = if p.cross_os_guest && matches!(dim, "memory" | "disk") {
+                0
+            } else {
+                units::dimension_of(peak, dim)
+            };
             return Some(blocker_labeled(
                 machine_label,
                 Code::WaitingForCapacity,
                 false,
                 format!(
                     "shared physical host budget needs {}, {} free across host and guests",
-                    units::amount(dim, units::dimension_of(&shared_peak, dim)),
+                    units::amount(dim, wanted),
                     units::amount(
                         dim,
                         short
@@ -1624,17 +1838,66 @@ pub(crate) fn evaluate(
     state: &FleetState,
     job: &QueuedJob,
 ) -> Vec<(MachineId, Result<(), MachineBlocker>)> {
-    let fleet = Fleet::new(state);
+    let fleet = Fleet::new_single(state);
     fleet
         .machines
         .iter()
         .enumerate()
         .map(|(mi, machine)| {
-            let load = fleet.load(machine);
+            let load = fleet.load_mi(mi);
             let found = fleet.standing_blocker_mi(job, mi, Some(&load)).or_else(|| {
                 load_blocker_labeled(job, machine, &fleet.machine_idx[mi].label, &load)
             });
             (machine.id.clone(), found.map_or(Ok(()), Err))
         })
         .collect()
+}
+
+pub(crate) fn evaluate_batch(
+    state: &FleetState,
+    jobs: &[QueuedJob],
+) -> Vec<Vec<(MachineId, Result<(), MachineBlocker>)>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let fleet = Fleet::new_single(state);
+    let loads: Vec<MachineLoad> = (0..fleet.machines.len())
+        .map(|mi| fleet.load_mi(mi))
+        .collect();
+    jobs.iter()
+        .map(|job| {
+            fleet
+                .machines
+                .iter()
+                .enumerate()
+                .map(|(mi, machine)| {
+                    let load = &loads[mi];
+                    let found = fleet.standing_blocker_mi(job, mi, Some(load)).or_else(|| {
+                        load_blocker_labeled(job, machine, &fleet.machine_idx[mi].label, load)
+                    });
+                    (machine.id.clone(), found.map_or(Ok(()), Err))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) fn dependency_warnings_and_placement_reason(
+    state: &FleetState,
+    job: &QueuedJob,
+) -> (Vec<MachineBlocker>, Option<bella_core::job::QueueReason>) {
+    let fleet = Fleet::new_single(state);
+    let warnings = fleet.dependency_warnings(job);
+    let mut blockers = Vec::with_capacity(fleet.machines.len());
+    for (mi, machine) in fleet.machines.iter().enumerate() {
+        let load = fleet.load_mi(mi);
+        let found = fleet
+            .standing_blocker_mi(job, mi, Some(&load))
+            .or_else(|| load_blocker_labeled(job, machine, &fleet.machine_idx[mi].label, &load));
+        match found {
+            None => return (warnings, None),
+            Some(blocker) => blockers.push(blocker),
+        }
+    }
+    (warnings, Some(crate::engine::summarize(blockers)))
 }

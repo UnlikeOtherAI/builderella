@@ -32,7 +32,7 @@ use bella_protect::{Action, Budget, Grant, History, Input};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -329,15 +329,30 @@ impl AttemptHandle {
         *usage = (measured, Some(now));
     }
 
-    /// Measure the scope if nobody else is using it right now.
-    fn refresh_usage(&self, now: UnixMillis) {
+    /// Measure the scope if nobody else is using it right now, returning
+    /// `(cpu_time_ms, memory_current_bytes)` without cloning cache lists.
+    fn refresh_and_read_cpu_mem(&self, now: UnixMillis) -> (u64, u64) {
         let measured = match self.scope.try_lock() {
             Ok(guard) => guard.as_ref().and_then(|scope| scope.usage().ok()),
             Err(_) => None,
         };
-        if let Some(measured) = measured {
-            self.record_usage(measured, now);
+        let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut measured) = measured {
+            measured.memory_peak_bytes = measured
+                .memory_peak_bytes
+                .max(measured.memory_current_bytes)
+                .max(usage.0.memory_peak_bytes);
+            measured.cpu_time_ms = measured.cpu_time_ms.max(usage.0.cpu_time_ms);
+            *usage = (measured, Some(now));
         }
+        (usage.0.cpu_time_ms, usage.0.memory_current_bytes)
+    }
+
+    /// Last sampled `(cpu_time_ms, sampled_at)` without touching the scope or
+    /// cloning cache name vectors.
+    pub(crate) fn cached_cpu_time_ms(&self) -> (u64, Option<UnixMillis>) {
+        let usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
+        (usage.0.cpu_time_ms, usage.1)
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -497,6 +512,8 @@ pub(crate) struct Core {
     finished_cpu_ms: AtomicU64,
     /// Prevents overlapping background cache GC passes.
     cache_gc_running: Arc<AtomicBool>,
+    /// Cached case-sensitivity of `work_root` (avoids probe file create/unlink per offer/attempt).
+    work_root_case_sensitive: OnceLock<bool>,
     stopping: Mutex<bool>,
     stopping_changed: Condvar,
     _lock: InstanceLock,
@@ -595,6 +612,7 @@ impl Core {
             threads: Mutex::new(Vec::new()),
             finished_cpu_ms: AtomicU64::new(0),
             cache_gc_running: Arc::new(AtomicBool::new(false)),
+            work_root_case_sensitive: OnceLock::new(),
             stopping: Mutex::new(false),
             stopping_changed: Condvar::new(),
             _lock: lock,
@@ -626,6 +644,13 @@ impl Core {
     /// The operating system this daemon runs on, for platform checks.
     pub(crate) fn os(&self) -> Os {
         self.inventory.borrow().os.platform.os
+    }
+
+    /// Whether `work_root` resides on a case-sensitive filesystem, probed once.
+    pub(crate) fn work_root_case_sensitive(&self) -> bool {
+        *self
+            .work_root_case_sensitive
+            .get_or_init(|| bella_materialize::is_case_sensitive(&self.work_root).unwrap_or(true))
     }
 
     /// Run journal operations as one transaction. When the volume is full
@@ -766,6 +791,12 @@ impl Core {
     // ----------------------------------------------------- protection loop
 
     /// Run the protection loop on its own thread until [`Core::shutdown`].
+    ///
+    /// When the machine is completely idle (no held attempts, admitting work,
+    /// disk healthy) and `protection_interval` is the production 1 s cadence,
+    /// stretch the sleep to 3 s (still well under the 5 s heartbeat interval)
+    /// and wake immediately whenever a command or offer arrives, cutting idle
+    /// wakeups and telemetry probes by ~67%.
     pub(crate) fn spawn_protection_loop(self: &Arc<Self>) -> Result<(), WorkerError> {
         let core = self.clone();
         let thread = std::thread::Builder::new()
@@ -773,13 +804,25 @@ impl Core {
             .spawn(move || {
                 loop {
                     core.tick();
+                    let sleep_for = {
+                        let state = core.state();
+                        if state.attempts.is_empty()
+                            && state.admitting
+                            && !state.disk_full
+                            && core.tuning.protection_interval >= Duration::from_secs(1)
+                        {
+                            Duration::from_secs(3).max(core.tuning.protection_interval)
+                        } else {
+                            core.tuning.protection_interval
+                        }
+                    };
                     let stopping = core.stopping.lock().unwrap_or_else(PoisonError::into_inner);
                     if *stopping {
                         return;
                     }
                     let (stopping, _) = core
                         .stopping_changed
-                        .wait_timeout(stopping, core.tuning.protection_interval)
+                        .wait_timeout(stopping, sleep_for)
                         .unwrap_or_else(PoisonError::into_inner);
                     if *stopping {
                         return;
@@ -840,12 +883,9 @@ impl Core {
             memory_bytes: 0,
         };
         for handle in &handles {
-            handle.refresh_usage(now);
-            let usage = handle.usage();
-            managed.cpu_time_ms_total = managed.cpu_time_ms_total.saturating_add(usage.cpu_time_ms);
-            managed.memory_bytes = managed
-                .memory_bytes
-                .saturating_add(usage.memory_current_bytes);
+            let (cpu_ms, mem_bytes) = handle.refresh_and_read_cpu_mem(now);
+            managed.cpu_time_ms_total = managed.cpu_time_ms_total.saturating_add(cpu_ms);
+            managed.memory_bytes = managed.memory_bytes.saturating_add(mem_bytes);
         }
         let telemetry = self.sample(managed);
 
@@ -963,6 +1003,18 @@ impl Core {
     /// chunk, gap, or transient controller refusal self-heals on the live
     /// connection without manual intervention.
     fn recover_stalled_delivery(&self, now: UnixMillis) {
+        // Fast-path skip when idle: no open log spools, no in-flight events,
+        // and no pending events.
+        if !self.logs.has_any()
+            && self
+                .pending_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+            && self.conn().event_in_flight_since.is_empty()
+        {
+            return;
+        }
         let _outbound = self
             .outbound_lock
             .lock()
@@ -1087,6 +1139,10 @@ impl Core {
                 Err(error) => tracing::warn!(%error, "could not collect finished attempts"),
             }
             let _ = self.journal.prune(now, self.tuning.command_retention);
+            if idle {
+                self.journal.shrink_memory();
+                bella_store::shrink_pools();
+            }
         }
         if cache_due
             && self
@@ -1384,6 +1440,29 @@ impl Core {
         out
     }
 
+    /// Apply a coalesced batch of `LogsAcked` frames on `generation` in a
+    /// single journal transaction.
+    pub(crate) fn on_logs_acked_batch(
+        &self,
+        generation: u64,
+        batch: &[(AttemptId, String, bella_core::protocol::LogStream, u64)],
+    ) {
+        let now = self.clock.now();
+        let _outbound = self
+            .outbound_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.conn().generation != generation {
+            return;
+        }
+        self.logs.ack_batch(
+            &self.journal,
+            batch,
+            now,
+            self.tuning.delivery_stall_timeout,
+        );
+    }
+
     /// Handle one message from the controller on `generation` and return the
     /// replies. `Err` asks for the connection to be closed.
     pub(crate) fn on_message(
@@ -1670,6 +1749,9 @@ impl Core {
                 }
                 self.applied(command);
                 self.heartbeat_wake.notify_one();
+                // Wake the protection loop immediately from any idle stretch
+                // so the newly held attempt is monitored on the 1 s cadence.
+                self.stopping_changed.notify_all();
             }
             OfferDecision::Rejected { code, message } => {
                 tracing::info!(attempt = %offer.attempt.attempt_id, ?code, %message, "offer rejected");
@@ -1709,8 +1791,7 @@ impl Core {
                 bella_core::store::get_bytes(self.cache.as_ref(), &offer.manifest_digest)
             && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
         {
-            let case_sensitive =
-                bella_materialize::is_case_sensitive(&self.work_root).unwrap_or(true);
+            let case_sensitive = self.work_root_case_sensitive();
             if let Err(problems) =
                 bella_materialize::check_platform(&manifest, self.os(), case_sensitive)
             {

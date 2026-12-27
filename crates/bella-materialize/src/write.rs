@@ -1,9 +1,9 @@
 //! Writing a manifest's tree into a fresh directory.
 
 use crate::error::MaterializeError;
-use crate::plan::{Node, Tree, join_rel};
+use crate::plan::{Node, Tree, is_safe_rel, write_rel};
 use crate::platform::{base_len, collision_problems, current_os, name_and_length_problems};
-use crate::probe::is_case_sensitive;
+use crate::probe::probe_dest;
 use crate::remove::remove_tree;
 use bella_core::ids::{Digest, DigestWriter};
 use bella_core::snapshot::{Entry, LinkDestination, Manifest, ManifestError};
@@ -11,7 +11,7 @@ use bella_core::store::{ObjectStore, StoreError};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -138,25 +138,27 @@ pub fn materialize(
     let mut links: Vec<PlannedLink<'_>> = Vec::new();
     for (rel, node) in &tree.nodes {
         // Every path the tree needs must be made of plain names here.
-        if join_rel(dest, rel).is_none() {
-            return Err(MaterializeError::UnsafePath { path: rel.clone() });
+        if !is_safe_rel(rel) {
+            return Err(MaterializeError::UnsafePath {
+                path: rel.to_string(),
+            });
         }
         match *node {
-            Node::Dir => dirs.push(rel),
+            Node::Dir => dirs.push(rel.as_ref()),
             Node::File {
                 digest,
                 size,
                 executable,
             } => files.push(PlannedFile {
-                rel,
+                rel: rel.as_ref(),
                 digest,
                 size,
                 executable,
             }),
             Node::Link { target } => links.push(PlannedLink {
-                rel,
+                rel: rel.as_ref(),
                 target,
-                to_dir: directory_links.contains(rel.as_str()),
+                to_dir: directory_links.contains(rel.as_ref()),
             }),
         }
     }
@@ -324,12 +326,12 @@ fn write_tree(
     files: &[PlannedFile<'_>],
     links: &[PlannedLink<'_>],
 ) -> Result<(), MaterializeError> {
-    let case_sensitive = is_case_sensitive(dest).map_err(|source| MaterializeError::Io {
+    let probe = probe_dest(dest).map_err(|source| MaterializeError::Io {
         op: "probe case sensitivity of",
         path: dest.to_path_buf(),
         source,
     })?;
-    if !case_sensitive {
+    if !probe.case_sensitive {
         let collisions = collision_problems(manifest, current_os(), false);
         if !collisions.is_empty() {
             return Err(MaterializeError::Incompatible(collisions));
@@ -339,22 +341,31 @@ fn write_tree(
     // Parents sort before their children, and `create_dir` fails on anything
     // that already exists, so two names the volume folds together can never
     // silently share a directory.
+    let mut path_buf = PathBuf::with_capacity(dest.as_os_str().len() + 128);
     for rel in dirs {
-        let path = target_path(dest, rel)?;
-        create_directory(&path).map_err(|source| MaterializeError::Io {
+        if !write_rel(&mut path_buf, dest, rel) {
+            return Err(MaterializeError::UnsafePath {
+                path: (*rel).to_string(),
+            });
+        }
+        create_directory(&path_buf, probe.needs_chmod).map_err(|source| MaterializeError::Io {
             op: "create directory",
-            path,
+            path: path_buf.clone(),
             source,
         })?;
     }
 
-    write_files(store, dest, files, options.threads)?;
+    write_files(store, dest, files, options.threads, probe.needs_chmod)?;
 
     // Links last: until here the tree holds only directories and files this
     // call made, so no earlier write could have gone through a link.
     for link in links {
-        let path = target_path(dest, link.rel)?;
-        if let Err(source) = create_symlink(link.target, &path, link.to_dir) {
+        if !write_rel(&mut path_buf, dest, link.rel) {
+            return Err(MaterializeError::UnsafePath {
+                path: link.rel.to_string(),
+            });
+        }
+        if let Err(source) = create_symlink(link.target, &path_buf, link.to_dir) {
             return Err(if symlinks_unavailable(&source) {
                 MaterializeError::SymlinksUnsupported {
                     path: link.rel.to_string(),
@@ -363,7 +374,7 @@ fn write_tree(
             } else {
                 MaterializeError::Io {
                     op: "create symlink",
-                    path,
+                    path: path_buf.clone(),
                     source,
                 }
             });
@@ -372,22 +383,20 @@ fn write_tree(
     Ok(())
 }
 
-fn target_path(dest: &Path, rel: &str) -> Result<std::path::PathBuf, MaterializeError> {
-    join_rel(dest, rel).ok_or_else(|| MaterializeError::UnsafePath {
-        path: rel.to_string(),
-    })
-}
-
 #[cfg(unix)]
-fn create_directory(path: &Path) -> io::Result<()> {
+fn create_directory(path: &Path, needs_chmod: bool) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     fs::DirBuilder::new().mode(0o755).create(path)?;
-    // The mode given at creation is filtered by the umask; set it outright.
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    // When the process umask already leaves `0o755` intact (probed once on
+    // `dest`), skip the redundant `chmod` syscall.
+    if needs_chmod {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn create_directory(path: &Path) -> io::Result<()> {
+fn create_directory(path: &Path, _needs_chmod: bool) -> io::Result<()> {
     fs::create_dir(path)
 }
 
@@ -441,11 +450,13 @@ fn write_files(
     dest: &Path,
     files: &[PlannedFile<'_>],
     threads: usize,
+    needs_chmod: bool,
 ) -> Result<(), MaterializeError> {
     // Index of the earliest file known to have failed.
     let first_failed = AtomicUsize::new(usize::MAX);
     let next = AtomicUsize::new(0);
     let failures: Mutex<Vec<(usize, MaterializeError)>> = Mutex::new(Vec::new());
+    let chunk: usize = if files.len() >= 128 { 16 } else { 1 };
 
     // Indices are handed out in order, so when file `i` fails every earlier
     // file has already been claimed. Earlier files run to completion and
@@ -453,20 +464,37 @@ fn write_files(
     // every run.
     let work = || {
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+        let mut path_buf = PathBuf::with_capacity(dest.as_os_str().len() + 128);
         loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            if index >= files.len() || index > first_failed.load(Ordering::Relaxed) {
+            let start = next.fetch_add(chunk, Ordering::Relaxed);
+            if start >= files.len() || start > first_failed.load(Ordering::Relaxed) {
                 break;
             }
-            let abandoned = || first_failed.load(Ordering::Relaxed) < index;
-            match write_file(store, dest, &files[index], &mut buffer, &abandoned) {
-                Ok(()) | Err(WriteFailure::Abandoned) => {}
-                Err(WriteFailure::Failed(error)) => {
-                    first_failed.fetch_min(index, Ordering::Relaxed);
-                    failures
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((index, error));
+            let end = (start + chunk).min(files.len());
+            for (offset, file) in files[start..end].iter().enumerate() {
+                let index = start + offset;
+                if index > first_failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let abandoned = || first_failed.load(Ordering::Relaxed) < index;
+                match write_file(
+                    store,
+                    dest,
+                    &mut path_buf,
+                    file,
+                    &mut buffer,
+                    needs_chmod,
+                    &abandoned,
+                ) {
+                    Ok(()) | Err(WriteFailure::Abandoned) => {}
+                    Err(WriteFailure::Failed(error)) => {
+                        first_failed.fetch_min(index, Ordering::Relaxed);
+                        failures
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((index, error));
+                        break;
+                    }
                 }
             }
         }
@@ -496,14 +524,20 @@ fn write_files(
 fn write_file(
     store: &dyn ObjectStore,
     dest: &Path,
+    path: &mut PathBuf,
     planned: &PlannedFile<'_>,
     buffer: &mut [u8],
+    needs_chmod: bool,
     abandoned: &dyn Fn() -> bool,
 ) -> Result<(), WriteFailure> {
     let fail = |error: MaterializeError| WriteFailure::Failed(error);
-    let path = target_path(dest, planned.rel).map_err(fail)?;
-    let io_error = |op: &'static str| {
-        let path = path.clone();
+    if !write_rel(path, dest, planned.rel) {
+        return Err(fail(MaterializeError::UnsafePath {
+            path: planned.rel.to_string(),
+        }));
+    }
+    let io_error = |op: &'static str, path: &Path| {
+        let path = path.to_path_buf();
         move |source| WriteFailure::Failed(MaterializeError::Io { op, path, source })
     };
     let store_error = |source: StoreError| {
@@ -534,7 +568,7 @@ fn write_file(
         Err(source) => return Err(store_error(source)),
     };
 
-    let mut file = create_file(&path, planned.executable).map_err(io_error("create"))?;
+    let mut file = create_file(path, planned.executable).map_err(io_error("create", path))?;
     let store_verifies = store.verifies_on_open();
     let mut hasher = (!store_verifies).then(DigestWriter::new);
     let mut written = 0u64;
@@ -570,7 +604,8 @@ fn write_file(
         if let Some(h) = hasher.as_mut() {
             h.update(&buffer[..read]);
         }
-        file.write_all(&buffer[..read]).map_err(io_error("write"))?;
+        file.write_all(&buffer[..read])
+            .map_err(io_error("write", path))?;
         written += read as u64;
     }
     if written < planned.size {
@@ -587,7 +622,9 @@ fn write_file(
             return Err(digest_mismatch());
         }
     }
-    finish_file(&file, planned.executable).map_err(io_error("set the mode of"))?;
+    if needs_chmod {
+        finish_file(&file, planned.executable).map_err(io_error("set the mode of", path))?;
+    }
     Ok(())
 }
 
