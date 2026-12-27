@@ -269,7 +269,7 @@ pub(crate) async fn submit(
                 warnings::for_fleet_summaries(&queued, &machines, Some(&view.id), now, &thresholds);
             view.warnings.extend(fleet_warnings);
             optimize::annotate_job(&mut view, now);
-            if request.spec.auto_size
+            if spec.auto_size
                 && view.current_attempt().is_none()
                 && !matches!(
                     view.submission,
