@@ -949,30 +949,12 @@ impl PgScope {
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.shared)
     }
-}
 
-fn lock(shared: &Mutex<State>) -> MutexGuard<'_, State> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Scope for PgScope {
-    /// `detail` is a [`ScopeDetail`] as JSON. It reflects the last
-    /// observation; journal it again after each `spawn`.
-    fn identity(&self) -> ScopeIdentity {
-        let state = self.lock();
-        ScopeIdentity {
-            kind: ScopeKind::UnixProcessGroup,
-            name: state.name.clone(),
-            detail: serde_json::to_string(&state.detail()).unwrap_or_default(),
-        }
-    }
-
-    /// The child becomes a session and process group leader before it runs
-    /// any of its own code. Its environment is `spec.env` plus
-    /// [`SCOPE_ENV`], which replaces a variable of that name in the spec.
-    /// File descriptors of the worker that are not close-on-exec are
-    /// inherited; the Rust standard library opens all of its own that way.
-    fn spawn(&mut self, spec: &ProcessSpec) -> Result<Spawned, ContainError> {
+    fn spawn_inner(
+        &mut self,
+        spec: &ProcessSpec,
+        piped: bool,
+    ) -> Result<PgSpawnInner, ContainError> {
         let Some((program, args)) = spec.argv.split_first() else {
             return Err(ContainError::Spawn {
                 program: String::new(),
@@ -990,8 +972,8 @@ impl Scope for PgScope {
             .envs(&spec.env)
             .env(SCOPE_ENV, &state.name)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(if piped { Stdio::piped() } else { Stdio::null() })
+            .stderr(if piped { Stdio::piped() } else { Stdio::null() });
         // SAFETY: the closure runs in the forked child before exec. It only
         // makes direct system calls (setsid, getpriority, setpriority and
         // the macOS I/O policy call), allocates nothing and takes no lock.
@@ -1013,15 +995,22 @@ impl Scope for PgScope {
 
         let pid = i32::try_from(child.id()).unwrap_or(0);
         owned_children().insert(pid);
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            // SAFETY: killpg only sends a signal. `pid` is this process's
-            // unreaped child, which made itself a group leader before exec.
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
-            let _ = child.wait();
-            owned_children().remove(&pid);
-            return Err(ContainError::Other(
-                "the new process has no output pipes".into(),
-            ));
+        let (stdout, stderr) = if piped {
+            match (child.stdout.take(), child.stderr.take()) {
+                (Some(stdout), Some(stderr)) => (Some(stdout), Some(stderr)),
+                _ => {
+                    // SAFETY: killpg only sends a signal. `pid` is this process's
+                    // unreaped child, which made itself a group leader before exec.
+                    unsafe { libc::killpg(pid, libc::SIGKILL) };
+                    let _ = child.wait();
+                    owned_children().remove(&pid);
+                    return Err(ContainError::Other(
+                        "the new process has no output pipes".into(),
+                    ));
+                }
+            }
+        } else {
+            (None, None)
         };
 
         // A process that has already exited has no readable start time on
@@ -1053,15 +1042,56 @@ impl Scope for PgScope {
         // Best effort: membership is recomputed on every later call.
         let _ = state.refresh();
 
-        Ok(Spawned {
-            child: Box::new(PgChild {
+        Ok((
+            Box::new(PgChild {
                 pid: child_pid(pid),
                 index,
                 shared: Arc::clone(&self.shared),
             }),
+            stdout,
+            stderr,
+        ))
+    }
+}
+
+fn lock(shared: &Mutex<State>) -> MutexGuard<'_, State> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Scope for PgScope {
+    /// `detail` is a [`ScopeDetail`] as JSON. It reflects the last
+    /// observation; journal it again after each `spawn`.
+    fn identity(&self) -> ScopeIdentity {
+        let state = self.lock();
+        ScopeIdentity {
+            kind: ScopeKind::UnixProcessGroup,
+            name: state.name.clone(),
+            detail: serde_json::to_string(&state.detail()).unwrap_or_default(),
+        }
+    }
+
+    /// The child becomes a session and process group leader before it runs
+    /// any of its own code. Its environment is `spec.env` plus
+    /// [`SCOPE_ENV`], which replaces a variable of that name in the spec.
+    /// File descriptors of the worker that are not close-on-exec are
+    /// inherited; the Rust standard library opens all of its own that way.
+    fn spawn(&mut self, spec: &ProcessSpec) -> Result<Spawned, ContainError> {
+        let (child, stdout, stderr) = self.spawn_inner(spec, true)?;
+        let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
+            return Err(ContainError::Other(
+                "the new process has no output pipes".into(),
+            ));
+        };
+        Ok(Spawned {
+            child,
             stdout: Box::new(stdout),
             stderr: Box::new(stderr),
         })
+    }
+
+    fn spawn_detached(&mut self, spec: &ProcessSpec) -> Result<Box<dyn Child>, ContainError> {
+        let (child, _, _) = self.spawn_inner(spec, false)?;
+        Ok(child)
     }
 
     /// `cpu_time_ms` never decreases. `disk_bytes` is always 0.
@@ -1090,6 +1120,15 @@ impl Scope for PgScope {
             },
             Err(_) => Membership::Unknown,
         })
+    }
+
+    fn contains_pid(&self, pid: u32) -> Result<bool, ContainError> {
+        let Ok(target) = i32::try_from(pid) else {
+            return Ok(false);
+        };
+        let mut state = self.lock();
+        let census = state.refresh()?;
+        Ok(census.alive.iter().any(|rec| rec.pid == target))
     }
 
     /// Stores the limits. A change of `low_priority` is applied to running
@@ -1267,6 +1306,133 @@ fn block_until_exit(pid: u32) {
         // refused the call; the caller polls again.
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+type PgSpawnInner = (
+    Box<dyn Child>,
+    Option<std::process::ChildStdout>,
+    Option<std::process::ChildStderr>,
+);
+
+// ---------------------------------------------------------------------------
+// Direct spawn and signal helpers for detached step shims
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct DirectKillerInner {
+    pgid: i32,
+    exited: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DirectKillerInner {
+    pub(crate) fn mark_exited(&self) {
+        self.exited.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn terminate(&self) {
+        if self.pgid > 0 && !self.exited.load(Ordering::SeqCst) {
+            // SAFETY: killpg sends SIGTERM to the child's own process group
+            // before the child has been reaped, so the pgid cannot be reused.
+            unsafe { libc::killpg(self.pgid, libc::SIGTERM) };
+        }
+    }
+
+    pub(crate) fn kill(&self) {
+        if self.pgid > 0 && !self.exited.load(Ordering::SeqCst) {
+            // SAFETY: killpg sends SIGKILL to the child's own process group
+            // before the child has been reaped, so the pgid cannot be reused.
+            unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+        }
+    }
+}
+
+struct DirectUnixChild(std::process::Child);
+
+impl Child for DirectUnixChild {
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitInfo>> {
+        Ok(self.0.try_wait()?.map(|status| ExitInfo {
+            code: status.code(),
+            signal: status.signal(),
+        }))
+    }
+
+    fn wait(&mut self) -> io::Result<ExitInfo> {
+        self.0.wait().map(|status| ExitInfo {
+            code: status.code(),
+            signal: status.signal(),
+        })
+    }
+}
+
+pub(crate) fn ignore_termination_signals() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
+        // SAFETY: SIG_IGN is a valid disposition for these signals.
+        unsafe { libc::signal(sig, libc::SIG_IGN) };
+    }
+}
+
+pub(crate) fn spawn_direct(spec: &ProcessSpec) -> Result<crate::DirectSpawned, ContainError> {
+    let Some((program, args)) = spec.argv.split_first() else {
+        return Err(ContainError::Spawn {
+            program: String::new(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "argv is empty"),
+        });
+    };
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(&spec.cwd)
+        .env_clear()
+        .envs(&spec.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Ok(scope_tag) = std::env::var(SCOPE_ENV) {
+        command.env(SCOPE_ENV, scope_tag);
+    }
+    // SAFETY: runs between fork and exec; only calls async-signal-safe libc
+    // functions (setpgid and signal with SIG_DFL), allocating nothing.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|source| ContainError::Spawn {
+        program: program.clone(),
+        source,
+    })?;
+    let pgid = i32::try_from(child.id()).unwrap_or(0);
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        // SAFETY: pgid is this unreaped child's process group.
+        if pgid > 0 {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+        return Err(ContainError::Other(
+            "the child was started without output pipes".into(),
+        ));
+    };
+    Ok(crate::DirectSpawned {
+        child: Box::new(DirectUnixChild(child)),
+        stdout: Box::new(stdout),
+        stderr: Box::new(stderr),
+        killer: crate::DirectKiller {
+            inner: DirectKillerInner {
+                pgid,
+                exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        },
+    })
 }
 
 // ---------------------------------------------------------------------------

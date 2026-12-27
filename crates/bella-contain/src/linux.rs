@@ -789,35 +789,12 @@ impl CgroupScope {
         }
         Ok("cgroup.procs empty; cgroup removed".to_string())
     }
-}
 
-impl Scope for CgroupScope {
-    fn limit_hits(&self) -> Result<Option<crate::LimitHits>, ContainError> {
-        let processes = local_process_limit_hits(&self.path).unwrap_or(0);
-        let memory = local_memory_limit_kills(&self.path);
-        Ok(memory
-            .map(|memory| crate::LimitHits { memory, processes })
-            .or_else(|| {
-                (processes > 0).then_some(crate::LimitHits {
-                    memory: 0,
-                    processes,
-                })
-            }))
-    }
-
-    /// `detail` is the cgroup directory and never changes.
-    fn identity(&self) -> ScopeIdentity {
-        ScopeIdentity {
-            kind: ScopeKind::LinuxCgroup,
-            name: self.name.clone(),
-            detail: self.path.to_string_lossy().into_owned(),
-        }
-    }
-
-    /// The child moves itself into the cgroup between `fork` and `exec` and
-    /// becomes the leader of a new session, so it has no controlling
-    /// terminal and shares no process group with the worker.
-    fn spawn(&mut self, spec: &ProcessSpec) -> Result<Spawned, ContainError> {
+    fn spawn_inner(
+        &mut self,
+        spec: &ProcessSpec,
+        piped: bool,
+    ) -> Result<std::process::Child, ContainError> {
         let Some(program) = spec.argv.first() else {
             return Err(ContainError::Spawn {
                 program: String::new(),
@@ -831,8 +808,8 @@ impl Scope for CgroupScope {
             .env_clear()
             .envs(&spec.env)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(if piped { Stdio::piped() } else { Stdio::null() })
+            .stderr(if piped { Stdio::piped() } else { Stdio::null() });
         let procs = self.procs.clone();
         let supervisor = cstring(&self.path.join(SUPERVISOR).join("cgroup.procs"))?;
         let enter = move || -> io::Result<()> {
@@ -863,10 +840,41 @@ impl Scope for CgroupScope {
         unsafe {
             command.pre_exec(enter);
         }
-        let mut child = command.spawn().map_err(|source| ContainError::Spawn {
+        command.spawn().map_err(|source| ContainError::Spawn {
             program: program.clone(),
             source,
-        })?;
+        })
+    }
+}
+
+impl Scope for CgroupScope {
+    fn limit_hits(&self) -> Result<Option<crate::LimitHits>, ContainError> {
+        let processes = local_process_limit_hits(&self.path).unwrap_or(0);
+        let memory = local_memory_limit_kills(&self.path);
+        Ok(memory
+            .map(|memory| crate::LimitHits { memory, processes })
+            .or_else(|| {
+                (processes > 0).then_some(crate::LimitHits {
+                    memory: 0,
+                    processes,
+                })
+            }))
+    }
+
+    /// `detail` is the cgroup directory and never changes.
+    fn identity(&self) -> ScopeIdentity {
+        ScopeIdentity {
+            kind: ScopeKind::LinuxCgroup,
+            name: self.name.clone(),
+            detail: self.path.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// The child moves itself into the cgroup between `fork` and `exec` and
+    /// becomes the leader of a new session, so it has no controlling
+    /// terminal and shares no process group with the worker.
+    fn spawn(&mut self, spec: &ProcessSpec) -> Result<Spawned, ContainError> {
+        let mut child = self.spawn_inner(spec, true)?;
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(ContainError::Other(
                 "the child was started without output pipes".to_string(),
@@ -877,6 +885,11 @@ impl Scope for CgroupScope {
             stdout: Box::new(stdout),
             stderr: Box::new(stderr),
         })
+    }
+
+    fn spawn_detached(&mut self, spec: &ProcessSpec) -> Result<Box<dyn Child>, ContainError> {
+        let child = self.spawn_inner(spec, false)?;
+        Ok(Box::new(CgroupChild(child)))
     }
 
     /// CPU time and peak memory cover exited members too, for as long as the
@@ -922,6 +935,14 @@ impl Scope for CgroupScope {
             Ok(Some(0)) => Ok(Membership::Empty),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Membership::Empty),
             _ => Ok(Membership::Unknown),
+        }
+    }
+
+    fn contains_pid(&self, pid: u32) -> Result<bool, ContainError> {
+        match self.pids() {
+            Ok(pids) => Ok(pids.contains(&pid)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
         }
     }
 

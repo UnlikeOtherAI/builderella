@@ -258,8 +258,7 @@ mod imp {
         rt.block_on(async {
             absorb_ctrl_break();
             eprintln!(
-                "worker running (work root {}); Ctrl-C stops it after running work is stopped and \
-             cleaned up",
+                "worker running (work root {}); Ctrl-C detaches cleanly so running jobs survive restarts",
                 work_root.display()
             );
             bella_worker::run(config, shutdown_signal())
@@ -342,6 +341,10 @@ mod imp {
             fingerprint,
             token,
         });
+        let shim_command = std::env::current_exe().ok().and_then(|exe| {
+            exe.to_str()
+                .map(|path| vec![path.to_string(), bella_worker::shim::SHIM_ARG.to_string()])
+        });
         Ok(WorkerConfig {
             data_dir,
             work_root,
@@ -351,7 +354,10 @@ mod imp {
             clock: Arc::new(SystemClock),
             tuning: Tuning::default(),
             worker_version: WORKER_VERSION.to_string(),
-            hooks: Hooks::default(),
+            hooks: Hooks {
+                shim_command,
+                ..Hooks::default()
+            },
         })
     }
 

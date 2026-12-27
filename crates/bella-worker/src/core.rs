@@ -100,8 +100,12 @@ pub(crate) enum StopReason {
     AuthorityLapsed,
     /// The attempt's absolute deadline passed.
     HardDeadline,
-    /// The daemon is shutting down.
+    /// The daemon is shutting down and stopping non-resumable work.
     Shutdown,
+    /// The daemon is restarting/upgrading cleanly: detach from resumable
+    /// attempts without stopping their containment scopes or workspaces so the
+    /// next daemon process re-adopts and finishes them seamlessly.
+    Detach,
     /// The journal could not record a step, so nothing more may run.
     JournalFailure(String),
 }
@@ -114,7 +118,7 @@ impl StopReason {
                 detail: "the execution authority lapsed without controller contact; the worker stopped the attempt on its own".to_string(),
             },
             StopReason::HardDeadline => Outcome::TimedOut { step: None },
-            StopReason::Shutdown => Outcome::InfraInterrupted {
+            StopReason::Shutdown | StopReason::Detach => Outcome::InfraInterrupted {
                 detail: "the worker was shut down while the attempt was running".to_string(),
             },
             StopReason::JournalFailure(error) => Outcome::InfraInterrupted {
@@ -155,6 +159,9 @@ pub(crate) struct AttemptHandle {
     state: Mutex<LocalAttemptState>,
     /// A runner or cleanup thread is working on the attempt.
     pub busy: AtomicBool,
+    /// True when the attempt uses detached step shims and can survive a daemon
+    /// restart without interrupting running steps.
+    pub resumable: AtomicBool,
     /// Why the last cleanup pass could not release the attempt.
     quarantine: Mutex<Option<String>>,
     last_cleanup_try: Mutex<Option<Instant>>,
@@ -178,6 +185,7 @@ impl AttemptHandle {
             started_at: Mutex::new(None),
             state: Mutex::new(state),
             busy: AtomicBool::new(false),
+            resumable: AtomicBool::new(false),
             quarantine: Mutex::new(None),
             last_cleanup_try: Mutex::new(None),
             cache_state: Mutex::new((Vec::new(), Vec::new(), Vec::new())),
@@ -230,6 +238,10 @@ impl AttemptHandle {
 
     pub(crate) fn stop_reason(&self) -> Option<StopReason> {
         self.stop_state().reason.clone()
+    }
+
+    pub(crate) fn is_detaching(&self) -> bool {
+        self.stop_state().reason == Some(StopReason::Detach)
     }
 
     pub(crate) fn stop_grace(&self) -> Option<Duration> {
@@ -390,6 +402,13 @@ impl AttemptHandle {
             .unwrap_or_else(PoisonError::into_inner) = Some(now);
     }
 
+    pub(crate) fn started_at(&self) -> Option<UnixMillis> {
+        *self
+            .started_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn quarantine_reason(&self) -> Option<String> {
         self.quarantine
             .lock()
@@ -497,6 +516,10 @@ pub(crate) struct Core {
     pub boot_id: BootId,
     pub inventory: tokio::sync::watch::Sender<Inventory>,
     pub system_env: BTreeMap<String, String>,
+    /// Command prefix for detached step shims (`[exe, "__step-shim"]`), if enabled.
+    pub shim_command: Option<Vec<String>>,
+    /// Set as soon as graceful shutdown starts so new offers are declined.
+    shutting_down: AtomicBool,
     state: Mutex<State>,
     conn: Mutex<ConnState>,
     /// Serializes outbound collection, connection resets, and delivery
@@ -573,6 +596,7 @@ impl Core {
         let logs = LogHub::new(spool_root, tuning.spool_segment_bytes, wake.clone());
         let control = journal.local_control()?;
 
+        let shim_command = hooks.shim_command;
         let core = Arc::new(Self {
             work_root,
             tuning,
@@ -589,6 +613,8 @@ impl Core {
             boot_id,
             inventory: tokio::sync::watch::Sender::new(inventory),
             system_env: crate::env::system_env(),
+            shim_command,
+            shutting_down: AtomicBool::new(false),
             state: Mutex::new(State {
                 policy: enrollment.policy,
                 control,
@@ -694,6 +720,29 @@ impl Core {
         Ok(())
     }
 
+    /// Whether the worker clock tracks real wall time (false under synthetic
+    /// `ManualClock` tests, where the shim should not enforce wall-clock deadlines).
+    pub(crate) fn uses_wall_clock(&self) -> bool {
+        let wall_ms = UnixMillis::now().0;
+        self.clock.now().0.abs_diff(wall_ms) < 60_000
+    }
+
+    /// Persist the current `local_stop_deadline` for a shimmed attempt so its
+    /// detached shim enforces A17 authority expiry even if the daemon stays down.
+    pub(crate) fn sync_shim_deadline(
+        &self,
+        attempt_id: &AttemptId,
+        authority: &ExecutionAuthority,
+    ) {
+        if self.shim_command.is_none() || !self.uses_wall_clock() {
+            return;
+        }
+        let policy = self.policy();
+        let deadline =
+            bella_journal::local_stop_deadline(authority, Some(policy.max_disconnected_secs));
+        crate::shim::write_deadline(&self.logs.attempt_dir(attempt_id), deadline.0);
+    }
+
     /// Keep a thread to join at shutdown.
     pub(crate) fn adopt_thread(&self, thread: JoinHandle<()>) {
         let mut threads = self.threads.lock().unwrap_or_else(PoisonError::into_inner);
@@ -731,20 +780,51 @@ impl Core {
                         "machine rebooted: the boot id changed, so no process of the attempt can have survived",
                     ),
                 ),
-                RecoveryAction::ResumeUnspawned => runner::recover(
-                    self,
-                    record,
-                    "the worker restarted before the attempt started any process",
-                    Some(
-                        "no containment scope was created for the attempt, so it never had a process",
-                    ),
-                ),
-                RecoveryAction::Readopt => runner::recover(
-                    self,
-                    record,
-                    "the worker restarted while the attempt was running; its output could not be re-attached, so it was stopped",
-                    None,
-                ),
+                RecoveryAction::ResumeUnspawned => {
+                    let can_resume = self.shim_command.is_some()
+                        && record.outcome.is_none()
+                        && record.cancel.is_none()
+                        && matches!(
+                            record.state,
+                            LocalAttemptState::StartAuthorized | LocalAttemptState::Preparing
+                        );
+                    if can_resume {
+                        runner::resume_unspawned(self, record);
+                    } else {
+                        runner::recover(
+                            self,
+                            record,
+                            "the worker restarted before the attempt started any process",
+                            Some(
+                                "no containment scope was created for the attempt, so it never had a process",
+                            ),
+                        );
+                    }
+                }
+                RecoveryAction::Readopt => {
+                    let spool_dir = self.logs.attempt_dir(&record.attempt.attempt_id);
+                    let resumable_state = (record.outcome.is_none()
+                        && record.cancel.is_none()
+                        && matches!(
+                            record.state,
+                            LocalAttemptState::Preparing
+                                | LocalAttemptState::Running
+                                | LocalAttemptState::EnvironmentHeld
+                                | LocalAttemptState::Collecting
+                        ))
+                    .then(|| crate::shim::load_attempt_state(&spool_dir))
+                    .flatten();
+                    if let Some(resume_state) = resumable_state {
+                        runner::resume(self, record, resume_state);
+                    } else {
+                        runner::recover(
+                            self,
+                            record,
+                            "the worker restarted while the attempt was running; its output could not be re-attached, so it was stopped",
+                            None,
+                        );
+                    }
+                }
             }
         }
         // Released attempts whose events or logs are still owed.
@@ -1175,11 +1255,28 @@ impl Core {
 
     // ------------------------------------------------------------ shutdown
 
-    /// Stop every running attempt, wait for its cleanup and stop the
-    /// protection loop.
+    /// Detach resumable attempts (so running jobs survive upgrades/restarts),
+    /// stop any non-resumable attempts, wait for runner threads to wind down,
+    /// and stop the protection loop.
     pub(crate) fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         for handle in self.handles() {
-            if handle.state() != LocalAttemptState::OfferHeld {
+            let state = handle.state();
+            if state == LocalAttemptState::OfferHeld {
+                continue;
+            }
+            let detach = handle.resumable.load(Ordering::SeqCst)
+                && matches!(
+                    state,
+                    LocalAttemptState::StartAuthorized
+                        | LocalAttemptState::Preparing
+                        | LocalAttemptState::Running
+                        | LocalAttemptState::EnvironmentHeld
+                        | LocalAttemptState::Collecting
+                );
+            if detach {
+                handle.request_stop(StopReason::Detach, None);
+            } else {
                 handle.request_stop(StopReason::Shutdown, None);
             }
         }
@@ -1768,6 +1865,12 @@ impl Core {
     fn decide_offer(&self, command: &CommandId, offer: &Offer) -> OfferDecision {
         let reject =
             |code: QueueReasonCode, message: String| OfferDecision::Rejected { code, message };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return reject(
+                QueueReasonCode::MachineDraining,
+                "the worker is restarting".to_string(),
+            );
+        }
         let now = self.clock.now();
         let revision = self.state().policy.revision;
         if offer.policy_revision != revision {
@@ -1893,6 +1996,10 @@ impl Core {
                     }
                 };
                 handle.set_state(LocalAttemptState::StartAuthorized);
+                handle
+                    .resumable
+                    .store(self.shim_command.is_some(), Ordering::SeqCst);
+                self.sync_shim_deadline(&attempt.attempt_id, &authority);
                 handle.busy.store(true, Ordering::SeqCst);
                 runner::launch(self, handle);
                 self.heartbeat_wake.notify_one();
@@ -1930,6 +2037,7 @@ impl Core {
             tx.record_command(command, &CommandResult::Applied)?;
             Ok(())
         })?;
+        self.sync_shim_deadline(&attempt.attempt_id, &authority);
         Ok(CommandResult::Applied)
     }
 

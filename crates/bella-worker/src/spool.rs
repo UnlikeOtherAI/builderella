@@ -219,6 +219,93 @@ impl AttemptLogs {
         })
     }
 
+    /// Rebuild the spool of a resumed attempt from its existing segment files
+    /// and journal cursors, keeping it open for new live output tailed from
+    /// surviving step shims.
+    pub(crate) fn load_live(
+        attempt: AttemptRef,
+        dir: PathBuf,
+        journal: &Journal,
+        max_log_bytes: u64,
+        segment_bytes: u64,
+        wake: Arc<Notify>,
+    ) -> Arc<Self> {
+        let loaded = Self::load(attempt, dir, journal, segment_bytes, wake);
+        let mut inner = loaded.lock();
+        for cursor in journal
+            .log_cursors(&loaded.attempt.attempt_id)
+            .unwrap_or_default()
+        {
+            let stream = inner
+                .streams
+                .entry((cursor.step, cursor.stream))
+                .or_default();
+            // When all earlier segments were acknowledged and deleted, the
+            // journal still records where the stream left off.
+            if stream.segments.is_empty() && cursor.offsets.produced > stream.produced {
+                stream.produced = cursor.offsets.produced;
+                stream.acked = cursor.offsets.acked.min(stream.produced);
+                stream.sent = stream.acked;
+            }
+            stream.received = stream.received.max(stream.produced);
+        }
+        let mut used = 0u64;
+        let mut any_truncated = false;
+        for ((_, kind), stream) in inner.streams.iter_mut() {
+            stream.received = stream.received.max(stream.produced);
+            if matches!(kind, LogStream::Stdout | LogStream::Stderr) {
+                used = used.saturating_add(stream.produced);
+                any_truncated |= stream.truncated;
+            }
+        }
+        inner.remaining = max_log_bytes.saturating_sub(used);
+        inner.noticed = any_truncated || inner.remaining == 0 && max_log_bytes > 0;
+        inner.closed = false;
+        drop(inner);
+        Arc::new(Self {
+            attempt: loaded.attempt.clone(),
+            dir: loaded.dir.clone(),
+            segment_bytes: loaded.segment_bytes,
+            max_log_bytes,
+            inner: Mutex::new(std::mem::replace(
+                &mut *loaded.lock(),
+                Inner {
+                    streams: BTreeMap::new(),
+                    remaining: 0,
+                    noticed: true,
+                    closed: true,
+                    turn: None,
+                },
+            )),
+            wake: loaded.wake.clone(),
+        })
+    }
+
+    /// Bytes already spooled for `(step, stream)`. Used to resume tailing a
+    /// shim's raw stream file from the exact byte offset without gaps or
+    /// duplicates.
+    pub(crate) fn stream_produced(&self, step: &str, stream: LogStream) -> u64 {
+        self.lock()
+            .streams
+            .get(&(step.to_string(), stream))
+            .map_or(0, |s| s.produced)
+    }
+
+    /// Remaining captured-output budget for this attempt.
+    pub(crate) fn remaining_allowance(&self) -> u64 {
+        self.lock().remaining
+    }
+
+    /// Record received-byte progress reported by an external shim (including
+    /// bytes discarded after truncation) so silence detection stays accurate.
+    pub(crate) fn note_external_received(&self, step: &str, stream: LogStream, received: u64) {
+        let mut inner = self.lock();
+        let entry = inner.streams.entry((step.to_string(), stream)).or_default();
+        if received > entry.received {
+            entry.received = received;
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -913,6 +1000,36 @@ impl LogHub {
         Ok(logs)
     }
 
+    pub(crate) fn attempt_dir(&self, attempt: &AttemptId) -> PathBuf {
+        self.dir(attempt)
+    }
+
+    /// The spool of a resumed attempt, loaded in live mode so surviving shims
+    /// can continue appending captured output.
+    pub(crate) fn open_live(
+        &self,
+        attempt: &AttemptRef,
+        journal: &Journal,
+        max_log_bytes: u64,
+    ) -> Arc<AttemptLogs> {
+        let mut attempts = self.attempts();
+        if let Some(logs) = attempts.get(&attempt.attempt_id) {
+            return logs.clone();
+        }
+        let dir = self.dir(&attempt.attempt_id);
+        let _ = fs::create_dir_all(&dir);
+        let logs = AttemptLogs::load_live(
+            attempt.clone(),
+            dir,
+            journal,
+            max_log_bytes,
+            self.segment_bytes,
+            self.wake.clone(),
+        );
+        attempts.insert(attempt.attempt_id.clone(), logs.clone());
+        logs
+    }
+
     /// The spool of an attempt, loading what an earlier worker process
     /// left on disk if this process has not seen it yet.
     pub(crate) fn open(&self, attempt: &AttemptRef, journal: &Journal) -> Arc<AttemptLogs> {
@@ -1223,9 +1340,18 @@ impl LogWatch {
     }
 }
 
-/// A thread that reads one pipe of a managed process to its end.
+struct TailControl {
+    detach: AtomicBool,
+    /// `None` while the shim is still running; `Some(None)` to drain to current
+    /// EOF (shim vanished); `Some(Some(target))` to drain until `offset >= target`.
+    finish: Mutex<Option<Option<u64>>>,
+    wake: Condvar,
+}
+
+/// A thread that reads one pipe or tails one shim log file of a managed process.
 pub(crate) struct Pump {
     done: Arc<(Mutex<bool>, Condvar)>,
+    tail: Option<Arc<TailControl>>,
 }
 
 impl Pump {
@@ -1271,7 +1397,130 @@ impl Pump {
             let (flag, _) = &*done;
             *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
         }
-        Self { done }
+        Self { done, tail: None }
+    }
+
+    /// Tail a shim-written stream file from `start_offset` into `logs`.
+    pub(crate) fn tail_file(
+        logs: Option<Arc<AttemptLogs>>,
+        step: &str,
+        stream: LogStream,
+        path: PathBuf,
+        start_offset: u64,
+        mut watch: Option<LogWatch>,
+    ) -> Self {
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let control = Arc::new(TailControl {
+            detach: AtomicBool::new(false),
+            finish: Mutex::new(None),
+            wake: Condvar::new(),
+        });
+        let signal = done.clone();
+        let tail = control.clone();
+        let step = step.to_string();
+        let spawned = std::thread::Builder::new()
+            .name(format!("bella-tail-{step}"))
+            .spawn(move || {
+                let mut file: Option<File> = None;
+                let mut offset = start_offset;
+                let mut buffer = vec![0u8; PUMP_BUFFER_BYTES];
+                loop {
+                    if tail.detach.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if file.is_none()
+                        && let Ok(mut opened) = File::open(&path)
+                    {
+                        if offset > 0 && opened.seek(SeekFrom::Start(offset)).is_err() {
+                            offset = 0;
+                            let _ = opened.seek(SeekFrom::Start(0));
+                        }
+                        file = Some(opened);
+                    }
+                    let mut progressed = false;
+                    if let Some(handle) = file.as_mut() {
+                        // On Windows/NTFS, reading past the previous EOF after
+                        // another process appended works directly on the open
+                        // handle once the file grows.
+                        loop {
+                            match handle.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    progressed = true;
+                                    offset = offset.saturating_add(n as u64);
+                                    if let Some(watch) = watch.as_mut() {
+                                        watch.scan(&buffer[..n]);
+                                    }
+                                    if let Some(logs) = &logs {
+                                        logs.append(&step, stream, &buffer[..n]);
+                                    }
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    if tail.detach.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let finish_guard = tail.finish.lock().unwrap_or_else(PoisonError::into_inner);
+                    match *finish_guard {
+                        Some(None) => {
+                            // Shim exited without an exact byte target: one
+                            // empty read pass means we drained everything.
+                            if !progressed {
+                                break;
+                            }
+                        }
+                        Some(Some(target)) if offset >= target => break,
+                        Some(Some(_)) => {
+                            if !progressed {
+                                let _ = tail
+                                    .wake
+                                    .wait_timeout(finish_guard, Duration::from_millis(10))
+                                    .unwrap_or_else(PoisonError::into_inner);
+                            }
+                        }
+                        None => {
+                            if !progressed {
+                                let _ = tail
+                                    .wake
+                                    .wait_timeout(finish_guard, Duration::from_millis(25))
+                                    .unwrap_or_else(PoisonError::into_inner);
+                            }
+                        }
+                    }
+                }
+                let (flag, condvar) = &*signal;
+                *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                condvar.notify_all();
+            });
+        if spawned.is_err() {
+            let (flag, _) = &*done;
+            *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        }
+        Self {
+            done,
+            tail: Some(control),
+        }
+    }
+
+    /// Tell a file-tailing pump that the shim has finished writing at
+    /// `target_bytes` (or `None` if the shim vanished and current EOF is final).
+    pub(crate) fn finish_tail(&self, target_bytes: Option<u64>) {
+        if let Some(tail) = &self.tail {
+            *tail.finish.lock().unwrap_or_else(PoisonError::into_inner) = Some(target_bytes);
+            tail.wake.notify_all();
+        }
+    }
+
+    /// Stop a file-tailing pump immediately during worker detach without
+    /// waiting for the shim to finish.
+    pub(crate) fn detach(&self) {
+        if let Some(tail) = &self.tail {
+            tail.detach.store(true, Ordering::Release);
+            tail.wake.notify_all();
+        }
     }
 
     /// Wait until the pipe reached end-of-file, at most until `deadline`.
