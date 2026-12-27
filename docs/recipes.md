@@ -161,6 +161,7 @@ A **requirement** is a string or a table:
 | `"rust>=1.85"` | Version 1.85 or newer. Also `>`, `<=` and `<`. |
 | `"node=22"` | A 22 release: 22.0, 22.11.3. Write `"node=22.11"` to accept 22.11.x only. |
 | `"xcode>=16,<17"` | Every comma-separated term must hold. |
+| `"unreal-engine>=5.9,<5.10"` | A Windows Unreal 5.9 build toolchain is installed. |
 | `{ name = "xcode", version = ">=16", attributes = { sdk = "iphoneos18.0" } }` | The table form can also require attributes, such as an installed SDK or compilation target. |
 
 A step that calls a specific Python command can require its name and version together.

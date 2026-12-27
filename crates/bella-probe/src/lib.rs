@@ -39,6 +39,7 @@
 //! | `xcode` | `xcodebuild -version` | `build`, `sdks`, `path` (`xcode-select -p`) |
 //! | `ios-simulator` (one per iOS runtime) | runtime version | `runtime`, `build` |
 //! | `msvc` (one per Visual Studio with C++ tools) | `installationVersion` | `path`, `display_name`, `tools_version`, `prerelease` |
+//! | `unreal-engine` (Windows, one per Unreal build toolchain) | `Engine/Build/Build.version` | `path` (engine install root) |
 //! | `dotnet` | newest installed SDK | `sdks`, `path` |
 //! | `docker` | client version; `Unhealthy` when `docker info` fails | `server_version`, `path` |
 //! | `android-sdk` | platform-tools revision | `path`, `build_tools`, `platforms`, `ndk` |

@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+mod unreal;
+
 /// Longer deadline for heavy Apple developer tools (`xcodebuild`, `simctl`)
 /// which routinely exceed 15 s when CoreSimulator enumerates multiple
 /// runtimes or the host is compiling concurrently.
@@ -117,6 +119,7 @@ const DETECTORS: &[Detector] = &[
     detect_swift,
     detect_xcode,
     detect_msvc,
+    unreal::detect,
     detect_dotnet,
     detect_cmake,
     detect_ninja,
