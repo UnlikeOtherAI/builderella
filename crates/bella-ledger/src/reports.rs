@@ -240,21 +240,20 @@ impl Ledger {
                         text(row, 4)?,
                     ))
                 })?;
-            let mut by_group: std::collections::HashMap<
-                (String, String, String),
-                Vec<(bella_core::JobId, String)>,
-            > = std::collections::HashMap::new();
+            type GroupKey = (String, String, String);
+            type QueuedEntry = (bella_core::JobId, String);
+            let mut by_group: std::collections::HashMap<GroupKey, Vec<QueuedEntry>> =
+                std::collections::HashMap::new();
             for (project, recipe, owner_key, job_id, snap) in queued_rows {
                 by_group
                     .entry((project, recipe, owner_key))
                     .or_default()
                     .push((job_id, snap));
             }
-            let mut groups: Vec<((String, String, String), Vec<(bella_core::JobId, String)>)> =
-                by_group
-                    .into_iter()
-                    .filter(|(_, rows)| rows.len() >= 2)
-                    .collect();
+            let mut groups: Vec<(GroupKey, Vec<QueuedEntry>)> = by_group
+                .into_iter()
+                .filter(|(_, rows)| rows.len() >= 2)
+                .collect();
             groups.sort_by(|(k_a, rows_a), (k_b, rows_b)| {
                 rows_b
                     .len()
