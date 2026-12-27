@@ -647,10 +647,11 @@ manager. `ShutdownSignal` is the stop request, and on Windows
 * Services restart after a crash or a non-zero exit and stay down after a
   clean exit or a requested stop.
 * A stop gets the cleanup timeout plus the terminate grace plus 30 s.
-* Linux workers get `Delegate=yes` (§6.8), `OOMPolicy=continue` and
-  `KillMode=process` (controllers keep `KillMode=mixed`); macOS workers set
-  `AbandonProcessGroup=true`. The Windows worker stays in session 0 (or the
-  same logon session), where its job objects are found again after a restart.
+* Linux workers get `Delegate=yes` (§6.8), `DelegateSubgroup=supervisor`,
+  `OOMPolicy=continue` and `KillMode=process` (controllers keep
+  `KillMode=mixed`); macOS workers set `AbandonProcessGroup=true`. The Windows
+  worker stays in session 0 (or the same logon session), where its job objects
+  are found again after a restart.
 * Windows services have no standard output and no working directory
   setting: the definition passes both directories in the environment,
   `run_as_service` changes to the working one, and the program writes its own

@@ -12,8 +12,12 @@
 //! # The worker unit
 //!
 //! `Delegate=yes` hands the unit's cgroup to the worker, which the cgroup v2
-//! adapter of `bella-contain` requires. `OOMPolicy=continue` keeps one
-//! attempt running out of memory from stopping the whole unit, and
+//! adapter of `bella-contain` requires. `DelegateSubgroup=supervisor` places
+//! the worker daemon itself inside the `supervisor` leaf cgroup so systemd can
+//! cleanly restart the daemon while sibling `bella-<attempt>` sub-cgroups stay
+//! populated and have `cgroup.subtree_control` active (avoiding cgroup v2's
+//! `EBUSY` / `219/CGROUP` no-internal-process error). `OOMPolicy=continue`
+//! keeps one attempt running out of memory from stopping the whole unit, and
 //! `TasksMax=infinity` leaves process limits to the attempt scopes.
 
 use crate::render::Rendered;
@@ -96,7 +100,9 @@ pub(crate) fn render(spec: &ServiceSpec) -> Result<Rendered, ServiceError> {
         STOP_TIMEOUT.as_secs()
     );
     if spec.role == Role::Worker {
-        unit.push_str("Delegate=yes\nOOMPolicy=continue\nTasksMax=infinity\n");
+        unit.push_str(
+            "Delegate=yes\nDelegateSubgroup=supervisor\nOOMPolicy=continue\nTasksMax=infinity\n",
+        );
     }
 
     let target = match spec.scope {

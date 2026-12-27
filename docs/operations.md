@@ -287,12 +287,13 @@ default location. If the check fails, keep the current service running and
 verify access to the controller from that login session.
 
 1. **Live rolling worker upgrade (no drain required):** Workers run steps inside
-   detached pure-stdlib step shims (`KillMode=process` on systemd,
-   `AbandonProcessGroup=true` on launchd, keeper-backed named Job Objects on
-   Windows). Stop the worker service, retain its previous executable, and start
-   the replacement. The stopping worker detaches cleanly without killing active
-   builds, and the restarted worker re-adopts every live containment scope,
-   resumes tailing step logs without gaps, and reconciles with the controller.
+   detached pure-stdlib step shims (`KillMode=process` + `DelegateSubgroup=supervisor`
+   on systemd, `AbandonProcessGroup=true` on launchd, keeper-backed named Job
+   Objects on Windows). Stop the worker service, retain its previous executable,
+   and start the replacement. The stopping worker detaches cleanly without
+   killing active builds, and the restarted worker re-adopts every live
+   containment scope, resumes tailing step logs without gaps, and reconciles
+   with the controller.
    (If upgrading from an older pre-shim worker release or when you explicitly
    want an empty host first, run `bella worker drain --wait --data-dir …` before
    stopping and `bella worker undrain --data-dir …` after confirming the machine

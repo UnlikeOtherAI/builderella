@@ -92,6 +92,7 @@ RestartSec=5
 KillMode=process
 TimeoutStopSec=160
 Delegate=yes
+DelegateSubgroup=supervisor
 OOMPolicy=continue
 TasksMax=infinity
 
