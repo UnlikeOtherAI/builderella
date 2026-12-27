@@ -3,28 +3,30 @@
 
 use crate::attempts;
 use crate::db::{
-    Ctx, all_rows, count, enum_text, enumeration, exec, flag, id, int, json, ms, opt_id, opt_json,
-    opt_row, opt_time, opt_uint, text, to_json, uint,
+    Ctx, all_rows, count, enum_text, enumeration, exec, flag, id, int, json, ms, opt_digest,
+    opt_id, opt_json, opt_row, opt_time, opt_uint, text, to_json, uint,
 };
 use crate::events::emit;
 use crate::identity::{consume_pairing_code, ensure_hash_unused, require_role};
 use crate::{
     AdaptiveRecord, EnrolledMachine, HeartbeatOutcome, HeldAttemptSummary, Ledger, LedgerError,
-    MachineLiveness, MachineStatus, NewMachine, Result, SchedulerSnapshot, environments, jobs,
-    projects,
+    MachineLiveness, MachineStatus, NewMachine, Result, SchedulerSnapshot, WorkerHandshakeResult,
+    environments, jobs, projects,
 };
 use bella_core::UnixMillis;
 use bella_core::api::{ActiveAttemptView, EntityKind, MachineView, Role};
-use bella_core::ids::{BootId, MachineId, PrincipalId};
+use bella_core::ids::{BootId, Digest, MachineId, PrincipalId};
 use bella_core::job::CleanupState;
 use bella_core::machine::{
     AvailabilityFlag, Inventory, LocalControl, MachineLifecycle, MachinePolicy, Telemetry,
 };
-use bella_core::protocol::Heartbeat;
+use bella_core::protocol::{AttemptReport, Heartbeat};
 use bella_core::resources::ResourceVector;
 use rusqlite::{Row, params};
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub(crate) struct MachineRow {
     pub id: MachineId,
@@ -45,9 +47,119 @@ pub(crate) struct MachineRow {
     pub local_control: LocalControl,
 }
 
-const MACHINE_COLUMNS: &str = "id, name, lifecycle, inventory, policy, boot_id, connected, \
-     connection_generation, reconciled_epoch, last_seen_at, telemetry, \
-     effective_budget, admitting, worker_flags, controller_flags, local_control";
+const MACHINE_COLUMNS: &str = "m.id, m.name, m.lifecycle, m.inventory, m.policy, m.boot_id, m.connected, \
+     m.connection_generation, m.reconciled_epoch, r.last_seen_at, r.telemetry, \
+     r.effective_budget, r.admitting, r.worker_flags, m.controller_flags, r.local_control";
+
+const MACHINE_SLIM_COLUMNS: &str = "m.id, m.name, m.lifecycle, m.inventory_digest, m.policy_revision, \
+     m.boot_id, m.connected, m.connection_generation, m.reconciled_epoch, r.last_seen_at, r.telemetry, \
+     r.effective_budget, r.admitting, r.worker_flags, m.controller_flags, r.local_control";
+
+const MACHINE_FROM: &str = "FROM machines m JOIN machine_runtime r ON r.machine_id = m.id";
+
+type StaticCache = Mutex<HashMap<MachineId, (Digest, u64, Arc<Inventory>, Arc<MachinePolicy>)>>;
+
+struct SlimMachineRow {
+    id: MachineId,
+    name: String,
+    lifecycle: MachineLifecycle,
+    inventory_digest: Option<Digest>,
+    policy_revision: u64,
+    boot_id: Option<BootId>,
+    connected: bool,
+    connection_generation: u64,
+    reconciled_epoch: Option<u64>,
+    last_seen_at: Option<UnixMillis>,
+    telemetry: Option<Telemetry>,
+    effective_budget: Option<ResourceVector>,
+    admitting: bool,
+    worker_flags: Vec<AvailabilityFlag>,
+    controller_flags: Vec<AvailabilityFlag>,
+    local_control: LocalControl,
+}
+
+fn slim_machine_from(row: &Row<'_>) -> Result<SlimMachineRow> {
+    Ok(SlimMachineRow {
+        id: id(row, 0)?,
+        name: text(row, 1)?,
+        lifecycle: enumeration(row, 2)?,
+        inventory_digest: opt_digest(row, 3)?,
+        policy_revision: uint(row, 4)?,
+        boot_id: opt_id(row, 5)?,
+        connected: flag(row, 6)?,
+        connection_generation: uint(row, 7)?,
+        reconciled_epoch: opt_uint(row, 8)?,
+        last_seen_at: opt_time(row, 9)?,
+        telemetry: opt_json(row, 10)?,
+        effective_budget: opt_json(row, 11)?,
+        admitting: flag(row, 12)?,
+        worker_flags: json(row, 13)?,
+        controller_flags: json(row, 14)?,
+        local_control: json(row, 15)?,
+    })
+}
+
+fn hydrate_slim(c: &Ctx<'_>, slim: SlimMachineRow, cache: &StaticCache) -> Result<MachineRow> {
+    let cached = slim.inventory_digest.as_ref().and_then(|inv_digest| {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(&slim.id).and_then(|(d, rev, inv, pol)| {
+            if d == inv_digest && *rev == slim.policy_revision {
+                Some((Arc::clone(inv), Arc::clone(pol)))
+            } else {
+                None
+            }
+        })
+    });
+    let (inventory, policy) = match cached {
+        Some((inv, pol)) => ((*inv).clone(), (*pol).clone()),
+        None => {
+            let (inv_text, pol_text) = opt_row(
+                c.conn,
+                "SELECT inventory, policy FROM machines WHERE id = ?1",
+                params![slim.id.as_str()],
+                |r| Ok((text(r, 0)?, text(r, 1)?)),
+            )?
+            .ok_or_else(|| LedgerError::NotFound(format!("machine {}", slim.id)))?;
+            let inv_digest = slim
+                .inventory_digest
+                .unwrap_or_else(|| Digest::of_bytes(inv_text.as_bytes()));
+            let inv: Inventory = crate::db::from_json(&inv_text)?;
+            let pol: MachinePolicy = crate::db::from_json(&pol_text)?;
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.len() >= 256 && !guard.contains_key(&slim.id) {
+                guard.clear();
+            }
+            guard.insert(
+                slim.id.clone(),
+                (
+                    inv_digest,
+                    pol.revision,
+                    Arc::new(inv.clone()),
+                    Arc::new(pol.clone()),
+                ),
+            );
+            (inv, pol)
+        }
+    };
+    Ok(MachineRow {
+        id: slim.id,
+        name: slim.name,
+        lifecycle: slim.lifecycle,
+        inventory,
+        policy,
+        boot_id: slim.boot_id,
+        connected: slim.connected,
+        connection_generation: slim.connection_generation,
+        reconciled_epoch: slim.reconciled_epoch,
+        last_seen_at: slim.last_seen_at,
+        telemetry: slim.telemetry,
+        effective_budget: slim.effective_budget,
+        admitting: slim.admitting,
+        worker_flags: slim.worker_flags,
+        controller_flags: slim.controller_flags,
+        local_control: slim.local_control,
+    })
+}
 
 fn machine_from(row: &Row<'_>) -> Result<MachineRow> {
     Ok(MachineRow {
@@ -73,7 +185,7 @@ fn machine_from(row: &Row<'_>) -> Result<MachineRow> {
 pub(crate) fn load(c: &Ctx<'_>, machine: &MachineId) -> Result<MachineRow> {
     opt_row(
         c.conn,
-        &format!("SELECT {MACHINE_COLUMNS} FROM machines WHERE id = ?1"),
+        &format!("SELECT {MACHINE_COLUMNS} {MACHINE_FROM} WHERE m.id = ?1"),
         params![machine.as_str()],
         machine_from,
     )?
@@ -83,7 +195,7 @@ pub(crate) fn load(c: &Ctx<'_>, machine: &MachineId) -> Result<MachineRow> {
 pub(crate) fn guests(c: &Ctx<'_>, host: &MachineId) -> Result<Vec<MachineId>> {
     all_rows(
         c.conn,
-        "SELECT id FROM machines WHERE json_extract(policy,'$.physical_host')=?1",
+        "SELECT id FROM machines WHERE physical_host = ?1",
         params![host.as_str()],
         |r| id(r, 0),
     )
@@ -200,70 +312,99 @@ fn status(c: &Ctx<'_>, row: MachineRow) -> Result<MachineStatus> {
     Ok(assemble_status(c, row, held))
 }
 
-fn statuses_filtered(c: &Ctx<'_>, ready_only: bool) -> Result<Vec<MachineStatus>> {
+fn statuses_and_held_cached(
+    c: &Ctx<'_>,
+    ready_only: bool,
+    static_cache: &StaticCache,
+    collect_summaries: bool,
+) -> Result<(Vec<MachineStatus>, Vec<HeldAttemptSummary>)> {
     let sql = if ready_only {
         format!(
-            "SELECT {MACHINE_COLUMNS} FROM machines WHERE lifecycle = 'ready' ORDER BY enrolled_at, id"
+            "SELECT {MACHINE_SLIM_COLUMNS} {MACHINE_FROM} WHERE m.lifecycle = 'ready' ORDER BY m.enrolled_at, m.id"
         )
     } else {
-        format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY enrolled_at, id")
+        format!("SELECT {MACHINE_SLIM_COLUMNS} {MACHINE_FROM} ORDER BY m.enrolled_at, m.id")
     };
-    let rows = all_rows(c.conn, &sql, params![], machine_from)?;
-    if rows.is_empty() {
-        return Ok(Vec::new());
+    let slim_rows = all_rows(c.conn, &sql, params![], slim_machine_from)?;
+    let mut rows = Vec::with_capacity(slim_rows.len());
+    for slim in slim_rows {
+        rows.push(hydrate_slim(c, slim, static_cache)?);
     }
 
-    // Load all held attempts across the fleet in one joined query (no M+A N+1).
+    // Load all held attempts across the fleet in one joined query (no M+A N+1
+    // and no second query for `scheduler_snapshot` summaries).
     let mut by_machine: HashMap<MachineId, MachineHeld> = HashMap::new();
-    let attempt_rows = all_rows(
-        c.conn,
-        "SELECT a.machine_id, a.id, a.job_id, p.name, j.recipe, a.phase, a.cleanup, a.reserved, a.uncertain, a.started_at
-         FROM attempts a
-         CROSS JOIN jobs j ON j.id = a.job_id
-         JOIN projects p ON p.id = j.project_id
-         WHERE a.held = 1
-         ORDER BY a.offered_at, a.id",
-        params![],
-        |r| {
-            let machine_id: MachineId = id(r, 0)?;
-            let reserved: ResourceVector = json(r, 7)?;
-            let cleanup: CleanupState = enumeration(r, 6)?;
-            Ok((
-                machine_id,
-                ActiveAttemptView {
-                    attempt_id: id(r, 1)?,
-                    job_id: id(r, 2)?,
-                    project_name: text(r, 3)?,
-                    recipe: text(r, 4)?,
-                    phase: enumeration(r, 5)?,
-                    reserved,
-                    uncertain: flag(r, 8)?,
-                    started_at: opt_time(r, 9)?,
-                },
-                cleanup == CleanupState::Quarantined,
-            ))
-        },
-    )?;
-    for (machine_id, view, is_quarantined) in attempt_rows {
-        let entry = by_machine.entry(machine_id).or_default();
-        if is_quarantined {
-            entry.has_quarantined = true;
+    let mut summaries = Vec::new();
+    if !rows.is_empty() || collect_summaries {
+        let attempt_rows = all_rows(
+            c.conn,
+            "SELECT a.machine_id, a.id, a.job_id, p.name, j.recipe, a.phase, a.cleanup,
+                    a.reserved, a.uncertain, a.started_at,
+                    j.project_id, j.session_id, j.priority
+             FROM attempts a
+             CROSS JOIN jobs j ON j.id = a.job_id
+             JOIN projects p ON p.id = j.project_id
+             WHERE a.held = 1
+             ORDER BY a.offered_at, a.id",
+            params![],
+            |r| {
+                let machine_id: MachineId = id(r, 0)?;
+                let attempt_id = id(r, 1)?;
+                let job_id: bella_core::ids::JobId = id(r, 2)?;
+                let phase = enumeration(r, 5)?;
+                let cleanup: CleanupState = enumeration(r, 6)?;
+                let reserved: ResourceVector = json(r, 7)?;
+                let summary = if collect_summaries {
+                    Some(HeldAttemptSummary {
+                        machine_id: machine_id.clone(),
+                        job_id: job_id.clone(),
+                        project_id: id(r, 10)?,
+                        session_id: opt_id(r, 11)?,
+                        priority: enumeration(r, 12)?,
+                        phase,
+                        reserved: reserved.clone(),
+                    })
+                } else {
+                    None
+                };
+                Ok((
+                    machine_id,
+                    ActiveAttemptView {
+                        attempt_id,
+                        job_id,
+                        project_name: text(r, 3)?,
+                        recipe: text(r, 4)?,
+                        phase,
+                        reserved,
+                        uncertain: flag(r, 8)?,
+                        started_at: opt_time(r, 9)?,
+                    },
+                    cleanup == CleanupState::Quarantined,
+                    summary,
+                ))
+            },
+        )?;
+        for (machine_id, view, is_quarantined, summary) in attempt_rows {
+            if let Some(summary) = summary {
+                summaries.push(summary);
+            }
+            let entry = by_machine.entry(machine_id).or_default();
+            if is_quarantined {
+                entry.has_quarantined = true;
+            }
+            entry.reserved.add_assign_saturating(&view.reserved);
+            entry.active.push(view);
         }
-        entry.reserved.add_assign_saturating(&view.reserved);
-        entry.active.push(view);
     }
 
-    Ok(rows
+    let statuses = rows
         .into_iter()
         .map(|row| {
             let held = by_machine.remove(&row.id).unwrap_or_default();
             assemble_status(c, row, held)
         })
-        .collect())
-}
-
-fn statuses(c: &Ctx<'_>) -> Result<Vec<MachineStatus>> {
-    statuses_filtered(c, false)
+        .collect();
+    Ok((statuses, summaries))
 }
 
 /// A display name no other live machine uses, derived from `wanted`.
@@ -297,22 +438,38 @@ pub(crate) fn enroll(c: &Ctx<'_>, new: &NewMachine<'_>) -> Result<EnrolledMachin
     let policy = MachinePolicy::defaults_for(new.profile);
     let mut inventory = new.inventory.clone();
     inventory.revision = inventory.revision.max(1);
+    let inv_json = to_json(&inventory)?;
+    let inv_digest = Digest::of_bytes(inv_json.as_bytes());
+    let pol_json = to_json(&policy)?;
+    let lc_json = to_json(&LocalControl::default())?;
     exec(
         c.conn,
         "INSERT INTO machines
-             (id, name, token_hash, lifecycle, inventory, policy, boot_id, local_control, enrolled_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, name, token_hash, lifecycle, inventory, inventory_digest, policy,
+              physical_host, policy_revision, boot_id, local_control, enrolled_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             machine_id.as_str(),
             name,
             new.token_hash,
             enum_text(&MachineLifecycle::Ready)?,
-            to_json(&inventory)?,
-            to_json(&policy)?,
+            inv_json,
+            inv_digest.as_str(),
+            pol_json,
+            policy.physical_host.as_ref().map(MachineId::as_str),
+            int(policy.revision)?,
             new.boot_id.as_str(),
-            to_json(&LocalControl::default())?,
+            lc_json,
             ms(c.now)
         ],
+    )?;
+    exec(
+        c.conn,
+        "INSERT INTO machine_runtime
+             (machine_id, heartbeat_seq, last_seen_at, telemetry, effective_budget,
+              admitting, worker_flags, local_control)
+         VALUES (?1, 0, NULL, NULL, NULL, 0, '[]', ?2)",
+        params![machine_id.as_str(), lc_json],
     )?;
     emit(
         c,
@@ -399,6 +556,11 @@ fn end_lifecycle(
          WHERE id = ?3",
         params![enum_text(&to)?, ms(c.now), machine.as_str()],
     )?;
+    exec(
+        c.conn,
+        "UPDATE machine_runtime SET admitting = 0 WHERE machine_id = ?1",
+        params![machine.as_str()],
+    )?;
     emit(
         c,
         EntityKind::Machine,
@@ -410,12 +572,91 @@ fn end_lifecycle(
     Ok(true)
 }
 
+fn update_inventory_in_tx(
+    c: &Ctx<'_>,
+    machine: &MachineId,
+    inventory: &Inventory,
+) -> Result<(u64, bool)> {
+    let row = load(c, machine)?;
+    let mut incoming = inventory.clone();
+    incoming.revision = row.inventory.revision;
+    if incoming == row.inventory {
+        return Ok((row.inventory.revision, false));
+    }
+    incoming.revision = row.inventory.revision + 1;
+    let inv_json = to_json(&incoming)?;
+    let inv_digest = Digest::of_bytes(inv_json.as_bytes());
+    exec(
+        c.conn,
+        "UPDATE machines SET inventory = ?1, inventory_digest = ?2 WHERE id = ?3",
+        params![inv_json, inv_digest.as_str(), machine.as_str()],
+    )?;
+    emit(
+        c,
+        EntityKind::Machine,
+        machine.as_str(),
+        None,
+        "machine.inventory_changed",
+        json!({ "revision": incoming.revision }),
+    )?;
+    Ok((incoming.revision, true))
+}
+
+fn machine_connected_in_tx(
+    c: &Ctx<'_>,
+    machine: &MachineId,
+    connection_generation: u64,
+) -> Result<()> {
+    let row = load(c, machine)?;
+    if !row.is_live() {
+        return Err(LedgerError::Unauthorized(format!(
+            "machine {machine} is no longer enrolled"
+        )));
+    }
+    if connection_generation < row.connection_generation {
+        return Err(LedgerError::StaleConnection {
+            machine: machine.clone(),
+            got: connection_generation,
+            current: row.connection_generation,
+        });
+    }
+    exec(
+        c.conn,
+        "UPDATE machines SET connected = 1, connection_generation = ?1, reconciled_epoch = NULL
+         WHERE id = ?2",
+        params![int(connection_generation)?, machine.as_str()],
+    )?;
+    exec(
+        c.conn,
+        "UPDATE machine_runtime SET heartbeat_seq = 0, last_seen_at = ?1 WHERE machine_id = ?2",
+        params![ms(c.now), machine.as_str()],
+    )?;
+    // A new control connection starts a new observation window.
+    exec(
+        c.conn,
+        "UPDATE attempts SET measured_cpu_milli=NULL, usage_sample_at=NULL,
+         usage_sent_at=NULL, attempt_contact_at=NULL, observation_resumed_at=?2 WHERE machine_id=?1 AND held=1",
+        params![machine.as_str(), ms(c.now)],
+    )?;
+    emit(
+        c,
+        EntityKind::Machine,
+        machine.as_str(),
+        None,
+        "machine.connected",
+        json!({ "connection_generation": connection_generation }),
+    )?;
+    Ok(())
+}
+
 impl Ledger {
     /// Enroll a machine: a new [`MachineId`], the starting policy for its
     /// profile and lifecycle `Ready`. The machine is offered nothing until
     /// it connects and reconciles.
     pub fn enroll_machine(&self, new: &NewMachine<'_>) -> Result<EnrolledMachine> {
-        self.write(|c| enroll(c, new))
+        let enrolled = self.write(|c| enroll(c, new))?;
+        self.bump_auth_generation();
+        Ok(enrolled)
     }
 
     /// Consume a pairing code and enroll the machine with the code's
@@ -429,7 +670,7 @@ impl Ledger {
         boot_id: &BootId,
         inventory: &Inventory,
     ) -> Result<EnrolledMachine> {
-        self.write(|c| {
+        let enrolled = self.write(|c| {
             let profile = consume_pairing_code(c, code_hash)?;
             let new = NewMachine {
                 name,
@@ -439,7 +680,9 @@ impl Ledger {
                 profile,
             };
             enroll(c, &new)
-        })
+        })?;
+        self.bump_auth_generation();
+        Ok(enrolled)
     }
 
     /// Store a machine's inventory. The stored revision increases by one
@@ -447,29 +690,47 @@ impl Ledger {
     /// otherwise; the revision in `inventory` is ignored. Returns the
     /// stored revision.
     pub fn update_inventory(&self, machine: &MachineId, inventory: &Inventory) -> Result<u64> {
-        self.write(|c| {
-            let row = load(c, machine)?;
-            let mut incoming = inventory.clone();
-            incoming.revision = row.inventory.revision;
-            if incoming == row.inventory {
-                return Ok(row.inventory.revision);
-            }
-            incoming.revision = row.inventory.revision + 1;
-            exec(
-                c.conn,
-                "UPDATE machines SET inventory = ?1 WHERE id = ?2",
-                params![to_json(&incoming)?, machine.as_str()],
-            )?;
-            emit(
-                c,
-                EntityKind::Machine,
-                machine.as_str(),
-                None,
-                "machine.inventory_changed",
-                json!({ "revision": incoming.revision }),
-            )?;
-            Ok(incoming.revision)
-        })
+        let (revision, changed) = self.write(|c| update_inventory_in_tx(c, machine, inventory))?;
+        if changed {
+            self.finished_jobs_version.fetch_add(1, Ordering::Release);
+        }
+        Ok(revision)
+    }
+
+    /// Atomically connect a worker, update its inventory, reconcile reported
+    /// attempts, clear `Stale`/`Unreachable`, and return its current policy
+    /// in a single durable transaction (1 fsync instead of 5).
+    pub fn worker_handshake(
+        &self,
+        machine: &MachineId,
+        connection_generation: u64,
+        boot_id: &BootId,
+        inventory: &Inventory,
+        reports: &[AttemptReport],
+    ) -> Result<WorkerHandshakeResult> {
+        let (result, inv_changed) = self.write(|c| {
+            machine_connected_in_tx(c, machine, connection_generation)?;
+            let (inventory_revision, inv_changed) = update_inventory_in_tx(c, machine, inventory)?;
+            let verdicts = crate::reconcile::reconcile(c, machine, boot_id, reports)?;
+            let stale_cleared = set_condition(c, machine, AvailabilityFlag::Stale, false)?;
+            let unreachable_cleared =
+                set_condition(c, machine, AvailabilityFlag::Unreachable, false)?;
+            let policy = load(c, machine)?.policy;
+            Ok((
+                WorkerHandshakeResult {
+                    inventory_revision,
+                    verdicts,
+                    policy,
+                    stale_cleared,
+                    unreachable_cleared,
+                },
+                inv_changed,
+            ))
+        })?;
+        if inv_changed {
+            self.finished_jobs_version.fetch_add(1, Ordering::Release);
+        }
+        Ok(result)
     }
 
     /// Replace a machine's policy. `actor` must be an administrator; the
@@ -559,8 +820,14 @@ impl Ledger {
             next.revision = row.policy.revision + 1;
             exec(
                 c.conn,
-                "UPDATE machines SET policy = ?1 WHERE id = ?2",
-                params![to_json(&next)?, machine.as_str()],
+                "UPDATE machines SET policy = ?1, physical_host = ?2, policy_revision = ?3
+                 WHERE id = ?4",
+                params![
+                    to_json(&next)?,
+                    next.physical_host.as_ref().map(MachineId::as_str),
+                    int(next.revision)?,
+                    machine.as_str()
+                ],
             )?;
             emit(
                 c,
@@ -575,7 +842,7 @@ impl Ledger {
     }
 
     pub fn machine_policy(&self, machine: &MachineId) -> Result<MachinePolicy> {
-        self.read(|c| Ok(load(c, machine)?.policy))
+        self.read_single(|c| Ok(load(c, machine)?.policy))
     }
 
     /// Change a machine's display name. A name used by another live machine
@@ -619,44 +886,7 @@ impl Ledger {
     /// is refused. The machine still has to reconcile before it is offered
     /// work.
     pub fn machine_connected(&self, machine: &MachineId, connection_generation: u64) -> Result<()> {
-        self.write(|c| {
-            let row = load(c, machine)?;
-            if !row.is_live() {
-                return Err(LedgerError::Unauthorized(format!(
-                    "machine {machine} is no longer enrolled"
-                )));
-            }
-            if connection_generation < row.connection_generation {
-                return Err(LedgerError::StaleConnection {
-                    machine: machine.clone(),
-                    got: connection_generation,
-                    current: row.connection_generation,
-                });
-            }
-            exec(
-                c.conn,
-                "UPDATE machines SET connected = 1, connection_generation = ?1, heartbeat_seq = 0,
-                        reconciled_epoch = NULL, last_seen_at = ?2
-                 WHERE id = ?3",
-                params![int(connection_generation)?, ms(c.now), machine.as_str()],
-            )?;
-            // A new control connection starts a new observation window.
-            exec(
-                c.conn,
-                "UPDATE attempts SET measured_cpu_milli=NULL, usage_sample_at=NULL,
-                 usage_sent_at=NULL, attempt_contact_at=NULL, observation_resumed_at=?2 WHERE machine_id=?1 AND held=1",
-                params![machine.as_str(), ms(c.now)],
-            )?;
-            emit(
-                c,
-                EntityKind::Machine,
-                machine.as_str(),
-                None,
-                "machine.connected",
-                json!({ "connection_generation": connection_generation }),
-            )?;
-            Ok(())
-        })
+        self.write(|c| machine_connected_in_tx(c, machine, connection_generation))
     }
 
     /// Record that connection `connection_generation` closed. Returns
@@ -675,8 +905,13 @@ impl Ledger {
             }
             exec(
                 c.conn,
-                "UPDATE machines SET connected = 0, reconciled_epoch = NULL, admitting = 0
+                "UPDATE machines SET connected = 0, reconciled_epoch = NULL
                  WHERE id = ?1",
+                params![machine.as_str()],
+            )?;
+            exec(
+                c.conn,
+                "UPDATE machine_runtime SET admitting = 0 WHERE machine_id = ?1",
                 params![machine.as_str()],
             )?;
             emit(
@@ -701,13 +936,14 @@ impl Ledger {
         // power cut costs nothing, so its commit does not wait for the disk.
         self.write_relaxed(|c| {
             let machine = &heartbeat.machine_id;
-            // Read only the columns heartbeat processing inspects (skips inventory/telemetry/budget/policy JSON).
+            // Read only slim runtime/policy metadata (skips 5-25 KB inventory & policy JSON).
             let hb_row = opt_row(
                 c.conn,
-                "SELECT lifecycle, connection_generation, boot_id, heartbeat_seq,
-                        reconciled_epoch, json_extract(policy, '$.revision'),
-                        worker_flags, local_control
-                 FROM machines WHERE id = ?1",
+                "SELECT m.lifecycle, m.connection_generation, m.boot_id, r.heartbeat_seq,
+                        m.reconciled_epoch, m.policy_revision,
+                        r.worker_flags, r.local_control
+                 FROM machines m JOIN machine_runtime r ON r.machine_id = m.id
+                 WHERE m.id = ?1",
                 params![machine.as_str()],
                 |r| {
                     Ok((
@@ -716,7 +952,7 @@ impl Ledger {
                         opt_id::<BootId, _>(r, 2)?,
                         uint(r, 3)?,
                         opt_uint(r, 4)?,
-                        opt_uint(r, 5)?.unwrap_or(0),
+                        uint(r, 5)?,
                         json::<Vec<AvailabilityFlag>, _>(r, 6)?,
                         json::<LocalControl, _>(r, 7)?,
                     ))
@@ -752,14 +988,15 @@ impl Ledger {
             flags.sort();
             flags.dedup();
 
+            // Write ONLY the slim `machine_runtime` row so heartbeats never rewrite
+            // 5-25 KB `inventory`/`policy` blobs in `machines` into the WAL.
             exec(
                 c.conn,
-                "UPDATE machines SET connection_generation = ?1, heartbeat_seq = ?2,
-                        last_seen_at = ?3, telemetry = ?4, effective_budget = ?5, admitting = ?6,
-                        worker_flags = ?7, local_control = ?8
-                 WHERE id = ?9",
+                "UPDATE machine_runtime SET heartbeat_seq = ?1,
+                        last_seen_at = ?2, telemetry = ?3, effective_budget = ?4, admitting = ?5,
+                        worker_flags = ?6, local_control = ?7
+                 WHERE machine_id = ?8",
                 params![
-                    int(heartbeat.connection_generation)?,
                     int(heartbeat.seq)?,
                     ms(c.now),
                     to_json(&heartbeat.telemetry)?,
@@ -770,6 +1007,13 @@ impl Ledger {
                     machine.as_str()
                 ],
             )?;
+            if new_connection {
+                exec(
+                    c.conn,
+                    "UPDATE machines SET connection_generation = ?1 WHERE id = ?2",
+                    params![int(heartbeat.connection_generation)?, machine.as_str()],
+                )?;
+            }
             let valid_sample =
                 !boot_changed && !regressed && !new_connection && reconciled_epoch == Some(c.epoch);
             for report in &heartbeat.attempts {
@@ -794,11 +1038,12 @@ impl Ledger {
                              WHEN ?9 = usage_sent_at THEN measured_cpu_milli
                              WHEN (?9 - usage_sent_at) BETWEEN 1000 AND 30000
                                AND (?7 - usage_sample_at) BETWEEN 0 AND 30000
-                               AND ?8 >= json_extract(usage, '$.cpu_time_ms')
-                             THEN CAST((?8 - json_extract(usage, '$.cpu_time_ms')) * 1000.0
+                               AND ?8 >= cpu_time_ms
+                             THEN CAST((?8 - cpu_time_ms) * 1000.0
                                    / (?9 - usage_sent_at) AS INTEGER) END,
                            usage_sample_at = CASE WHEN ?9 = usage_sent_at THEN usage_sample_at ELSE ?7 END,
                            usage_sent_at = ?9,
+                           cpu_time_ms = ?8,
                            usage = ?6
                          WHERE id = ?1 AND machine_id = ?2 AND generation = ?3 AND held = 1",
                         params![
@@ -925,7 +1170,11 @@ impl Ledger {
 
     /// Every machine's status, in enrollment order.
     pub fn machine_statuses(&self) -> Result<Vec<MachineStatus>> {
-        self.read(statuses)
+        self.read(|c| {
+            let (statuses, _) =
+                statuses_and_held_cached(c, false, &self.machine_static_cache, false)?;
+            Ok(statuses)
+        })
     }
 
     /// Lightweight projection of all live machines for periodic liveness sweeps,
@@ -934,10 +1183,10 @@ impl Ledger {
         self.read_single(|c| {
             all_rows(
                 c.conn,
-                "SELECT m.id, m.lifecycle, m.connected, m.last_seen_at,
-                        m.worker_flags, m.controller_flags,
+                "SELECT m.id, m.lifecycle, m.connected, r.last_seen_at,
+                        r.worker_flags, m.controller_flags,
                         EXISTS(SELECT 1 FROM attempts a WHERE a.machine_id = m.id AND a.held = 1)
-                 FROM machines m
+                 FROM machines m JOIN machine_runtime r ON r.machine_id = m.id
                  WHERE m.lifecycle NOT IN ('retired', 'revoked')
                  ORDER BY m.enrolled_at, m.id",
                 params![],
@@ -964,7 +1213,7 @@ impl Ledger {
 
     /// Load every persisted per-machine adaptive load state.
     pub fn load_machine_adaptations(&self) -> Result<Vec<AdaptiveRecord>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 "SELECT machine_id, cpu_scale_bps, clean_runs, distress_events,
@@ -1036,26 +1285,8 @@ impl Ledger {
     /// inspect queued jobs.
     pub fn scheduler_snapshot(&self, queue_limit: Option<u32>) -> Result<SchedulerSnapshot> {
         self.read(|c| {
-            let machines = statuses_filtered(c, true)?;
-            let held_attempts = all_rows(
-                c.conn,
-                "SELECT a.machine_id, a.job_id, j.project_id, j.session_id, j.priority, a.phase, a.reserved
-                 FROM attempts a
-                 CROSS JOIN jobs j ON j.id = a.job_id
-                 WHERE a.held = 1",
-                params![],
-                |r| {
-                    Ok(HeldAttemptSummary {
-                        machine_id: id(r, 0)?,
-                        job_id: id(r, 1)?,
-                        project_id: id(r, 2)?,
-                        session_id: opt_id(r, 3)?,
-                        priority: enumeration(r, 4)?,
-                        phase: enumeration(r, 5)?,
-                        reserved: json(r, 6)?,
-                    })
-                },
-            )?;
+            let (machines, held_attempts) =
+                statuses_and_held_cached(c, true, &self.machine_static_cache, true)?;
             let projects = projects::list(c)?;
             let live_environments = environments::live_counts_by_project(c)?;
             let queued = match queue_limit {
@@ -1078,6 +1309,7 @@ impl Ledger {
     }
 }
 
-pub(crate) fn views(c: &Ctx<'_>) -> Result<Vec<MachineView>> {
-    Ok(statuses(c)?.into_iter().map(|status| status.view).collect())
+pub(crate) fn views_cached(c: &Ctx<'_>, static_cache: &StaticCache) -> Result<Vec<MachineView>> {
+    let (statuses, _) = statuses_and_held_cached(c, false, static_cache, false)?;
+    Ok(statuses.into_iter().map(|status| status.view).collect())
 }

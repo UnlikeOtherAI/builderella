@@ -843,7 +843,7 @@ impl<'a> Run<'a> {
         needed.push(digest.clone());
         self.core.cache.pin(self.id(), needed);
 
-        let case_sensitive = bella_materialize::is_case_sensitive(&self.workspace).unwrap_or(true);
+        let case_sensitive = self.core.work_root_case_sensitive();
         if let Err(problems) =
             bella_materialize::check_platform(&manifest, self.core.os(), case_sensitive)
         {
@@ -1123,7 +1123,15 @@ impl<'a> Run<'a> {
             .map_or(0, |logs| logs.step_output_bytes(step))
     }
 
-    fn sample_scope_cpu_ms(&self, blocking: bool) -> Option<u64> {
+    fn sample_scope_cpu_ms(&self, blocking: bool, max_age: Duration) -> Option<u64> {
+        if !blocking {
+            let (cached_cpu, sampled_at) = self.handle.cached_cpu_time_ms();
+            if let Some(at) = sampled_at
+                && self.core.clock.now().since(at) <= max_age
+            {
+                return Some(cached_cpu);
+            }
+        }
         let guard = if blocking {
             self.handle
                 .scope
@@ -1186,9 +1194,12 @@ impl<'a> Run<'a> {
 
         let mut last_activity = started;
         let mut last_output_bytes = self.step_output_bytes(name);
-        let mut last_sample = self.sample_scope_cpu_ms(false).map(|cpu| (started, cpu));
+        let mut last_sample = self
+            .sample_scope_cpu_ms(false, sample_every)
+            .map(|cpu| (started, cpu));
         let mut next_sample = started + sample_every;
         let mut recent_cpu_milli: u64 = 0;
+        let steady_poll = poll.max(Duration::from_millis(100));
         loop {
             match child.try_wait() {
                 Ok(Some(exit)) => return End::Exit(exit),
@@ -1207,7 +1218,7 @@ impl<'a> Run<'a> {
             let looks_idle = now >= last_activity + idle_limit;
             if now >= next_sample || looks_idle {
                 next_sample = now + sample_every;
-                if let Some(cpu_ms) = self.sample_scope_cpu_ms(looks_idle) {
+                if let Some(cpu_ms) = self.sample_scope_cpu_ms(looks_idle, sample_every) {
                     if let Some((at, before)) = last_sample {
                         let elapsed_ms = now.saturating_duration_since(at).as_millis() as u64;
                         let used_ms = cpu_ms.saturating_sub(before);
@@ -1259,7 +1270,16 @@ impl<'a> Run<'a> {
                     );
                 }
             }
-            self.handle.sleep(poll);
+            // Fast poll for short steps, then relax to 100 ms once steady;
+            // `handle.sleep` wakes immediately on stop/cancel.
+            let sleep_for = if poll < steady_poll
+                && now.saturating_duration_since(started) >= Duration::from_secs(2)
+            {
+                steady_poll
+            } else {
+                poll
+            };
+            self.handle.sleep(sleep_for);
         }
     }
 
@@ -1523,8 +1543,9 @@ impl<'a> Run<'a> {
 
     // ------------------------------------------------------------- collect
 
-    /// Upload the declared outputs, then announce each one. An upload that
-    /// fails is noted in the log and changes nothing else.
+    /// Upload the declared outputs concurrently, then announce each one in
+    /// batched journal transactions. An upload that fails is noted in the log
+    /// and changes nothing else.
     fn collect(&mut self) {
         if self
             .set_state(LocalAttemptState::Collecting, AttemptEvent::Collecting)
@@ -1533,8 +1554,12 @@ impl<'a> Run<'a> {
             return;
         }
         let outputs = self.offer.spec.outputs.clone();
-        let mut used = 0u64;
-        let mut uploaded: BTreeMap<String, (Digest, u64)> = BTreeMap::new();
+        let mut planned_used = 0u64;
+        // Unique files to upload (indexed by order of first discovery), plus
+        // the deterministic list of `(kind, rel, upload_idx)` announcements.
+        let mut unique_files: Vec<(String, PathBuf)> = Vec::new();
+        let mut by_rel: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut announcements: Vec<(ArtifactKind, String, usize)> = Vec::new();
         let kinds = [
             (ArtifactKind::Artifact, &outputs.artifacts),
             (ArtifactKind::TestReport, &outputs.test_reports),
@@ -1557,50 +1582,118 @@ impl<'a> Run<'a> {
                 );
             }
             for file in found {
-                if self.stopped() {
-                    return;
+                if let Some(&idx) = by_rel.get(&file.rel) {
+                    announcements.push((kind, file.rel, idx));
+                    continue;
                 }
-                let known = uploaded.get(&file.rel).cloned();
-                let (digest, size) = match known {
-                    Some(known) => known,
-                    None => {
-                        if used.saturating_add(file.size) > outputs.max_artifact_bytes {
-                            self.note(
-                                SYSTEM_STEP,
-                                &format!(
-                                    "`{}` ({} bytes) was not collected: the attempt's artifact allowance of {} bytes would be exceeded",
-                                    file.rel, file.size, outputs.max_artifact_bytes
-                                ),
-                            );
-                            continue;
-                        }
-                        match upload(self.core, &file.path) {
-                            Ok(stored) => {
-                                used = used.saturating_add(stored.1);
-                                uploaded.insert(file.rel.clone(), stored.clone());
-                                stored
-                            }
-                            Err(error) => {
-                                self.note(
-                                    SYSTEM_STEP,
-                                    &format!("`{}` could not be uploaded: {error}", file.rel),
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                };
-                // Announced only now that the object is in the store.
-                let _ = self.core.emit(
-                    &self.attempt,
-                    AttemptEvent::ArtifactPublished {
-                        path: file.rel,
-                        kind,
-                        digest,
-                        size,
-                    },
-                );
+                if planned_used.saturating_add(file.size) > outputs.max_artifact_bytes {
+                    self.note(
+                        SYSTEM_STEP,
+                        &format!(
+                            "`{}` ({} bytes) was not collected: the attempt's artifact allowance of {} bytes would be exceeded",
+                            file.rel, file.size, outputs.max_artifact_bytes
+                        ),
+                    );
+                    continue;
+                }
+                planned_used = planned_used.saturating_add(file.size);
+                let idx = unique_files.len();
+                by_rel.insert(file.rel.clone(), idx);
+                unique_files.push((file.rel.clone(), file.path));
+                announcements.push((kind, file.rel, idx));
             }
+        }
+        if unique_files.is_empty() {
+            return;
+        }
+
+        // Upload unique files concurrently (up to 8 in flight).
+        type UploadResult = Result<(Digest, u64), String>;
+        let results: Vec<Option<UploadResult>> = if unique_files.len() == 1 {
+            if self.stopped() {
+                return;
+            }
+            vec![Some(upload(self.core, &unique_files[0].1))]
+        } else {
+            use std::sync::Mutex;
+            use std::sync::atomic::AtomicUsize;
+            let concurrency = unique_files.len().min(8);
+            let next = AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<UploadResult>>> =
+                (0..unique_files.len()).map(|_| Mutex::new(None)).collect();
+            let core = self.core;
+            let handle = self.handle;
+            let files_ref = &unique_files;
+            std::thread::scope(|scope| {
+                for _ in 0..concurrency {
+                    let next = &next;
+                    let slots = &slots;
+                    scope.spawn(move || {
+                        loop {
+                            if handle.stop_reason().is_some() {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= files_ref.len() {
+                                break;
+                            }
+                            let res = upload(core, &files_ref[idx].1);
+                            if let Ok(mut guard) = slots[idx].lock() {
+                                *guard = Some(res);
+                            }
+                        }
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|slot| slot.into_inner().ok().flatten())
+                .collect()
+        };
+
+        // Report upload failures once per unique file, then journal all
+        // successful announcements in batched transactions.
+        let mut stored_by_idx: Vec<Option<(Digest, u64)>> = vec![None; unique_files.len()];
+        for (idx, ((rel, _), res)) in unique_files.iter().zip(results).enumerate() {
+            match res {
+                Some(Ok(stored)) => stored_by_idx[idx] = Some(stored),
+                Some(Err(error)) => {
+                    self.note(
+                        SYSTEM_STEP,
+                        &format!("`{rel}` could not be uploaded: {error}"),
+                    );
+                }
+                None => {}
+            }
+        }
+        if self.stopped() {
+            return;
+        }
+        let mut events: Vec<AttemptEvent> = Vec::with_capacity(announcements.len());
+        for (kind, rel, idx) in announcements {
+            if let Some((digest, size)) = &stored_by_idx[idx] {
+                events.push(AttemptEvent::ArtifactPublished {
+                    path: rel,
+                    kind,
+                    digest: digest.clone(),
+                    size: *size,
+                });
+            }
+        }
+        // Announced only now that the objects are in the store, batched to
+        // avoid one journal fsync per artifact.
+        for chunk in events.chunks(64) {
+            if self.stopped() {
+                return;
+            }
+            let attempt = &self.attempt;
+            let _ = self.core.tx(|tx| {
+                for event in chunk {
+                    tx.append_event(attempt, event.clone())?;
+                }
+                Ok(())
+            });
+            self.core.events_pending(&attempt.attempt_id);
         }
     }
 

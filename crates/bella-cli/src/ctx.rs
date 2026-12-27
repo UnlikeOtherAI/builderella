@@ -72,18 +72,86 @@ impl Ctx {
     }
 }
 
-/// A multi-threaded runtime for the commands that run async code. It is
-/// only ever entered through `block_on`, so code outside that call is not on
-/// a runtime thread and may use the blocking client.
+/// A single-threaded runtime for short-lived client commands (`wait`, `logs`,
+/// `worker enroll`, `advisor`). Spawns zero background Tokio worker threads so
+/// commands like `bella wait` stay at minimal RSS and thread count.
 pub fn runtime() -> CliResult<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .thread_name("bella")
         .build()
         .map_err(|error| CliError::local(format!("could not start the async runtime: {error}")))
 }
 
+/// Compact runtime for the worker daemon: one dedicated async I/O thread for
+/// the WebSocket and HTTP/2 object transfers plus a bounded blocking pool that
+/// reclaims idle threads promptly.
+#[cfg(feature = "worker")]
+pub fn worker_runtime() -> CliResult<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(8)
+        .thread_keep_alive(std::time::Duration::from_secs(10))
+        .thread_stack_size(512 * 1024)
+        .enable_all()
+        .thread_name("bella-worker")
+        .build()
+        .map_err(|error| CliError::local(format!("could not start the worker runtime: {error}")))
+}
+
+/// Bounded multi-threaded runtime for the central controller.
+#[cfg(feature = "controller")]
+pub fn controller_runtime() -> CliResult<tokio::runtime::Runtime> {
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(32)
+        .thread_keep_alive(std::time::Duration::from_secs(15))
+        .enable_all()
+        .thread_name("bella-ctrl")
+        .build()
+        .map_err(|error| {
+            CliError::local(format!("could not start the controller runtime: {error}"))
+        })
+}
+
+/// Local host name without requiring `bella-probe` in slim client-only builds.
+pub fn hostname() -> String {
+    #[cfg(feature = "worker")]
+    {
+        bella_probe::hostname()
+    }
+    #[cfg(not(feature = "worker"))]
+    {
+        for var in ["HOSTNAME", "COMPUTERNAME"] {
+            if let Ok(name) = std::env::var(var) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Ok(output) = std::process::Command::new("hostname").output()
+            && output.status.success()
+        {
+            let name = String::from_utf8_lossy(&output.stdout);
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        "unknown".to_string()
+    }
+}
+
 /// Completes on Ctrl-C, and on Unix also on `SIGTERM`.
+#[cfg(any(feature = "controller", feature = "worker"))]
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {

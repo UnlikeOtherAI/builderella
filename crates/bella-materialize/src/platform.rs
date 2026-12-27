@@ -2,7 +2,8 @@
 
 use bella_core::platform::Os;
 use bella_core::snapshot::{Entry, Manifest, collision_key, windows_incompatibility};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use unicode_normalization::UnicodeNormalization;
 
@@ -265,13 +266,44 @@ pub(crate) fn name_and_length_problems(
 
 /// One name at one directory level, as first seen.
 #[derive(Default)]
-struct Folded {
+struct Folded<'a> {
+    parent: usize,
     /// The first spelling seen for this name.
-    spelling: String,
+    spelling: &'a str,
     /// Other spellings already reported.
-    reported: BTreeSet<String>,
+    reported: BTreeSet<&'a str>,
     /// Folded child name to its index in the arena.
-    children: BTreeMap<String, usize>,
+    children: HashMap<Cow<'a, str>, usize>,
+}
+
+fn fold_case_insensitive<'a>(name: &'a str) -> Cow<'a, str> {
+    if name.is_ascii() {
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        }
+    } else {
+        Cow::Owned(collision_key(name))
+    }
+}
+
+fn fold_nfc<'a>(name: &'a str) -> Cow<'a, str> {
+    if name.is_ascii() {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.nfc().collect())
+    }
+}
+
+fn arena_first_path(arena: &[Folded<'_>], mut node: usize) -> String {
+    let mut parts = Vec::new();
+    while node != 0 {
+        parts.push(arena[node].spelling);
+        node = arena[node].parent;
+    }
+    parts.reverse();
+    parts.join("/")
 }
 
 /// Pairs of paths, implied directories and mounts included, that are one
@@ -287,16 +319,17 @@ pub(crate) fn collision_problems(
     os: Os,
     case_sensitive: bool,
 ) -> Vec<Incompatibility> {
-    let fold: fn(&str) -> String = if !case_sensitive {
-        collision_key
+    let fold: for<'a> fn(&'a str) -> Cow<'a, str> = if !case_sensitive {
+        fold_case_insensitive
     } else if os == Os::Macos {
-        |name: &str| name.nfc().collect::<String>()
+        fold_nfc
     } else {
         return Vec::new();
     };
     let limit = PathLimits::for_os(os).path;
     let mut found = Vec::new();
-    let mut arena: Vec<Folded> = vec![Folded::default()];
+    let mut arena: Vec<Folded<'_>> = vec![Folded::default()];
+    let mut seen_components: Vec<&str> = Vec::with_capacity(16);
     for root in &manifest.roots {
         let mount = (root.mount != ".").then_some(root.mount.as_str());
         let mount_len = mount.map_or(0, |mount| units(os, mount) + 1);
@@ -316,34 +349,28 @@ pub(crate) fn collision_problems(
                 .into_iter()
                 .chain(path)
                 .flat_map(|part| part.split('/'));
-            let mut level = 0;
-            let mut first_spelling = String::new();
-            let mut this_spelling = String::new();
+            let mut level = 0usize;
+            seen_components.clear();
             for component in components {
-                if !this_spelling.is_empty() {
-                    first_spelling.push('/');
-                    this_spelling.push('/');
-                }
-                this_spelling.push_str(component);
+                seen_components.push(component);
                 let key = fold(component);
-                let child = match arena[level].children.get(&key) {
-                    Some(index) => *index,
+                let child = match arena[level].children.get(key.as_ref()) {
+                    Some(&index) => index,
                     None => {
                         let index = arena.len();
                         arena.push(Folded {
-                            spelling: component.to_string(),
+                            parent: level,
+                            spelling: component,
                             ..Folded::default()
                         });
                         arena[level].children.insert(key, index);
                         index
                     }
                 };
-                let seen = &mut arena[child];
-                first_spelling.push_str(&seen.spelling);
-                if seen.spelling != component && seen.reported.insert(component.to_string()) {
+                if arena[child].spelling != component && arena[child].reported.insert(component) {
                     found.push(Incompatibility::Collision {
-                        first: first_spelling.clone(),
-                        second: this_spelling.clone(),
+                        first: arena_first_path(&arena, child),
+                        second: seen_components.join("/"),
                     });
                 }
                 level = child;

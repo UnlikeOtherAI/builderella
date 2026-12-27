@@ -17,8 +17,9 @@
 use crate::state::App;
 use crate::warnings::{self, WarningThresholds};
 use bella_core::UnixMillis;
-use bella_core::api::{JobView, MachineView, Warning, WarningCode, WarningScope};
+use bella_core::api::{MachineView, Warning, WarningCode, WarningScope};
 use bella_core::ids::{CommandId, FleetId, JobId};
+use bella_ledger::QueuedWarningSummary;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::btree_map::Entry;
@@ -78,16 +79,16 @@ pub(crate) struct Condition {
 
 /// Everything that holds now, ordered by id.
 pub(crate) fn conditions(
-    queued: &[JobView],
+    queued: &[QueuedWarningSummary],
     machines: &[MachineView],
     now: UnixMillis,
     thresholds: &WarningThresholds,
     dashboard: &str,
 ) -> Vec<Condition> {
     let mut found = Vec::new();
-    let mut waiting_long: Vec<&JobView> = Vec::new();
+    let mut waiting_long: Vec<&QueuedWarningSummary> = Vec::new();
     for job in queued {
-        for mut warning in warnings::for_job(job, None, now, thresholds) {
+        for mut warning in warnings::for_summary(job, now, thresholds) {
             if warning.code == WarningCode::QueuedTooLong {
                 waiting_long.push(job);
                 continue;
@@ -392,15 +393,7 @@ pub(crate) async fn run(app: App, config: AlertConfig, client: reqwest::Client) 
         let now = app.now();
         let thresholds = app.tuning.warnings;
         let read = app
-            .db(|ledger| {
-                let queued: Vec<JobView> = ledger
-                    .queue_view()?
-                    .entries
-                    .into_iter()
-                    .map(|entry| entry.job)
-                    .collect();
-                Ok((queued, ledger.machine_views()?))
-            })
+            .db(|ledger| Ok((ledger.queued_warning_summaries()?, ledger.machine_views()?)))
             .await;
         match read {
             Ok((queued, machines)) => {

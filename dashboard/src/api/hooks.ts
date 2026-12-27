@@ -1,7 +1,7 @@
 // Queries and mutations, one per API operation the views use.
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { api, getToken, subscribeToken, type ListJobsQuery } from './client';
 import { usePollInterval } from './live';
 import type {
@@ -14,14 +14,105 @@ import { serverNow, setServerTime } from '../lib/clock';
 
 export const useToken = () => useSyncExternalStore(subscribeToken, getToken, () => null);
 
-/** The controller's current time, re-read every `intervalMs`. */
-export function useNow(intervalMs = 1000): number {
-  const [now, setNow] = useState(serverNow);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(serverNow()), intervalMs);
-    return () => clearInterval(timer);
-  }, [intervalMs]);
-  return now;
+// ------------------------------------------------------------ shared clock
+// One timer per cadence across the entire dashboard, paused automatically
+// while the browser tab is hidden.
+
+interface SharedClock {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => number;
+}
+
+const clocks = new Map<number, SharedClock>();
+
+function getSharedClock(intervalMs: number): SharedClock {
+  let clock = clocks.get(intervalMs);
+  if (clock) return clock;
+
+  const listeners = new Set<() => void>();
+  let snapshot = serverNow();
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const emit = () => {
+    snapshot = serverNow();
+    for (const listener of listeners) listener();
+  };
+
+  const startTimer = () => {
+    if (timer !== null || listeners.size === 0) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    timer = setInterval(emit, intervalMs);
+  };
+
+  const stopTimer = () => {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  const onVisibility = () => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      stopTimer();
+    } else if (listeners.size > 0) {
+      emit();
+      startTimer();
+    }
+  };
+
+  clock = {
+    subscribe(listener: () => void) {
+      if (listeners.size === 0) {
+        snapshot = serverNow();
+        if (typeof document !== 'undefined') {
+          document.addEventListener('visibilitychange', onVisibility);
+        }
+      }
+      listeners.add(listener);
+      startTimer();
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0) {
+          stopTimer();
+          if (typeof document !== 'undefined') {
+            document.removeEventListener('visibilitychange', onVisibility);
+          }
+        }
+      };
+    },
+    getSnapshot: () => snapshot,
+  };
+  clocks.set(intervalMs, clock);
+  return clock;
+}
+
+const noopSubscribe = () => () => undefined;
+
+/** The controller's current time, backed by a single shared timer per cadence. */
+export function useNow(intervalMs = 1000, active = true): number {
+  const clock = getSharedClock(intervalMs);
+  const frozenRef = useRef<number | null>(null);
+  if (active) {
+    frozenRef.current = null;
+  } else if (frozenRef.current === null) {
+    frozenRef.current = serverNow();
+  }
+  const getFrozenSnapshot = useCallback(() => frozenRef.current ?? clock.getSnapshot(), [clock]);
+  return useSyncExternalStore(
+    active ? clock.subscribe : noopSubscribe,
+    active ? clock.getSnapshot : getFrozenSnapshot,
+    active ? clock.getSnapshot : getFrozenSnapshot,
+  );
+}
+
+/**
+ * Adaptive relative-time clock: ticks every 1 s within the first minute of `at`,
+ * every 30 s within the first hour, and every 60 s afterwards.
+ */
+export function useAdaptiveNow(at: number, active = true): number {
+  const age = Math.abs(serverNow() - at);
+  const intervalMs = age < 60_000 ? 1000 : age < 3_600_000 ? 30_000 : 60_000;
+  return useNow(intervalMs, active);
 }
 
 export function useWhoAmI() {
@@ -59,22 +150,27 @@ export function useFleetCompatibility() {
   });
 }
 
-export function useJobs(query: ListJobsQuery) {
+export function useJobs(query: ListJobsQuery, enabled = true) {
   const refetchInterval = usePollInterval();
   return useQuery({
     queryKey: ['jobs', query],
     queryFn: ({ signal }) => api.jobs(query, signal),
+    enabled,
     refetchInterval,
   });
 }
 
 export function useJob(id: string | undefined) {
-  const refetchInterval = usePollInterval();
+  const pollMs = usePollInterval();
   return useQuery({
     queryKey: ['job', id],
     queryFn: ({ signal }) => api.job(id as string, signal),
     enabled: id !== undefined,
-    refetchInterval,
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (data && data.phase === 'finished' && data.cleanup === 'released') return false;
+      return pollMs;
+    },
   });
 }
 
@@ -92,13 +188,14 @@ export function useJobSpec(id: string, enabled = true) {
   });
 }
 
-export function useArtifacts(id: string | undefined) {
-  const refetchInterval = usePollInterval();
+export function useArtifacts(id: string | undefined, settled = false) {
+  const pollMs = usePollInterval();
   return useQuery({
     queryKey: ['artifacts', id],
     queryFn: ({ signal }) => api.artifacts(id as string, signal),
     enabled: id !== undefined,
-    refetchInterval,
+    staleTime: settled ? Number.POSITIVE_INFINITY : undefined,
+    refetchInterval: settled ? false : pollMs,
   });
 }
 
@@ -112,12 +209,12 @@ export function useEnvironments() {
 }
 
 export function useEnvironment(id: string | undefined) {
-  const refetchInterval = usePollInterval();
+  const pollMs = usePollInterval();
   return useQuery({
     queryKey: ['environment', id],
     queryFn: ({ signal }) => api.environment(id as string, signal),
     enabled: id !== undefined,
-    refetchInterval,
+    refetchInterval: (query) => (query.state.data?.state === 'ended' ? false : pollMs),
   });
 }
 

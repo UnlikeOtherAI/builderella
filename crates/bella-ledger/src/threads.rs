@@ -19,7 +19,7 @@ use bella_core::ids::{Digest, JobId, SessionId};
 use bella_core::job::{JobPhase, Outcome, QueueReason, QueueReasonCode as Code, RetryClass};
 use bella_core::platform::PlacementChoice;
 use rusqlite::params;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -152,11 +152,10 @@ fn load(c: &Ctx<'_>) -> Result<Vec<Own>> {
     let found: Vec<(JobId, bool)> = all_rows(
         c.conn,
         "SELECT id, result_seen_at IS NULL AS unread, seq FROM jobs
-         WHERE session_id IS NOT NULL AND phase IN ('capturing', 'queued', 'offered',
-               'preparing', 'executing', 'collecting', 'cleaning', 'quarantined')
+         WHERE phase != 'finished' AND has_thread = 1
          UNION ALL
          SELECT id, 1, seq FROM jobs
-         WHERE phase = 'finished' AND session_id IS NOT NULL AND result_seen_at IS NULL
+         WHERE phase = 'finished' AND has_thread = 1 AND result_seen_at IS NULL
            AND updated_at >= ?1 AND updated_at <= ?2 AND outcome NOT IN (?3, ?4)
            AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.dedupe_key = 'failed:' || jobs.id
                            AND n.state IN ('sent', 'dropped'))
@@ -200,21 +199,21 @@ fn millis(span: Duration) -> u64 {
 /// Whether the thread submitted this work again. For a job that never ran,
 /// a run on other machines counts as well.
 fn superseded(c: &Ctx<'_>, own: &Own, on_any_machine: bool) -> Result<bool> {
+    let adhoc_key = own.work.steps.as_ref().map(|_| own.work.key.as_str());
     Ok(count(
         c.conn,
         "SELECT COUNT(*) FROM jobs j JOIN jobs n ON n.session_id = j.session_id AND n.seq > j.seq
              AND n.project_id = j.project_id AND n.recipe = j.recipe
-         WHERE j.id = ?1 AND (?2 IS NULL OR json_extract(n.spec, '$.steps') = ?2)
-           AND (?3 OR (json_extract(n.spec, '$.placement') IS json_extract(j.spec, '$.placement')
-                AND json_extract(n.spec, '$.compatibility')
-                    IS json_extract(j.spec, '$.compatibility')))",
-        params![own.view.id.as_str(), own.work.steps, on_any_machine],
+         WHERE j.id = ?1 AND (?2 IS NULL OR n.work_key = ?2)
+           AND (?3 OR n.placement_compat_digest IS j.placement_compat_digest)",
+        params![own.view.id.as_str(), adhoc_key, on_any_machine],
     )? > 0)
 }
 
 /// How often the thread was told today that this work failed, since it last
 /// passed there.
 fn reported(c: &Ctx<'_>, session: &SessionId, own: &Own) -> Result<u64> {
+    let adhoc_key = own.work.steps.as_ref().map(|_| own.work.key.as_str());
     count(
         c.conn,
         "SELECT COUNT(*) FROM notices n JOIN jobs j ON j.id = n.job_id
@@ -223,7 +222,7 @@ fn reported(c: &Ctx<'_>, session: &SessionId, own: &Own) -> Result<u64> {
            AND j.seq > (SELECT COALESCE(MAX(p.seq), 0) FROM jobs p
                         WHERE p.session_id = ?1 AND p.project_id = j.project_id
                           AND p.recipe = ?5 AND p.phase = 'finished' AND p.outcome = ?6
-                          AND (?7 IS NULL OR json_extract(p.spec, '$.steps') = ?7))",
+                          AND (?7 IS NULL OR p.work_key = ?7))",
         params![
             session.as_str(),
             own.lane,
@@ -231,7 +230,7 @@ fn reported(c: &Ctx<'_>, session: &SessionId, own: &Own) -> Result<u64> {
             own.view.id.as_str(),
             own.work.recipe,
             to_json(&Outcome::Succeeded)?,
-            own.work.steps
+            adhoc_key
         ],
     )
 }
@@ -950,17 +949,77 @@ impl Ledger {
     /// that something waits for. `patience` is how long a job may wait for
     /// a machine before that is worth telling.
     pub fn watch_threads(&self, patience: Duration) -> Result<Vec<ThreadMail>> {
-        let (found, open) = self.read(|c| {
-            let open = all_rows(
+        let (found, open, needs_write, unchanged_mail) = self.read(|c| {
+            let open_rows: Vec<(String, String, String)> = all_rows(
                 c.conn,
-                "SELECT dedupe_key FROM notices WHERE state = 'waiting'",
+                "SELECT dedupe_key, job_id, text FROM notices WHERE state = 'waiting'",
                 params![],
-                |row| crate::db::text(row, 0),
+                |row| {
+                    Ok((
+                        crate::db::text(row, 0)?,
+                        crate::db::text(row, 1)?,
+                        crate::db::text(row, 2)?,
+                    ))
+                },
             )?;
-            Ok((drafts(c, patience.max(MINUTE))?, open))
+            let open_map: HashMap<&str, (&str, &str)> = open_rows
+                .iter()
+                .map(|(k, j, t)| (k.as_str(), (j.as_str(), t.as_str())))
+                .collect();
+            let found = drafts(c, patience.max(MINUTE))?;
+            if open_rows.is_empty() && found.iter().all(|(_, d)| d.is_empty()) {
+                return Ok((found, Vec::new(), false, Vec::new()));
+            }
+            let mut current_keys: HashSet<&str> = HashSet::new();
+            let mut missing_keys: Vec<&str> = Vec::new();
+            let mut dirty = false;
+            for (session, drafts) in &found {
+                if session.thread_ref.is_none() {
+                    continue;
+                }
+                for draft in drafts {
+                    current_keys.insert(draft.key.as_str());
+                    match open_map.get(draft.key.as_str()) {
+                        Some((jid, txt)) => {
+                            if *jid != draft.job.as_str() || *txt != draft.text.as_str() {
+                                dirty = true;
+                            }
+                        }
+                        None => missing_keys.push(draft.key.as_str()),
+                    }
+                }
+            }
+            if !dirty
+                && open_rows
+                    .iter()
+                    .any(|(k, _, _)| !current_keys.contains(k.as_str()))
+            {
+                dirty = true;
+            }
+            if !dirty && !missing_keys.is_empty() {
+                // Check whether every key not currently `waiting` is already `sent`/`dropped`
+                // (for which `store` is a no-op).
+                let existing_final = count(
+                    c.conn,
+                    "SELECT COUNT(*) FROM notices
+                     WHERE dedupe_key IN (SELECT value FROM json_each(?1))
+                       AND state IN ('sent', 'dropped')",
+                    params![to_json(&missing_keys)?],
+                )?;
+                let unique_missing: HashSet<&str> = missing_keys.into_iter().collect();
+                if existing_final < unique_missing.len() as u64 {
+                    dirty = true;
+                }
+            }
+            if !dirty {
+                let unchanged_mail = mail(c)?;
+                return Ok((found, Vec::new(), false, unchanged_mail));
+            }
+            let open: Vec<String> = open_rows.into_iter().map(|(k, _, _)| k).collect();
+            Ok((found, open, true, Vec::new()))
         })?;
-        if open.is_empty() && found.iter().all(|(_, drafts)| drafts.is_empty()) {
-            return Ok(Vec::new());
+        if !needs_write {
+            return Ok(unchanged_mail);
         }
         self.write(|c| {
             let mut current = HashSet::new();

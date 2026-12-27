@@ -971,7 +971,10 @@ fn caches(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CacheMount>> {
         let env = table.take(ctx, "env").and_then(|field| {
             as_str(ctx, &field).and_then(|s| {
                 let res = text::check_env_name(s).and_then(|()| {
-                    if s.len() >= 6 && s[..6].eq_ignore_ascii_case("BELLA_") {
+                    if s.as_bytes()
+                        .get(..6)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"BELLA_"))
+                    {
                         return Err(format!(
                             "cache env `{s}` cannot use the reserved `BELLA_` prefix"
                         ));
@@ -992,6 +995,21 @@ fn caches(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CacheMount>> {
         };
         if out.iter().any(|other: &CacheMount| other.name == name) {
             ctx.error(&item.path, format!("cache `{name}` is declared twice"));
+            ok = false;
+            continue;
+        }
+        let generated_env = normalized_cache_env(&name);
+        if let Some(other) = out
+            .iter()
+            .find(|other: &&CacheMount| normalized_cache_env(&other.name) == generated_env)
+        {
+            ctx.error(
+                &item.path,
+                format!(
+                    "cache `{name}` conflicts with cache `{}` (both map to `{generated_env}`)",
+                    other.name
+                ),
+            );
             ok = false;
             continue;
         }
@@ -1034,6 +1052,20 @@ fn caches(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<CacheMount>> {
         });
     }
     ok.then_some(out)
+}
+
+fn normalized_cache_env(name: &str) -> String {
+    let suffix: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("BELLA_CACHE_{suffix}")
 }
 
 fn shell(ctx: &mut Ctx<'_>, f: &Field<'_, '_>) -> Option<Vec<String>> {

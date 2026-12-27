@@ -273,7 +273,20 @@ fn require_live(environment: &EnvironmentView) -> Result<()> {
 
 impl Ledger {
     pub fn environment(&self, environment: &EnvironmentId) -> Result<EnvironmentView> {
-        self.read(|c| load(c, environment))
+        self.read_single(|c| load(c, environment))
+    }
+
+    /// Fast index probe for whether any non-ended environment exists.
+    pub fn has_live_environments(&self) -> Result<bool> {
+        self.read_single(|c| {
+            Ok(opt_row(
+                c.conn,
+                "SELECT 1 FROM environments WHERE ended_at IS NULL LIMIT 1",
+                params![],
+                |_| Ok(()),
+            )?
+            .is_some())
+        })
     }
 
     /// The environment of a job's current attempt, if it has one.
@@ -401,7 +414,7 @@ impl Ledger {
     /// reason, soonest deadline first. Nothing is changed; finish them with
     /// [`Ledger::request_environment_finish`].
     pub fn expired_environments(&self, now: UnixMillis) -> Result<Vec<ExpiredEnvironment>> {
-        self.read(|c| {
+        self.read_single(|c| {
             let due = all_rows(
                 c.conn,
                 &format!(

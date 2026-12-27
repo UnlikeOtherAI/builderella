@@ -49,6 +49,18 @@ pub trait ObjectStore: Send + Sync {
     fn verifies_on_open(&self) -> bool {
         false
     }
+
+    /// Stream the compressed wire representation (`BOBJ`) of `digest` directly
+    /// into `sink` when this store natively speaks it, avoiding decompress +
+    /// recompress on cache fill. Returns `Ok(None)` when unsupported.
+    #[allow(clippy::type_complexity)]
+    fn fetch_compressed_into(
+        &self,
+        _digest: &Digest,
+        _sink: &mut (dyn FnMut(&mut dyn Read) -> Result<u64, StoreError> + Send),
+    ) -> Result<Option<u64>, StoreError> {
+        Ok(None)
+    }
 }
 
 pub fn put_bytes(store: &dyn ObjectStore, bytes: &[u8]) -> Result<Digest, StoreError> {

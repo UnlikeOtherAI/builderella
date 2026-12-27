@@ -162,16 +162,17 @@ impl From<io::Error> for SpoolError {
     }
 }
 
-const READ_BUFFER_BYTES: usize = 64 * 1024;
+pub(crate) const READ_BUFFER_BYTES: usize = 64 * 1024;
 
 impl Spooled {
-    /// Read `path` once, hashing while spooling. Up to `memory` bytes stay
-    /// in memory; larger files go to a temporary file. `opened` runs after
-    /// the file is open and before the first byte is read.
-    pub(crate) fn read(
+    /// Read `path` once, hashing while spooling, reusing caller-owned scratch
+    /// buffers to avoid per-file 64 KiB heap allocations.
+    pub(crate) fn read_with_bufs(
         path: &Path,
         limit: u64,
         memory: usize,
+        buffer: &mut [u8],
+        mut held: Vec<u8>,
         opened: impl FnOnce(),
     ) -> Result<Self, SpoolError> {
         let mut file = match File::open(path) {
@@ -181,11 +182,10 @@ impl Spooled {
         };
         opened();
         let mut hasher = DigestWriter::new();
-        let mut held = Vec::new();
+        held.clear();
         let mut disk: Option<File> = None;
-        let mut buffer = vec![0u8; READ_BUFFER_BYTES];
         loop {
-            let n = match file.read(&mut buffer) {
+            let n = match file.read(buffer) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -219,6 +219,26 @@ impl Spooled {
         })
     }
 
+    /// Borrow the in-memory spooled bytes without copying.
+    pub(crate) fn as_slice(&self) -> Option<&[u8]> {
+        match &self.data {
+            Spool::Memory(bytes) => Some(bytes.as_slice()),
+            Spool::Disk(_) => None,
+        }
+    }
+
+    /// Reclaim the in-memory backing buffer so a worker can reuse it on the
+    /// next file (bounded to keep peak worker RSS small).
+    pub(crate) fn recycle_buf(self) -> Vec<u8> {
+        match self.data {
+            Spool::Memory(mut bytes) if bytes.capacity() <= 256 * 1024 => {
+                bytes.clear();
+                bytes
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Run `consume` over the spooled bytes from the start.
     pub(crate) fn with_reader<T>(
         &mut self,
@@ -236,6 +256,9 @@ impl Spooled {
     /// The spooled bytes, for the small files whose content decides how
     /// they are recorded.
     pub(crate) fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        if let Spool::Memory(bytes) = &self.data {
+            return Ok(bytes.clone());
+        }
         let mut out = Vec::with_capacity(self.len as usize);
         self.with_reader(|reader| reader.read_to_end(&mut out))??;
         Ok(out)

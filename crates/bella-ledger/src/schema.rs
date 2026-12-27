@@ -25,6 +25,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_failure_notes.sql"),
     include_str!("../migrations/0010_notices.sql"),
     include_str!("../migrations/0011_controller_stalls.sql"),
+    include_str!("../migrations/0012_perf_and_storage.sql"),
+    include_str!("../migrations/0013_job_auto_size.sql"),
 ];
 
 /// Bring `component` up to `migrations.len()`. Must run inside a
@@ -153,6 +155,12 @@ pub(crate) fn begin_epoch(conn: &Connection, now: UnixMillis) -> Result<(u64, Fl
     )?;
     exec(
         conn,
+        "UPDATE machine_runtime SET admitting = 0
+         WHERE machine_id IN (SELECT id FROM machines WHERE connected = 1)",
+        params![],
+    )?;
+    exec(
+        conn,
         "UPDATE machines SET connected = 0, admitting = 0 WHERE connected = 1",
         params![],
     )?;
@@ -168,4 +176,75 @@ pub(crate) fn begin_epoch(conn: &Connection, now: UnixMillis) -> Result<(u64, Fl
         )?;
     }
     Ok((epoch, fleet_id))
+}
+
+/// One-time migration backfill for databases upgraded from schema <= 11:
+/// computes `inventory_digest` on `machines`, replaces `attempts.cache_inventory`
+/// with `cache_inventory_digest`, and deduplicates `jobs.spec` into `job_specs`.
+/// Fast no-op (3 empty index/scan probes) on fresh or already-migrated databases.
+pub(crate) fn backfill_storage(conn: &Connection) -> Result<()> {
+    let unhashed_machines = all_rows(
+        conn,
+        "SELECT id, inventory FROM machines WHERE inventory_digest IS NULL",
+        params![],
+        |r| Ok((text(r, 0)?, text(r, 1)?)),
+    )?;
+    for (mid, inv) in unhashed_machines {
+        let digest = bella_core::ids::Digest::of_bytes(inv.as_bytes());
+        exec(
+            conn,
+            "UPDATE machines SET inventory_digest = ?1 WHERE id = ?2",
+            params![digest.as_str(), mid],
+        )?;
+    }
+
+    let legacy_attempts = all_rows(
+        conn,
+        "SELECT id, cache_inventory FROM attempts WHERE cache_inventory IS NOT NULL",
+        params![],
+        |r| Ok((text(r, 0)?, text(r, 1)?)),
+    )?;
+    for (aid, ci) in legacy_attempts {
+        let digest = bella_core::ids::Digest::of_bytes(ci.as_bytes());
+        exec(
+            conn,
+            "UPDATE attempts SET cache_inventory_digest = ?1, cache_inventory = NULL WHERE id = ?2",
+            params![digest.as_str(), aid],
+        )?;
+    }
+
+    let legacy_jobs = all_rows(
+        conn,
+        "SELECT id, spec FROM jobs WHERE spec_digest IS NULL AND spec != ''",
+        params![],
+        |r| Ok((text(r, 0)?, text(r, 1)?)),
+    )?;
+    for (jid, raw_spec) in legacy_jobs {
+        let digest = bella_core::ids::Digest::of_bytes(raw_spec.as_bytes());
+        let compressed = crate::compress::compress(raw_spec.as_bytes())?;
+        exec(
+            conn,
+            "INSERT OR IGNORE INTO job_specs (digest, spec) VALUES (?1, ?2)",
+            params![digest.as_str(), compressed],
+        )?;
+        let (work_key, pc_digest) =
+            match crate::db::from_json::<bella_core::job::JobSpec>(&raw_spec) {
+                Ok(spec) => {
+                    let wk = crate::failures::Work::of(&spec)?.key;
+                    let pc = bella_core::ids::Digest::of_bytes(
+                        crate::db::to_json(&(&spec.placement, &spec.compatibility))?.as_bytes(),
+                    );
+                    (Some(wk), Some(pc.as_str().to_string()))
+                }
+                Err(_) => (None, None),
+            };
+        exec(
+            conn,
+            "UPDATE jobs SET spec_digest = ?1, work_key = COALESCE(work_key, ?2),
+                    placement_compat_digest = COALESCE(placement_compat_digest, ?3), spec = ''
+             WHERE id = ?4",
+            params![digest.as_str(), work_key, pc_digest, jid],
+        )?;
+    }
+    Ok(())
 }

@@ -16,6 +16,7 @@ use bella_core::job::Priority;
 use bella_core::{CloudIntentId, FleetId, JobId, PrincipalId, ProjectId, UnixMillis};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 string_enum! {
     /// Where an intention is in its life.
@@ -268,13 +269,13 @@ pub struct Orphan {
     pub deleted_at: Option<UnixMillis>,
 }
 
-const INTENT_COLUMNS: &str = "id, provider, fleet, project, job, covers, chain, retry_of, preset, \
+pub(crate) const INTENT_COLUMNS: &str = "id, provider, fleet, project, job, covers, chain, retry_of, preset, \
      region, purchase, image, lifetime_secs, expires_at, requested_by, mode, priority, escalated, \
      state, state_since, reason, failure, bootstrap_hash, bootstrap_used_at, create_attempts, \
      last_create_at, create_uncertain, resources_seen, cancel_requested_at, settled_at, \
      created_at, updated_at";
 
-fn intent_from_row(row: &Row<'_>) -> rusqlite::Result<Intent> {
+pub(crate) fn intent_from_row(row: &Row<'_>) -> rusqlite::Result<Intent> {
     Ok(Intent {
         id: col_parsed(row, 0, |s| CloudIntentId::parse(s).ok())?,
         provider: row.get(1)?,
@@ -366,9 +367,8 @@ pub fn insert_intent(tx: &Transaction<'_>, new: &NewIntent, now: UnixMillis) -> 
 /// The intention, or `None` when it does not exist.
 pub fn find_intent(conn: &Connection, id: &CloudIntentId) -> Result<Option<Intent>> {
     let sql = format!("SELECT {INTENT_COLUMNS} FROM cloud_intents WHERE id = ?1");
-    Ok(conn
-        .query_row(&sql, [id.as_str()], intent_from_row)
-        .optional()?)
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_row([id.as_str()], intent_from_row).optional()?)
 }
 
 /// The intention, or [`CloudError::NotFound`].
@@ -379,12 +379,13 @@ pub fn get_intent(conn: &Connection, id: &CloudIntentId) -> Result<Intent> {
 /// The intention whose bootstrap string hashes to `hash`.
 pub fn find_by_bootstrap_hash(conn: &Connection, hash: &str) -> Result<Option<Intent>> {
     let sql = format!("SELECT {INTENT_COLUMNS} FROM cloud_intents WHERE bootstrap_hash = ?1");
-    Ok(conn.query_row(&sql, [hash], intent_from_row).optional()?)
+    let mut stmt = conn.prepare_cached(&sql)?;
+    Ok(stmt.query_row([hash], intent_from_row).optional()?)
 }
 
 fn query_intents(conn: &Connection, tail: &str, provider: &str) -> Result<Vec<Intent>> {
     let sql = format!("SELECT {INTENT_COLUMNS} FROM cloud_intents WHERE provider = ?1 {tail}");
-    let mut statement = conn.prepare(&sql)?;
+    let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map([provider], intent_from_row)?;
     let mut intents = Vec::new();
     for row in rows {
@@ -404,13 +405,33 @@ pub fn list_unsettled(conn: &Connection, provider: &str) -> Result<Vec<Intent>> 
     query_intents(conn, "AND settled_at IS NULL ORDER BY rowid", provider)
 }
 
+/// Unsettled intentions plus those with a create call since `history_since`,
+/// in creation order, so `overflow_view` never scans historical settled rows.
+pub(crate) fn list_for_overflow(
+    conn: &Connection,
+    provider: &str,
+    history_since: UnixMillis,
+) -> Result<Vec<Intent>> {
+    let sql = format!(
+        "SELECT {INTENT_COLUMNS} FROM cloud_intents \
+         WHERE provider = ?1 AND (settled_at IS NULL OR last_create_at >= ?2) \
+         ORDER BY rowid"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let rows = statement.query_map(params![provider, ms(history_since)?], intent_from_row)?;
+    let mut intents = Vec::new();
+    for row in rows {
+        intents.push(row?);
+    }
+    Ok(intents)
+}
+
 /// Create calls issued across a whole retry chain.
 pub fn chain_attempts(conn: &Connection, chain: &CloudIntentId) -> Result<u32> {
-    let total: i64 = conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT COALESCE(SUM(create_attempts), 0) FROM cloud_intents WHERE chain = ?1",
-        [chain.as_str()],
-        |row| row.get(0),
     )?;
+    let total: i64 = stmt.query_row([chain.as_str()], |row| row.get(0))?;
     u32::try_from(total).map_err(|_| CloudError::Corrupt("attempt count out of range".into()))
 }
 
@@ -587,7 +608,7 @@ fn event_from_row(row: &Row<'_>) -> rusqlite::Result<IntentEvent> {
 
 /// The history of one intention, oldest first.
 pub fn events(conn: &Connection, id: &CloudIntentId) -> Result<Vec<IntentEvent>> {
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare_cached(
         "SELECT seq, intent, at, kind, from_state, to_state, detail FROM cloud_events \
          WHERE intent = ?1 ORDER BY seq",
     )?;
@@ -601,7 +622,7 @@ pub fn events(conn: &Connection, id: &CloudIntentId) -> Result<Vec<IntentEvent>>
 
 /// Every event after `after_seq`, oldest first, at most `limit` rows.
 pub fn events_after(conn: &Connection, after_seq: u64, limit: u32) -> Result<Vec<IntentEvent>> {
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare_cached(
         "SELECT seq, intent, at, kind, from_state, to_state, detail FROM cloud_events \
          WHERE seq > ?1 ORDER BY seq LIMIT ?2",
     )?;
@@ -722,7 +743,7 @@ fn query_resources(
         "SELECT {RESOURCE_COLUMNS} FROM cloud_resources WHERE intent = ?1 {tail} \
          ORDER BY resource_id"
     );
-    let mut statement = conn.prepare(&sql)?;
+    let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map([id.as_str()], resource_from_row)?;
     let mut resources = Vec::new();
     for row in rows {
@@ -739,6 +760,73 @@ pub fn resources(conn: &Connection, id: &CloudIntentId) -> Result<Vec<TrackedRes
 /// The intention's resources that are not known to be gone.
 pub fn live_resources(conn: &Connection, id: &CloudIntentId) -> Result<Vec<TrackedResource>> {
     query_resources(conn, id, "AND gone_at IS NULL")
+}
+
+/// All resources tracked for every unsettled intention of `provider`, grouped by intention.
+pub(crate) fn resources_for_unsettled(
+    conn: &Connection,
+    provider: &str,
+) -> Result<HashMap<CloudIntentId, Vec<TrackedResource>>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT r.resource_id, r.intent, r.kind, r.state, r.hourly_micros, r.created_at, \
+                r.first_seen_at, r.last_seen_at, r.listed, r.expires_at, r.releasable_at, \
+                r.delete_requested_at, r.gone_at \
+         FROM cloud_resources r \
+         JOIN cloud_intents i ON i.id = r.intent \
+         WHERE i.provider = ?1 AND i.settled_at IS NULL \
+         ORDER BY r.intent, r.resource_id",
+    )?;
+    let rows = statement.query_map([provider], resource_from_row)?;
+    let mut by_intent: HashMap<CloudIntentId, Vec<TrackedResource>> = HashMap::new();
+    for row in rows {
+        let res = row?;
+        by_intent.entry(res.intent.clone()).or_default().push(res);
+    }
+    Ok(by_intent)
+}
+
+/// All resources tracked for intentions that currently hold an unreleased money hold.
+pub(crate) fn resources_for_open_holds(
+    conn: &Connection,
+    project: Option<&str>,
+) -> Result<HashMap<CloudIntentId, Vec<TrackedResource>>> {
+    let mut by_intent: HashMap<CloudIntentId, Vec<TrackedResource>> = HashMap::new();
+    match project {
+        None => {
+            let mut statement = conn.prepare_cached(
+                "SELECT r.resource_id, r.intent, r.kind, r.state, r.hourly_micros, r.created_at, \
+                        r.first_seen_at, r.last_seen_at, r.listed, r.expires_at, r.releasable_at, \
+                        r.delete_requested_at, r.gone_at \
+                 FROM cloud_resources r \
+                 JOIN cloud_money m ON m.intent = r.intent \
+                 WHERE m.released_at IS NULL \
+                 ORDER BY r.intent, r.resource_id",
+            )?;
+            let rows = statement.query_map([], resource_from_row)?;
+            for row in rows {
+                let res = row?;
+                by_intent.entry(res.intent.clone()).or_default().push(res);
+            }
+        }
+        Some(project) => {
+            let mut statement = conn.prepare_cached(
+                "SELECT r.resource_id, r.intent, r.kind, r.state, r.hourly_micros, r.created_at, \
+                        r.first_seen_at, r.last_seen_at, r.listed, r.expires_at, r.releasable_at, \
+                        r.delete_requested_at, r.gone_at \
+                 FROM cloud_resources r \
+                 JOIN cloud_money m ON m.intent = r.intent \
+                 JOIN cloud_intents i ON i.id = m.intent \
+                 WHERE m.released_at IS NULL AND i.project = ?1 \
+                 ORDER BY r.intent, r.resource_id",
+            )?;
+            let rows = statement.query_map([project], resource_from_row)?;
+            for row in rows {
+                let res = row?;
+                by_intent.entry(res.intent.clone()).or_default().push(res);
+            }
+        }
+    }
+    Ok(by_intent)
 }
 
 /// Records a provider resource that no open intention accounts for.
@@ -831,7 +919,7 @@ pub fn mark_orphan_deleted(
 
 /// Orphans of `provider` that are not known to be gone.
 pub fn open_orphans(conn: &Connection, provider: &str) -> Result<Vec<Orphan>> {
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare_cached(
         "SELECT resource_id, kind, hourly_micros, intent_label, ownership_proven, note, \
          first_seen_at, last_seen_at, deleted_at FROM cloud_orphans \
          WHERE provider = ?1 AND deleted_at IS NULL ORDER BY resource_id",

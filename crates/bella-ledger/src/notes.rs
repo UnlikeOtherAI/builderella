@@ -288,22 +288,25 @@ impl Ledger {
             let since = before(c, WANTED_FOR);
             let recent = all_rows(
                 c.conn,
-                "SELECT f.job_id, p.name, j.spec, f.project_id, f.finished_seq
+                "SELECT f.job_id, p.name, j.spec, js.spec, f.project_id, f.finished_seq
                  FROM job_failures f JOIN jobs j ON j.id = f.job_id
+                 LEFT JOIN job_specs js ON js.digest = j.spec_digest
                  JOIN projects p ON p.id = f.project_id
                  WHERE f.finished_at >= ?1 AND f.step IS NOT NULL
-                   AND json_extract(j.outcome, '$.type') = 'failed'
+                   AND j.outcome_type = 'failed'
                    AND NOT EXISTS (SELECT 1 FROM failure_notes n
                                    WHERE n.job_id = f.job_id AND n.model = ?2)
                  ORDER BY f.finished_seq DESC LIMIT ?3",
                 params![since, model, LOOKED_AT],
                 |row| {
+                    let raw = row.get_ref(2)?.as_str().ok();
+                    let blob = row.get_ref(3)?.as_blob().ok();
                     Ok((
                         id::<JobId, _>(row, 0)?,
                         text(row, 1)?,
-                        json::<JobSpec, _>(row, 2)?,
-                        text(row, 3)?,
-                        uint(row, 4)?,
+                        jobs::decode_spec_blob(raw, blob)?,
+                        text(row, 4)?,
+                        uint(row, 5)?,
                     ))
                 },
             )?;
@@ -320,9 +323,10 @@ impl Ledger {
                     seq,
                     failures::oldest_compared(c),
                 )?;
-                let mut covered = false;
-                for one in &earlier {
-                    covered |= ms(one.finished_at) >= since || noted(c, &one.job, model)?;
+                let mut covered = earlier.iter().any(|one| ms(one.finished_at) >= since);
+                if !covered && !earlier.is_empty() {
+                    let ids: Vec<&str> = earlier.iter().map(|one| one.job.as_str()).collect();
+                    covered = any_noted(c, &ids, model)?;
                 }
                 if covered {
                     continue;
@@ -409,7 +413,7 @@ impl Ledger {
 
     /// Recorded notes, newest first.
     pub fn notes(&self, limit: u32) -> Result<Vec<FailureNote>> {
-        self.read(|c| {
+        self.read_single(|c| {
             all_rows(
                 c.conn,
                 "SELECT n.job_id, p.name, j.recipe, n.at, n.model, n.class, n.cause, n.lines,
@@ -448,15 +452,14 @@ impl Ledger {
                 manifest: Digest,
                 project: String,
                 recipe: String,
-                steps: Option<String>,
+                adhoc_key: Option<String>,
                 session: Option<String>,
             }
             let open = all_rows(
                 c.conn,
                 "SELECT n.id, n.names, MAX(n.compared_through, f.finished_seq),
                         s.manifest_digest, f.project_id, j.recipe,
-                        CASE WHEN f.work_key = j.recipe THEN NULL
-                             ELSE json_extract(j.spec, '$.steps') END,
+                        CASE WHEN f.work_key = j.recipe THEN NULL ELSE f.work_key END,
                         j.session_id
                  FROM failure_notes n JOIN job_failures f ON f.job_id = n.job_id
                  JOIN jobs j ON j.id = n.job_id JOIN snapshots s ON s.id = j.snapshot_id
@@ -470,7 +473,7 @@ impl Ledger {
                         manifest: digest(row, 3)?,
                         project: text(row, 4)?,
                         recipe: text(row, 5)?,
-                        steps: opt_text(row, 6)?,
+                        adhoc_key: opt_text(row, 6)?,
                         session: opt_text(row, 7)?,
                     })
                 },
@@ -484,7 +487,7 @@ impl Ledger {
                      FROM jobs j JOIN snapshots s ON s.id = j.snapshot_id
                      WHERE j.project_id = ?1 AND j.recipe = ?2 AND j.phase = 'finished'
                        AND j.finished_seq > ?3 AND j.outcome = ?4
-                       AND (?5 IS NULL OR json_extract(j.spec, '$.steps') = ?5)
+                       AND (?5 IS NULL OR j.work_key = ?5)
                        AND (?6 IS NULL OR j.session_id IS NULL OR j.session_id = ?6)
                      ORDER BY j.finished_seq LIMIT ?7",
                     params![
@@ -492,7 +495,7 @@ impl Ledger {
                         note.recipe,
                         int(note.after)?,
                         to_json(&Outcome::Succeeded)?,
-                        note.steps,
+                        note.adhoc_key,
                         note.session,
                         PASSES
                     ],
@@ -551,11 +554,12 @@ impl Ledger {
     }
 }
 
-fn noted(c: &Ctx<'_>, job: &JobId, model: &str) -> Result<bool> {
+fn any_noted(c: &Ctx<'_>, jobs: &[&str], model: &str) -> Result<bool> {
     Ok(count(
         c.conn,
-        "SELECT COUNT(*) FROM failure_notes WHERE job_id = ?1 AND model = ?2",
-        params![job.as_str(), model],
+        "SELECT COUNT(*) FROM failure_notes
+         WHERE model = ?1 AND job_id IN (SELECT value FROM json_each(?2))",
+        params![model, to_json(&jobs)?],
     )? > 0)
 }
 

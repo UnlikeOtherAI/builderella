@@ -3,6 +3,7 @@
 // cannot run a job (memory ceiling, missing capability, OS mismatch, machine
 // pin, dedication) and one-click unpinning for pinned queued jobs.
 
+import { useMemo } from 'react';
 import { Link } from 'react-router';
 import { useFleetCompatibility, useUnpinJob, useUnpinQueue, useWhoAmI } from '../api/hooks';
 import type { CompatibilityCell, CompatibilityMachine, FleetCompatibility, JobCompatibility } from '../api/schemas';
@@ -55,12 +56,16 @@ function shortBlocker(cell: CompatibilityCell): { label: string; tone: 'bad' | '
   }
 }
 
-function summarizeMachine(machine: CompatibilityMachine, jobs: JobCompatibility[]) {
+function summarizeMachine(
+  machine: CompatibilityMachine,
+  jobs: JobCompatibility[],
+  cellsByJob: Map<string, Map<string, CompatibilityCell>>,
+) {
   let eligible = 0;
   let tempBlocked = 0;
   const reasons = new Map<string, number>();
   for (const job of jobs) {
-    const cell = job.cells.find((c) => c.machine_id === machine.id);
+    const cell = cellsByJob.get(job.job_id)?.get(machine.id);
     if (!cell) continue;
     if (cell.eligible_now || job.running_on === machine.name) {
       eligible += 1;
@@ -160,6 +165,18 @@ function CompatibilityBody({
   unpinning: boolean;
   onUnpin: (id: string) => void;
 }) {
+  const { cellsByJob, summaries } = useMemo(() => {
+    const byJob = new Map<string, Map<string, CompatibilityCell>>();
+    for (const job of data.jobs) {
+      byJob.set(job.job_id, new Map(job.cells.map((c) => [c.machine_id, c])));
+    }
+    const byMachine = new Map<string, ReturnType<typeof summarizeMachine>>();
+    for (const machine of data.machines) {
+      byMachine.set(machine.id, summarizeMachine(machine, data.jobs, byJob));
+    }
+    return { cellsByJob: byJob, summaries: byMachine };
+  }, [data.jobs, data.machines]);
+
   if (data.machines.length === 0) {
     return (
       <Card>
@@ -191,7 +208,7 @@ function CompatibilityBody({
             </thead>
             <tbody>
               {data.machines.map((m) => {
-                const summary = summarizeMachine(m, data.jobs);
+                const summary = summaries.get(m.id)!;
                 return (
                   <tr key={m.id}>
                     <th scope="row" data-label="Machine">
@@ -256,7 +273,7 @@ function CompatibilityBody({
               <tbody>
                 {data.jobs.map((job) => {
                   const pinned = job.placement.type === 'machine';
-                  const byMachine = new Map(job.cells.map((c) => [c.machine_id, c]));
+                  const byMachine = cellsByJob.get(job.job_id);
                   return (
                     <tr key={job.job_id}>
                       <td>
@@ -298,7 +315,7 @@ function CompatibilityBody({
                         )}
                       </td>
                       {data.machines.map((m) => {
-                        const cell = byMachine.get(m.id);
+                        const cell = byMachine?.get(m.id);
                         if (job.running_on === m.name) {
                           return (
                             <td key={m.id}>

@@ -123,7 +123,10 @@ pub enum JournalError {
     OutOfRange(&'static str),
 
     /// The database was written by a newer build.
-    #[error("journal schema version {found} is newer than the supported version {supported}")]
+    #[error(
+        "journal schema version {found} is newer than the supported version {supported} \
+         (if rolling back an upgrade, restore the pre-migration `*.v{supported}.bak` backup)"
+    )]
     SchemaTooNew { found: u32, supported: u32 },
 
     /// The database needs a migration that this handle may not run.

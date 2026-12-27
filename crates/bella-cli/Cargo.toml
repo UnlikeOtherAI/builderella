@@ -11,26 +11,51 @@ repository.workspace = true
 name = "bella"
 path = "src/main.rs"
 
+[[example]]
+name = "perf_cli_bench"
+required-features = ["controller"]
+
+[[test]]
+name = "e2e"
+required-features = ["controller", "worker"]
+
+[features]
+# Default builds the full single-binary `bella` (controller + worker + advisor +
+# client + MCP). Slim builds drop unused roles:
+#   --no-default-features                 ultra-minimal client & MCP binary (no SQLite, no server)
+#   --no-default-features --features worker  compact worker + client binary (no controller/advisor)
+default = ["controller", "worker", "advisor"]
+controller = ["dep:bella-controller", "dep:bella-service"]
+worker = [
+    "dep:bella-worker",
+    "dep:bella-probe",
+    "dep:bella-contain",
+    "dep:bella-journal",
+    "dep:bella-service",
+    "bella-client/worker-socket",
+]
+advisor = ["dep:bella-advisor"]
+
 [dependencies]
 bella-core.workspace = true
 bella-store.workspace = true
 bella-capture.workspace = true
 bella-recipe.workspace = true
-bella-probe.workspace = true
-bella-contain.workspace = true
-bella-journal.workspace = true
+bella-probe = { workspace = true, optional = true }
+bella-contain = { workspace = true, optional = true }
+bella-journal = { workspace = true, optional = true }
 bella-net.workspace = true
 bella-mcp.workspace = true
-bella-client.workspace = true
-bella-advisor.workspace = true
-bella-controller.workspace = true
-bella-worker.workspace = true
-bella-service.workspace = true
+bella-client = { path = "../bella-client", default-features = false }
+bella-advisor = { workspace = true, optional = true }
+bella-controller = { workspace = true, optional = true }
+bella-worker = { workspace = true, optional = true }
+bella-service = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
 # Argument parsing. Colour is left out so that output piped into another
 # program carries no escape sequences.
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context", "suggestions"] }

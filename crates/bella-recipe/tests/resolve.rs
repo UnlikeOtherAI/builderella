@@ -1808,6 +1808,16 @@ caches = [
 ]
 run = "cargo build"
 "#,
+        r#"
+[project]
+name = "demo"
+[recipes.bad]
+caches = [
+  { name = "build-debug", path = "target/a" },
+  { name = "build_debug", path = "target/b" }
+]
+run = "cargo build"
+"#,
     ] {
         let issues = bella_recipe::parse(bad).unwrap_err();
         assert!(
@@ -1815,4 +1825,18 @@ run = "cargo build"
             "expected error for:\n{bad}"
         );
     }
+
+    // Multibyte UTF-8 env names crossing byte offset 6 must not panic on prefix checks.
+    let utf8_ok = r#"
+[project]
+name = "demo"
+[recipes.ok]
+caches = [{ name = "slot", mode = "fixed", env = "CACHEé" }]
+run = "cargo build"
+"#;
+    let parsed = bella_recipe::parse(utf8_ok).expect("multibyte cache env parses cleanly");
+    assert_eq!(
+        parsed.recipes["ok"].caches[0].env.as_deref(),
+        Some("CACHEé")
+    );
 }

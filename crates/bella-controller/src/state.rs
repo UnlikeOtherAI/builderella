@@ -10,7 +10,7 @@ use bella_core::api::EventRecord;
 use bella_core::ids::{AttemptId, FleetId, JobId, MachineId, SnapshotId};
 use bella_core::{Clock, UnixMillis};
 use bella_ledger::{AttemptTarget, Authenticated, Ledger, LedgerError};
-use bella_net::{ControllerUrl, Fingerprint};
+use bella_net::{ControllerUrl, Fingerprint, TokenHash};
 use bella_scheduler::OfferSetback;
 use bytes::Bytes;
 
@@ -19,9 +19,9 @@ use bytes::Bytes;
 pub type Setback = (MachineId, UnixMillis, OfferSetback);
 use bella_store::FsStore;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use tokio::sync::{Notify, RwLock, broadcast};
+use tokio::sync::{Notify, RwLock, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) type App = Arc<Shared>;
@@ -57,6 +57,9 @@ pub(crate) fn format_sse_frame(event: &EventRecord) -> Option<Bytes> {
 pub(crate) struct EventBus {
     wake: Notify,
     sender: broadcast::Sender<Arc<PublishedEvent>>,
+    /// Lowest `latest_event_seq` observed by a subscriber that attached while
+    /// the pump was idle, letting the pump skip old events without risking loss.
+    idle_floor: AtomicU64,
 }
 
 impl EventBus {
@@ -65,16 +68,35 @@ impl EventBus {
         Self {
             wake: Notify::new(),
             sender,
+            idle_floor: AtomicU64::new(u64::MAX),
         }
     }
 
-    /// Tell the pump that the ledger may hold new events.
-    pub(crate) fn touch(&self) {
-        self.wake.notify_one();
+    pub(crate) fn has_subscribers(&self) -> bool {
+        self.sender.receiver_count() > 0
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<PublishedEvent>> {
-        self.sender.subscribe()
+    /// Tell the pump that the ledger may hold new events. When nobody is
+    /// listening, avoid waking the event pump altogether.
+    pub(crate) fn touch(&self) {
+        if self.has_subscribers() {
+            self.wake.notify_one();
+        }
+    }
+
+    pub(crate) fn subscribe(&self, current_seq: u64) -> broadcast::Receiver<Arc<PublishedEvent>> {
+        let rx = self.sender.subscribe();
+        self.idle_floor.fetch_min(current_seq, Ordering::AcqRel);
+        self.wake.notify_one();
+        rx
+    }
+
+    pub(crate) fn reset_idle_floor(&self) {
+        self.idle_floor.store(u64::MAX, Ordering::Release);
+    }
+
+    pub(crate) fn take_idle_floor(&self) -> u64 {
+        self.idle_floor.swap(u64::MAX, Ordering::AcqRel)
     }
 
     pub(crate) async fn wait_for_touch(&self) {
@@ -102,6 +124,9 @@ pub(crate) struct PendingCommand {
     /// When it was last sent, on the controller's clock.
     pub last_sent: Option<UnixMillis>,
 }
+
+/// Generation-tagged bearer-token cache stored behind an `RwLock`.
+pub(crate) type AuthCacheState = (u64, HashMap<TokenHash, Option<Arc<Authenticated>>>);
 
 pub(crate) struct Shared {
     pub ledger: Arc<Ledger>,
@@ -134,15 +159,20 @@ pub(crate) struct Shared {
     pub finish_sent: Mutex<HashMap<AttemptId, UnixMillis>>,
     /// Machines currently flagged stale or unreachable by the liveness sweep.
     pub out_of_contact: Mutex<HashSet<MachineId>>,
-    /// When a frame last arrived from each machine, stamped on arrival and
-    /// before the frame is handled, so a busy ledger never makes a machine
-    /// that is talking look silent.
-    pub last_frame: Mutex<HashMap<MachineId, UnixMillis>>,
     /// Attempts for which a worker's refusal already forced one reconcile.
     pub forced_reconciles: Mutex<HashSet<AttemptId>>,
-    /// Bounded bearer-token auth cache keyed by token hash, tagged with
-    /// `ledger.auth_generation()` so any revocation invalidates immediately.
-    pub auth_cache: Mutex<(u64, HashMap<String, Authenticated>)>,
+    /// Bounded bearer-token auth cache (positive and negative) keyed by raw
+    /// `TokenHash`, tagged with `ledger.auth_generation()` so any credential
+    /// creation or revocation invalidates immediately without contending on reads.
+    pub auth_cache: std::sync::RwLock<AuthCacheState>,
+    /// Epoch bumped whenever a job with pending cross-worker build inputs is
+    /// submitted (starts at 1 so boot checks once); when `checked == epoch`
+    /// and no pending inputs exist, dispatch skips `build_inputs` queries.
+    pub pending_builds_epoch: AtomicU64,
+    pub pending_builds_checked: AtomicU64,
+    /// Bounds concurrent blocking object upload/download tasks so a burst of
+    /// large transfers never starves SQLite ledger calls on the blocking pool.
+    pub object_io_permits: Arc<Semaphore>,
     /// Held shared while a snapshot or job that relies on stored objects is
     /// checked and committed, and exclusively while objects are collected,
     /// so a collection never removes what a concurrent commit just relied on.
@@ -193,13 +223,15 @@ impl Shared {
             pending_cancels: Mutex::new(HashMap::new()),
             finish_sent: Mutex::new(HashMap::new()),
             out_of_contact: Mutex::new(HashSet::new()),
-            last_frame: Mutex::new(HashMap::new()),
             forced_reconciles: Mutex::new(HashSet::new()),
-            auth_cache: Mutex::new((0, HashMap::new())),
+            auth_cache: std::sync::RwLock::new((0, HashMap::new())),
+            pending_builds_epoch: AtomicU64::new(1),
+            pending_builds_checked: AtomicU64::new(0),
+            object_io_permits: Arc::new(Semaphore::new(32)),
             gc_gate: RwLock::new(()),
             complete_snapshots: Mutex::new(HashSet::new()),
             adaptive: Mutex::new(adaptive),
-            deliveries: Mutex::new(HashMap::new()),
+            deliveries: Mutex::new(crate::threads::Deliveries::default()),
             shutdown: CancellationToken::new(),
         }
     }
@@ -261,11 +293,26 @@ impl Shared {
         }
     }
 
+    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<Arc<PublishedEvent>> {
+        self.events.subscribe(self.ledger.latest_event_seq())
+    }
+
+    pub(crate) fn note_pending_build(&self) {
+        self.pending_builds_epoch.fetch_add(1, Ordering::Release);
+    }
+
     /// Remember that `machine` should not be offered `job` again for the
     /// rejection back-off.
     pub(crate) fn note_rejection(&self, job: &JobId, machine: &MachineId, setback: OfferSetback) {
-        let until = self.now().plus(self.tuning.rejection_backoff);
+        let now = self.now();
+        let until = now.plus(self.tuning.rejection_backoff);
         let mut rejections = lock(&self.rejections);
+        if rejections.len() >= 10_000 {
+            rejections.retain(|_, list| {
+                list.retain(|(_, exp, _)| *exp > now);
+                !list.is_empty()
+            });
+        }
         let entry = rejections.entry(job.clone()).or_default();
         entry.retain(|(id, _, _)| id != machine);
         entry.push((machine.clone(), until, setback));

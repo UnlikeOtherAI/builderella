@@ -3,17 +3,18 @@
 //! memory right-sizing (with exhaustion/timeout floors so an OOM or timeout
 //! never shrinks a reservation), and the memory of work that is seen to use
 //! more than it reserves.
-use crate::db::{all_rows, count, id, ms, opt_json, text, to_json, uint};
-use crate::{Ledger, Result};
+use crate::db::{all_rows, id, ms, opt_json, text, to_json, uint};
+use crate::{Ledger, Result, jobs};
 use bella_core::UnixMillis;
 use bella_core::defaults::MIB;
-use bella_core::job::{JobSpec, Outcome};
+use bella_core::job::{AD_HOC_RECIPE, JobSpec, Outcome};
 use bella_core::platform::Platform;
 use bella_core::protocol::UsageSummary;
 use bella_core::{Digest, MachineId, ProjectId};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Minimum clean samples before automatic right-sizing reduces an over-reserved
@@ -58,10 +59,23 @@ const REMEMBERED_FOR: Duration = Duration::from_secs(5 * 60);
 /// Profiles that are kept at once.
 const REMEMBERED: usize = 512;
 
-/// A [`Profile`] and what it was made from.
+/// Typed cache key for [`Ledger::execution_profile`] — avoids per-call JSON
+/// serialization and SHA-256 hashing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ProfileKey {
+    project: ProjectId,
+    recipe: String,
+    commands: Option<Digest>,
+    origin: Platform,
+    memory_bytes: u64,
+    cpu_milli: u64,
+    timeout_secs: u64,
+    has_caches: bool,
+}
+
+/// A [`Profile`] and the ledger version it was computed at.
 pub(crate) struct Remembered {
-    /// The newest run of the recipe that counted.
-    newest: u64,
+    finished_version: u64,
     at: UnixMillis,
     profile: Profile,
 }
@@ -420,42 +434,35 @@ impl Ledger {
     ) -> Result<Profile> {
         let commands = spec.is_ad_hoc().then(|| ad_hoc_command_signature(spec));
         let peak = &spec.envelope.peak;
-        let key = Digest::of_bytes(
-            to_json(&(
-                project,
-                &spec.recipe,
-                &commands,
-                origin,
-                peak.memory_bytes,
-                peak.cpu_milli,
-                spec.timeout_secs,
-                !spec.caches.is_empty(),
-            ))?
-            .as_bytes(),
-        );
-        let (newest, now) = self.read(|c| {
-            let newest = count(
-                c.conn,
-                "SELECT finished_seq FROM jobs
-                 WHERE project_id = ?1 AND recipe = ?2 AND phase = 'finished'
-                 ORDER BY finished_seq DESC LIMIT 1",
-                params![project.as_str(), &spec.recipe],
-            )?;
-            Ok((newest, c.now))
-        })?;
-        let cache = || {
-            self.profile_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+        let key = ProfileKey {
+            project: project.clone(),
+            recipe: spec.recipe.clone(),
+            commands: commands.clone(),
+            origin,
+            memory_bytes: peak.memory_bytes,
+            cpu_milli: peak.cpu_milli,
+            timeout_secs: spec.timeout_secs,
+            has_caches: !spec.caches.is_empty(),
         };
-        if let Some(known) = cache().get(&key)
-            && known.newest == newest
-            && now.since(known.at) < REMEMBERED_FOR
+        let version = self.finished_jobs_version.load(Ordering::Acquire);
+        let now = self.clock.now();
         {
-            return Ok(known.profile.clone());
+            let cache = self
+                .profile_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(known) = cache.get(&key)
+                && known.finished_version == version
+                && now.since(known.at) < REMEMBERED_FOR
+            {
+                return Ok(known.profile.clone());
+            }
         }
         let profile = self.read_profile(project, spec, origin, commands.as_ref())?;
-        let mut cache = cache();
+        let mut cache = self
+            .profile_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if cache.len() >= REMEMBERED {
             cache.retain(|_, known| now.since(known.at) < REMEMBERED_FOR);
         }
@@ -463,7 +470,7 @@ impl Ledger {
             cache.insert(
                 key,
                 Remembered {
-                    newest,
+                    finished_version: version,
                     at: now,
                     profile: profile.clone(),
                 },
@@ -481,20 +488,22 @@ impl Ledger {
     ) -> Result<Profile> {
         // `?4` asks for the specification, which only an ad-hoc job needs.
         const RECENT: &str = "WITH recent AS (
-                SELECT id, generation, outcome, queued_at, spec, origin_platform, cleanup,
-                       cancel_requested, finished_seq
+                SELECT id, generation, outcome, queued_at, spec, spec_digest, timeout_secs,
+                       origin_platform, cleanup, cancel_requested, finished_seq
                 FROM jobs WHERE project_id=?1 AND recipe=?2 AND phase='finished'
                 ORDER BY finished_seq DESC LIMIT 128)
                 SELECT a.machine_id, max(0,a.offered_at-j.queued_at),max(0,a.released_at-a.offered_at),
-                       j.outcome,a.usage,coalesce(a.cache_inventory=m.inventory,0),
-                       coalesce(json_extract(j.spec,'$.timeout_secs')>=?5,0) AND a.released_at>=?6,
-                       CASE WHEN ?4 THEN j.spec END
+                       j.outcome,a.usage,coalesce(a.cache_inventory_digest=m.inventory_digest,0),
+                       (j.timeout_secs>=?5) AND a.released_at>=?6,
+                       CASE WHEN ?4 THEN j.spec END,
+                       CASE WHEN ?4 THEN js.spec END
                 FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
                 JOIN machines m ON m.id=a.machine_id
+                LEFT JOIN job_specs js ON ?4 AND js.digest=j.spec_digest
                 WHERE j.origin_platform=?3 AND j.cleanup='released' AND j.cancel_requested=0
                   AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
                 ORDER BY j.finished_seq DESC";
-        self.read(|c| {
+        self.read_single(|c| {
             let since = UnixMillis(
                 c.now
                     .0
@@ -515,7 +524,9 @@ impl Ledger {
                     // Every bare command carries the same recipe name, so its
                     // steps tell it apart.
                     if let Some(commands) = commands {
-                        let earlier: JobSpec = crate::db::from_json(&text(r, 7)?)?;
+                        let raw = r.get_ref(7)?.as_str().ok();
+                        let blob = r.get_ref(8)?.as_blob().ok();
+                        let earlier = jobs::decode_spec_blob(raw, blob)?;
                         if ad_hoc_command_signature(&earlier) != *commands {
                             return Ok(None);
                         }
@@ -562,18 +573,52 @@ impl Ledger {
                   AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
                 ORDER BY j.finished_seq DESC";
         const RECENT_ADHOC: &str = "WITH recent AS (
-                SELECT id, generation, outcome, finished_seq, spec, cleanup, cancel_requested
-                FROM jobs WHERE project_id=?1 AND (recipe='' OR recipe='(ad-hoc)') AND phase='finished'
+                SELECT id, generation, outcome, finished_seq, spec, spec_digest, cleanup, cancel_requested
+                FROM (
+                    SELECT id, generation, outcome, finished_seq, spec, spec_digest, cleanup, cancel_requested
+                    FROM jobs WHERE project_id=?1 AND recipe='' AND phase='finished'
+                    ORDER BY finished_seq DESC LIMIT 64
+                )
+                UNION ALL
+                SELECT id, generation, outcome, finished_seq, spec, spec_digest, cleanup, cancel_requested
+                FROM (
+                    SELECT id, generation, outcome, finished_seq, spec, spec_digest, cleanup, cancel_requested
+                    FROM jobs WHERE project_id=?1 AND recipe='(ad-hoc)' AND phase='finished'
+                    ORDER BY finished_seq DESC LIMIT 64
+                )
                 ORDER BY finished_seq DESC LIMIT 64)
                 SELECT CASE WHEN a.started_at IS NOT NULL AND a.exited_at IS NOT NULL AND a.exited_at > a.started_at
                             THEN a.exited_at - a.started_at
                             ELSE max(0, a.released_at - a.offered_at) END,
-                       j.outcome, a.usage, j.spec
+                       j.outcome, a.usage, j.spec, js.spec
                 FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
+                LEFT JOIN job_specs js ON js.digest=j.spec_digest
                 WHERE j.cleanup='released' AND j.cancel_requested=0
                   AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
                 ORDER BY j.finished_seq DESC";
-        self.read(|c| {
+
+        let target_sig = spec.is_ad_hoc().then(|| ad_hoc_command_signature(spec));
+        let cache_key = (
+            project.clone(),
+            match &target_sig {
+                Some(sig) => format!("{AD_HOC_RECIPE}:{sig}"),
+                None => spec.recipe.clone(),
+            },
+        );
+        let version = self.finished_jobs_version.load(Ordering::Acquire);
+        {
+            let cache = self
+                .util_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((ver, hist)) = cache.get(&cache_key)
+                && *ver == version
+            {
+                return Ok(hist.clone());
+            }
+        }
+
+        let history = self.read_single(|c| {
             let map_row = |r: &rusqlite::Row<'_>| -> Result<UtilizationSample> {
                 Ok(UtilizationSample {
                     exec_ms: uint(r, 0)?,
@@ -581,27 +626,37 @@ impl Ledger {
                     usage: opt_json(r, 2)?,
                 })
             };
-            let samples = if !spec.is_ad_hoc() {
+            let samples = if let Some(target_sig) = &target_sig {
+                let rows = all_rows(c.conn, RECENT_ADHOC, params![project.as_str()], |r| {
+                    let sample = map_row(r)?;
+                    let raw = r.get_ref(3)?.as_str().ok();
+                    let blob = r.get_ref(4)?.as_blob().ok();
+                    let row_spec = jobs::decode_spec_blob(raw, blob)?;
+                    Ok((sample, row_spec))
+                })?;
+                rows.into_iter()
+                    .filter(|(_, row_spec)| ad_hoc_command_signature(row_spec) == *target_sig)
+                    .map(|(sample, _)| sample)
+                    .collect()
+            } else {
                 all_rows(
                     c.conn,
                     RECENT_RECIPE,
                     params![project.as_str(), &spec.recipe],
                     map_row,
                 )?
-            } else {
-                let target_sig = ad_hoc_command_signature(spec);
-                let rows = all_rows(c.conn, RECENT_ADHOC, params![project.as_str()], |r| {
-                    let sample = map_row(r)?;
-                    let row_spec: JobSpec = crate::db::from_json(&text(r, 3)?)?;
-                    Ok((sample, row_spec))
-                })?;
-                rows.into_iter()
-                    .filter(|(_, row_spec)| ad_hoc_command_signature(row_spec) == target_sig)
-                    .map(|(sample, _)| sample)
-                    .collect()
             };
             Ok(summarize_utilization(samples))
-        })
+        })?;
+        let mut cache = self
+            .util_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= REMEMBERED && !cache.contains_key(&cache_key) {
+            cache.clear();
+        }
+        cache.insert(cache_key, (version, history.clone()));
+        Ok(history)
     }
 }
 
