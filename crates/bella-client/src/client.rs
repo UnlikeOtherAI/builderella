@@ -143,21 +143,21 @@ impl Client {
         options: ClientOptions,
     ) -> Result<Client, ClientError> {
         let tls_config = match tls::pinned_config_http(url, fingerprint)? {
-            Some(pinned) => (*pinned).clone(),
+            Some(pinned) => Arc::try_unwrap(pinned).unwrap_or_else(|arc| (*arc).clone()),
             None => tls::refusing_config()?,
         };
         let authorization = token.as_deref().map(bearer).transpose()?;
         let base = Url::parse(&url.to_string())
             .map_err(|e| ClientError::invalid(format!("unusable controller URL {url}: {e}")))?;
         let http = reqwest::Client::builder()
-            .use_preconfigured_tls(tls_config)
+            .tls_backend_preconfigured(tls_config)
             .https_only(url.is_tls())
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(options.connect_timeout)
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(8)
             .pool_idle_timeout(Duration::from_secs(30))
             .http2_adaptive_window(true)
             .http2_initial_stream_window_size(512 * 1024)
