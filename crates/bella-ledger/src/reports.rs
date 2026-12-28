@@ -192,7 +192,8 @@ impl Ledger {
                  JOIN jobs j ON j.id = a.job_id
                  JOIN projects p ON p.id = j.project_id
                  JOIN machines m ON m.id = a.machine_id
-                 WHERE a.held = 1 AND j.environment_id IS NULL AND j.cancel_requested = 0
+                 WHERE a.held = 1 AND a.phase = 'executing' AND a.outcome IS NULL
+                   AND j.environment_id IS NULL AND j.cancel_requested = 0
                    AND a.started_at IS NOT NULL AND (?1 - a.started_at) >= ?2
                    AND j.result_cache_key IS NULL
                    AND j.has_caches = 0
