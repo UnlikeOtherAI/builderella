@@ -749,3 +749,102 @@ fn the_tree_and_report_do_not_depend_on_the_thread_count() {
     assert!(reports.iter().all(|report| *report == reports[0]));
     assert_eq!(reports[0], (60, 0, 7, manifest.total_bytes()));
 }
+
+#[test]
+fn parallel_directory_levels_and_small_file_fast_path_verify_cleanly() {
+    use bella_core::ids::Digest;
+    use bella_core::store::{ObjectStore, StoreError};
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingFastStore<'a> {
+        inner: &'a bella_core::store::MemStore,
+        fast_hits: AtomicUsize,
+        stream_hits: AtomicUsize,
+    }
+
+    impl ObjectStore for CountingFastStore<'_> {
+        fn contains(&self, digest: &Digest) -> Result<bool, StoreError> {
+            self.inner.contains(digest)
+        }
+        fn put(
+            &self,
+            reader: &mut dyn Read,
+            expected: Option<&Digest>,
+        ) -> Result<(Digest, u64), StoreError> {
+            self.inner.put(reader, expected)
+        }
+        fn open(&self, digest: &Digest) -> Result<Box<dyn Read + Send>, StoreError> {
+            self.stream_hits.fetch_add(1, Ordering::Relaxed);
+            self.inner.open(digest)
+        }
+        fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
+            self.inner.size(digest)
+        }
+        fn read_small_verified(
+            &self,
+            digest: &Digest,
+            expected_len: u64,
+            out: &mut [u8],
+        ) -> Option<Result<usize, StoreError>> {
+            if expected_len > out.len() as u64 {
+                return None;
+            }
+            let mut reader = match self.inner.open(digest) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut buf = Vec::new();
+            if let Err(e) = reader.read_to_end(&mut buf) {
+                return Some(Err(StoreError::Io(e)));
+            }
+            if buf.len() as u64 != expected_len {
+                return None;
+            }
+            out[..buf.len()].copy_from_slice(&buf);
+            self.fast_hits.fetch_add(1, Ordering::Relaxed);
+            Some(Ok(buf.len()))
+        }
+    }
+
+    // Build a multi-level tree with >= 24 directories per depth level so
+    // parallel level-by-level directory creation executes at every depth.
+    let mut snap = Snap::default();
+    for top in 0..24usize {
+        let mut small = format!("top-{top}-small").into_bytes();
+        if top == 0 {
+            small.clear(); // exercise 0-byte fast path
+        }
+        snap.file(
+            &format!("l1_{top:02}/a_{top:02}/b_{top:02}/small.txt"),
+            &small,
+        );
+    }
+    // Include two > 64 KiB files to confirm streaming fallback runs alongside fast path.
+    snap.file("l1_00/large_a.bin", &pattern(80_000));
+    snap.file("l1_01/large_b.bin", &pattern(140_000));
+
+    let manifest = snap.manifest();
+    let store = CountingFastStore {
+        inner: &snap.store,
+        fast_hits: AtomicUsize::new(0),
+        stream_hits: AtomicUsize::new(0),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("fast");
+    let report = materialize(
+        &manifest,
+        &store,
+        &dest,
+        &MaterializeOptions {
+            threads: 8,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(verify_tree(&manifest, &dest), Ok(()));
+    assert_eq!(report.files, 26);
+    assert_eq!(report.dirs, 72);
+    assert_eq!(store.fast_hits.load(Ordering::Relaxed), 24);
+    assert_eq!(store.stream_hits.load(Ordering::Relaxed), 2);
+}

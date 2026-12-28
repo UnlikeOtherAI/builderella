@@ -338,27 +338,17 @@ fn write_tree(
         }
     }
 
-    // Parents sort before their children, and `create_dir` fails on anything
-    // that already exists, so two names the volume folds together can never
-    // silently share a directory.
-    let mut path_buf = PathBuf::with_capacity(dest.as_os_str().len() + 128);
-    for rel in dirs {
-        if !write_rel(&mut path_buf, dest, rel) {
-            return Err(MaterializeError::UnsafePath {
-                path: (*rel).to_string(),
-            });
-        }
-        create_directory(&path_buf, probe.needs_chmod).map_err(|source| MaterializeError::Io {
-            op: "create directory",
-            path: path_buf.clone(),
-            source,
-        })?;
-    }
+    // Create directories level by level (by path depth). Every parent is at
+    // depth `d - 1`, so all directories within one depth level are independent
+    // siblings that can be created in parallel while still enforcing
+    // parents-before-children and deterministic first-in-order errors.
+    create_directories(dest, dirs, options.threads, probe.needs_chmod)?;
 
     write_files(store, dest, files, options.threads, probe.needs_chmod)?;
 
     // Links last: until here the tree holds only directories and files this
     // call made, so no earlier write could have gone through a link.
+    let mut path_buf = PathBuf::with_capacity(dest.as_os_str().len() + 128);
     for link in links {
         if !write_rel(&mut path_buf, dest, link.rel) {
             return Err(MaterializeError::UnsafePath {
@@ -378,6 +368,128 @@ fn write_tree(
                     source,
                 }
             });
+        }
+    }
+    Ok(())
+}
+
+fn create_directories(
+    dest: &Path,
+    dirs: &[&str],
+    threads: usize,
+    needs_chmod: bool,
+) -> Result<(), MaterializeError> {
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    if threads <= 1 || dirs.len() < 16 {
+        let mut path_buf = PathBuf::with_capacity(dest.as_os_str().len() + 128);
+        for rel in dirs {
+            if !write_rel(&mut path_buf, dest, rel) {
+                return Err(MaterializeError::UnsafePath {
+                    path: (*rel).to_string(),
+                });
+            }
+            create_directory(&path_buf, needs_chmod).map_err(|source| MaterializeError::Io {
+                op: "create directory",
+                path: path_buf.clone(),
+                source,
+            })?;
+        }
+        return Ok(());
+    }
+
+    // Group directories by depth (number of `/` separators). Within each level,
+    // all parents were created in earlier levels and paths are distinct.
+    let mut levels: Vec<Vec<(usize, &str)>> = Vec::new();
+    for (idx, &rel) in dirs.iter().enumerate() {
+        let depth = rel.bytes().filter(|&b| b == b'/').count();
+        if depth >= levels.len() {
+            levels.resize_with(depth + 1, Vec::new);
+        }
+        levels[depth].push((idx, rel));
+    }
+
+    let mut path_buf = PathBuf::with_capacity(dest.as_os_str().len() + 128);
+    for level in &levels {
+        if level.is_empty() {
+            continue;
+        }
+        if level.len() < 16 {
+            for &(_, rel) in level {
+                if !write_rel(&mut path_buf, dest, rel) {
+                    return Err(MaterializeError::UnsafePath {
+                        path: rel.to_string(),
+                    });
+                }
+                create_directory(&path_buf, needs_chmod).map_err(|source| {
+                    MaterializeError::Io {
+                        op: "create directory",
+                        path: path_buf.clone(),
+                        source,
+                    }
+                })?;
+            }
+            continue;
+        }
+        let first_failed = AtomicUsize::new(usize::MAX);
+        let next = AtomicUsize::new(0);
+        let failures: Mutex<Vec<(usize, MaterializeError)>> = Mutex::new(Vec::new());
+        let workers = threads.clamp(1, level.len().clamp(1, MAX_THREADS));
+        let work = || {
+            let mut local_buf = PathBuf::with_capacity(dest.as_os_str().len() + 128);
+            loop {
+                let start = next.fetch_add(16, Ordering::Relaxed);
+                if start >= level.len() {
+                    break;
+                }
+                let end = (start + 16).min(level.len());
+                for &(orig_idx, rel) in &level[start..end] {
+                    if orig_idx > first_failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !write_rel(&mut local_buf, dest, rel) {
+                        first_failed.fetch_min(orig_idx, Ordering::Relaxed);
+                        failures
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((
+                                orig_idx,
+                                MaterializeError::UnsafePath {
+                                    path: rel.to_string(),
+                                },
+                            ));
+                        break;
+                    }
+                    if let Err(source) = create_directory(&local_buf, needs_chmod) {
+                        first_failed.fetch_min(orig_idx, Ordering::Relaxed);
+                        failures
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((
+                                orig_idx,
+                                MaterializeError::Io {
+                                    op: "create directory",
+                                    path: local_buf.clone(),
+                                    source,
+                                },
+                            ));
+                        break;
+                    }
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                scope.spawn(work);
+            }
+            work();
+        });
+        let failures = failures
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, err)) = failures.into_iter().min_by_key(|(idx, _)| *idx) {
+            return Err(err);
         }
     }
     Ok(())
@@ -554,6 +666,47 @@ fn write_file(
         })
     };
 
+    if abandoned() {
+        return Err(WriteFailure::Abandoned);
+    }
+
+    // Fast path for small objects (<= 64 KiB, the vast majority of source files):
+    // decode and SHA-256-verify directly into `buffer` in one read syscall with
+    // zero heap allocation, then create and write the destination in one call.
+    if planned.size <= buffer.len() as u64
+        && let Some(small) = store.read_small_verified(planned.digest, planned.size, buffer)
+    {
+        match small {
+            Ok(len) => {
+                if abandoned() {
+                    return Err(WriteFailure::Abandoned);
+                }
+                let mut file =
+                    create_file(path, planned.executable).map_err(io_error("create", path))?;
+                if len > 0 {
+                    file.write_all(&buffer[..len])
+                        .map_err(io_error("write", path))?;
+                }
+                if needs_chmod {
+                    finish_file(&file, planned.executable)
+                        .map_err(io_error("set the mode of", path))?;
+                }
+                return Ok(());
+            }
+            Err(StoreError::NotFound(_)) => {
+                return Err(fail(MaterializeError::MissingObject {
+                    path: planned.rel.to_string(),
+                    digest: planned.digest.clone(),
+                }));
+            }
+            Err(StoreError::DigestMismatch { .. }) => return Err(digest_mismatch()),
+            Err(StoreError::Io(e)) if e.kind() == io::ErrorKind::InvalidData => {
+                return Err(digest_mismatch());
+            }
+            Err(source) => return Err(store_error(source)),
+        }
+    }
+
     // Open the object before creating the file, so a missing object leaves
     // nothing to clean up for this path.
     let mut reader = match store.open(planned.digest) {
@@ -569,6 +722,12 @@ fn write_file(
     };
 
     let mut file = create_file(path, planned.executable).map_err(io_error("create", path))?;
+    // On Windows NTFS, pre-allocating extents for larger files avoids repeated
+    // cluster allocations during multi-chunk writes.
+    #[cfg(windows)]
+    if planned.size > COPY_BUFFER_BYTES as u64 {
+        let _ = file.set_len(planned.size);
+    }
     let store_verifies = store.verifies_on_open();
     let mut hasher = (!store_verifies).then(DigestWriter::new);
     let mut written = 0u64;

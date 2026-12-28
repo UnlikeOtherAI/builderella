@@ -93,13 +93,15 @@ impl FleetOps for Fleet {
             req.resources,
         );
         request.cache_context = req.cache_context;
-        let submitted = work::submit(
+        let result = work::submit(
             &self.client,
             &request,
             &req.idempotency_key,
             Some(req.session),
         )
-        .map_err(work::WorkError::into_api_error)?;
+        .map_err(work::WorkError::into_api_error);
+        bella_store::shrink_pools();
+        let submitted = result?;
         Ok(SubmitOutcome {
             source_snapshot_id: submitted.source_snapshot_id,
             job: submitted.job,
@@ -124,8 +126,10 @@ impl FleetOps for Fleet {
         build: bella_mcp::BuildSelection,
         session: SessionInfo,
     ) -> Result<bella_mcp::BuildReceipt, ApiError> {
-        work::submit_build(&self.client, workspace, build, Some(session))
-            .map_err(work::WorkError::into_api_error)
+        let result = work::submit_build(&self.client, workspace, build, Some(session))
+            .map_err(work::WorkError::into_api_error);
+        bella_store::shrink_pools();
+        result
     }
 
     fn job(&self, id: &JobId) -> Result<JobView, ApiError> {
@@ -205,14 +209,17 @@ impl FleetOps for Fleet {
                     format!("job {id} has no artifact `{path}`"),
                 )
             })?;
-        download_artifact(&self.client, dest, &artifact).map_err(|(exists, message)| {
-            let code = if exists {
-                ErrorCode::Conflict
-            } else {
-                ErrorCode::Internal
-            };
-            ApiError::new(code, message)
-        })
+        let result =
+            download_artifact(&self.client, dest, &artifact).map_err(|(exists, message)| {
+                let code = if exists {
+                    ErrorCode::Conflict
+                } else {
+                    ErrorCode::Internal
+                };
+                ApiError::new(code, message)
+            });
+        bella_store::shrink_pools();
+        result
     }
 
     fn fetch_artifact_view(
@@ -221,14 +228,17 @@ impl FleetOps for Fleet {
         artifact: &ArtifactView,
         dest: &Path,
     ) -> Result<PathBuf, ApiError> {
-        download_artifact(&self.client, dest, artifact).map_err(|(exists, message)| {
-            let code = if exists {
-                ErrorCode::Conflict
-            } else {
-                ErrorCode::Internal
-            };
-            ApiError::new(code, message)
-        })
+        let result =
+            download_artifact(&self.client, dest, artifact).map_err(|(exists, message)| {
+                let code = if exists {
+                    ErrorCode::Conflict
+                } else {
+                    ErrorCode::Internal
+                };
+                ApiError::new(code, message)
+            });
+        bella_store::shrink_pools();
+        result
     }
 
     fn environment(&self, id: &EnvironmentId) -> Result<EnvironmentView, ApiError> {

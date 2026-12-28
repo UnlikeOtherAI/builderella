@@ -388,6 +388,20 @@ impl ObjectStore for StopAware<'_> {
     fn verifies_on_open(&self) -> bool {
         self.store.verifies_on_open()
     }
+
+    fn read_small_verified(
+        &self,
+        digest: &Digest,
+        expected_len: u64,
+        out: &mut [u8],
+    ) -> Option<Result<usize, StoreError>> {
+        if self.handle.stop_reason().is_some() {
+            return Some(Err(StoreError::Unavailable(
+                "the attempt is stopping".to_string(),
+            )));
+        }
+        self.store.read_small_verified(digest, expected_len, out)
+    }
 }
 
 /// The random tail of an attempt id: short enough for a workspace path.
@@ -646,6 +660,45 @@ struct ShimmedProcess {
     missing_since: Option<Instant>,
 }
 
+impl Drop for ShimmedProcess {
+    fn drop(&mut self) {
+        // Reap finished shims that had not finished kernel teardown yet so
+        // Linux workers never accumulate `[bella] <defunct>` zombies. Leave
+        // still-running shims (`self.exited.is_none()`) untouched so live
+        // worker upgrades/restarts detach cleanly.
+        if self.exited.is_some()
+            && let Some(mut child) = self.direct_child.take()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            let _ = std::thread::Builder::new()
+                .name("bella-reap".to_string())
+                .spawn(move || reap(child.as_mut()));
+        }
+    }
+}
+
+/// Reap a shimmed child that just recorded its exit file. The shim exits
+/// immediately after writing `exit.json`, so a brief bounded poll collects its
+/// status without noticeably delaying step completion.
+fn reap_exited_child(slot: &mut Option<Box<dyn Child>>) {
+    let Some(child) = slot.as_mut() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(None) => return,
+            _ => {
+                *slot = None;
+                return;
+            }
+        }
+    }
+}
+
 enum ProcessPoll {
     Running,
     Exited {
@@ -680,11 +733,14 @@ impl StepProcess {
                         vanished: false,
                     });
                 }
-                if let Some(child) = shimmed.direct_child.as_mut() {
-                    let _ = child.try_wait();
+                if let Some(child) = shimmed.direct_child.as_mut()
+                    && !matches!(child.try_wait(), Ok(None))
+                {
+                    shimmed.direct_child = None;
                 }
                 if let Some(exit) = shim::read_step_exit(&shimmed.meta.exit_path) {
                     shimmed.exited = Some(exit.clone());
+                    reap_exited_child(&mut shimmed.direct_child);
                     return Ok(ProcessPoll::Exited {
                         exit: exit.exit_info(),
                         shim_exit: Some(exit),
@@ -709,6 +765,7 @@ impl StepProcess {
                 // to close the race between writing `exit.json` and exiting.
                 if let Some(exit) = shim::read_step_exit(&shimmed.meta.exit_path) {
                     shimmed.exited = Some(exit.clone());
+                    reap_exited_child(&mut shimmed.direct_child);
                     return Ok(ProcessPoll::Exited {
                         exit: exit.exit_info(),
                         shim_exit: Some(exit),
@@ -717,6 +774,7 @@ impl StepProcess {
                 }
                 let since = *shimmed.missing_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= SHIM_EXIT_GRACE {
+                    reap_exited_child(&mut shimmed.direct_child);
                     return Ok(ProcessPoll::Exited {
                         exit: ExitInfo {
                             code: None,
@@ -737,6 +795,9 @@ impl StepProcess {
             StepProcess::Shimmed(shimmed) => {
                 if let Some(child) = shimmed.direct_child.as_mut() {
                     reap(child.as_mut());
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        shimmed.direct_child = None;
+                    }
                 }
             }
         }
@@ -1183,7 +1244,6 @@ impl<'a> Run<'a> {
         }
         self.handle.mark_started(self.core.clock.now());
         self.save_resume_state();
-        self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
 
         if let Err(outcome) = self.materialize() {
             // A stop ends materialization early; the stop is the outcome.
@@ -1219,6 +1279,11 @@ impl<'a> Run<'a> {
             self.handle
                 .set_cache_state(acquired.warm, acquired.cold, acquired.mounted_paths);
         }
+        // Start workspace disk monitoring after materialization and cache
+        // mounting so it never competes with NTFS/AV during tree creation
+        // (materialization already enforces `max_total_bytes` upfront) and
+        // always observes mounted cache exclusions.
+        self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
         self.save_resume_state();
         if self.stopped() {
             return Err(stop_outcome(self.handle));
@@ -1301,8 +1366,9 @@ impl<'a> Run<'a> {
         // Pin before the first object is fetched, so a collection that runs
         // meanwhile cannot take what this attempt is about to need.
         let mut needed: Vec<Digest> = manifest.digests().into_iter().collect();
+        let file_count = needed.len();
         needed.push(digest.clone());
-        self.core.cache.pin(self.id(), needed);
+        self.core.cache.pin(self.id(), needed.iter().cloned());
 
         let case_sensitive = self.core.work_root_case_sensitive();
         if let Err(problems) =
@@ -1311,11 +1377,7 @@ impl<'a> Run<'a> {
             return Err(rejected(describe_incompatibilities(&problems)));
         }
 
-        let missing: Vec<Digest> = manifest
-            .digests()
-            .into_iter()
-            .filter(|digest| !cache.has_local(digest))
-            .collect();
+        let missing = cache.missing_local(&needed[..file_count]);
         if !missing.is_empty() {
             let started = Instant::now();
             let handle = self.handle;
@@ -2708,9 +2770,6 @@ impl<'a> Run<'a> {
         }
         self.handle.mark_started(self.core.clock.now());
         self.save_resume_state();
-        if self.monitor.is_none() {
-            self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
-        }
         if let Err(outcome) = self.materialize() {
             return Err(if self.stopped() {
                 stop_outcome(self.handle)
@@ -2742,6 +2801,9 @@ impl<'a> Run<'a> {
             }
             self.handle
                 .set_cache_state(acquired.warm, acquired.cold, acquired.mounted_paths);
+        }
+        if self.monitor.is_none() {
+            self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
         }
         self.save_resume_state();
         if self.stopped() {
@@ -2973,4 +3035,121 @@ fn spawn_monitor(
             }
         })
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct DelayedExitChild {
+        polls_until_exit: Arc<AtomicUsize>,
+        reaped: Arc<AtomicBool>,
+    }
+
+    impl Child for DelayedExitChild {
+        fn pid(&self) -> u32 {
+            42
+        }
+
+        fn wait(&mut self) -> std::io::Result<ExitInfo> {
+            self.reaped.store(true, Ordering::SeqCst);
+            Ok(ExitInfo {
+                code: Some(0),
+                signal: None,
+            })
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitInfo>> {
+            let cur = self.polls_until_exit.load(Ordering::SeqCst);
+            if cur == 0 {
+                self.reaped.store(true, Ordering::SeqCst);
+                Ok(Some(ExitInfo {
+                    code: Some(0),
+                    signal: None,
+                }))
+            } else {
+                self.polls_until_exit.store(cur - 1, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+    }
+
+    fn dummy_meta() -> StepShimMeta {
+        StepShimMeta {
+            step: "build".into(),
+            is_service: false,
+            shim_pid: 42,
+            stdout_path: PathBuf::from("out"),
+            stderr_path: PathBuf::from("err"),
+            exit_path: PathBuf::from("exit"),
+            activity_path: PathBuf::from("activity"),
+            started_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn reap_exited_child_waits_briefly_and_clears_slot() {
+        let reaped = Arc::new(AtomicBool::new(false));
+        let mut slot: Option<Box<dyn Child>> = Some(Box::new(DelayedExitChild {
+            polls_until_exit: Arc::new(AtomicUsize::new(3)),
+            reaped: reaped.clone(),
+        }));
+        reap_exited_child(&mut slot);
+        assert!(reaped.load(Ordering::SeqCst));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn shimmed_process_drop_reaps_exited_but_never_touches_detached_child() {
+        // Detached live shim (`exited: None`): Drop must leave it untouched.
+        let detached_reaped = Arc::new(AtomicBool::new(false));
+        let detached = ShimmedProcess {
+            meta: dummy_meta(),
+            direct_child: Some(Box::new(DelayedExitChild {
+                polls_until_exit: Arc::new(AtomicUsize::new(0)),
+                reaped: detached_reaped.clone(),
+            })),
+            stdout_pump: 0,
+            stderr_pump: 0,
+            exited: None,
+            missing_since: None,
+        };
+        drop(detached);
+        assert!(
+            !detached_reaped.load(Ordering::SeqCst),
+            "detached live shim must not be waited on during shutdown"
+        );
+
+        // Finished shim (`exited: Some(..)`): Drop must reap lingering child.
+        let exited_reaped = Arc::new(AtomicBool::new(false));
+        let finished = ShimmedProcess {
+            meta: dummy_meta(),
+            direct_child: Some(Box::new(DelayedExitChild {
+                polls_until_exit: Arc::new(AtomicUsize::new(0)),
+                reaped: exited_reaped.clone(),
+            })),
+            stdout_pump: 0,
+            stderr_pump: 0,
+            exited: Some(ShimExit {
+                code: Some(0),
+                signal: None,
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+                stdout_received: 0,
+                stderr_received: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+                finished_at_ms: 0,
+                spawn_error: None,
+                deadline_stopped: false,
+            }),
+            missing_since: None,
+        };
+        drop(finished);
+        assert!(
+            exited_reaped.load(Ordering::SeqCst),
+            "exited shim must be reaped to prevent Linux zombies"
+        );
+    }
 }

@@ -492,3 +492,61 @@ fn reads_do_not_wait_for_a_write_in_progress() {
         release.send(()).unwrap();
     });
 }
+
+#[test]
+fn migration_0014_drops_redundant_log_chunks_index_and_queries_stay_indexed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = ManualClock::at(START);
+    let ledger = open(&path, &clock);
+    drop(ledger);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let redundant_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'log_chunks_by_job'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(redundant_exists, 0, "redundant index should be dropped");
+
+    let explain = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        rows.join(" | ")
+    };
+
+    for (label, sql, expected_index) in [
+        (
+            "job range read",
+            "SELECT id, len FROM log_chunks WHERE job_id = 'j1' AND id >= 0 ORDER BY id LIMIT 256",
+            "log_chunks_by_job_len",
+        ),
+        (
+            "tail read covering",
+            "SELECT id, len FROM log_chunks WHERE job_id = 'j1' ORDER BY id DESC",
+            "log_chunks_by_job_len",
+        ),
+        (
+            "step range read",
+            "SELECT id, len FROM log_chunks WHERE job_id = 'j1' AND step = 'build' AND id >= 0 ORDER BY id LIMIT 256",
+            "log_chunks_by_job_step",
+        ),
+        (
+            "maintenance prune by job_id",
+            "DELETE FROM log_chunks WHERE job_id IN (SELECT value FROM json_each('[\"j1\"]')) AND attempt_id IN (SELECT value FROM json_each('[\"a1\"]'))",
+            "log_chunks_by_job_len",
+        ),
+    ] {
+        let plan = explain(sql);
+        assert!(
+            plan.contains(expected_index) && !plan.contains("SCAN log_chunks"),
+            "{label}: expected `{expected_index}` without table scan, got: {plan}"
+        );
+    }
+}

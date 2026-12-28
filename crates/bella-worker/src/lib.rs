@@ -228,7 +228,14 @@ impl Default for Tuning {
             materialize: MaterializeOptions {
                 max_total_bytes: u64::MAX,
                 max_files: 5_000_000,
-                threads: 8,
+                threads: if cfg!(windows) {
+                    std::thread::available_parallelism()
+                        .map(usize::from)
+                        .unwrap_or(8)
+                        .clamp(8, 16)
+                } else {
+                    8
+                },
             },
         }
     }
