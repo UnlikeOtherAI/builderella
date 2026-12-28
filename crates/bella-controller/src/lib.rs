@@ -81,6 +81,7 @@ mod warnings;
 mod worker;
 
 pub use alerts::AlertConfig;
+pub use bella_ledger::CompactReport;
 pub use config::{ControllerConfig, EnrollLimits, Tls, Tuning};
 pub use error::ControllerError;
 pub use fleet::{CAP_CASE_SENSITIVE_FS, CAP_SYMLINKS};
@@ -115,6 +116,15 @@ pub fn dashboard_embedded() -> bool {
 
 /// The controller process, as a library.
 pub struct Controller;
+
+impl Controller {
+    /// Compact the controller's SQLite ledger in `data_dir` in place, enabling
+    /// `auto_vacuum = INCREMENTAL` and reclaiming freelist pages. Run while no
+    /// controller process holds the data directory.
+    pub fn compact_ledger(data_dir: &Path) -> Result<CompactReport, ControllerError> {
+        Ok(Ledger::compact_file(data_dir.join(LEDGER_FILE))?)
+    }
+}
 
 /// What a garbage collection pass did, from
 /// [`ControllerHandle::collect_garbage`].

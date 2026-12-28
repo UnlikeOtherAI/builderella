@@ -593,7 +593,13 @@ impl Core {
             None => Box::new(ProbeSource(Sampler::with_clock(&work_root, clock.clone()))),
         };
         let wake = Arc::new(Notify::new());
-        let logs = LogHub::new(spool_root, tuning.spool_segment_bytes, wake.clone());
+        let logs = LogHub::new_with_coalescing(
+            spool_root,
+            tuning.spool_segment_bytes,
+            tuning.log_coalesce_window,
+            tuning.log_coalesce_bytes,
+            wake.clone(),
+        );
         let control = journal.local_control()?;
 
         let shim_command = hooks.shim_command;
@@ -1470,10 +1476,11 @@ impl Core {
         })
     }
 
-    /// Events and log chunks to send next for `generation`. Nothing flows
-    /// before the controller's reconciliation was applied or after the
-    /// connection has been superseded.
-    pub(crate) fn collect_outbound(&self, generation: u64) -> Vec<WorkerMsg> {
+    /// Events and log chunks to send next for `generation`, plus an optional
+    /// delay until the earliest coalesced log stream is ready to flush.
+    /// Nothing flows before the controller's reconciliation was applied or
+    /// after the connection has been superseded.
+    pub(crate) fn collect_outbound(&self, generation: u64) -> (Vec<WorkerMsg>, Option<Duration>) {
         let _outbound = self
             .outbound_lock
             .lock()
@@ -1481,10 +1488,11 @@ impl Core {
         {
             let conn = self.conn();
             if !conn.reconciled || conn.generation != generation {
-                return Vec::new();
+                return (Vec::new(), None);
             }
         }
         let now = self.clock.now();
+        let now_mono = Instant::now();
         let mut out = Vec::new();
         let pending: Vec<AttemptId> = std::mem::take(
             &mut *self
@@ -1494,7 +1502,10 @@ impl Core {
         )
         .into_iter()
         .collect();
+        let mut force_flush: std::collections::HashSet<AttemptId> =
+            std::collections::HashSet::with_capacity(pending.len());
         for attempt in pending {
+            force_flush.insert(attempt.clone());
             let Ok(events) = self.journal.unacked_events(&attempt) else {
                 continue;
             };
@@ -1531,11 +1542,16 @@ impl Core {
                     .or_insert(now);
             }
         }
-        let chunks =
-            self.logs
-                .next_chunks(&self.journal, self.tuning.max_unacked_log_bytes, 32, now);
+        let (chunks, next_flush_in) = self.logs.next_chunks_with_coalescing(
+            &self.journal,
+            self.tuning.max_unacked_log_bytes,
+            32,
+            now,
+            now_mono,
+            &force_flush,
+        );
         out.extend(chunks.into_iter().map(|chunk| WorkerMsg::Log { chunk }));
-        out
+        (out, next_flush_in)
     }
 
     /// Apply a coalesced batch of `LogsAcked` frames on `generation` in a

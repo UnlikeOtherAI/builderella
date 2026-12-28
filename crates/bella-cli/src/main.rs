@@ -84,6 +84,7 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
         Command::Controller(command) => match command {
             ControllerCmd::Run(args) => controller::run(ctx, args),
             ControllerCmd::Pair(args) => controller::pair(ctx, args),
+            ControllerCmd::Compact(args) => controller::compact(ctx, args),
             ControllerCmd::Service(command) => service::controller(ctx, command),
         },
         Command::Worker(command) => match command {

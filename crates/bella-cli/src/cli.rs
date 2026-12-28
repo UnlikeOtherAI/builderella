@@ -127,9 +127,18 @@ pub enum ControllerCmd {
     Run(Box<ControllerRunArgs>),
     /// Create a pairing code for a new machine (administrators).
     Pair(PairArgs),
+    /// Compact the controller ledger file in place and enable incremental auto-vacuum.
+    Compact(ControllerCompactArgs),
     /// Install or manage the controller as an operating-system service.
     #[command(subcommand)]
     Service(ControllerServiceCmd),
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct ControllerCompactArgs {
+    /// State directory holding `ledger.sqlite`.
+    #[arg(long, value_name = "DIR")]
+    pub data_dir: PathBuf,
 }
 
 #[derive(Clone, Debug, Args)]

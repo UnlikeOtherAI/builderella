@@ -1,6 +1,6 @@
 //! `bella controller run` and `bella controller pair`.
 
-use crate::cli::{ControllerRunArgs, PairArgs};
+use crate::cli::{ControllerCompactArgs, ControllerRunArgs, PairArgs};
 use crate::ctx::Ctx;
 #[cfg(feature = "controller")]
 use crate::ctx::{controller_runtime, shutdown_signal};
@@ -223,4 +223,44 @@ pub fn pair(ctx: &Ctx, args: &PairArgs) -> CliResult<Exit> {
     ctx.out
         .note("on the new machine: bella worker enroll '<the string above>' --data-dir <dir>");
     Ok(Exit::Success)
+}
+
+#[cfg(feature = "controller")]
+pub fn compact(ctx: &Ctx, args: &ControllerCompactArgs) -> CliResult<Exit> {
+    let data_dir = std::path::absolute(&args.data_dir).map_err(|error| {
+        CliError::local(format!("--data-dir {}: {error}", args.data_dir.display()))
+    })?;
+    let report = Controller::compact_ledger(&data_dir)
+        .map_err(|error| CliError::local(format!("ledger compaction failed: {error}")))?;
+    let saved = report.before_bytes.saturating_sub(report.after_bytes);
+    ctx.out.emit(
+        &json!({
+            "before_bytes": report.before_bytes,
+            "after_bytes": report.after_bytes,
+            "saved_bytes": saved,
+            "before_freelist_pages": report.before_freelist_pages,
+            "after_freelist_pages": report.after_freelist_pages,
+            "incremental_auto_vacuum": report.incremental_auto_vacuum,
+        }),
+        || {
+            format!(
+                "compacted ledger: {} -> {} bytes (reclaimed {} bytes, freelist {} -> {} pages, incremental_auto_vacuum={})",
+                report.before_bytes,
+                report.after_bytes,
+                saved,
+                report.before_freelist_pages,
+                report.after_freelist_pages,
+                report.incremental_auto_vacuum,
+            )
+        },
+    );
+    Ok(Exit::Success)
+}
+
+#[cfg(not(feature = "controller"))]
+pub fn compact(_ctx: &Ctx, _args: &ControllerCompactArgs) -> CliResult<Exit> {
+    Err(CliError::local(
+        "this slim `bella` build does not include the controller; run a controller-enabled build \
+         on the controller host",
+    ))
 }

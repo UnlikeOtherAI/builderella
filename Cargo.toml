@@ -8,7 +8,6 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/UnlikeOtherAI/builderella"
-authors = ["UnlikeOtherAI"]
 
 [workspace.dependencies]
 # Internal crates
@@ -25,20 +24,17 @@ bella-journal = { path = "crates/bella-journal" }
 bella-protect = { path = "crates/bella-protect" }
 bella-net = { path = "crates/bella-net" }
 bella-mcp = { path = "crates/bella-mcp" }
-bella-cloud = { path = "crates/bella-cloud" }
 bella-client = { path = "crates/bella-client" }
 bella-advisor = { path = "crates/bella-advisor" }
 bella-controller = { path = "crates/bella-controller" }
 bella-worker = { path = "crates/bella-worker" }
 bella-service = { path = "crates/bella-service" }
-bella-cli = { path = "crates/bella-cli" }
 
 # Shared third-party crates. Keep this list short; a crate that only one
 # member needs is declared in that member's own Cargo.toml.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-anyhow = "1"
 uuid = { version = "1", features = ["v7", "serde"] }
 sha2 = "0.11"
 hex = "0.4"

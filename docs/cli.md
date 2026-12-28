@@ -117,6 +117,17 @@ string on standard output, its expiry on standard error.
 | `--ttl <duration>` | `10m` | How long the code is valid. |
 | `--profile <profile>` | `protected-workstation` | What the machine is for: `protected-workstation`, `dedicated-builder`, `portable-builder`, `infrastructure-only`. |
 
+### `bella controller compact`
+
+Compacts `<data-dir>/ledger.sqlite` in place, switching legacy
+`auto_vacuum=NONE` databases to `INCREMENTAL`, running `VACUUM` to reclaim
+freelist pages, truncating the WAL and refreshing planner statistics. Run
+while the controller service is stopped.
+
+| Flag | Meaning |
+| --- | --- |
+| `--data-dir <dir>` | Required. State directory holding `ledger.sqlite`. |
+
 ### `bella controller service install|uninstall|status|start|stop`
 
 Installs the controller as an operating-system service that runs

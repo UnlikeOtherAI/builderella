@@ -177,7 +177,7 @@ description = "Verify the full Rust workspace including distributed compilation 
 hosts = ["any"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 4
-memory = "6GiB"
+memory = "3GiB"
 disk = "16GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -238,7 +238,7 @@ run = "PATH=\"$HOME/.cargo/bin:$PATH\" cargo build -j 2 --profile release-slim -
 description = "Ultra-minimal client & MCP bella binary for Apple-silicon macOS (no controller, worker, advisor, or SQLite)"
 hosts = ["macos-aarch64"]
 cpu = 2
-memory = "4GiB"
+memory = "2GiB"
 disk = "10GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -249,7 +249,7 @@ run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nice -n 
 description = "Compact worker & client bella binary for Apple-silicon macOS (no controller or advisor)"
 hosts = ["macos-aarch64"]
 cpu = 2
-memory = "4GiB"
+memory = "2GiB"
 disk = "10GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -259,21 +259,21 @@ run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nice -n 
 [recipes.release-client-windows]
 description = "Ultra-minimal client & MCP bella binary for Windows (no controller, worker, advisor, or SQLite)"
 hosts = ["windows"]
-cpu = 6
-memory = "8GiB"
-disk = "20GiB"
+cpu = 4
+memory = "4GiB"
+disk = "12GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/release-slim/bella.exe"]
-run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 6 --profile release-slim --locked -p bella-cli --no-default-features; exit $LASTEXITCODE"
+run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 4 --profile release-slim --locked -p bella-cli --no-default-features; exit $LASTEXITCODE"
 
 [recipes.release-worker-windows]
 description = "Compact worker & client bella binary for Windows (no controller or advisor)"
 hosts = ["windows"]
-cpu = 6
-memory = "8GiB"
-disk = "20GiB"
+cpu = 4
+memory = "4GiB"
+disk = "12GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/release-slim/bella.exe"]
-run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 6 --profile release-slim --locked -p bella-cli --no-default-features --features worker; exit $LASTEXITCODE"
+run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 4 --profile release-slim --locked -p bella-cli --no-default-features --features worker; exit $LASTEXITCODE"

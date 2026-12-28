@@ -523,3 +523,80 @@ fn log_bytes_live_in_files_next_to_the_database() {
     assert_eq!(duplicate.status, LogAppendStatus::Duplicate);
     assert_eq!(std::fs::read(&file).unwrap(), stored);
 }
+
+#[test]
+fn append_logs_batch_coalesces_interleaved_attempts_preserving_intra_attempt_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = bella_core::ManualClock::at(crate::common::START);
+    let ledger = bella_ledger::Ledger::open(&path, std::sync::Arc::new(clock.clone())).unwrap();
+    let f = crate::common::with_principals(ledger, clock);
+
+    let (m1, job_a, att_a) = running(&f);
+    let job_b = f.submit("b");
+    let att_b = f.start(&job_b, &m1);
+
+    // Interleave A and B across the batch, plus interleave stderr between two
+    // stdout chunks on A (which must NOT be reordered across A's own stderr).
+    let batch = vec![
+        out(&att_a, 0, b"a1-"),
+        out(&att_b, 0, b"b1-"),
+        out(&att_a, 3, b"a2\n"),
+        out(&att_b, 3, b"b2\n"),
+        chunk(&att_a, "compile", LogStream::Stderr, 0, b"a-err\n"),
+        out(&att_b, 6, b"b3\n"),
+        out(&att_a, 6, b"a3\n"),
+    ];
+    let outcomes = f.ledger.append_logs_batch(&batch).unwrap();
+    assert_eq!(outcomes.len(), batch.len());
+    let expected_offsets = [3u64, 3, 6, 6, 6, 9, 9];
+    for (i, (res, exp)) in outcomes.into_iter().zip(expected_offsets).enumerate() {
+        let app = res.unwrap();
+        assert_eq!(app.status, LogAppendStatus::Appended, "index {i}");
+        assert_eq!(app.through_offset, exp, "index {i}");
+    }
+
+    // Read logs: B got all 3 chunks coalesced cleanly; A preserved stdout -> stderr -> stdout.
+    let page_b = page(&f, &job_b, LogQuery::default());
+    assert_eq!(text(&page_b), "b1-b2\nb3\n");
+    let page_a = page(&f, &job_a, LogQuery::default());
+    let entries_a: Vec<_> = page_a
+        .entries
+        .iter()
+        .map(|e| (e.stream, e.text.as_str()))
+        .collect();
+    assert_eq!(
+        entries_a,
+        vec![
+            (LogStream::Stdout, "a1-a2\n"),
+            (LogStream::Stderr, "a-err\n"),
+            (LogStream::Stdout, "a3\n"),
+        ]
+    );
+
+    // Verify exact row counts in SQLite: 1 row for B (3 chunks coalesced), 3 rows for A.
+    let (rows_a, rows_b) = f
+        .ledger
+        .with_read(|conn| -> bella_ledger::Result<(i64, i64)> {
+            let a = conn.query_row(
+                "SELECT COUNT(*) FROM log_chunks WHERE attempt_id = ?1",
+                [att_a.attempt_id.as_str()],
+                |r| r.get(0),
+            )?;
+            let b = conn.query_row(
+                "SELECT COUNT(*) FROM log_chunks WHERE attempt_id = ?1",
+                [att_b.attempt_id.as_str()],
+                |r| r.get(0),
+            )?;
+            Ok((a, b))
+        })
+        .unwrap();
+    assert_eq!(
+        rows_b, 1,
+        "interleaved chunks for B should coalesce to 1 row"
+    );
+    assert_eq!(
+        rows_a, 3,
+        "A's pre-stderr stdout coalesces while keeping stderr order"
+    );
+}
