@@ -762,55 +762,75 @@ impl Ledger {
                 .log_files
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let mut results = Vec::with_capacity(chunks.len());
+            let mut results: Vec<Option<Result<LogAppend>>> =
+                (0..chunks.len()).map(|_| None).collect();
+            let mut consumed = vec![false; chunks.len()];
             let mut touched: HashSet<String> = HashSet::new();
-            let mut i = 0;
-            while i < chunks.len() {
+            let max_coalesce = bella_core::defaults::LOG_CHUNK_BYTES;
+            for i in 0..chunks.len() {
+                if consumed[i] {
+                    continue;
+                }
+                consumed[i] = true;
                 let first = &chunks[i];
                 let Some(first_bytes) = decoded[i].as_deref() else {
-                    results.push(Err(LedgerError::Invalid(
+                    results[i] = Some(Err(LedgerError::Invalid(
                         "log chunk data is not valid base64".into(),
                     )));
-                    i += 1;
                     continue;
                 };
                 // Find the maximal contiguous run of valid chunks targeting the
-                // same `(attempt, generation, step, stream)`.
-                let mut end_idx = i + 1;
+                // same `(attempt, generation, step, stream)`. Intervening chunks
+                // for *other* attempts do not share a job log and may be skipped,
+                // whereas any chunk for the *same* attempt on a different step or
+                // stream ends the run so intra-attempt arrival order stays exact.
+                let mut run: Vec<usize> = vec![i];
                 let mut expected_next = first.offset.checked_add(first_bytes.len() as u64);
-                while end_idx < chunks.len()
-                    && !chunks[end_idx - 1].truncated
-                    && let (Some(exp), Some(next_bytes)) = (expected_next, decoded[end_idx].as_deref())
-                {
-                    let next = &chunks[end_idx];
-                    if next.attempt == first.attempt
+                let mut run_bytes = first_bytes.len();
+                let mut prev_truncated = first.truncated;
+                for j in (i + 1)..chunks.len() {
+                    if consumed[j] {
+                        continue;
+                    }
+                    let next = &chunks[j];
+                    if next.attempt.attempt_id != first.attempt.attempt_id {
+                        continue;
+                    }
+                    if !prev_truncated
+                        && next.attempt.generation == first.attempt.generation
                         && next.step == first.step
                         && next.stream == first.stream
+                        && let (Some(exp), Some(next_bytes)) = (expected_next, decoded[j].as_deref())
                         && next.offset == exp
+                        && run_bytes.saturating_add(next_bytes.len()) <= max_coalesce
                     {
+                        run.push(j);
+                        consumed[j] = true;
                         expected_next = exp.checked_add(next_bytes.len() as u64);
-                        end_idx += 1;
+                        run_bytes += next_bytes.len();
+                        prev_truncated = next.truncated;
                     } else {
                         break;
                     }
                 }
-                if end_idx - i == 1 {
+                if run.len() == 1 {
                     let res = append_decoded(c, &mut pool, first, first_bytes, false);
                     if res.is_ok() && !first_bytes.is_empty() {
                         touched.insert(first.attempt.attempt_id.as_str().to_string());
                     }
-                    results.push(res);
-                    i += 1;
+                    results[i] = Some(res);
                     continue;
                 }
 
-                // Try coalesced fast path for `chunks[i..end_idx]`.
+                // Try coalesced fast path for `run`.
                 let attempt_str = first.attempt.attempt_id.as_str();
                 let meta = match load_attempt_log_meta(c, attempt_str) {
                     Ok(m) => m,
                     Err(e) => {
-                        results.push(Err(e));
-                        i += 1;
+                        for &idx in &run[1..] {
+                            consumed[idx] = false;
+                        }
+                        results[i] = Some(Err(e));
                         continue;
                     }
                 };
@@ -818,9 +838,10 @@ impl Ledger {
                     || first.step.is_empty()
                     || !meta.held
                 {
-                    let res = append_decoded(c, &mut pool, first, first_bytes, false);
-                    results.push(res);
-                    i += 1;
+                    for &idx in &run[1..] {
+                        consumed[idx] = false;
+                    }
+                    results[i] = Some(append_decoded(c, &mut pool, first, first_bytes, false));
                     continue;
                 }
                 let stream = enum_text(&first.stream)?;
@@ -833,36 +854,33 @@ impl Ledger {
                 )?
                 .unwrap_or((0, false));
                 if first.offset != next_offset {
-                    let res = append_decoded(c, &mut pool, first, first_bytes, false);
-                    results.push(res);
-                    i += 1;
+                    for &idx in &run[1..] {
+                        consumed[idx] = false;
+                    }
+                    results[i] = Some(append_decoded(c, &mut pool, first, first_bytes, false));
                     continue;
                 }
 
-                // All chunks in `i..end_idx` are valid, held, matching generation,
+                // All chunks in `run` are valid, held, matching generation,
                 // and strictly contiguous starting at `next_offset`.
                 let mut cur_offset = next_offset;
                 let mut remaining_allowance = meta.max_log_bytes.saturating_sub(meta.log_bytes);
-                let total_raw: usize = decoded[i..end_idx]
-                    .iter()
-                    .filter_map(|b| b.as_ref().map(Vec::len))
-                    .sum();
                 let mut combined = Vec::with_capacity(
-                    total_raw.min(usize::try_from(remaining_allowance).unwrap_or(total_raw)),
+                    run_bytes.min(usize::try_from(remaining_allowance).unwrap_or(run_bytes)),
                 );
                 let mut any_child_output = false;
                 let mut any_over_allowance = false;
                 let mut any_producer_truncated = false;
                 let mut first_trunc_producer = false;
-                let mut overflowed = false;
-                let mut committed_to = i;
+                let mut overflow_at: Option<usize> = None;
+                let mut committed_count = 0usize;
 
-                for k in i..end_idx {
+                for (pos, &k) in run.iter().enumerate() {
                     let chunk = &chunks[k];
                     let bytes = decoded[k].as_deref().unwrap_or(&[]);
                     let len = bytes.len() as u64;
                     let Some(next_end) = cur_offset.checked_add(len) else {
-                        overflowed = true;
+                        overflow_at = Some(pos);
                         break;
                     };
                     let keep = len.min(remaining_allowance);
@@ -888,7 +906,7 @@ impl Ledger {
                         any_child_output = true;
                     }
                     cur_offset = next_end;
-                    results.push(Ok(LogAppend {
+                    results[k] = Some(Ok(LogAppend {
                         through_offset: next_end,
                         status: if over {
                             LogAppendStatus::Truncated
@@ -896,10 +914,10 @@ impl Ledger {
                             LogAppendStatus::Appended
                         },
                     }));
-                    committed_to = k + 1;
+                    committed_count = pos + 1;
                 }
 
-                if committed_to > i {
+                if committed_count > 0 {
                     let kept_len = combined.len() as u64;
                     if kept_len > 0 {
                         store(
@@ -964,11 +982,11 @@ impl Ledger {
                         ],
                     )?;
                 }
-                if overflowed {
-                    results.push(Err(LedgerError::Invalid("log offset overflow".into())));
-                    i = committed_to + 1;
-                } else {
-                    i = committed_to;
+                if let Some(pos) = overflow_at {
+                    results[run[pos]] = Some(Err(LedgerError::Invalid("log offset overflow".into())));
+                    for &idx in &run[pos + 1..] {
+                        consumed[idx] = false;
+                    }
                 }
             }
             if c.log_dir.is_some() {
@@ -976,7 +994,16 @@ impl Ledger {
                     pool.flush_attempt(attempt)?;
                 }
             }
-            Ok(results)
+            Ok(results
+                .into_iter()
+                .map(|r| {
+                    r.unwrap_or_else(|| {
+                        Err(LedgerError::Corrupt(
+                            "missing batch log append result".into(),
+                        ))
+                    })
+                })
+                .collect())
         })
     }
 

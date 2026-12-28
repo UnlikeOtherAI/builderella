@@ -1153,9 +1153,12 @@ impl Session {
             }
         };
         let mut any_truncated = false;
-        // Collapse consecutive acks for the same `(attempt, step, stream)` to the
-        // highest acknowledged offset to cut wire traffic and worker journal commits.
+        // Collapse acks for the same `(attempt, step, stream)` across the whole
+        // batch (including interleaved concurrent attempts) to the latest
+        // acknowledged offset to cut wire traffic and worker journal commits.
         let mut latest_acks: Vec<(LogRef, u64)> = Vec::new();
+        let mut ack_index: HashMap<(AttemptId, String, bella_core::protocol::LogStream), usize> =
+            HashMap::new();
         for ((reference, end), outcome) in owned_meta.into_iter().zip(results) {
             let ack_offset = match outcome {
                 Ok(append) => {
@@ -1177,13 +1180,16 @@ impl Session {
                 }
             };
             if let Some(offset) = ack_offset {
-                if let Some((prev_ref, prev_off)) = latest_acks.last_mut()
-                    && prev_ref.attempt.attempt_id == reference.attempt.attempt_id
-                    && prev_ref.step == reference.step
-                    && prev_ref.stream == reference.stream
-                {
-                    *prev_off = offset;
+                let key = (
+                    reference.attempt.attempt_id.clone(),
+                    reference.step.clone(),
+                    reference.stream,
+                );
+                if let Some(&slot) = ack_index.get(&key) {
+                    latest_acks[slot].1 = offset;
                 } else {
+                    let slot = latest_acks.len();
+                    ack_index.insert(key, slot);
                     latest_acks.push((reference, offset));
                 }
             }

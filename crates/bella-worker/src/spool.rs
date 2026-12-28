@@ -16,7 +16,7 @@ use bella_core::defaults::LOG_CHUNK_BYTES;
 use bella_core::protocol::{AttemptRef, LogChunk, LogStream};
 use bella_core::{AttemptId, UnixMillis};
 use bella_journal::Journal;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -81,6 +81,11 @@ struct Stream {
     /// When the current unacknowledged in-flight bytes last made progress.
     /// Cleared whenever `sent == acked`.
     in_flight_since: Option<UnixMillis>,
+    /// Monotonic time when this stream first accumulated unsent bytes since
+    /// the last drain, used to coalesce tiny burst writes into larger chunks.
+    /// `None` means either no bytes are buffered or the stream should flush
+    /// immediately (for example after a rewind or reconnect).
+    first_unsent_at: Option<Instant>,
     /// Coalesces bursts of duplicate gap-acknowledgements at the same `acked`
     /// offset so pipelined chunks past a gap trigger one rewind instead of
     /// multiplying resends.
@@ -91,6 +96,62 @@ impl Stream {
     fn has_unsent(&self) -> bool {
         !self.unavailable
             && (self.sent < self.produced || (self.truncated && !self.truncation_sent))
+    }
+
+    fn is_ready_to_send(
+        &self,
+        kind: LogStream,
+        closed: bool,
+        force_flush: bool,
+        coalesce_bytes: u64,
+        coalesce_window: Duration,
+        now_mono: Instant,
+    ) -> bool {
+        if !self.has_unsent() {
+            return false;
+        }
+        if force_flush
+            || closed
+            || self.truncated
+            || kind == LogStream::System
+            || coalesce_window.is_zero()
+        {
+            return true;
+        }
+        let unsent = self.produced.saturating_sub(self.sent);
+        if unsent >= coalesce_bytes {
+            return true;
+        }
+        match self.first_unsent_at {
+            Some(since) => now_mono.saturating_duration_since(since) >= coalesce_window,
+            None => true,
+        }
+    }
+
+    fn coalesce_remaining(
+        &self,
+        kind: LogStream,
+        closed: bool,
+        force_flush: bool,
+        coalesce_bytes: u64,
+        coalesce_window: Duration,
+        now_mono: Instant,
+    ) -> Option<Duration> {
+        if !self.has_unsent() {
+            return None;
+        }
+        if self.is_ready_to_send(
+            kind,
+            closed,
+            force_flush,
+            coalesce_bytes,
+            coalesce_window,
+            now_mono,
+        ) {
+            return Some(Duration::ZERO);
+        }
+        let since = self.first_unsent_at?;
+        Some(coalesce_window.saturating_sub(now_mono.saturating_duration_since(since)))
     }
 }
 
@@ -112,6 +173,8 @@ pub(crate) struct AttemptLogs {
     dir: PathBuf,
     segment_bytes: u64,
     max_log_bytes: u64,
+    coalesce_window: Duration,
+    coalesce_bytes: u64,
     inner: Mutex<Inner>,
     wake: Arc<Notify>,
 }
@@ -124,6 +187,8 @@ impl AttemptLogs {
         dir: PathBuf,
         max_log_bytes: u64,
         segment_bytes: u64,
+        coalesce_window: Duration,
+        coalesce_bytes: u64,
         wake: Arc<Notify>,
     ) -> std::io::Result<Arc<Self>> {
         fs::create_dir_all(&dir)?;
@@ -132,6 +197,8 @@ impl AttemptLogs {
             dir,
             segment_bytes: segment_bytes.max(1),
             max_log_bytes,
+            coalesce_window,
+            coalesce_bytes: coalesce_bytes.max(1),
             inner: Mutex::new(Inner {
                 streams: BTreeMap::new(),
                 remaining: max_log_bytes,
@@ -151,6 +218,8 @@ impl AttemptLogs {
         dir: PathBuf,
         journal: &Journal,
         segment_bytes: u64,
+        coalesce_window: Duration,
+        coalesce_bytes: u64,
         wake: Arc<Notify>,
     ) -> Arc<Self> {
         let mut streams: BTreeMap<StreamKey, Stream> = BTreeMap::new();
@@ -208,6 +277,8 @@ impl AttemptLogs {
             dir,
             segment_bytes: segment_bytes.max(1),
             max_log_bytes: 0,
+            coalesce_window,
+            coalesce_bytes: coalesce_bytes.max(1),
             inner: Mutex::new(Inner {
                 streams,
                 remaining: 0,
@@ -222,15 +293,26 @@ impl AttemptLogs {
     /// Rebuild the spool of a resumed attempt from its existing segment files
     /// and journal cursors, keeping it open for new live output tailed from
     /// surviving step shims.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_live(
         attempt: AttemptRef,
         dir: PathBuf,
         journal: &Journal,
         max_log_bytes: u64,
         segment_bytes: u64,
+        coalesce_window: Duration,
+        coalesce_bytes: u64,
         wake: Arc<Notify>,
     ) -> Arc<Self> {
-        let loaded = Self::load(attempt, dir, journal, segment_bytes, wake);
+        let loaded = Self::load(
+            attempt,
+            dir,
+            journal,
+            segment_bytes,
+            coalesce_window,
+            coalesce_bytes,
+            wake,
+        );
         let mut inner = loaded.lock();
         for cursor in journal
             .log_cursors(&loaded.attempt.attempt_id)
@@ -267,6 +349,8 @@ impl AttemptLogs {
             dir: loaded.dir.clone(),
             segment_bytes: loaded.segment_bytes,
             max_log_bytes,
+            coalesce_window: loaded.coalesce_window,
+            coalesce_bytes: loaded.coalesce_bytes,
             inner: Mutex::new(std::mem::replace(
                 &mut *loaded.lock(),
                 Inner {
@@ -372,6 +456,7 @@ impl AttemptLogs {
             .len()
             .min(usize::try_from(inner.remaining).unwrap_or(usize::MAX));
         let mut entry = inner.streams.remove(&key).unwrap_or_default();
+        let prev_unsent = entry.produced.saturating_sub(entry.sent);
         if stream != LogStream::System {
             entry.received = entry.received.saturating_add(data.len() as u64);
         }
@@ -384,6 +469,15 @@ impl AttemptLogs {
         if over {
             entry.truncated = true;
         }
+        let new_unsent = entry.produced.saturating_sub(entry.sent);
+        if new_unsent > 0 && entry.first_unsent_at.is_none() {
+            entry.first_unsent_at = Some(Instant::now());
+        }
+        let should_wake = self.coalesce_window.is_zero()
+            || stream == LogStream::System
+            || over
+            || (prev_unsent == 0 && new_unsent > 0)
+            || (prev_unsent < self.coalesce_bytes && new_unsent >= self.coalesce_bytes);
         inner.streams.insert(key, entry);
         if over && !inner.noticed {
             inner.noticed = true;
@@ -399,7 +493,9 @@ impl AttemptLogs {
             self.write_system(&mut inner, step, notice.as_bytes());
         }
         drop(inner);
-        self.wake.notify_one();
+        if should_wake {
+            self.wake.notify_one();
+        }
     }
 
     fn write_system(&self, inner: &mut Inner, step: &str, data: &[u8]) {
@@ -450,6 +546,8 @@ impl AttemptLogs {
             stream.writer = None;
             stream.reader = None;
         }
+        drop(inner);
+        self.wake.notify_one();
     }
 
     /// Forget what was sent: the next connection resends from the
@@ -460,6 +558,7 @@ impl AttemptLogs {
             stream.unavailable = false;
             stream.truncation_sent = false;
             stream.in_flight_since = None;
+            stream.first_unsent_at = None;
             stream.last_rewind = None;
         }
     }
@@ -491,6 +590,7 @@ impl AttemptLogs {
                     stream.sent = stream.acked;
                     stream.truncation_sent = false;
                     stream.in_flight_since = None;
+                    stream.first_unsent_at = None;
                     stream.last_rewind = Some((stream.acked, now));
                     requeued = true;
                 }
@@ -543,12 +643,25 @@ impl AttemptLogs {
         Some(data)
     }
 
-    /// Collect streams in this attempt that have unsent bytes and need their
+    /// Collect streams in this attempt that are ready to send and need their
     /// produced/truncated state committed to the journal before reading chunks.
-    fn collect_pending_journal(&self, out: &mut Vec<(AttemptId, StreamKey, Option<u64>, bool)>) {
+    fn collect_pending_journal(
+        &self,
+        force_flush: bool,
+        now_mono: Instant,
+        out: &mut Vec<(AttemptId, StreamKey, Option<u64>, bool)>,
+    ) {
         let inner = self.lock();
+        let closed = inner.closed;
         for (key, stream) in &inner.streams {
-            if !stream.has_unsent() {
+            if !stream.is_ready_to_send(
+                key.1,
+                closed,
+                force_flush,
+                self.coalesce_bytes,
+                self.coalesce_window,
+                now_mono,
+            ) {
                 continue;
             }
             let need_produced =
@@ -565,6 +678,28 @@ impl AttemptLogs {
         }
     }
 
+    fn next_coalesce_delay(&self, force_flush: bool, now_mono: Instant) -> Option<Duration> {
+        let inner = self.lock();
+        let closed = inner.closed;
+        let mut earliest: Option<Duration> = None;
+        for (key, stream) in &inner.streams {
+            if let Some(rem) = stream.coalesce_remaining(
+                key.1,
+                closed,
+                force_flush,
+                self.coalesce_bytes,
+                self.coalesce_window,
+                now_mono,
+            ) {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(rem),
+                    None => rem,
+                });
+            }
+        }
+        earliest
+    }
+
     fn apply_journaled(&self, key: &StreamKey, produced: Option<u64>, truncated: bool) {
         let mut inner = self.lock();
         if let Some(stream) = inner.streams.get_mut(key) {
@@ -578,19 +713,40 @@ impl AttemptLogs {
     }
 
     /// Read the next chunk from an already-journaled stream without touching SQLite.
-    fn next_chunk_prepared(&self, max: usize, now: UnixMillis) -> Option<(LogChunk, u64)> {
+    fn next_chunk_prepared(
+        &self,
+        max: usize,
+        now: UnixMillis,
+        now_mono: Instant,
+        force_flush: bool,
+    ) -> Option<(LogChunk, u64)> {
         let id = &self.attempt.attempt_id;
         let (key, offset, data, last) = {
             let mut inner = self.lock();
+            let closed = inner.closed;
             let key = {
                 let turn = inner.turn.as_ref();
                 let later = inner.streams.iter().filter(|(key, stream)| {
-                    turn.is_some_and(|turn| *key > turn) && stream.has_unsent()
+                    turn.is_some_and(|turn| *key > turn)
+                        && stream.is_ready_to_send(
+                            key.1,
+                            closed,
+                            force_flush,
+                            self.coalesce_bytes,
+                            self.coalesce_window,
+                            now_mono,
+                        )
                 });
-                let wrapped = inner
-                    .streams
-                    .iter()
-                    .filter(|(_, stream)| stream.has_unsent());
+                let wrapped = inner.streams.iter().filter(|(key, stream)| {
+                    stream.is_ready_to_send(
+                        key.1,
+                        closed,
+                        force_flush,
+                        self.coalesce_bytes,
+                        self.coalesce_window,
+                        now_mono,
+                    )
+                });
                 later.chain(wrapped).next().map(|(key, _)| key.clone())?
             };
             inner.turn = Some(key.clone());
@@ -617,6 +773,9 @@ impl AttemptLogs {
             };
             let len = data.len() as u64;
             stream.sent += len;
+            if stream.sent >= stream.produced {
+                stream.first_unsent_at = None;
+            }
             let last = stream.truncated && stream.sent == stream.produced;
             if last {
                 stream.truncation_sent = true;
@@ -672,6 +831,7 @@ impl AttemptLogs {
                     entry.sent = entry.acked;
                     entry.truncation_sent = false;
                     entry.in_flight_since = None;
+                    entry.first_unsent_at = None;
                     entry.last_rewind = Some((entry.acked, now));
                 }
             }
@@ -736,20 +896,37 @@ impl AttemptLogs {
         journal: &Journal,
         max: usize,
         now: UnixMillis,
+        now_mono: Instant,
+        force_flush: bool,
     ) -> Option<(LogChunk, u64)> {
         let id = &self.attempt.attempt_id;
         // Phase 1: select the next stream and check whether the journal needs updating.
         let (key, need_produced, need_truncated) = {
             let mut inner = self.lock();
+            let closed = inner.closed;
             let key = {
                 let turn = inner.turn.as_ref();
                 let later = inner.streams.iter().filter(|(key, stream)| {
-                    turn.is_some_and(|turn| *key > turn) && stream.has_unsent()
+                    turn.is_some_and(|turn| *key > turn)
+                        && stream.is_ready_to_send(
+                            key.1,
+                            closed,
+                            force_flush,
+                            self.coalesce_bytes,
+                            self.coalesce_window,
+                            now_mono,
+                        )
                 });
-                let wrapped = inner
-                    .streams
-                    .iter()
-                    .filter(|(_, stream)| stream.has_unsent());
+                let wrapped = inner.streams.iter().filter(|(key, stream)| {
+                    stream.is_ready_to_send(
+                        key.1,
+                        closed,
+                        force_flush,
+                        self.coalesce_bytes,
+                        self.coalesce_window,
+                        now_mono,
+                    )
+                });
                 later.chain(wrapped).next().map(|(key, _)| key.clone())?
             };
             inner.turn = Some(key.clone());
@@ -825,6 +1002,9 @@ impl AttemptLogs {
             };
             let len = data.len() as u64;
             stream.sent += len;
+            if stream.sent >= stream.produced {
+                stream.first_unsent_at = None;
+            }
             let last = stream.truncated && stream.sent == stream.produced;
             if last {
                 stream.truncation_sent = true;
@@ -889,6 +1069,7 @@ impl AttemptLogs {
                         entry.sent = entry.acked;
                         entry.truncation_sent = false;
                         entry.in_flight_since = None;
+                        entry.first_unsent_at = None;
                         entry.last_rewind = Some((entry.acked, now));
                     }
                 }
@@ -957,6 +1138,8 @@ impl AttemptLogs {
 pub(crate) struct LogHub {
     root: PathBuf,
     segment_bytes: u64,
+    coalesce_window: Duration,
+    coalesce_bytes: u64,
     attempts: Mutex<BTreeMap<AttemptId, Arc<AttemptLogs>>>,
     /// The attempt whose turn it is next, so attempts take turns.
     turn: Mutex<usize>,
@@ -964,10 +1147,29 @@ pub(crate) struct LogHub {
 }
 
 impl LogHub {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(root: PathBuf, segment_bytes: u64, wake: Arc<Notify>) -> Self {
+        Self::new_with_coalescing(
+            root,
+            segment_bytes,
+            Duration::ZERO,
+            LOG_CHUNK_BYTES as u64,
+            wake,
+        )
+    }
+
+    pub(crate) fn new_with_coalescing(
+        root: PathBuf,
+        segment_bytes: u64,
+        coalesce_window: Duration,
+        coalesce_bytes: u64,
+        wake: Arc<Notify>,
+    ) -> Self {
         Self {
             root,
             segment_bytes,
+            coalesce_window,
+            coalesce_bytes: coalesce_bytes.max(1),
             attempts: Mutex::new(BTreeMap::new()),
             turn: Mutex::new(0),
             wake,
@@ -993,6 +1195,8 @@ impl LogHub {
             self.dir(&attempt.attempt_id),
             max_log_bytes,
             self.segment_bytes,
+            self.coalesce_window,
+            self.coalesce_bytes,
             self.wake.clone(),
         )?;
         self.attempts()
@@ -1024,6 +1228,8 @@ impl LogHub {
             journal,
             max_log_bytes,
             self.segment_bytes,
+            self.coalesce_window,
+            self.coalesce_bytes,
             self.wake.clone(),
         );
         attempts.insert(attempt.attempt_id.clone(), logs.clone());
@@ -1044,6 +1250,8 @@ impl LogHub {
             dir,
             journal,
             self.segment_bytes,
+            self.coalesce_window,
+            self.coalesce_bytes,
             self.wake.clone(),
         );
         attempts.insert(attempt.attempt_id.clone(), logs.clone());
@@ -1113,6 +1321,7 @@ impl LogHub {
     /// The next log chunks for the connection, at most `limit`, keeping the
     /// bytes sent and not yet acknowledged at or below `window`. Attempts
     /// take turns, and within an attempt its streams do.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next_chunks(
         &self,
         journal: &Journal,
@@ -1120,19 +1329,38 @@ impl LogHub {
         limit: usize,
         now: UnixMillis,
     ) -> Vec<LogChunk> {
+        let empty = HashSet::new();
+        self.next_chunks_with_coalescing(journal, window, limit, now, Instant::now(), &empty)
+            .0
+    }
+
+    /// Like [`Self::next_chunks`], applying per-stream burst coalescing unless
+    /// an attempt is in `force_flush`. Returns the ready chunks plus an
+    /// optional delay until the earliest buffered stream's coalesce window
+    /// expires (when the in-flight window still has room).
+    pub(crate) fn next_chunks_with_coalescing(
+        &self,
+        journal: &Journal,
+        window: u64,
+        limit: usize,
+        now: UnixMillis,
+        now_mono: Instant,
+        force_flush: &HashSet<AttemptId>,
+    ) -> (Vec<LogChunk>, Option<Duration>) {
         let attempts: Vec<Arc<AttemptLogs>> = self.attempts().values().cloned().collect();
         if attempts.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let mut outstanding: u64 = attempts.iter().map(|logs| logs.outstanding()).sum();
         if outstanding >= window {
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        // Batch all pending produced/truncated journal updates across active
+        // Batch all pending produced/truncated journal updates across ready
         // streams into a single durable commit before reading chunks.
         let mut pending_journal = Vec::new();
         for logs in &attempts {
-            logs.collect_pending_journal(&mut pending_journal);
+            let flush = force_flush.contains(&logs.attempt.attempt_id);
+            logs.collect_pending_journal(flush, now_mono, &mut pending_journal);
         }
         let mut batch_ok = true;
         if !pending_journal.is_empty() {
@@ -1174,10 +1402,11 @@ impl LogHub {
             let max = LOG_CHUNK_BYTES.min(usize::try_from(room).unwrap_or(usize::MAX));
             let logs = &attempts[*turn % attempts.len()];
             *turn = (*turn % attempts.len()) + 1;
+            let flush = force_flush.contains(&logs.attempt.attempt_id);
             let next = if batch_ok {
-                logs.next_chunk_prepared(max, now)
+                logs.next_chunk_prepared(max, now, now_mono, flush)
             } else {
-                logs.next_chunk(journal, max, now)
+                logs.next_chunk(journal, max, now, now_mono, flush)
             };
             match next {
                 Some((chunk, len)) => {
@@ -1188,7 +1417,22 @@ impl LogHub {
                 None => idle += 1,
             }
         }
-        chunks
+        let next_delay = if outstanding < window {
+            let mut earliest: Option<Duration> = None;
+            for logs in &attempts {
+                let flush = force_flush.contains(&logs.attempt.attempt_id);
+                if let Some(rem) = logs.next_coalesce_delay(flush, now_mono) {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(rem),
+                        None => rem,
+                    });
+                }
+            }
+            earliest
+        } else {
+            None
+        };
+        (chunks, next_delay)
     }
 
     /// The controller confirmed a batch of log offsets. Coalesces duplicate
@@ -1424,6 +1668,7 @@ impl Pump {
                 let mut file: Option<File> = None;
                 let mut offset = start_offset;
                 let mut buffer = vec![0u8; PUMP_BUFFER_BYTES];
+                let mut last_progress = Instant::now();
                 loop {
                     if tail.detach.load(Ordering::Acquire) {
                         break;
@@ -1447,6 +1692,7 @@ impl Pump {
                                 Ok(0) => break,
                                 Ok(n) => {
                                     progressed = true;
+                                    last_progress = Instant::now();
                                     offset = offset.saturating_add(n as u64);
                                     if let Some(watch) = watch.as_mut() {
                                         watch.scan(&buffer[..n]);
@@ -1483,9 +1729,15 @@ impl Pump {
                         }
                         None => {
                             if !progressed {
+                                let poll_wait = if last_progress.elapsed() >= Duration::from_secs(1)
+                                {
+                                    Duration::from_millis(100)
+                                } else {
+                                    Duration::from_millis(25)
+                                };
                                 let _ = tail
                                     .wake
-                                    .wait_timeout(finish_guard, Duration::from_millis(25))
+                                    .wait_timeout(finish_guard, poll_wait)
                                     .unwrap_or_else(PoisonError::into_inner);
                             }
                         }
@@ -1781,5 +2033,82 @@ mod tests {
         assert!(!found.load(Ordering::SeqCst));
         watch.scan(b"accept connections\n");
         assert!(found.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn coalescing_batches_small_bursts_and_flushes_on_threshold_window_close_or_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let journal = Journal::open_in_memory(clock).unwrap();
+        journal.recover(&BootId::derive(b"boot")).unwrap();
+        let offer: Offer = crate::core::tests_support::offer("coalesce");
+        journal.hold_offer(&offer).unwrap();
+
+        let window = Duration::from_millis(50);
+        let hub = LogHub::new_with_coalescing(
+            dir.path().to_path_buf(),
+            1 << 20,
+            window,
+            64,
+            Arc::new(Notify::new()),
+        );
+        let logs = hub.create(&offer.attempt, 1 << 20).unwrap();
+        let t0 = UnixMillis(1_000_000);
+        let empty = HashSet::new();
+
+        // Small appends below 64B stay held within the 50ms window.
+        logs.append("build", LogStream::Stdout, b"line-1\n");
+        logs.append("build", LogStream::Stdout, b"line-2\n");
+        let now_mono = Instant::now();
+        let (chunks, delay) =
+            hub.next_chunks_with_coalescing(&journal, 1 << 20, 16, t0, now_mono, &empty);
+        assert!(
+            chunks.is_empty(),
+            "small burst should wait for coalesce window"
+        );
+        assert!(delay.is_some_and(|d| d <= window && !d.is_zero()));
+
+        // System stream flushes immediately without disturbing held stdout.
+        logs.system("build", "starting");
+        let (sys_chunks, delay) =
+            hub.next_chunks_with_coalescing(&journal, 1 << 20, 16, t0, now_mono, &empty);
+        assert_eq!(sys_chunks.len(), 1);
+        assert_eq!(sys_chunks[0].stream, LogStream::System);
+        assert!(delay.is_some());
+
+        // Advancing past the coalesce window flushes both lines as ONE chunk.
+        let (flushed, delay) =
+            hub.next_chunks_with_coalescing(&journal, 1 << 20, 16, t0, now_mono + window, &empty);
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(decode(&flushed[0].data_b64), b"line-1\nline-2\n");
+        assert_eq!(delay, None);
+
+        // Crossing the byte threshold (64B) flushes immediately (0ms delay).
+        let big = vec![b'a'; 70];
+        logs.append("build", LogStream::Stdout, &big);
+        let (imm, delay) =
+            hub.next_chunks_with_coalescing(&journal, 1 << 20, 16, t0, Instant::now(), &empty);
+        assert_eq!(imm.len(), 1);
+        assert_eq!(decode(&imm[0].data_b64), big);
+        assert_eq!(delay, None);
+
+        // Force-flush (e.g. pending AttemptEvent) flushes small tail immediately.
+        logs.append("build", LogStream::Stdout, b"step-done\n");
+        let mut forced = HashSet::new();
+        forced.insert(offer.attempt.attempt_id.clone());
+        let (forced_chunks, delay) =
+            hub.next_chunks_with_coalescing(&journal, 1 << 20, 16, t0, Instant::now(), &forced);
+        assert_eq!(forced_chunks.len(), 1);
+        assert_eq!(decode(&forced_chunks[0].data_b64), b"step-done\n");
+        assert_eq!(delay, None);
+
+        // Closing the spool flushes small tail immediately without force_flush.
+        logs.append("build", LogStream::Stdout, b"eof\n");
+        logs.close();
+        let (closed_chunks, delay) =
+            hub.next_chunks_with_coalescing(&journal, 1 << 20, 16, t0, Instant::now(), &empty);
+        assert_eq!(closed_chunks.len(), 1);
+        assert_eq!(decode(&closed_chunks[0].data_b64), b"eof\n");
+        assert_eq!(delay, None);
     }
 }

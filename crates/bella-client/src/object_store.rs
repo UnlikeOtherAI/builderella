@@ -31,8 +31,11 @@ pub const OBJECT_CONTENT_TYPE: &str = "application/vnd.builderella.object";
 pub const OBJECT_LENGTH_HEADER: &str = "x-bella-object-length";
 
 /// Digests asked about in one `POST /objects/missing`.
-/// Kept at 1,000 for wire compatibility with the controller's request limit.
-const MISSING_BATCH: usize = 1_000;
+/// Well below the controller's `MAX_MISSING_QUERY` (250,000) and body limit
+/// while cutting large-repository round trips by 10x.
+const MISSING_BATCH: usize = 10_000;
+/// Concurrent `POST /objects/missing` requests when a snapshot spans multiple batches.
+const MISSING_CONCURRENCY: usize = 4;
 /// Bytes per body chunk of an upload.
 const UPLOAD_CHUNK: usize = 256 * 1024;
 /// The slowest rate at which the controller is expected to verify an upload
@@ -179,14 +182,40 @@ impl HttpObjectStore {
         }
         let handle = self.runtime.handle()?;
         let mut missing = std::collections::HashSet::new();
-        for batch in digests.chunks(MISSING_BATCH) {
+        if digests.len() <= MISSING_BATCH {
             let request = MissingObjectsRequest {
-                digests: batch.to_vec(),
+                digests: digests.to_vec(),
             };
             let response = handle
                 .block_on(self.client.missing_objects(&request))
                 .map_err(|e| store_error(e, None))?;
             missing.extend(response.missing);
+        } else {
+            let client = self.client.clone();
+            let batches: Vec<Vec<Digest>> = digests
+                .chunks(MISSING_BATCH)
+                .map(|chunk| chunk.to_vec())
+                .collect();
+            let responses = handle.block_on(async move {
+                use futures_util::stream::{self, StreamExt};
+                stream::iter(batches)
+                    .map(|batch| {
+                        let client = client.clone();
+                        async move {
+                            let request = MissingObjectsRequest { digests: batch };
+                            client
+                                .missing_objects(&request)
+                                .await
+                                .map_err(|e| store_error(e, None))
+                        }
+                    })
+                    .buffer_unordered(MISSING_CONCURRENCY)
+                    .collect::<Vec<_>>()
+                    .await
+            });
+            for response in responses {
+                missing.extend(response?.missing);
+            }
         }
         let mut seen = std::collections::HashSet::with_capacity(missing.len());
         Ok(digests

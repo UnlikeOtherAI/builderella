@@ -550,3 +550,39 @@ fn migration_0014_drops_redundant_log_chunks_index_and_queries_stay_indexed() {
         );
     }
 }
+
+#[test]
+fn compact_file_enables_incremental_auto_vacuum_and_reclaims_freelist() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    // Simulate a legacy database created with `auto_vacuum = NONE` and a big freelist.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "auto_vacuum", "NONE").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE scratch (id INTEGER PRIMARY KEY, blob BLOB);
+             INSERT INTO scratch (blob)
+             WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 300)
+             SELECT zeroblob(4096) FROM cnt;
+             DELETE FROM scratch;",
+        )
+        .unwrap();
+        let auto_vac: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        let free: i64 = conn
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vac, 0);
+        assert!(
+            free > 200,
+            "expected large freelist before compaction, got {free}"
+        );
+    }
+
+    let report = bella_ledger::Ledger::compact_file(&path).unwrap();
+    assert!(report.incremental_auto_vacuum);
+    assert!(report.before_freelist_pages > 200);
+    assert_eq!(report.after_freelist_pages, 0);
+    assert!(report.after_bytes < report.before_bytes);
+}

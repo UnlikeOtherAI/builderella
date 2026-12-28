@@ -540,6 +540,42 @@ impl Ledger {
         f(&conn)
     }
 
+    /// Compact a ledger SQLite file in place, switching legacy `auto_vacuum=NONE`
+    /// databases to `INCREMENTAL`, running `VACUUM` to reclaim freelist pages,
+    /// truncating the WAL, and refreshing query planner statistics.
+    ///
+    /// Intended for offline or maintenance windows; does not modify controller
+    /// epoch or fleet data.
+    pub fn compact_file(path: impl AsRef<Path>) -> Result<CompactReport> {
+        let path = path.as_ref();
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(30))?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        let read_stats = |conn: &Connection| -> Result<(u64, u64, i64)> {
+            let pages: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+            let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+            let freelist: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+            let auto_vac: i64 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
+            let bytes = u64::try_from(pages.max(0))
+                .unwrap_or(0)
+                .saturating_mul(u64::try_from(page_size.max(0)).unwrap_or(0));
+            Ok((bytes, u64::try_from(freelist.max(0)).unwrap_or(0), auto_vac))
+        };
+        let (before_bytes, before_freelist_pages, _) = read_stats(&conn)?;
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        conn.execute_batch("VACUUM;")?;
+        let _ = conn.pragma_query_value(None, "wal_checkpoint(TRUNCATE)", |r| r.get::<_, i64>(0));
+        let _ = conn.pragma_update(None, "optimize", "0x10002");
+        let (after_bytes, after_freelist_pages, after_auto_vac) = read_stats(&conn)?;
+        Ok(CompactReport {
+            before_bytes,
+            after_bytes,
+            before_freelist_pages,
+            after_freelist_pages,
+            incremental_auto_vacuum: after_auto_vac == 2,
+        })
+    }
+
     /// Periodic database housekeeping: prune expired pairing codes, stale
     /// failure history beyond retention, old events, old finished logs, and
     /// reclaim freed pages via incremental vacuum + `PRAGMA optimize`.
@@ -704,6 +740,16 @@ pub struct MaintenanceReport {
     pub events_pruned: u64,
     pub failures_pruned: u64,
     pub log_chunks_pruned: u64,
+}
+
+/// Summary of space reclaimed by [`Ledger::compact_file`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactReport {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub before_freelist_pages: u64,
+    pub after_freelist_pages: u64,
+    pub incremental_auto_vacuum: bool,
 }
 
 /// Read-only connections next to the writing one.

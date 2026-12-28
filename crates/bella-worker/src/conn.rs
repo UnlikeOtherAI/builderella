@@ -436,10 +436,11 @@ async fn write(
             }
         }
         let collector = core.clone();
-        let batch = match blocking(move || collector.collect_outbound(generation)).await {
-            Ok(batch) => batch,
-            Err(error) => return error.to_string(),
-        };
+        let (batch, next_flush_in) =
+            match blocking(move || collector.collect_outbound(generation)).await {
+                Ok(result) => result,
+                Err(error) => return error.to_string(),
+            };
         let more = !batch.is_empty();
         for message in batch {
             // Anything urgent that arrived meanwhile goes first.
@@ -455,16 +456,31 @@ async fn write(
         if more {
             continue;
         }
-        tokio::select! {
-            message = control.recv() => match message {
-                Some(message) => {
-                    if tx.send(message).await.is_err() {
-                        return CLOSED.to_string();
+        if let Some(delay) = next_flush_in {
+            tokio::select! {
+                message = control.recv() => match message {
+                    Some(message) => {
+                        if tx.send(message).await.is_err() {
+                            return CLOSED.to_string();
+                        }
                     }
-                }
-                None => return "the connection's reader ended".to_string(),
-            },
-            () = core.wake.notified() => {}
+                    None => return "the connection's reader ended".to_string(),
+                },
+                () = core.wake.notified() => {}
+                () = tokio::time::sleep(delay) => {}
+            }
+        } else {
+            tokio::select! {
+                message = control.recv() => match message {
+                    Some(message) => {
+                        if tx.send(message).await.is_err() {
+                            return CLOSED.to_string();
+                        }
+                    }
+                    None => return "the connection's reader ended".to_string(),
+                },
+                () = core.wake.notified() => {}
+            }
         }
     }
 }

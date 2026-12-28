@@ -304,6 +304,19 @@ pub(crate) async fn download(
     ApiPath(digest): ApiPath,
     ApiQuery(query): ApiQuery<DownloadQuery>,
 ) -> ApiResult<Response> {
+    const SMALL_DOWNLOAD_BYTES: u64 = 256 * 1024;
+    const SMALL_RAW_BYTES: u64 = 64 * 1024;
+
+    enum RawPayload {
+        Buffered(Vec<u8>),
+        Stream(Box<dyn Read + Send>, u64),
+    }
+
+    enum CompressedPayload {
+        Buffered(Vec<u8>),
+        Stream(std::fs::File, u64),
+    }
+
     let digest: Digest = parse_id(&digest)?;
     if query.raw()? {
         let permit = app
@@ -312,27 +325,65 @@ pub(crate) async fn download(
             .acquire_owned()
             .await
             .map_err(|_| Failure::internal("object I/O semaphore closed"))?;
-        let (reader, length) = app
-            .blocking(move |app| Ok(app.store.open_with_size(&digest)?))
+        let payload = app
+            .blocking(move |app| {
+                if let Some(size) = app.store.size(&digest)?
+                    && size <= SMALL_RAW_BYTES
+                {
+                    let mut buf = Vec::with_capacity(size as usize);
+                    if let Some(res) = app.store.read_small_verified(&digest, size, &mut buf) {
+                        res?;
+                        return Ok(RawPayload::Buffered(buf));
+                    }
+                }
+                let (reader, length) = app.store.open_with_size(&digest)?;
+                Ok(RawPayload::Stream(reader, length))
+            })
             .await?;
-        let (sender, mut receiver) = mpsc::channel(4);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            pump_verified(reader, sender);
-        });
-        let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
-            receiver.poll_recv(cx)
-        }));
-        return Ok(object_response(RAW_OBJECT, length, body));
+        return match payload {
+            RawPayload::Buffered(bytes) => {
+                drop(permit);
+                let length = bytes.len() as u64;
+                Ok(object_response(RAW_OBJECT, length, Body::from(bytes)))
+            }
+            RawPayload::Stream(reader, length) => {
+                let (sender, mut receiver) = mpsc::channel(4);
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    pump_verified(reader, sender);
+                });
+                let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+                    receiver.poll_recv(cx)
+                }));
+                Ok(object_response(RAW_OBJECT, length, body))
+            }
+        };
     }
-    let (file, length) = app
-        .blocking(move |app| Ok(app.store.open_compressed(&digest)?))
+    let payload = app
+        .blocking(move |app| {
+            let (mut file, length) = app.store.open_compressed(&digest)?;
+            if length <= SMALL_DOWNLOAD_BYTES {
+                let mut buf = vec![0u8; length as usize];
+                file.read_exact(&mut buf).map_err(StoreError::Io)?;
+                Ok(CompressedPayload::Buffered(buf))
+            } else {
+                Ok(CompressedPayload::Stream(file, length))
+            }
+        })
         .await?;
-    let body = Body::from_stream(ReaderStream::with_capacity(
-        tokio::fs::File::from_std(file),
-        CHUNK,
-    ));
-    Ok(object_response(STORED_OBJECT, length, body))
+    match payload {
+        CompressedPayload::Buffered(bytes) => {
+            let length = bytes.len() as u64;
+            Ok(object_response(STORED_OBJECT, length, Body::from(bytes)))
+        }
+        CompressedPayload::Stream(file, length) => {
+            let body = Body::from_stream(ReaderStream::with_capacity(
+                tokio::fs::File::from_std(file),
+                CHUNK,
+            ));
+            Ok(object_response(STORED_OBJECT, length, body))
+        }
+    }
 }
 
 fn object_response(media_type: &'static str, length: u64, body: Body) -> Response {

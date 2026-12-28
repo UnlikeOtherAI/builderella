@@ -561,7 +561,7 @@ async fn calls_from_inside_a_runtime_return_the_documented_error() {
 #[tokio::test]
 async fn missing_is_asked_in_batches_and_keeps_the_callers_order() {
     let fx = fixture(false).await;
-    let digests: Vec<Digest> = (0..2500u32)
+    let digests: Vec<Digest> = (0..25_000u32)
         .map(|i| Digest::of_bytes(&i.to_le_bytes()))
         .collect();
     // Every third object exists.
@@ -580,8 +580,11 @@ async fn missing_is_asked_in_batches_and_keeps_the_callers_order() {
         .map(|(_, digest)| digest.clone())
         .collect();
     assert_eq!(missing, expected);
-    fx.objects
-        .with(|state| assert_eq!(state.missing_requests, vec![1000, 1000, 501]));
+    fx.objects.with(|state| {
+        let mut sizes = state.missing_requests.clone();
+        sizes.sort_unstable();
+        assert_eq!(sizes, vec![5_001, 10_000, 10_000]);
+    });
 
     let store = fx.store.clone();
     assert!(
