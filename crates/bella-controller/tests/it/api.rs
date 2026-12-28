@@ -1055,6 +1055,53 @@ async fn unpin_clears_machine_pins_for_single_job_and_whole_queue() {
 }
 
 #[tokio::test]
+async fn explain_pin_checks_other_workers_without_changing_the_job() {
+    use bella_core::api::ExplainResponse;
+    use bella_core::job::JobPhase;
+    use bella_core::platform::PlacementChoice;
+
+    let harness = Harness::start().await;
+    let developer = harness.developer().await;
+    let pinned = harness.enroll("pinned", 8, 16).await;
+    let _small = harness.enroll("small", 8, 8).await;
+    let mut spec = spec_with_memory(12);
+    spec.placement = PlacementChoice::Machine {
+        machine: pinned.machine_id.to_string(),
+    };
+    let job = harness.submit(&developer, "app", spec).await;
+    let path = format!("/jobs/{}/explain", job.id);
+    let explain: ExplainResponse = developer.get(&path).await;
+    assert_eq!(explain.phase, JobPhase::Queued);
+    assert!(
+        explain
+            .suggestions
+            .iter()
+            .any(|s| s.contains("without another compatible worker"))
+    );
+
+    let _offline = harness.enroll("offline", 8, 32).await;
+    let explain: ExplainResponse = developer.get(&path).await;
+    assert!(
+        explain
+            .suggestions
+            .iter()
+            .any(|s| s.contains("temporarily unavailable"))
+    );
+
+    let _ready = harness.worker("ready").await;
+    let explain: ExplainResponse = developer.get(&path).await;
+    assert!(
+        explain
+            .suggestions
+            .iter()
+            .any(|s| s.contains("Another worker can fit this job"))
+    );
+    let queued = harness.job(&job.id).await;
+    assert_eq!(queued.phase, JobPhase::Queued);
+    assert_eq!(queued.pinned_machine, Some(pinned.machine_id.to_string()));
+}
+
+#[tokio::test]
 async fn adaptive_load_backs_off_on_expired_offer_and_persists_across_restart() {
     let mut harness = Harness::start().await;
     let mut worker = harness.worker("box-one").await;
