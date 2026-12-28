@@ -125,13 +125,16 @@ Arguments worth knowing:
 * `submit_job` and `plan_job` take exactly one of `recipe` (a name from
   `builderella.toml`) or `command`. A `command` string is a shell script; an
   array is an argument vector run without a shell.
-* A bare `command` defaults to the submitting machine's OS and architecture.
-  For a portable command, pass `"platform": "any", "require": true` to
-  `plan_job` and `submit_job`. Use a narrower selector such as `linux` or
-  `macos-aarch64` when the command needs that platform. Without `require`,
-  the selector ranks workers already eligible for the job. A recipe's
-  declared `hosts` and capabilities still apply. Use `machine` when the
-  job needs a particular worker.
+* Leave `platform` and `machine` unset unless there is genuinely no other
+  option. For named recipes, omit `platform` so the recipe's declared `hosts`
+  lets the scheduler place the job across every compatible worker. A bare
+  `command` defaults to the submitting machine's OS and architecture: for a
+  portable command, pass `"platform": "any", "require": true` to `plan_job`
+  and `submit_job` instead of naming a single OS. Only specify a narrower
+  selector such as `linux` or `macos-aarch64` (with `require: true`) when the
+  job cannot run on any other platform. Without `require`, the selector ranks
+  workers already eligible for the job. Use `machine` only when hardware or
+  local signing keys require that exact worker.
 * `cpu` (a number of CPUs) and `memory` (`512MiB`, `8GiB`) set the
   reservation of a `command` (1 CPU and 1 GiB by default). A recipe's
   reservation is part of the recipe and cannot be overridden per job; `bella
@@ -180,11 +183,16 @@ Arguments worth knowing:
 A result always names the snapshot it applies to. The server does not compare
 that snapshot with the current workspace and never claims they still match.
 
-**Do not pin `machine` unless hardware or signing keys require that exact host.**
-Pinning starves idle machines and overloads the pinned worker; declare `hosts`
-or `platform` + `require` and let the fleet distribute work. Enrolled machines
-are responsible for installing and maintaining their own dependencies (Rust,
-Node, Docker, Xcode, etc.); Bella installs nothing at job runtime.
+**Do not specify `machine` or restrict `platform` unless there is no other
+option.** Pinning a machine or narrowing a job to a single OS starves idle
+machines and overloads the remaining workers. Leave `platform` and `machine`
+unset on recipes so their declared `hosts` lets the fleet distribute work
+across every compatible OS, pass `"platform": "any", "require": true` for
+portable bare commands, and restrict to a specific OS or machine only when the
+job genuinely cannot run anywhere else (OS-specific toolchains/syscalls,
+attached hardware, or local signing keys). Enrolled machines are responsible
+for installing and maintaining their own dependencies (Rust, Node, Docker,
+Xcode, etc.); Bella installs nothing at job runtime.
 
 If a job fails for infrastructure reasons (outcome `infra_interrupted`, a
 lost machine, an unavailable controller), the tools say so and tell the agent

@@ -236,11 +236,13 @@ from the bytes on disk), uploads the objects the controller lacks, registers
 the snapshot, resolves the recipe against the project's policy and submits
 it. A recipe file with a single recipe needs no name. A command after `--`
 runs without a shell and defaults to the submitting machine's OS and
-architecture. A platform preference ranks eligible workers within that set.
-For a command that works on every OS and architecture, use
-`--platform any --require` to include all compatible workers. To target
-Linux, use `--platform linux --require`. For recurring work, declare the
-recipe's supported platforms in `hosts` and its tools in `requires`.
+architecture. Leave `--platform` unset for named recipes unless there is no
+other option, so the recipe's `hosts` lets Bella use every compatible worker.
+For a bare command that works on every OS and architecture, use
+`--platform any --require` to include all compatible workers. Only restrict to
+a single OS (for example `--platform linux --require`) when there is genuinely
+no other option. For recurring work, declare the recipe's supported platforms
+in `hosts` (`["any"]` whenever portable) and its tools in `requires`.
 
 For example, `bella plan --platform any --require -- node --version`
 shows which workers can take the portable command. Use the same arguments
@@ -266,8 +268,8 @@ where it stopped when the same command is run again.
 | `--project <name>` | Project name; default the recipe file's. |
 | `-C`, `--dir <dir>` | Work in this directory instead of the current one. |
 | `--priority <band>` | `maintenance`, `background`, `normal`, `interactive`, `urgent`. For example, `bella submit --priority urgent <recipe>` requests the highest queue band and prefers the eligible worker with the most CPU available now, then available RAM. The project must allow urgent jobs. |
-| `--platform <platform>` | Prefer a platform among eligible workers. Accepts selectors such as `any`, `linux` and `macos-aarch64`. |
-| `--require` | Use the selected platform as a requirement. For a bare command this replaces the submitting-platform default. A recipe's declared host and capability requirements still apply. |
+| `--platform <platform>` | Restrict or prefer a platform (`any`, `linux`, `macos-aarch64`). Omit for recipes unless there is no other option; pass `--platform any --require` for portable bare commands. |
+| `--require` | Use the selected platform as a requirement. Only restrict to a single OS when there is no other option (for a portable bare command, `--platform any --require` replaces the submitting-platform default). A recipe's declared host and capability requirements still apply. |
 | `--machine <id or name>` | Run only on this machine. Leave it out unless the build needs that exact machine; a pinned job waits for it while other machines sit idle. A name is matched ignoring case when no machine has it exactly (`Maxis` finds `maxis`). A name no enrolled machine answers to is refused at submission, with the closest enrolled name. |
 | `--pool <pool>` | Run only on machines that belong to this pool (via `bella machine policy --pool` or `--dedicate pool:<name>`). |
 | `--env KEY=VALUE` | Extra environment variable for the steps; repeatable. Stored with the job, so no secrets. |

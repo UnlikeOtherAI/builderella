@@ -561,9 +561,11 @@ bella submit --platform any --require --cpu 2 --memory 4GiB -- npm test
 ```
 
 A bare command runs on machines like the one that submitted it, unless
-`--platform … --require` says otherwise. Use `--machine <name>` only when the
-command needs that exact machine: a pinned job waits for it while others sit
-idle.
+`--platform … --require` says otherwise (pass `--platform any --require` for
+portable commands). For recipes, omit `--platform` so the recipe's `hosts`
+applies across all compatible machines; only restrict to a single platform or
+`--machine <name>` when there is no other option, as a pinned job waits while
+other machines sit idle.
 
 ## Using it from a coding agent
 
@@ -611,9 +613,11 @@ instructions (`CLAUDE.md`, `AGENTS.md`):
 
 Run builds, tests and other heavy commands through the `bella` MCP server
 (`submit_job`, then `wait_job` and `read_logs`), not on this machine.
-Declare the platforms a job runs on in its recipe instead of pinning a
-machine. If a job fails for infrastructure reasons, report it; do not fall
-back to an unbounded local build.
+Leave `platform` and `machine` unset unless there is no other option — let the
+recipe's `hosts` distribute work across every compatible OS (or pass
+`platform: "any", require: true` for portable bare commands). If a job fails
+for infrastructure reasons, report it; do not fall back to an unbounded local
+build.
 ```
 
 [docs/agents.md](docs/agents.md) covers every tool's arguments, Codex's

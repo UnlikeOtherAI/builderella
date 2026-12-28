@@ -439,15 +439,19 @@ pub struct WorkArgs {
     pub dir: Option<PathBuf>,
     #[arg(long, value_enum)]
     pub priority: Option<PriorityArg>,
-    /// Preferred platform, such as `linux` or `macos-aarch64`.
+    /// Only specify a platform (such as `linux` or `macos-aarch64`) when there
+    /// is no other option. Omit for recipes so their `hosts` applies; for
+    /// portable bare commands, pass `--platform any --require`.
     #[arg(long, value_name = "PLATFORM", conflicts_with_all = ["machine", "pool"])]
     pub platform: Option<String>,
-    /// With `--platform`: never run anywhere else.
+    /// With `--platform`: never run anywhere else. Only restrict to a single OS
+    /// when there is no other option (with `--platform any`, widens a bare
+    /// command to all compatible OSes).
     #[arg(long, requires = "platform")]
     pub require: bool,
-    /// Run only on this machine (id or name). Leave it out unless the build
-    /// needs that exact machine: a pinned job waits for that one machine
-    /// while others sit idle. Use `--platform` to choose an operating system.
+    /// Run only on this machine (id or name). Leave it out unless there is no
+    /// other option: a pinned job waits for that one machine while others sit
+    /// idle.
     #[arg(long, value_name = "MACHINE", conflicts_with = "pool")]
     pub machine: Option<String>,
     /// Run only on machines in this pool.

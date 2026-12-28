@@ -383,7 +383,7 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
                 "Pinned to machine `{machine}`; cannot distribute across idle peers."
             ),
             action: Some(
-                "Remove `--machine` / `machine` unless local hardware or signing requires that exact host; use `hosts` or `platform` instead.".into(),
+                "Remove `--machine` / `machine` unless local hardware or signing requires that exact host; let the recipe's `hosts` distribute across compatible workers, and only specify `platform` when there is no other option (or `platform: \"any\"` with `require: true` for portable bare commands).".into(),
             ),
             related_jobs: Vec::new(),
         });

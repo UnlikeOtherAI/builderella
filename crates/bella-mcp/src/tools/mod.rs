@@ -51,6 +51,7 @@ Builderella runs builds, tests and other heavy commands on a shared fleet of mac
 Call plan_build before submit_build for independent compilation units, a link with imports, or native test shards. Check stopped_at and error before following all returned IDs with build_status. When a task fails, call read_logs with errors: true, and read failure_help and failure_history with get_job: they say whether a dependency is missing, whether the same errors occurred before and whether the same source passed elsewhere. Verify a dependency diagnosis on the named worker. Declare the same compatible ABI and toolchain on producers and consumers. For existing recipes select each independently verifiable component by recipe. Use plan_job to see declared shared inputs and earlier active jobs. Use cacheable=true only for reproducible work with a pinned cache_context; use false for live, deployment or side-effecting work. Review the owner and consumers before cancelling an older job. Workflow: plan_job (optional dry run) -> submit_job (returns a job id at once) -> wait_job and read_logs -> get_artifacts. Use list_job_reports for active dependency, quiet-output and resource findings. Use cancel_job only when the job should stop.
 
 Rules:
+- Leave `platform` and `machine` unset unless there is no other option (for example OS-specific toolchains/syscalls or host-specific hardware/signing keys). For named recipes, omit `platform` so the recipe's declared `hosts` lets the fleet place the job across every compatible worker. For portable bare `command` runs, pass `platform: \"any\"` with `require: true` instead of naming one OS.
 - submit_job snapshots the workspace as it is on disk at that moment. Later edits are not part of the job, and a result applies only to the snapshot it reports.
 - A wait_job timeout cancels nothing, and neither does closing this server. Call wait_job again.
 - Read `warnings` in submit and job results. A never_runnable warning means the job will not start until its fix is applied; tell the user instead of waiting on it.
@@ -312,7 +313,7 @@ static TOOLS: [Tool; 16] = [
     Tool {
         name: "list_fleet",
         title: "List fleet machines",
-        description: "Overview of the fleet: each machine's platform, availability flags, free and reserved CPU and memory, and how strongly limits are enforced there (`hard`, `advisory`, ...), plus counts of queued and running jobs. Use it to choose a `platform` or `machine` for submit_job or to judge capacity. It is not needed before every submission: the scheduler picks a machine by itself.",
+        description: "Overview of the fleet: each machine's platform, availability flags, free and reserved CPU and memory, and how strongly limits are enforced there (`hard`, `advisory`, ...), plus counts of queued and running jobs. Use it to judge fleet capacity or troubleshoot queue waits. Do not use it to hand-pick a `platform` or `machine` for submit_job: omit both unless there is no other option so the scheduler can place the job on any compatible worker.",
         input: fleet::input,
         output: fleet::output,
         hints: READ,
@@ -622,6 +623,23 @@ mod tests {
         assert!(INSTRUCTIONS.contains("instead of running it on this machine"));
         assert!(INSTRUCTIONS.contains("Do not fall back to an unbounded local build"));
         assert!(INSTRUCTIONS.contains("report that to the user"));
+        assert!(
+            INSTRUCTIONS
+                .contains("Leave `platform` and `machine` unset unless there is no other option")
+        );
+        assert!(
+            find("list_fleet")
+                .unwrap()
+                .description
+                .contains("unless there is no other option")
+        );
+        let submit_input = find("submit_job").unwrap().input_schema();
+        assert!(
+            submit_input["properties"]["platform"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("no other option")
+        );
     }
 
     #[test]

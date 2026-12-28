@@ -27,7 +27,9 @@ and 8 GiB of memory while it does.
 
 Because the recipe does not say which platforms it can build on, the job
 runs only on machines with the same operating system and architecture as
-the one you submit it from. Add `hosts` when the recipe is portable:
+the one you submit it from. Declare `hosts = ["any"]` (or every OS that works)
+whenever the recipe is portable, and restrict `hosts` to a single platform only
+when there is no other option:
 
 ```toml
 [project]
@@ -133,7 +135,7 @@ does not prove the result runs there.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `hosts` | array of platforms | the submitting platform | Platforms the build may run on. Without it the job is pinned to the operating system and architecture of the machine that submits it. |
+| `hosts` | array of platforms | the submitting platform | Platforms the build may run on. Use `["any"]` or list every compatible OS whenever possible; restrict to a single platform only when there is no other option. Without `hosts`, the job is pinned to the operating system and architecture of the submitting machine. |
 | `target` | string | none | What the output is built for, such as `aarch64-apple-ios`. It does not affect placement; it is part of the job's identity. |
 | `test_runtime` | platform | none | Where the tests must execute. |
 | `requires` | array of requirements | none | Toolchains and capabilities the machine must have. |

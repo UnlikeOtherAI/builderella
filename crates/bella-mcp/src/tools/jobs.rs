@@ -211,7 +211,7 @@ pub(super) fn build_input() -> Value {
         as_map(json!({
             "name":{"type":"string","minLength":1,"maxLength":64,"description":"Unique task name, using a-z, digits, underscore and dash."},
             "command":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Program and arguments. Run without a shell."},
-            "hosts": {"type":"array","items":{"type":"string"},"description":"Compatible build hosts, e.g. linux-x86_64 or any. Omit to stay on the origin platform."},
+            "hosts": {"type":"array","items":{"type":"string"},"description":"Compatible build hosts. Use [\"any\"] (or every working OS) for portable tasks; restrict to a single platform such as [\"linux-x86_64\"] only when there is no other option. Omit to stay on the origin platform."},
             "requires":{"type":"array","items":{"type":"string"},"description":"Required worker capabilities, e.g. node>=22 and pnpm."},
             "inputs":paths, "artifacts":paths,
             "imports":{"type":"array","maxItems":256,"description":"Wait for each producer, then materialize its exact published file at the same relative path.",

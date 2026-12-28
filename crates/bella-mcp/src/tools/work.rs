@@ -58,17 +58,17 @@ pub(crate) fn properties() -> Map<String, Value> {
             "type": "string",
             "minLength": 1,
             "maxLength": 64,
-            "description": "Select a platform such as `any`, `linux` or `macos-aarch64`. A bare command defaults to the submitting platform. For a portable command, set `platform` to `any` and `require` to true."
+            "description": "Only specify an OS/arch (such as `linux` or `macos-aarch64`) when there is no other option and the job genuinely cannot run on any other platform. For named recipes, omit `platform` so the recipe's declared `hosts` applies instead of narrowing eligible machines. A bare `command` defaults to the submitting platform; for a portable command, pass `platform: \"any\"` with `require: true` so every compatible OS can run it."
         },
         "require": {
             "type": "boolean",
-            "description": "With `platform`: true makes it a hard requirement that is never substituted; false or absent makes it a preference."
+            "description": "With `platform`: true makes it a hard requirement that is never substituted; false or absent makes it a preference. Only combine `require: true` with a specific OS when there is no other option; use `platform: \"any\"` with `require: true` for portable bare commands."
         },
         "machine": {
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "description": "Run only on this machine: its id or unique name from list_fleet. Leave it out unless the build needs that exact machine (attached hardware, a local signing identity): a pinned job waits for that one machine while others sit idle. To choose an operating system, use `platform`. Cannot be combined with `platform`."
+            "description": "Run only on this machine: its id or unique name from list_fleet. Leave it out unless there is no other option (attached hardware, a local signing identity): a pinned job waits for that one machine while others sit idle. Cannot be combined with `platform`."
         },
         "env": {
             "type": "object",
