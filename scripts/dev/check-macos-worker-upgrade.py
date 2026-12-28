@@ -29,6 +29,25 @@ def read_probe_error(path):
         return ""
 
 
+def associated_bundle(binary):
+    macos_dir = binary.parent
+    contents = macos_dir.parent
+    app = contents.parent
+    if (macos_dir.name, contents.name, app.suffix) != ("MacOS", "Contents", ".app"):
+        return None
+
+    with (contents / "Info.plist").open("rb") as info:
+        metadata = plistlib.load(info)
+    bundle_id = metadata.get("CFBundleIdentifier")
+    if (
+        metadata.get("CFBundleExecutable") != binary.name
+        or not isinstance(bundle_id, str)
+        or not bundle_id
+    ):
+        raise ValueError("the app's Info.plist must identify this worker executable")
+    return bundle_id
+
+
 def check(binary, machine_id, credentials):
     if sys.platform != "darwin":
         raise ValueError("run this on the Mac where the worker LaunchAgent is installed")
@@ -38,24 +57,25 @@ def check(binary, machine_id, credentials):
     domain = f"gui/{os.getuid()}"
     label = f"org.builderella.upgrade-check.{uuid.uuid4().hex}"
     target = f"{domain}/{label}"
-    args = [str(binary.resolve())]
+    binary = binary.resolve()
+    args = [str(binary)]
     if credentials:
         args.extend(["--credentials", str(credentials.resolve())])
     args.extend(["machine", "show", machine_id])
     with tempfile.TemporaryDirectory() as directory:
         plist = Path(directory) / "probe.plist"
         stderr = Path(directory) / "probe.stderr"
+        definition = {
+            "Label": label,
+            "ProgramArguments": args,
+            "RunAtLoad": True,
+            "StandardOutPath": os.devnull,
+            "StandardErrorPath": str(stderr),
+        }
+        if bundle_id := associated_bundle(binary):
+            definition["AssociatedBundleIdentifiers"] = [bundle_id]
         with plist.open("wb") as dest:
-            plistlib.dump(
-                {
-                    "Label": label,
-                    "ProgramArguments": args,
-                    "RunAtLoad": True,
-                    "StandardOutPath": os.devnull,
-                    "StandardErrorPath": str(stderr),
-                },
-                dest,
-            )
+            plistlib.dump(definition, dest)
         try:
             if launchctl("bootstrap", domain, str(plist)).returncode:
                 raise RuntimeError("could not load the probe in the worker's login session")
@@ -93,7 +113,7 @@ def main():
         check(args.binary, args.machine_id, args.credentials)
     except subprocess.TimeoutExpired:
         parser.exit(1, "Upgrade check failed: launchctl timed out.\n")
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError, plistlib.InvalidFileException) as error:
         parser.exit(1, f"Upgrade check failed: {error}\n")
     print("Staged bella read the enrolled machine from the LaunchAgent.")
 

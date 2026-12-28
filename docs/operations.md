@@ -287,6 +287,32 @@ default location. If the fleet lookup exits with an error, the check prints
 the staged CLI's diagnostic. Keep the current service running and verify access
 to the controller from that login session before retrying the upgrade.
 
+For macOS Local Network permission across upgrades, run the worker from a
+Developer ID-signed app at a fixed path. Keep the app's bundle identifier
+and signing team across releases. Use the bundle executable as the first
+`ProgramArguments` entry in the worker LaunchAgent and set
+`AssociatedBundleIdentifiers` to an array containing the app's bundle identifier.
+The upgrade check reads the identifier from the app too. Enable the app once in
+**System Settings → Privacy & Security → Local Network**. If it is missing,
+add the app from its permanent path.
+
+Stage subsequent releases against that same app from a session that can use
+the signing key:
+
+```sh
+python3 scripts/dev/stage-macos-worker-app.py /path/to/new/bella \
+  '/Applications/Builderella Worker.app' --identity "$developer_id_identity"
+```
+
+The script prints the staged app's path after verifying its signature and
+matching its designated requirement to the installed app. Retain the previous
+bundle and move the staged bundle to the installed path. Run the LaunchAgent
+check on the final executable before starting the new worker. If the check
+fails, restore the previous bundle. The LaunchAgent uses the same executable
+path and bundle association for the next release.
+
+See [Apple's Local Network privacy guidance](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
+
 1. **Live rolling worker upgrade (no drain required):** Workers run steps inside
    detached pure-stdlib step shims (`KillMode=process` + `DelegateSubgroup=supervisor`
    on systemd, `AbandonProcessGroup=true` on launchd, keeper-backed named Job
