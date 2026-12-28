@@ -182,8 +182,8 @@ impl Ledger {
             })?;
             findings.extend(attempts.into_iter().flatten());
 
-            // Flag long-running (>= 15 min) active builds that have neither result caching
-            // nor declared workspace caches so operators and agents can add caching.
+            // Surface long-running builds without declared Builderella caches.
+            // Tools may manage separate caches that the ledger cannot observe.
             const UNCACHED_REPORT_MS: i64 = 15 * 60 * 1000;
             let uncached_running = all_rows(
                 c.conn,
@@ -206,7 +206,7 @@ impl Ledger {
                         machine: text(row, 3)?,
                         attempt_id: Some(id(row, 4)?),
                         kind: FindingKind::UncachedBuild,
-                        message: "Running >=15m without result caching (`cacheable=true`) or persistent workspace `caches` in builderella.toml.".into(),
+                        message: "Running 15 minutes or more without a Builderella result cache or declared workspace cache. Build tools may reuse their own caches.".into(),
                     })
                 },
             )?;

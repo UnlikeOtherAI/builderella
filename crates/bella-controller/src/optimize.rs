@@ -211,13 +211,13 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
                 };
                 hints.push(OptimizationHint {
                     code: OptimizationCode::UncachedBuild,
-                    severity: OptimizationSeverity::Warning,
-                    title: "No build cache".into(),
+                    severity: OptimizationSeverity::Info,
+                    title: "No Builderella-managed cache".into(),
                     message: format!(
-                        "This job {verb} without result caching (`cacheable=true`) or persistent workspace caches (`caches`)."
+                        "This job {verb} without a Builderella result cache or declared workspace cache. Build tools may reuse their own caches."
                     ),
                     action: Some(
-                        "Pass `cacheable: true` with a pinned `cache_context` for reproducible outputs, and declare `caches = [{ name = \"...\", path = \"...\" }]` in builderella.toml for heavy build directories (for example `target`, `DerivedData`, `node_modules`, or `Intermediate`).".into(),
+                        "If this work repeatedly rebuilds unchanged inputs, declare a compatible workspace cache in builderella.toml. Enable result caching only for reproducible outputs with a pinned `cache_context`.".into(),
                     ),
                     related_jobs: Vec::new(),
                 });
@@ -843,9 +843,17 @@ mod tests {
 
         annotate_job(&mut job, UnixMillis(NOW));
         let codes: Vec<_> = job.optimization_hints.iter().map(|h| h.code).collect();
+        let cache_hint = job
+            .optimization_hints
+            .iter()
+            .find(|hint| hint.code == OptimizationCode::UncachedBuild)
+            .unwrap();
+        assert_eq!(cache_hint.severity, OptimizationSeverity::Info);
+        assert_eq!(cache_hint.title, "No Builderella-managed cache");
         assert!(
-            codes.contains(&OptimizationCode::UncachedBuild),
-            "{codes:?}"
+            cache_hint
+                .message
+                .contains("Build tools may reuse their own caches")
         );
         assert!(
             codes.contains(&OptimizationCode::OverreservedMemory),
