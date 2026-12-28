@@ -86,18 +86,16 @@ pub(crate) struct Findings {
     pub signatures: Vec<String>,
 }
 
-/// Jobs whose own work failed. An interruption, a cancellation or a
-/// rejection says nothing about the work.
+/// Finished failures eligible for the history index and failure notices.
 pub(crate) fn failed(job: &JobView) -> bool {
-    job.phase == JobPhase::Finished
-        && matches!(
-            job.outcome,
-            Some(
-                Outcome::Failed { .. }
-                    | Outcome::TimedOut { .. }
-                    | Outcome::ResourceExhausted { .. }
-            )
-        )
+    job.phase == JobPhase::Finished && has_failed_outcome(job)
+}
+
+fn has_failed_outcome(job: &JobView) -> bool {
+    matches!(
+        job.outcome,
+        Some(Outcome::Failed { .. } | Outcome::TimedOut { .. } | Outcome::ResourceExhausted { .. })
+    )
 }
 
 fn search(c: &Ctx<'_>, job: &JobView) -> Result<Option<Searched>> {
@@ -629,12 +627,13 @@ impl Ledger {
     }
 
     /// The lines of a failed job's output that look like errors, with their
-    /// context and the end of the output. Fails with
+    /// context and the end of the output. Available once the job has a failed
+    /// outcome, even while cleanup is pending or quarantined. Fails with
     /// [`LedgerError::InvalidState`] for a job that has not failed.
     pub fn failure_evidence(&self, job: &JobId) -> Result<FailureEvidence> {
         self.read(|c| {
             let view = jobs::view(c, job, false)?;
-            if !failed(&view) {
+            if !has_failed_outcome(&view) {
                 return Err(LedgerError::InvalidState(format!(
                     "job {job} has not failed, so there are no errors to look for"
                 )));
