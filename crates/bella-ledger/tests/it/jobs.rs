@@ -863,6 +863,35 @@ fn a21_inputs_gate_the_transaction_and_survive_a_client_disconnect() {
 }
 
 #[test]
+fn queue_backlog_reports_keep_named_recipe_variants_separate() {
+    use bella_core::api::FindingKind;
+
+    let f = fixture();
+    let mut uphill = spec();
+    uphill.recipe = "capture".into();
+    uphill.env.insert("SHOTS".into(), "uphill".into());
+    let mut downhill = uphill.clone();
+    downhill.env.insert("SHOTS".into(), "downhill".into());
+
+    let mut request = f.request("erp", uphill);
+    let first = f.ledger.submit_job(&f.dev, None, &request).unwrap();
+    f.advance_secs(1);
+    let mut variant = f.request("erp", downhill);
+    variant.snapshot_id = request.snapshot_id.clone();
+    let second = f.ledger.submit_job(&f.dev, None, &variant).unwrap();
+    assert!(f.ledger.reports().unwrap().findings.is_empty());
+
+    f.advance_secs(1);
+    request.snapshot_id = f.snapshot("erp", "new-uphill");
+    f.ledger.submit_job(&f.dev, None, &request).unwrap();
+    let findings = f.ledger.reports().unwrap().findings;
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, FindingKind::ProjectQueueBacklog);
+    assert_eq!(findings[0].job_id, first.id);
+    assert!(!findings[0].message.contains(second.id.as_str()));
+}
+
+#[test]
 fn queue_backlog_reports_scope_to_thread_and_snapshot() {
     use bella_core::api::FindingKind;
     use bella_core::job::CommandSpec;

@@ -472,8 +472,8 @@ pub struct QueuedWarningSummary {
     pub session: Option<bella_core::api::SessionInfo>,
     pub snapshot_id: SnapshotId,
     pub recipe: String,
-    /// Stored work identity for ad-hoc commands. Older jobs may lack it.
-    pub work_key: Option<String>,
+    /// Command work key for ad-hoc jobs or frozen job specification digest for named recipes.
+    pub comparison_key: Option<String>,
     pub cancel_requested: bool,
     pub created_at: UnixMillis,
     pub queued_at: UnixMillis,

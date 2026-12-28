@@ -1,5 +1,5 @@
 //! Job diagnostics from accepted observations, evaluated against the ledger clock.
-use crate::db::{all_rows, flag, id, json, opt_json, opt_text, opt_uint, text};
+use crate::db::{all_rows, flag, id, json, opt_json, opt_uint, text};
 use crate::{Ledger, Result};
 use bella_core::api::{FindingKind, FleetReports, JobFinding};
 use bella_core::job::{AD_HOC_RECIPE, MachineBlocker};
@@ -213,7 +213,8 @@ impl Ledger {
             findings.extend(uncached_running);
 
             // Compare work within the same project and owner. Ad-hoc jobs can
-            // supersede only an earlier snapshot of the same stored work.
+            // supersede only an earlier snapshot of the same stored work. Named
+            // recipes must match their frozen spec, including environment overrides.
             const OWNER_EXPR: &str = "CASE \
                 WHEN NULLIF(TRIM(json_extract(j.session, '$.thread_ref')), '') IS NOT NULL \
                     THEN 'thread:' || TRIM(json_extract(j.session, '$.thread_ref')) \
@@ -223,16 +224,16 @@ impl Ledger {
             END";
             let queued_sql = format!(
                 "SELECT p.name, j.recipe, {OWNER_EXPR} AS owner_key, j.id, j.snapshot_id,
-                        CASE WHEN j.recipe IN ('', ?1) THEN j.work_key END
+                        CASE WHEN j.recipe IN ('', ?1) THEN j.work_key ELSE j.spec_digest END
                  FROM jobs j JOIN projects p ON p.id = j.project_id
                  WHERE j.phase = 'queued' AND j.cancel_requested = 0
-                   AND (j.recipe NOT IN ('', ?1) OR j.work_key IS NOT NULL)
+                   AND (CASE WHEN j.recipe IN ('', ?1) THEN j.work_key ELSE j.spec_digest END) IS NOT NULL
                  ORDER BY j.created_at ASC, j.seq ASC"
             );
-            type GroupKey = (String, String, String, Option<String>);
+            type GroupKey = (String, String, String, String);
             type QueuedEntry = (bella_core::JobId, String);
             let queued_rows = all_rows(c.conn, &queued_sql, params![AD_HOC_RECIPE], |row| {
-                let group: GroupKey = (text(row, 0)?, text(row, 1)?, text(row, 2)?, opt_text(row, 5)?);
+                let group: GroupKey = (text(row, 0)?, text(row, 1)?, text(row, 2)?, text(row, 5)?);
                 let entry: QueuedEntry = (id(row, 3)?, text(row, 4)?);
                 Ok((group, entry))
             })?;
@@ -251,9 +252,9 @@ impl Ledger {
                     .cmp(&rows_a.len())
                     .then_with(|| k_a.cmp(k_b))
             });
-            for ((project, recipe, _, work_key), rows) in groups {
+            for ((project, recipe, _, _), rows) in groups {
                 let cnt = rows.len();
-                let older_ids: Vec<bella_core::JobId> = if work_key.is_some() {
+                let older_ids: Vec<bella_core::JobId> = if recipe.is_empty() || recipe == AD_HOC_RECIPE {
                     let Some((_, newest_snap)) = rows.last() else {
                         continue;
                     };

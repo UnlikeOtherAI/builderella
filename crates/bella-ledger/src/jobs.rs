@@ -495,11 +495,12 @@ pub(crate) fn queued_warning_summaries(c: &Ctx<'_>) -> Result<Vec<QueuedWarningS
     all_rows(
         c.conn,
         "SELECT j.id, j.project_id, p.name, j.principal_id, j.session, j.snapshot_id,
-                j.recipe, j.cancel_requested, j.created_at, j.queued_at, j.queue_reason, j.work_key
+                j.recipe, j.cancel_requested, j.created_at, j.queued_at, j.queue_reason,
+                CASE WHEN j.recipe IN ('', ?1) THEN j.work_key ELSE j.spec_digest END
          FROM jobs j JOIN projects p ON p.id = j.project_id
          WHERE j.phase = 'queued'
          ORDER BY j.seq",
-        params![],
+        params![bella_core::job::AD_HOC_RECIPE],
         |row| {
             Ok(QueuedWarningSummary {
                 id: id(row, 0)?,
@@ -513,7 +514,7 @@ pub(crate) fn queued_warning_summaries(c: &Ctx<'_>) -> Result<Vec<QueuedWarningS
                 created_at: time(row, 8)?,
                 queued_at: time(row, 9)?,
                 queue_reason: opt_json(row, 10)?,
-                work_key: opt_text(row, 11)?,
+                comparison_key: opt_text(row, 11)?,
             })
         },
     )

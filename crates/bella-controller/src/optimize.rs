@@ -32,7 +32,7 @@ pub(crate) trait QueuedSummary {
     fn session(&self) -> Option<&SessionInfo>;
     fn snapshot_id(&self) -> &SnapshotId;
     fn recipe(&self) -> &str;
-    fn work_key(&self) -> Option<&str> {
+    fn comparison_key(&self) -> Option<&str> {
         None
     }
     fn is_active_queued(&self) -> bool;
@@ -91,8 +91,8 @@ impl QueuedSummary for QueuedWarningSummary {
     fn recipe(&self) -> &str {
         &self.recipe
     }
-    fn work_key(&self) -> Option<&str> {
-        self.work_key.as_deref()
+    fn comparison_key(&self) -> Option<&str> {
+        self.comparison_key.as_deref()
     }
     fn is_active_queued(&self) -> bool {
         !self.cancel_requested
@@ -116,7 +116,7 @@ const MEM_EFFICIENCY_MIN_WALL_MS: u64 = 10_000;
 const CPU_EFFICIENCY_MIN_WALL_MS: u64 = 15_000;
 /// Same `(project, recipe)` queued count that suggests older runs may be superseded.
 const RECIPE_BACKLOG_THRESHOLD: usize = 2;
-/// Total queued jobs for one project that triggers a project-level prune suggestion.
+/// Total queued jobs for one project and owner that triggers a project-level notice.
 const PROJECT_BACKLOG_THRESHOLD: usize = 5;
 /// Maximum job IDs named inline in one message (full list stays in `related_jobs`).
 const INLINE_JOB_IDS: usize = 5;
@@ -582,14 +582,6 @@ fn is_ad_hoc_recipe(recipe: &str) -> bool {
 /// Builderella never cancels queued jobs automatically; these hints and
 /// warnings give humans and coding LLMs the exact older job IDs to review and
 /// optionally prune with `cancel_job` / `bella cancel`.
-#[cfg(test)]
-pub(crate) fn queue_backlog(
-    queued: &[JobView],
-    now: UnixMillis,
-) -> (Vec<OptimizationHint>, Vec<Warning>) {
-    queue_backlog_items(queued, now)
-}
-
 pub(crate) fn queue_backlog_items<T: QueuedSummary>(
     queued: &[T],
     now: UnixMillis,
@@ -599,33 +591,29 @@ pub(crate) fn queue_backlog_items<T: QueuedSummary>(
         return (Vec::new(), Vec::new());
     }
 
-    type RecipeGroup<'a> = (&'a str, &'a str, BacklogOwner<'a>, Option<&'a str>);
+    type RecipeGroup<'a> = (&'a str, &'a str, BacklogOwner<'a>, &'a str);
     let mut by_project_recipe: BTreeMap<RecipeGroup<'_>, Vec<&T>> = BTreeMap::new();
     let mut by_project: BTreeMap<(&str, BacklogOwner<'_>), Vec<&T>> = BTreeMap::new();
     for job in active {
         let project = job.project_name();
         let recipe = job.recipe();
         let owner = backlog_owner(job);
-        let work_key = if is_ad_hoc_recipe(recipe) {
-            let Some(key) = job.work_key() else {
-                continue;
-            };
-            Some(key)
-        } else {
+        if !is_ad_hoc_recipe(recipe) {
             by_project.entry((project, owner)).or_default().push(job);
-            None
+        }
+        let Some(key) = job.comparison_key() else {
+            continue;
         };
         by_project_recipe
-            .entry((project, recipe, owner, work_key))
+            .entry((project, recipe, owner, key))
             .or_default()
             .push(job);
     }
 
     let mut hints = Vec::new();
     let mut warnings_out = Vec::new();
-    let mut owners_reported_by_recipe = std::collections::BTreeSet::new();
 
-    for ((project, recipe, owner, work_key), mut jobs) in by_project_recipe {
+    for ((project, recipe, _, _), mut jobs) in by_project_recipe {
         if jobs.len() < RECIPE_BACKLOG_THRESHOLD {
             continue;
         }
@@ -685,12 +673,9 @@ pub(crate) fn queue_backlog_items<T: QueuedSummary>(
             machines: Vec::new(),
             since: Some(oldest.created_at()),
         });
-        if work_key.is_none() {
-            owners_reported_by_recipe.insert((project, owner));
-        }
     }
 
-    for ((project, owner), mut jobs) in by_project {
+    for ((project, _), mut jobs) in by_project {
         if jobs.len() < PROJECT_BACKLOG_THRESHOLD {
             continue;
         }
@@ -698,7 +683,7 @@ pub(crate) fn queue_backlog_items<T: QueuedSummary>(
         // spanning multiple recipes (so we don't duplicate a single-recipe backlog).
         let unique_recipes: std::collections::BTreeSet<&str> =
             jobs.iter().map(|j| j.recipe()).collect();
-        if unique_recipes.len() <= 1 && owners_reported_by_recipe.contains(&(project, owner)) {
+        if unique_recipes.len() <= 1 {
             continue;
         }
         jobs.sort_by_key(|j| (j.created_at(), j.job_id().as_str()));
@@ -722,20 +707,19 @@ pub(crate) fn queue_backlog_items<T: QueuedSummary>(
             unique_recipes.len(),
             format_job_list(&older_ids)
         );
-        let action = "Check if older queued builds for this project are superseded and prune obsolete ones with cancel_job (`bella cancel <id>`). Builderella leaves cancellation to the caller.".to_string();
         hints.push(OptimizationHint {
             code: OptimizationCode::ProjectQueueBacklog,
             severity: OptimizationSeverity::Warning,
             title: format!("Project queue backlog: {project}"),
             message: message.clone(),
-            action: Some(action.clone()),
+            action: None,
             related_jobs: older_ids.clone(),
         });
         warnings_out.push(Warning {
             scope: WarningScope::Fleet,
             code: WarningCode::ProjectQueueBacklog,
             message,
-            fix: Some(action),
+            fix: None,
             jobs: older_ids,
             machines: Vec::new(),
             since: Some(oldest.created_at()),
@@ -793,7 +777,7 @@ mod tests {
         .unwrap()
     }
 
-    fn warning_summary(job: JobView, work_key: Option<&str>) -> QueuedWarningSummary {
+    fn warning_summary(job: JobView, comparison_key: Option<&str>) -> QueuedWarningSummary {
         QueuedWarningSummary {
             id: job.id,
             project_id: job.project_id,
@@ -802,12 +786,23 @@ mod tests {
             session: job.session,
             snapshot_id: job.snapshot_id,
             recipe: job.recipe,
-            work_key: work_key.map(str::to_owned),
+            comparison_key: comparison_key.map(str::to_owned),
             cancel_requested: job.cancel_requested,
             created_at: job.created_at,
             queued_at: job.created_at,
             queue_reason: job.queue_reason,
         }
+    }
+
+    fn named_recipe_summaries(jobs: &[JobView]) -> Vec<QueuedWarningSummary> {
+        jobs.iter()
+            .filter(|job| job.is_active_queued())
+            .map(|job| warning_summary(job.clone(), Some(&job.recipe)))
+            .collect()
+    }
+
+    fn queue_backlog(jobs: &[JobView], now: UnixMillis) -> (Vec<OptimizationHint>, Vec<Warning>) {
+        queue_backlog_items(&named_recipe_summaries(jobs), now)
     }
 
     #[test]
@@ -1165,14 +1160,15 @@ mod tests {
         assert_eq!(warns.len(), 1, "{warns:?}");
         assert_eq!(warns[0].jobs, vec![old_check.id.clone()]);
 
+        let summaries = named_recipe_summaries(&all);
         // Per-job lookup surfaces the backlog only to thread-a on `erp`, not to
         // thread-b or `erp-demo`.
         assert_eq!(
-            queue_backlog_for_job(&all, &new_check, UnixMillis(NOW)).len(),
+            queue_backlog_for_job(&summaries, &new_check, UnixMillis(NOW)).len(),
             1
         );
-        assert!(queue_backlog_for_job(&all, &peer_thread, UnixMillis(NOW)).is_empty());
-        assert!(queue_backlog_for_job(&all, &prefix_project, UnixMillis(NOW)).is_empty());
+        assert!(queue_backlog_for_job(&summaries, &peer_thread, UnixMillis(NOW)).is_empty());
+        assert!(queue_backlog_for_job(&summaries, &prefix_project, UnixMillis(NOW)).is_empty());
 
         // Ad-hoc jobs across two snapshots from the same thread flag only the older snapshot.
         let ah_old = with_session(
@@ -1230,6 +1226,30 @@ mod tests {
     }
 
     #[test]
+    fn named_recipe_backlog_compares_the_frozen_spec() {
+        let oldest = make_job("old", "HorseLife", "review", "queued", 180_000);
+        let other = make_job("other", "HorseLife", "review", "queued", 120_000);
+        let newest = make_job("new", "HorseLife", "review", "queued", 30_000);
+        let mut queued = vec![
+            warning_summary(oldest.clone(), Some("walk-uphill")),
+            warning_summary(other, Some("walk-downhill")),
+        ];
+        let (hints, warnings) = queue_backlog_items(&queued, UnixMillis(NOW));
+        assert!(hints.is_empty());
+        assert!(warnings.is_empty());
+
+        queued.push(warning_summary(newest, Some("walk-uphill")));
+        let (hints, warnings) = queue_backlog_items(&queued, UnixMillis(NOW));
+        assert_eq!(hints.len(), 1);
+        assert_eq!(
+            hints[0].related_jobs.as_slice(),
+            std::slice::from_ref(&oldest.id)
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].jobs, [oldest.id]);
+    }
+
+    #[test]
     fn multi_recipe_project_backlog_names_only_older_snapshot_jobs() {
         let mut jobs = Vec::new();
         let mut older_snap_ids = Vec::new();
@@ -1266,6 +1286,7 @@ mod tests {
         let (hints, warns) = queue_backlog(&jobs, UnixMillis(NOW));
         assert_eq!(hints.len(), 1, "{hints:?}");
         assert_eq!(hints[0].related_jobs, older_snap_ids);
+        assert!(hints[0].action.is_none());
         assert_eq!(warns.len(), 1, "{warns:?}");
         assert_eq!(warns[0].jobs, older_snap_ids);
     }
