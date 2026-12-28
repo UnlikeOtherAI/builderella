@@ -1219,10 +1219,11 @@ impl Core {
                 Err(error) => tracing::warn!(%error, "could not collect finished attempts"),
             }
             let _ = self.journal.prune(now, self.tuning.command_retention);
-            if idle {
-                self.journal.shrink_memory();
-                bella_store::shrink_pools();
-            }
+            // Reclaim idle SQLite cache pages and pooled zstd buffers on every
+            // GC tick (not only when 0 attempts are running) so continuously
+            // busy workers keep a flat memory footprint.
+            self.journal.shrink_memory();
+            bella_store::shrink_pools();
         }
         if cache_due
             && self

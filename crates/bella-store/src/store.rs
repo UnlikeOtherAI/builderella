@@ -576,10 +576,11 @@ impl FsStore {
             }
             return Ok(missing);
         }
+        let max_threads = if cfg!(windows) { 16 } else { 8 };
         let threads = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4)
-            .clamp(2, 8)
+            .clamp(2, max_threads)
             .min(unique.len() / 64);
         let chunk_size = unique.len().div_ceil(threads);
         let parts: Vec<Result<Vec<Digest>, StoreError>> = std::thread::scope(|scope| {
@@ -850,7 +851,16 @@ impl FsStore {
     }
 
     fn open_object(&self, digest: &Digest) -> Result<File, StoreError> {
-        match File::open(self.object_path(digest)) {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_SEQUENTIAL_SCAN: hints Windows cache manager for
+            // straight-through object reads.
+            opts.custom_flags(0x0800_0000);
+        }
+        match opts.open(self.object_path(digest)) {
             Ok(file) => Ok(file),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 Err(StoreError::NotFound(digest.clone()))
@@ -1220,6 +1230,22 @@ impl ObjectStore for FsStore {
 
     fn verifies_on_open(&self) -> bool {
         true
+    }
+
+    fn read_small_verified(
+        &self,
+        digest: &Digest,
+        expected_len: u64,
+        out: &mut [u8],
+    ) -> Option<Result<usize, StoreError>> {
+        if expected_len > out.len() as u64 {
+            return None;
+        }
+        let file = match self.open_object(digest) {
+            Ok(file) => file,
+            Err(e) => return Some(Err(e)),
+        };
+        format::decode_small_into(file, digest, expected_len, out)
     }
 }
 

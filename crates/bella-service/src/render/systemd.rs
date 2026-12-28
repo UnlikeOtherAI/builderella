@@ -12,9 +12,15 @@
 //! # The worker unit
 //!
 //! `Delegate=yes` hands the unit's cgroup to the worker, which the cgroup v2
-//! adapter of `bella-contain` requires. `OOMPolicy=continue` keeps one
-//! attempt running out of memory from stopping the whole unit, and
+//! adapter of `bella-contain` requires. `DelegateSubgroup=supervisor` places
+//! the worker daemon itself inside the `supervisor` leaf cgroup so systemd can
+//! cleanly restart the daemon while sibling `bella-<attempt>` sub-cgroups stay
+//! populated and have `cgroup.subtree_control` active (avoiding cgroup v2's
+//! `EBUSY` / `219/CGROUP` no-internal-process error). `OOMPolicy=continue`
+//! keeps one attempt running out of memory from stopping the whole unit, and
 //! `TasksMax=infinity` leaves process limits to the attempt scopes.
+//! `MALLOC_ARENA_MAX=2` caps glibc malloc arenas so short-lived parallel I/O
+//! worker threads do not leave hundreds of megabytes of retained heap arenas.
 
 use crate::render::Rendered;
 use crate::spec::invalid;
@@ -79,8 +85,10 @@ pub(crate) fn render(spec: &ServiceSpec) -> Result<Rendered, ServiceError> {
     line(&mut unit, "ExecStart", &command);
     line(&mut unit, "WorkingDirectory", &specifiers(dir));
     let marker = (ENV_SERVICE_NAME, spec.name.as_str());
+    let has_arena_max = spec.env.contains_key("MALLOC_ARENA_MAX");
+    let default_arena = (!has_arena_max).then_some(("MALLOC_ARENA_MAX", "2"));
     let env = spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-    for (key, value) in std::iter::once(marker).chain(env) {
+    for (key, value) in std::iter::once(marker).chain(default_arena).chain(env) {
         line(&mut unit, "Environment", &quote(&format!("{key}={value}")));
     }
     if let Some(account) = &spec.account {
@@ -96,7 +104,9 @@ pub(crate) fn render(spec: &ServiceSpec) -> Result<Rendered, ServiceError> {
         STOP_TIMEOUT.as_secs()
     );
     if spec.role == Role::Worker {
-        unit.push_str("Delegate=yes\nOOMPolicy=continue\nTasksMax=infinity\n");
+        unit.push_str(
+            "Delegate=yes\nDelegateSubgroup=supervisor\nOOMPolicy=continue\nTasksMax=infinity\n",
+        );
     }
 
     let target = match spec.scope {

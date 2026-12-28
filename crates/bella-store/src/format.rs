@@ -29,7 +29,9 @@
 use bella_core::Digest;
 use bella_core::ids::DigestWriter;
 use bella_core::store::{StoreError, VerifyingReader};
+use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use zstd::stream::raw::{
     DParameter, Decoder, Encoder as RawEncoder, InBuffer, Operation, OutBuffer,
@@ -37,20 +39,39 @@ use zstd::stream::raw::{
 
 const MAX_POOLED: usize = 16;
 
-/// Global pools so contexts survive across `std::thread::scope` worker pools
-/// and Tokio blocking threads instead of allocating/freeing zstd contexts on
-/// every capture or materialize batch, while staying small enough to keep
-/// idle RSS minimal.
+/// Generation counter bumped by [`shrink_pools`] so per-thread fast caches
+/// drop stale buffers/contexts on their next access.
+static POOL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Global overflow pools so contexts survive across thread pool turnovers
+/// while staying small enough to keep idle RSS minimal.
 static COPY_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static BULK_ENCODER_POOL: Mutex<Vec<(zstd::bulk::Compressor<'static>, Vec<u8>)>> =
     Mutex::new(Vec::new());
 static STREAM_ENCODER_POOL: Mutex<Vec<(RawEncoder<'static>, Vec<u8>)>> = Mutex::new(Vec::new());
 static DECODER_POOL: Mutex<Vec<(Decoder<'static>, Box<[u8]>)>> = Mutex::new(Vec::new());
 
+type CopyBufSlot = Option<(u64, Vec<u8>)>;
+type BulkEncoderSlot = Option<(u64, zstd::bulk::Compressor<'static>, Vec<u8>)>;
+type StreamEncoderSlot = Option<(u64, RawEncoder<'static>, Vec<u8>)>;
+type DecoderSlot = Option<(u64, Decoder<'static>, Box<[u8]>)>;
+
+thread_local! {
+    static TL_COPY_BUF: RefCell<CopyBufSlot> = const { RefCell::new(None) };
+    static TL_BULK_ENCODER: RefCell<BulkEncoderSlot> = const { RefCell::new(None) };
+    static TL_STREAM_ENCODER: RefCell<StreamEncoderSlot> = const { RefCell::new(None) };
+    static TL_DECODER: RefCell<DecoderSlot> = const { RefCell::new(None) };
+}
+
 /// Release pooled compression/decompression contexts and copy buffers back to
-/// the allocator. Call when a worker or controller transitions to idle so
-/// dormant processes hold minimal RSS.
+/// the allocator. Call when a worker, controller, or MCP server finishes heavy
+/// work so dormant processes hold minimal RSS.
 pub fn shrink_pools() {
+    POOL_EPOCH.fetch_add(1, Ordering::Release);
+    let _ = TL_COPY_BUF.try_with(|c| *c.borrow_mut() = None);
+    let _ = TL_BULK_ENCODER.try_with(|c| *c.borrow_mut() = None);
+    let _ = TL_STREAM_ENCODER.try_with(|c| *c.borrow_mut() = None);
+    let _ = TL_DECODER.try_with(|c| *c.borrow_mut() = None);
     COPY_BUF_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -70,6 +91,17 @@ pub fn shrink_pools() {
 }
 
 pub(crate) fn checkout_copy_buf() -> Vec<u8> {
+    let epoch = POOL_EPOCH.load(Ordering::Acquire);
+    let tl = TL_COPY_BUF
+        .try_with(|cell| {
+            let entry = cell.borrow_mut().take();
+            entry.and_then(|(e, buf)| (e == epoch).then_some(buf))
+        })
+        .ok()
+        .flatten();
+    if let Some(buf) = tl {
+        return buf;
+    }
     COPY_BUF_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -80,14 +112,37 @@ pub(crate) fn checkout_copy_buf() -> Vec<u8> {
 pub(crate) fn checkin_copy_buf(mut buf: Vec<u8>) {
     if buf.capacity() <= CHUNK * 2 {
         buf.resize(CHUNK, 0);
-        let mut pool = COPY_BUF_POOL.lock().unwrap_or_else(PoisonError::into_inner);
-        if pool.len() < MAX_POOLED {
-            pool.push(buf);
+        let epoch = POOL_EPOCH.load(Ordering::Acquire);
+        let mut item = Some(buf);
+        let _ = TL_COPY_BUF.try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_none_or(|(e, _)| *e != epoch)
+                && let Some(buf) = item.take()
+            {
+                *slot = Some((epoch, buf));
+            }
+        });
+        if let Some(buf) = item {
+            let mut pool = COPY_BUF_POOL.lock().unwrap_or_else(PoisonError::into_inner);
+            if pool.len() < MAX_POOLED {
+                pool.push(buf);
+            }
         }
     }
 }
 
 fn checkout_bulk_encoder() -> io::Result<(zstd::bulk::Compressor<'static>, Vec<u8>)> {
+    let epoch = POOL_EPOCH.load(Ordering::Acquire);
+    let tl = TL_BULK_ENCODER
+        .try_with(|cell| {
+            let entry = cell.borrow_mut().take();
+            entry.and_then(|(e, comp, buf)| (e == epoch).then_some((comp, buf)))
+        })
+        .ok()
+        .flatten();
+    if let Some(pair) = tl {
+        return Ok(pair);
+    }
     let cached = BULK_ENCODER_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -102,15 +157,39 @@ fn checkout_bulk_encoder() -> io::Result<(zstd::bulk::Compressor<'static>, Vec<u
 }
 
 fn checkin_bulk_encoder(comp: zstd::bulk::Compressor<'static>, buf: Vec<u8>) {
-    let mut pool = BULK_ENCODER_POOL
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if pool.len() < MAX_POOLED {
-        pool.push((comp, buf));
+    let epoch = POOL_EPOCH.load(Ordering::Acquire);
+    let mut item = Some((comp, buf));
+    let _ = TL_BULK_ENCODER.try_with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_none_or(|(e, _, _)| *e != epoch)
+            && let Some((comp, buf)) = item.take()
+        {
+            *slot = Some((epoch, comp, buf));
+        }
+    });
+    if let Some((comp, buf)) = item {
+        let mut pool = BULK_ENCODER_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_POOLED {
+            pool.push((comp, buf));
+        }
     }
 }
 
 fn checkout_stream_encoder() -> io::Result<(RawEncoder<'static>, Vec<u8>)> {
+    let epoch = POOL_EPOCH.load(Ordering::Acquire);
+    let tl = TL_STREAM_ENCODER
+        .try_with(|cell| {
+            let entry = cell.borrow_mut().take();
+            entry.and_then(|(e, enc, buf)| (e == epoch).then_some((enc, buf)))
+        })
+        .ok()
+        .flatten();
+    if let Some((mut enc, buf)) = tl {
+        enc.reinit()?;
+        return Ok((enc, buf));
+    }
     let cached = STREAM_ENCODER_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -125,15 +204,40 @@ fn checkout_stream_encoder() -> io::Result<(RawEncoder<'static>, Vec<u8>)> {
 }
 
 fn checkin_stream_encoder(enc: RawEncoder<'static>, buf: Vec<u8>) {
-    let mut pool = STREAM_ENCODER_POOL
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if pool.len() < MAX_POOLED {
-        pool.push((enc, buf));
+    let epoch = POOL_EPOCH.load(Ordering::Acquire);
+    let mut item = Some((enc, buf));
+    let _ = TL_STREAM_ENCODER.try_with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_none_or(|(e, _, _)| *e != epoch)
+            && let Some((enc, buf)) = item.take()
+        {
+            *slot = Some((epoch, enc, buf));
+        }
+    });
+    if let Some((enc, buf)) = item {
+        let mut pool = STREAM_ENCODER_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_POOLED {
+            pool.push((enc, buf));
+        }
     }
 }
 
 fn checkout_decoder() -> io::Result<(Decoder<'static>, Box<[u8]>)> {
+    let epoch = POOL_EPOCH.load(Ordering::Acquire);
+    let tl = TL_DECODER
+        .try_with(|cell| {
+            let entry = cell.borrow_mut().take();
+            entry.and_then(|(e, dec, input)| (e == epoch).then_some((dec, input)))
+        })
+        .ok()
+        .flatten();
+    if let Some((mut decoder, input)) = tl {
+        decoder.reinit()?;
+        decoder.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))?;
+        return Ok((decoder, input));
+    }
     let cached = DECODER_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -153,9 +257,21 @@ fn checkout_decoder() -> io::Result<(Decoder<'static>, Box<[u8]>)> {
 }
 
 fn checkin_decoder(decoder: Decoder<'static>, input: Box<[u8]>) {
-    let mut pool = DECODER_POOL.lock().unwrap_or_else(PoisonError::into_inner);
-    if pool.len() < MAX_POOLED {
-        pool.push((decoder, input));
+    let epoch = POOL_EPOCH.load(Ordering::Acquire);
+    let mut item = Some((decoder, input));
+    let _ = TL_DECODER.try_with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_none_or(|(e, _, _)| *e != epoch)
+            && let Some((decoder, input)) = item.take()
+        {
+            *slot = Some((epoch, decoder, input));
+        }
+    });
+    if let Some((decoder, input)) = item {
+        let mut pool = DECODER_POOL.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_POOLED {
+            pool.push((decoder, input));
+        }
     }
 }
 
@@ -464,6 +580,120 @@ pub fn decode<R: Read>(
     Ok((VerifyingReader::new(body, digest.clone()), header.len))
 }
 
+/// Fast path for decoding and SHA-256-verifying a small stored object in one
+/// read directly into `out`, avoiding `Box`, `VerifyingReader`, and streaming
+/// EOF round-trips.
+///
+/// Returns `None` if `expected_len` does not fit in `out`, if the stored
+/// object fills the entire input buffer (caller falls back to streaming), or
+/// if the header's recorded length disagrees with `expected_len` (so the caller
+/// classifies `ObjectTooLong`/`ObjectTooShort` through its normal path).
+pub(crate) fn decode_small_into<R: Read>(
+    mut reader: R,
+    digest: &Digest,
+    expected_len: u64,
+    out: &mut [u8],
+) -> Option<Result<usize, StoreError>> {
+    let expected = usize::try_from(expected_len).ok()?;
+    if expected > out.len() {
+        return None;
+    }
+    let (mut decoder, mut input) = match checkout_decoder() {
+        Ok(pair) => pair,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let n = match read_full(&mut reader, &mut input) {
+        Ok(n) => n,
+        Err(e) => {
+            checkin_decoder(decoder, input);
+            return Some(Err(e.into()));
+        }
+    };
+    // If the compressed object filled the entire buffer, fall back to the
+    // streaming reader rather than risking truncation.
+    if n == input.len() {
+        checkin_decoder(decoder, input);
+        return None;
+    }
+    // We have the entire file in memory; release the OS handle immediately.
+    drop(reader);
+    if n < HEADER_LEN {
+        checkin_decoder(decoder, input);
+        return Some(Err(StoreError::Io(invalid(
+            "stored object is shorter than its header",
+        ))));
+    }
+    let mut header_bytes = [0u8; HEADER_LEN];
+    header_bytes.copy_from_slice(&input[..HEADER_LEN]);
+    let header = match Header::parse(&header_bytes) {
+        Ok(h) => h,
+        Err(e) => {
+            checkin_decoder(decoder, input);
+            return Some(Err(StoreError::Io(e)));
+        }
+    };
+    if header.len != expected_len {
+        checkin_decoder(decoder, input);
+        return None;
+    }
+
+    let mut pos = HEADER_LEN;
+    let mut produced = 0usize;
+    let mut frame_done = false;
+    let decode_res: io::Result<()> = (|| {
+        while !frame_done {
+            if pos == n {
+                return Err(invalid("object is truncated"));
+            }
+            let mut probe = [0u8; 1];
+            let within_len = produced < expected;
+            let target: &mut [u8] = if within_len {
+                &mut out[produced..expected]
+            } else {
+                &mut probe
+            };
+            let mut in_buf = InBuffer::around(&input[pos..n]);
+            let mut out_buf = OutBuffer::around(target);
+            let hint = decoder
+                .run(&mut in_buf, &mut out_buf)
+                .map_err(|e| invalid(format!("object is damaged: {e}")))?;
+            let consumed = in_buf.pos();
+            let wrote = out_buf.pos();
+            pos += consumed;
+            if hint == 0 {
+                frame_done = true;
+            }
+            if wrote > 0 {
+                if !within_len {
+                    return Err(invalid("object is longer than its recorded length"));
+                }
+                produced += wrote;
+            } else if consumed == 0 && !frame_done {
+                return Err(invalid("object is damaged: decoder made no progress"));
+            }
+        }
+        if produced != expected {
+            return Err(invalid("object is shorter than its recorded length"));
+        }
+        if pos < n {
+            return Err(invalid("unexpected data after the end of the object"));
+        }
+        Ok(())
+    })();
+    checkin_decoder(decoder, input);
+    if let Err(e) = decode_res {
+        return Some(Err(StoreError::Io(e)));
+    }
+    let actual = Digest::of_bytes(&out[..expected]);
+    if actual != *digest {
+        return Some(Err(StoreError::DigestMismatch {
+            expected: digest.clone(),
+            actual,
+        }));
+    }
+    Some(Ok(expected))
+}
+
 /// Decodes the zstd frame that follows a [`Header`].
 ///
 /// Yields exactly `len` bytes and then checks that the frame and the
@@ -752,5 +982,77 @@ mod tests {
         stored.extend_from_slice(&frame);
         let err = decode_bytes(&stored, &Digest::of_bytes(&content)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn decode_small_into_round_trips_rejects_corruption_and_shrinks_pools() {
+        let mut out = vec![0u8; CHUNK];
+        for len in [0usize, 1, 17, 4096, CHUNK - 1, CHUNK] {
+            let content: Vec<u8> = (0..len).map(|i| (i * 29 % 251) as u8).collect();
+            let (stored, encoded) = encode_bytes(&content);
+            let res = decode_small_into(&stored[..], &encoded.digest, encoded.len, &mut out);
+            let got = res.expect("fast path should handle small object").unwrap();
+            assert_eq!(got, len);
+            assert_eq!(&out[..got], &content[..]);
+        }
+
+        // Wrong expected length falls back to `None` so caller classifies
+        // ObjectTooLong / ObjectTooShort identically to streaming decode.
+        let (stored, encoded) = encode_bytes(b"hello world");
+        assert!(
+            decode_small_into(&stored[..], &encoded.digest, encoded.len + 1, &mut out).is_none()
+        );
+        assert!(
+            decode_small_into(&stored[..], &encoded.digest, encoded.len - 1, &mut out).is_none()
+        );
+
+        // Digest mismatch returns StoreError::DigestMismatch.
+        let wrong = Digest::of_bytes(b"wrong");
+        assert!(matches!(
+            decode_small_into(&stored[..], &wrong, encoded.len, &mut out),
+            Some(Err(StoreError::DigestMismatch { .. }))
+        ));
+
+        // Trailing byte and truncated input both return InvalidData.
+        let mut trailing = stored.clone();
+        trailing.push(0);
+        assert!(matches!(
+            decode_small_into(&trailing[..], &encoded.digest, encoded.len, &mut out),
+            Some(Err(StoreError::Io(e))) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(matches!(
+            decode_small_into(&stored[..stored.len() - 1], &encoded.digest, encoded.len, &mut out),
+            Some(Err(StoreError::Io(e))) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // Oversized window is refused just like streaming decode.
+        let content = vec![0u8; 1024];
+        let mut frame = Vec::new();
+        let mut encoder = zstd::stream::write::Encoder::new(&mut frame, 1).unwrap();
+        encoder.window_log(WINDOW_LOG_MAX + 1).unwrap();
+        encoder.write_all(&content).unwrap();
+        encoder.finish().unwrap();
+        let mut bad_window = Header {
+            len: content.len() as u64,
+        }
+        .encode()
+        .to_vec();
+        bad_window.extend_from_slice(&frame);
+        assert!(matches!(
+            decode_small_into(
+                &bad_window[..],
+                &Digest::of_bytes(&content),
+                content.len() as u64,
+                &mut out
+            ),
+            Some(Err(StoreError::Io(e))) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // shrink_pools invalidates thread-local caches without breaking subsequent calls.
+        shrink_pools();
+        let got = decode_small_into(&stored[..], &encoded.digest, encoded.len, &mut out)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&out[..got], b"hello world");
     }
 }

@@ -569,11 +569,16 @@ impl Ledger {
                 rusqlite::params![pairing_before],
             )? as u64;
 
-            // Keep the newest event row so `MAX(seq)` never regresses.
+            // Keep the newest event row so `MAX(seq)` never regresses, and cap
+            // each maintenance pass so retention catch-up cannot spike the WAL.
             report.events_pruned = db::exec(
                 c.conn,
                 "DELETE FROM events
-                 WHERE at < ?1 AND seq < COALESCE((SELECT MAX(seq) FROM events), 0)",
+                 WHERE seq IN (
+                     SELECT seq FROM events
+                     WHERE at < ?1 AND seq < COALESCE((SELECT MAX(seq) FROM events), 0)
+                     LIMIT 50000
+                 )",
                 rusqlite::params![events_before],
             )? as u64;
 
@@ -603,33 +608,44 @@ impl Ledger {
                 )? as u64;
             }
 
-            // Prune log chunks and streams for old finished attempts.
+            // Prune log chunks and streams for old finished attempts. Include
+            // `job_id` in the `log_chunks` DELETE predicate so SQLite seeks
+            // `log_chunks_by_job_len(job_id, ...)` instead of full-scanning
+            // millions of rows under the writer lock.
             let old_attempts = db::all_rows(
                 c.conn,
-                "SELECT a.id FROM attempts a
+                "SELECT a.id, a.job_id FROM attempts a
                  JOIN jobs j ON j.id = a.job_id
                  WHERE j.phase = 'finished' AND j.updated_at < ?1
                    AND a.held = 0
                    AND EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = a.id)
                  LIMIT 500",
                 rusqlite::params![logs_before],
-                |r| db::text(r, 0),
+                |r| Ok((db::text(r, 0)?, db::text(r, 1)?)),
             )?;
             if !old_attempts.is_empty() {
-                let ids_json = db::to_json(&old_attempts)?;
+                let attempt_ids: Vec<String> =
+                    old_attempts.iter().map(|(aid, _)| aid.clone()).collect();
+                let mut job_ids: Vec<String> =
+                    old_attempts.iter().map(|(_, jid)| jid.clone()).collect();
+                job_ids.sort();
+                job_ids.dedup();
+                let attempts_json = db::to_json(&attempt_ids)?;
+                let jobs_json = db::to_json(&job_ids)?;
                 report.log_chunks_pruned = db::exec(
                     c.conn,
                     "DELETE FROM log_chunks
-                     WHERE attempt_id IN (SELECT value FROM json_each(?1))",
-                    rusqlite::params![&ids_json],
+                     WHERE job_id IN (SELECT value FROM json_each(?1))
+                       AND attempt_id IN (SELECT value FROM json_each(?2))",
+                    rusqlite::params![&jobs_json, &attempts_json],
                 )? as u64;
                 db::exec(
                     c.conn,
                     "DELETE FROM log_streams
                      WHERE attempt_id IN (SELECT value FROM json_each(?1))",
-                    rusqlite::params![&ids_json],
+                    rusqlite::params![&attempts_json],
                 )?;
-                removed_attempts = old_attempts;
+                removed_attempts = attempt_ids;
             }
             Ok(())
         })?;
@@ -654,7 +670,7 @@ impl Ledger {
         // Reclaim freed pages incrementally and refresh planner statistics.
         {
             let state = self.lock_writer();
-            let _ = state.conn.pragma_update(None, "incremental_vacuum", 128i64);
+            let _ = state.conn.pragma_update(None, "incremental_vacuum", 512i64);
             let _ = state.conn.pragma_update(None, "optimize", "0x10002");
         }
         Ok(report)

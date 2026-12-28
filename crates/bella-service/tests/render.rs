@@ -84,6 +84,7 @@ Type=exec
 ExecStart="/home/builder/tools dir é/bella" "worker" "run" "--data-dir" "/home/builder/data ü" "say \"hi\"" "back\\slash" "100%% $$HOME" "<a&'b'>" "" ";"
 WorkingDirectory=/home/builder/work dir
 Environment="BELLA_SERVICE_NAME=builderella-worker"
+Environment="MALLOC_ARENA_MAX=2"
 Environment="LANG=cs_CZ.UTF-8"
 Environment="NOTE=50%% \"off\" $x <&> \\ ž"
 User=builder
@@ -92,6 +93,7 @@ RestartSec=5
 KillMode=process
 TimeoutStopSec=160
 Delegate=yes
+DelegateSubgroup=supervisor
 OOMPolicy=continue
 TasksMax=infinity
 
@@ -127,6 +129,7 @@ Type=exec
 ExecStart="/home/builder/bin/bella" "controller" "run"
 WorkingDirectory=/home/builder
 Environment="BELLA_SERVICE_NAME=builderella-controller"
+Environment="MALLOC_ARENA_MAX=2"
 Restart=on-failure
 RestartSec=5
 KillMode=mixed
@@ -478,4 +481,20 @@ fn stop_timeouts_cover_cleanup_and_grace() {
         let text = render(&valid(os), os).unwrap().contents;
         assert!(text.contains(&expected), "{text}");
     }
+}
+
+#[test]
+fn linux_unit_allows_overriding_malloc_arena_max() {
+    let mut spec = unix_spec(Role::Worker, Scope::User);
+    spec.env.insert("MALLOC_ARENA_MAX".into(), "4".into());
+    let text = render(&spec, Os::Linux).unwrap().contents;
+    assert!(
+        text.contains("Environment=\"MALLOC_ARENA_MAX=4\"\n"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Environment=\"MALLOC_ARENA_MAX=2\"\n"),
+        "caller override should replace default: {text}"
+    );
+    assert!(text.contains("DelegateSubgroup=supervisor\n"), "{text}");
 }

@@ -50,6 +50,23 @@ pub trait ObjectStore: Send + Sync {
         false
     }
 
+    /// Fast path for decoding and verifying a small object directly into a
+    /// caller-provided buffer without allocating a boxed streaming reader.
+    ///
+    /// Returns `None` when unsupported or when the object does not fit the fast
+    /// path (for example larger than `out` or a length mismatch that the caller
+    /// should classify via [`Self::open`]). Returns `Some(Ok(n))` when all `n`
+    /// verified bytes were written to `out[..n]`, or `Some(Err(..))` on a
+    /// definitive store/integrity/IO error.
+    fn read_small_verified(
+        &self,
+        _digest: &Digest,
+        _expected_len: u64,
+        _out: &mut [u8],
+    ) -> Option<Result<usize, StoreError>> {
+        None
+    }
+
     /// Stream the compressed wire representation (`BOBJ`) of `digest` directly
     /// into `sink` when this store natively speaks it, avoiding decompress +
     /// recompress on cache fill. Returns `Ok(None)` when unsupported.

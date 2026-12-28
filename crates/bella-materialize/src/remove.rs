@@ -4,6 +4,8 @@ use std::fs::{self, FileType};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+#[cfg(windows)]
+use std::time::Duration;
 
 /// Delete `path` and everything below it.
 ///
@@ -52,7 +54,14 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 /// delete it and virus scanners look at each one, and Unix trees with
 /// thousands of files also benefit from parallel directory traversal/unlink.
 fn threads() -> usize {
-    if cfg!(windows) { 8 } else { 4 }
+    if cfg!(windows) {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(8)
+            .clamp(8, 16)
+    } else {
+        4
+    }
 }
 
 /// The directories of a tree that is being removed.
@@ -177,15 +186,40 @@ fn tolerate_missing(result: io::Result<()>, path: &Path) -> io::Result<()> {
     }
 }
 
+/// Retry a remove operation briefly on Windows when a virus scanner or
+/// recently-exited child handle transiently holds the file or directory open
+/// (`ERROR_SHARING_VIOLATION` = 32, `ERROR_LOCK_VIOLATION` = 33,
+/// `ERROR_DIR_NOT_EMPTY` = 145). Long-held locks still fail cleanly so the
+/// worker quarantines the attempt rather than claiming cleanup succeeded.
+#[cfg(windows)]
+fn retry_windows_busy(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33 | 145)) && attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(20 * u64::from(attempt)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn retry_windows_busy(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    op()
+}
+
 /// Remove an empty directory.
 fn remove_dir(dir: &Path) -> io::Result<()> {
-    match fs::remove_dir(dir) {
+    match retry_windows_busy(|| fs::remove_dir(dir)) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             if let Some(parent) = dir.parent() {
                 make_accessible(parent);
             }
             clear_read_only(dir);
-            tolerate_missing(fs::remove_dir(dir), dir)
+            tolerate_missing(retry_windows_busy(|| fs::remove_dir(dir)), dir)
         }
         other => tolerate_missing(other, dir),
     }
@@ -197,12 +231,12 @@ fn remove_leaf(path: &Path, file_type: &FileType) -> io::Result<()> {
     if is_directory_link(file_type) {
         return remove_dir(path);
     }
-    match fs::remove_file(path) {
+    match retry_windows_busy(|| fs::remove_file(path)) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             if !file_type.is_symlink() {
                 clear_read_only(path);
             }
-            tolerate_missing(fs::remove_file(path), path)
+            tolerate_missing(retry_windows_busy(|| fs::remove_file(path)), path)
         }
         other => tolerate_missing(other, path),
     }

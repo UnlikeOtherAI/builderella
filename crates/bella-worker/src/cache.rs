@@ -58,6 +58,19 @@ impl ObjectCache {
         self.local.contains(digest).unwrap_or(false)
     }
 
+    /// Return the deduplicated subset of `digests` not currently in the local
+    /// store, using parallel `stat` calls for large manifests.
+    pub(crate) fn missing_local(&self, digests: &[Digest]) -> Vec<Digest> {
+        match self.local.contains_many(digests) {
+            Ok(missing) => missing,
+            Err(_) => digests
+                .iter()
+                .filter(|digest| !self.has_local(digest))
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Protect `digests` from collection for as long as `attempt` is pinned.
     pub(crate) fn pin(&self, attempt: &AttemptId, digests: impl IntoIterator<Item = Digest>) {
         let mut pins = self.pins();
@@ -178,10 +191,14 @@ impl ObjectStore for ObjectCache {
     }
 
     fn open(&self, digest: &Digest) -> Result<Box<dyn Read + Send>, StoreError> {
-        if !self.local.contains(digest)? {
-            self.fetch(digest)?;
+        match self.local.open(digest) {
+            Ok(reader) => Ok(reader),
+            Err(StoreError::NotFound(_)) => {
+                self.fetch(digest)?;
+                self.local.open(digest)
+            }
+            Err(error) => Err(error),
         }
-        self.local.open(digest)
     }
 
     fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
@@ -193,6 +210,21 @@ impl ObjectStore for ObjectCache {
 
     fn verifies_on_open(&self) -> bool {
         self.local.verifies_on_open()
+    }
+
+    fn read_small_verified(
+        &self,
+        digest: &Digest,
+        expected_len: u64,
+        out: &mut [u8],
+    ) -> Option<Result<usize, StoreError>> {
+        match self.local.read_small_verified(digest, expected_len, out) {
+            Some(Err(StoreError::NotFound(_))) => match self.fetch(digest) {
+                Ok(()) => self.local.read_small_verified(digest, expected_len, out),
+                Err(error) => Some(Err(error)),
+            },
+            other => other,
+        }
     }
 }
 
