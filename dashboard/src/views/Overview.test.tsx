@@ -204,4 +204,37 @@ describe('Overview', () => {
     expect(cacheTile.getAttribute('href')).toBe('/jobs?show=optimize');
     expect(cacheTile.className).toContain('tile-warn');
   });
+
+  it('surfaces active external reservations with reason, expiry, and remaining capacity on Overview', async () => {
+    const fixtures = rawFixtures();
+    const builder = fixtures.fleet.machines.find((m: { name: string }) => m.name === 'builder-1');
+    const now = fixtures.fleet.server_time;
+    builder.external_exclusive = false;
+    builder.external_reserved = { cpu_milli: 4000, memory_bytes: 8 * 1024 ** 3, disk_bytes: 0 };
+    builder.external_reservations = [
+      {
+        id: 'rsv_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        machine_id: builder.id,
+        machine_name: builder.name,
+        owner_id: 'prn_11111111111111111111111111111111',
+        owner_name: 'ondrej',
+        share: { kind: 'percent', cpu_percent: 50, memory_percent: 50, disk_bytes: 0 },
+        exclusive: false,
+        resources: { cpu_milli: 4000, memory_bytes: 8 * 1024 ** 3, disk_bytes: 0 },
+        reason: 'DeepTest2 session',
+        created_at: now - 60_000,
+        expires_at: now + 7_200_000,
+      },
+    ];
+    show({ fixtures });
+    await loaded();
+    expect(tile('Machines online').textContent).toContain('1 externally reserved');
+    const card = region('Active external reservations (1)');
+    expect(card.textContent).toContain('builder-1');
+    expect(card.textContent).toContain('50% CPU & memory');
+    expect(card.textContent).toContain('DeepTest2 session');
+    expect(card.textContent).toContain('ondrej');
+    expect(card.textContent).toContain('free');
+    expect(document.querySelectorAll('.overview [aria-live]')).toHaveLength(1);
+  });
 });

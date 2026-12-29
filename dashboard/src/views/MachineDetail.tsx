@@ -53,6 +53,7 @@ import {
 } from '../lib/labels';
 import { formatCountdown } from '../lib/lease';
 import { diskFloorBytes, formatDedicationRule } from '../lib/policy';
+import { baselineReserveText, effectiveRemainingCapacity } from '../lib/reservations';
 import { machineFlags, machineStatus, phaseStatus } from '../lib/status';
 
 const GIB = 1024 ** 3;
@@ -371,6 +372,7 @@ function ExternalReservationsCard({
       : Math.max(machine.managed_ceiling.memory_bytes - existingMem - preview.mem, 0)
     : null;
 
+  const remaining = effectiveRemainingCapacity(machine);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (typeof requestOrError === 'string') return;
@@ -576,6 +578,28 @@ function ExternalReservationsCard({
 
       {renew.error ? <ErrorPanel error={renew.error} /> : null}
       {release.error ? <ErrorPanel error={release.error} /> : null}
+
+      <Facts columns>
+        <Fact label="Baseline foreground reserve">
+          {baselineReserveText(machine)} ({formatCpu(remaining.baselineShare.cpu_milli)},{' '}
+          {formatBytes(remaining.baselineShare.memory_bytes)})
+        </Fact>
+        <Fact label="Active external reserve">
+          {machine.external_exclusive
+            ? 'Whole machine'
+            : machine.external_reserved &&
+                (machine.external_reserved.cpu_milli > 0 ||
+                  machine.external_reserved.memory_bytes > 0 ||
+                  machine.external_reserved.disk_bytes > 0)
+              ? formatResources(machine.external_reserved)
+              : 'None'}
+        </Fact>
+        <Fact label="Remaining for Builderella">
+          {machine.external_exclusive
+            ? '0 (reserved exclusively)'
+            : `${formatCpu(remaining.remainingCpu)}, ${formatBytes(remaining.remainingMem)} free (ceiling ${formatCpu(remaining.effectiveCeilingCpu)}, ${formatBytes(remaining.effectiveCeilingMem)})`}
+        </Fact>
+      </Facts>
 
       {machine.external_reservations.length === 0 ? (
         <p className="muted">

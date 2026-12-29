@@ -97,6 +97,43 @@ describe('machines', () => {
     await waitFor(() => expect(screen.queryByText('DeepTest2 fuzzing')).toBeNull());
   });
 
+  it('shows baseline reserve, active external reservations, reason, expiry, and remaining capacity on Machines and Settings', async () => {
+    const data = rawFixtures();
+    const builder = data.fleet.machines.find((m: { name: string }) => m.name === 'builder-1');
+    const now = data.fleet.server_time;
+    builder.external_exclusive = true;
+    builder.external_reserved = { cpu_milli: 16_000, memory_bytes: 64 * 1024 ** 3, disk_bytes: 0 };
+    builder.external_reservations = [
+      {
+        id: 'rsv_cccccccccccccccccccccccccccccccc',
+        machine_id: builder.id,
+        machine_name: builder.name,
+        owner_id: 'prn_11111111111111111111111111111111',
+        owner_name: 'ondrej',
+        share: { kind: 'whole' },
+        exclusive: true,
+        resources: { cpu_milli: 16_000, memory_bytes: 64 * 1024 ** 3, disk_bytes: 0 },
+        reason: 'Interactive fuzzing run',
+        created_at: now - 30_000,
+        expires_at: now + 3_600_000,
+      },
+    ];
+    renderApp({ path: '/machines', fixtures: data });
+    expect(await screen.findByText('Active external reservations (1)')).toBeTruthy();
+    expect(screen.getAllByText(/Base reserve:/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Interactive fuzzing run/).length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: 'Renew (+2h)' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Release' })).toBeTruthy();
+    cleanup();
+
+    renderApp({ path: '/settings', fixtures: data });
+    expect(await screen.findByRole('heading', { name: 'External reservations' })).toBeTruthy();
+    expect(screen.getByText('Baseline reserve')).toBeTruthy();
+    expect(screen.getByText('Remaining capacity')).toBeTruthy();
+    expect(screen.getAllByText(/Interactive fuzzing run/).length).toBeGreaterThan(0);
+    expect(screen.getByText('0 (reserved exclusively)')).toBeTruthy();
+  });
+
   it('says when a machine does not exist', async () => {
     renderApp({ path: '/machines/mch_00000000000000000000000000000000' });
     expect(await screen.findByText('No such machine')).toBeTruthy();
