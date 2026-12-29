@@ -411,13 +411,314 @@ impl JobSpec {
         self.recipe.is_empty() || self.recipe == AD_HOC_RECIPE
     }
 
+    /// Whether this job delegates its work to a separate daemon outside its own
+    /// process tree (such as `dockerd` or `podman`), either via declared
+    /// `compatibility.requires` or by invoking a container daemon client in any
+    /// step command (including inside shell pipelines).
+    pub fn delegates_work_to_daemon(&self) -> bool {
+        self.compatibility.delegates_work_to_daemon()
+            || self
+                .steps
+                .iter()
+                .any(|step| step.command.delegates_work_to_daemon())
+    }
+
     /// Whether Builderella may shrink this job's reservation from measured
     /// usage, or advise doing so: the recipe allows it (`auto_size`) and the
-    /// measurements cover the work. Jobs that require `docker` do their work
-    /// inside the Docker daemon, where the worker cannot measure it.
+    /// measurements cover the work. Jobs that require `docker` or invoke a
+    /// container daemon client (`docker`, `podman`) do their work inside the
+    /// daemon, where the worker cannot measure it.
     pub fn sizes_automatically(&self) -> bool {
-        self.auto_size && !self.compatibility.delegates_work_to_daemon()
+        self.auto_size && !self.delegates_work_to_daemon()
     }
+}
+
+const DAEMON_CLIENTS: &[&str] = &[
+    "docker",
+    "docker.exe",
+    "docker-compose",
+    "docker-compose.exe",
+    "podman",
+    "podman.exe",
+];
+
+fn command_basename(token: &str) -> &str {
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
+}
+
+fn is_daemon_client(token: &str) -> bool {
+    let base = command_basename(token);
+    DAEMON_CLIENTS
+        .iter()
+        .any(|client| base.eq_ignore_ascii_case(client))
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_posix_shell(base: &str) -> bool {
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
+    )
+}
+
+fn is_posix_shell_command_flag(arg: &str) -> bool {
+    let Some(flags) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !flags.is_empty()
+        && !flags.starts_with('-')
+        && flags.contains('c')
+        && flags.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn is_powershell(base: &str) -> bool {
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+    )
+}
+
+fn is_cmd_shell(base: &str) -> bool {
+    matches!(base.to_ascii_lowercase().as_str(), "cmd" | "cmd.exe")
+}
+
+fn is_shell_command_prefix(token: &str) -> bool {
+    matches!(
+        token,
+        "then"
+            | "do"
+            | "else"
+            | "elif"
+            | "if"
+            | "while"
+            | "until"
+            | "!"
+            | "time"
+            | "exec"
+            | "command"
+            | "nohup"
+            | "sudo"
+            | "env"
+            | "eval"
+            | "{"
+    )
+}
+
+fn script_delegates_work_to_daemon(script: &str) -> bool {
+    let bytes = script.as_bytes();
+    let mut i = 0;
+    let mut at_command = true;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut word = String::new();
+    let mut word_had_quotes = false;
+
+    let flush_word =
+        |word: &mut String, word_had_quotes: &mut bool, at_command: &mut bool| -> bool {
+            if word.is_empty() {
+                return false;
+            }
+            let token = std::mem::take(word);
+            let quoted = std::mem::replace(word_had_quotes, false);
+            if *at_command {
+                if is_daemon_client(&token) {
+                    return true;
+                }
+                if !quoted && (is_shell_command_prefix(&token) || is_env_assignment(&token)) {
+                    return false;
+                }
+                *at_command = false;
+            }
+            false
+        };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            } else {
+                word.push(b as char);
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                word.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                if flush_word(&mut word, &mut word_had_quotes, &mut at_command) {
+                    return true;
+                }
+                at_command = true;
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                if flush_word(&mut word, &mut word_had_quotes, &mut at_command) {
+                    return true;
+                }
+                at_command = true;
+                i += 1;
+                continue;
+            }
+            word.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b' ' | b'\t' => {
+                if flush_word(&mut word, &mut word_had_quotes, &mut at_command) {
+                    return true;
+                }
+                i += 1;
+            }
+            b'>' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                if flush_word(&mut word, &mut word_had_quotes, &mut at_command) {
+                    return true;
+                }
+                i += 2;
+            }
+            b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b'`' => {
+                if flush_word(&mut word, &mut word_had_quotes, &mut at_command) {
+                    return true;
+                }
+                at_command = true;
+                i += 1;
+            }
+            b')' => {
+                if flush_word(&mut word, &mut word_had_quotes, &mut at_command) {
+                    return true;
+                }
+                i += 1;
+            }
+            b'#' if word.is_empty() => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                in_single = true;
+                word_had_quotes = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                word_had_quotes = true;
+                i += 1;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                word.push(bytes[i + 1] as char);
+                i += 2;
+            }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
+                if flush_word(&mut word, &mut word_had_quotes, &mut at_command) {
+                    return true;
+                }
+                at_command = true;
+                i += 2;
+            }
+            _ => {
+                word.push(b as char);
+                i += 1;
+            }
+        }
+    }
+
+    flush_word(&mut word, &mut word_had_quotes, &mut at_command)
+}
+
+impl CommandSpec {
+    /// Whether this command invokes a container daemon client (`docker`,
+    /// `podman`) whose heavy work runs outside the job's process tree.
+    pub fn delegates_work_to_daemon(&self) -> bool {
+        match self {
+            CommandSpec::Shell { script, .. } => script_delegates_work_to_daemon(script),
+            CommandSpec::Argv { argv } => argv_delegates_work_to_daemon(argv),
+        }
+    }
+}
+
+fn argv_delegates_work_to_daemon(argv: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < argv.len() {
+        let base = command_basename(&argv[idx]);
+        if base.eq_ignore_ascii_case("env") {
+            idx += 1;
+            while idx < argv.len() {
+                let arg = argv[idx].as_str();
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if arg.starts_with('-') || is_env_assignment(arg) {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if base.eq_ignore_ascii_case("sudo") || base.eq_ignore_ascii_case("nohup") {
+            idx += 1;
+            while idx < argv.len() && argv[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    let Some(program) = argv.get(idx) else {
+        return false;
+    };
+    if is_daemon_client(program) {
+        return true;
+    }
+
+    let base = command_basename(program);
+    let rest = &argv[idx + 1..];
+    if is_posix_shell(base) {
+        for (pos, arg) in rest.iter().enumerate() {
+            if is_posix_shell_command_flag(arg)
+                && let Some(script) = rest.get(pos + 1)
+            {
+                return script_delegates_work_to_daemon(script);
+            }
+        }
+    } else if is_powershell(base) {
+        for (pos, arg) in rest.iter().enumerate() {
+            if arg.eq_ignore_ascii_case("-command") || arg.eq_ignore_ascii_case("-c") {
+                let joined = rest[pos + 1..].join(" ");
+                return script_delegates_work_to_daemon(&joined);
+            }
+        }
+    } else if is_cmd_shell(base) {
+        for (pos, arg) in rest.iter().enumerate() {
+            if arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k") {
+                let joined = rest[pos + 1..].join(" ");
+                return script_delegates_work_to_daemon(&joined);
+            }
+        }
+    }
+    false
 }
 
 /// How a worker's report starts when it stopped an attempt that was within
@@ -556,6 +857,99 @@ mod tests {
         assert!(!compatibility.delegates_work_to_daemon());
         compatibility.requires.push(requirement("Docker"));
         assert!(compatibility.delegates_work_to_daemon());
+    }
+
+    #[test]
+    fn docker_commands_without_requires_still_disable_auto_sizing() {
+        let argv = |parts: &[&str]| CommandSpec::Argv {
+            argv: parts.iter().map(|s| (*s).into()).collect(),
+        };
+        let shell = |script: &str| CommandSpec::Shell {
+            script: script.into(),
+            shell: None,
+        };
+
+        assert!(argv(&["docker", "build", "."]).delegates_work_to_daemon());
+        assert!(argv(&["/usr/bin/docker", "run", "--rm", "alpine"]).delegates_work_to_daemon());
+        assert!(
+            argv(&["C:\\Program Files\\Docker\\docker.exe", "build", "."])
+                .delegates_work_to_daemon()
+        );
+        assert!(
+            argv(&["env", "DOCKER_BUILDKIT=1", "docker", "build", "."]).delegates_work_to_daemon()
+        );
+        assert!(argv(&["podman", "build", "."]).delegates_work_to_daemon());
+        assert!(argv(&[
+            "sh",
+            "-ec",
+            "tar -cf - *.js | docker run --rm -i --cpus=4 --memory=4g node:24-alpine sh -ec 'npm test'"
+        ])
+        .delegates_work_to_daemon());
+        assert!(
+            argv(&["bash", "-lc", "DOCKER_BUILDKIT=1 docker build ."]).delegates_work_to_daemon()
+        );
+        assert!(
+            argv(&["powershell.exe", "-NoProfile", "-Command", "docker build ."])
+                .delegates_work_to_daemon()
+        );
+        assert!(argv(&["cmd.exe", "/C", "docker build ."]).delegates_work_to_daemon());
+        assert!(shell("id=$(docker build -q .) && echo $id").delegates_work_to_daemon());
+
+        assert!(!argv(&["node", "scripts/docker-check.js"]).delegates_work_to_daemon());
+        assert!(!argv(&["cargo", "test", "docker"]).delegates_work_to_daemon());
+        assert!(!argv(&["sh", "-ec", "echo docker && cat Dockerfile"]).delegates_work_to_daemon());
+        assert!(!shell("# docker run alpine\nnpm test").delegates_work_to_daemon());
+        assert!(!shell("docker-check --strict").delegates_work_to_daemon());
+
+        let mut spec = JobSpec {
+            recipe: AD_HOC_RECIPE.into(),
+            recipe_digest: Digest::of_bytes(b"ad-hoc-docker-test"),
+            steps: vec![StepSpec {
+                name: "main".into(),
+                kind: StepKind::Task,
+                command: argv(&[
+                    "sh",
+                    "-ec",
+                    "tar -cf - . | docker run --rm -i node:24-alpine npm test",
+                ]),
+                cwd: None,
+                env: BTreeMap::new(),
+                depends_on: Vec::new(),
+                readiness: None,
+                timeout_secs: None,
+                no_output_timeout_secs: None,
+                resources: None,
+                ports: Vec::new(),
+            }],
+            envelope: ResourceEnvelope::fixed(ResourceVector::new(
+                4000,
+                5 * crate::defaults::GIB,
+                0,
+            )),
+            compatibility: Compatibility::default(),
+            placement: PlacementChoice::Any,
+            priority: Priority::Normal,
+            retry_class: RetryClass::Pure,
+            max_attempts: 1,
+            timeout_secs: 60,
+            no_output_timeout_secs: None,
+            cleanup_timeout_secs: 60,
+            cloud: CloudMode::ExistingOnly,
+            source_lan_only: true,
+            outputs: OutputSpec::default(),
+            environment: None,
+            env: BTreeMap::new(),
+            caches: Vec::new(),
+            auto_size: true,
+            disconnected_continuation_secs: 0,
+            parallelism: None,
+        };
+        assert!(spec.delegates_work_to_daemon());
+        assert!(!spec.sizes_automatically());
+
+        spec.steps[0].command = argv(&["npm", "test"]);
+        assert!(!spec.delegates_work_to_daemon());
+        assert!(spec.sizes_automatically());
     }
 
     #[test]
