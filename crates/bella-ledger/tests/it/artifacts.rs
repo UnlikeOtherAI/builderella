@@ -1,9 +1,11 @@
 use crate::common::{exited, fixture, lost, proof, released, spec};
+use bella_core::api::{ArtifactInput, BuildClaim};
 use bella_core::ids::Digest;
 use bella_core::job::Outcome;
 use bella_core::protocol::{ArtifactKind, AttemptEvent};
-use bella_ledger::{LedgerError, LiveDigests};
+use bella_ledger::{LedgerError, LiveDigests, RetentionPolicy};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 fn published(path: &str, kind: ArtifactKind, content: &[u8]) -> AttemptEvent {
     AttemptEvent::ArtifactPublished {
@@ -263,5 +265,126 @@ fn rejected_offer_exposes_release_reason_and_rejection_detail() {
         Some(
             "the machine rejected the offer (foreground_protection): only 6.2 GiB of available memory remains"
         )
+    );
+}
+
+#[test]
+fn maintenance_prunes_old_finished_artifacts_while_preserving_active_and_consumed_ones() {
+    use bella_core::api::BuildClaim;
+    use bella_core::job::ArtifactInput;
+    use bella_ledger::RetentionPolicy;
+    use std::time::Duration;
+
+    let f = fixture();
+    let machine = f.machine("builder");
+
+    // 1. Old finished job whose artifact should be pruned after retention.
+    let old_job = f.submit("app");
+    let old_att = f.start(&old_job, &machine);
+    f.events(
+        &old_att,
+        1,
+        vec![
+            published("old.bin", ArtifactKind::Artifact, b"old-artifact"),
+            exited(Outcome::Succeeded),
+            released(),
+        ],
+    );
+
+    // 2. Old finished producer job referenced by a non-finished distributed consumer.
+    let producer = f.submit("app");
+    let producer_att = f.start(&producer, &machine);
+    f.events(
+        &producer_att,
+        1,
+        vec![
+            published("lib.a", ArtifactKind::Artifact, b"producer-artifact"),
+            exited(Outcome::Succeeded),
+            released(),
+        ],
+    );
+    let mut consumer_spec = spec();
+    consumer_spec.source_lan_only = true;
+    let mut consumer_req = f.request("app", consumer_spec);
+    consumer_req.build = Some(BuildClaim {
+        key: "consumer-build".into(),
+        digest: Digest::of_bytes(b"consumer-task"),
+        share: false,
+        imports: vec![ArtifactInput {
+            job_id: producer.clone(),
+            path: "lib.a".into(),
+        }],
+    });
+    let consumer = f.ledger.submit_job(&f.dev, None, &consumer_req).unwrap().id;
+
+    // 3. Active (non-finished) job with an already-published artifact.
+    let active_job = f.submit("app");
+    let active_att = f.start(&active_job, &machine);
+    f.events(
+        &active_att,
+        1,
+        vec![published(
+            "live.bin",
+            ArtifactKind::Artifact,
+            b"live-artifact",
+        )],
+    );
+
+    // Advance 6 days (still within default 7-day artifact retention).
+    f.advance_secs(6 * 24 * 3600);
+    // 4. Recent finished job created at day 6.
+    let recent_job = f.submit("app");
+    let recent_att = f.start(&recent_job, &machine);
+    f.events(
+        &recent_att,
+        1,
+        vec![
+            published("recent.bin", ArtifactKind::Artifact, b"recent-artifact"),
+            exited(Outcome::Succeeded),
+            released(),
+        ],
+    );
+
+    // Advance 2 more days (old_job & producer are 8 days old; recent_job is 2 days old).
+    f.advance_secs(2 * 24 * 3600);
+
+    let report = f.ledger.maintenance(RetentionPolicy::default()).unwrap();
+    assert_eq!(report.artifacts_pruned, 1);
+
+    let live = f.ledger.live_digests().unwrap();
+    assert!(
+        !live.artifacts.contains(&Digest::of_bytes(b"old-artifact")),
+        "old finished job artifact should be pruned from live_digests"
+    );
+    assert!(
+        live.artifacts
+            .contains(&Digest::of_bytes(b"producer-artifact")),
+        "producer artifact referenced by active consumer must be kept"
+    );
+    assert!(
+        live.artifacts.contains(&Digest::of_bytes(b"live-artifact")),
+        "active job artifact must be kept"
+    );
+    assert!(
+        live.artifacts
+            .contains(&Digest::of_bytes(b"recent-artifact")),
+        "recent finished job artifact must be kept"
+    );
+    assert!(f.ledger.job_artifacts(&old_job).unwrap().is_empty());
+
+    // Once the distributed-build consumer finishes, the old producer's artifact can be pruned.
+    f.ledger.request_cancel(&consumer).unwrap();
+    let policy = RetentionPolicy {
+        artifacts: Duration::from_secs(7 * 24 * 3600),
+        ..RetentionPolicy::default()
+    };
+    let after_consumer = f.ledger.maintenance(policy).unwrap();
+    assert_eq!(after_consumer.artifacts_pruned, 1);
+    assert!(
+        !f.ledger
+            .live_digests()
+            .unwrap()
+            .artifacts
+            .contains(&Digest::of_bytes(b"producer-artifact"))
     );
 }

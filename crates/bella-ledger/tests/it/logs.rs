@@ -3,7 +3,7 @@ use bella_core::api::{LogPage, LogQuery};
 use bella_core::ids::{JobId, MachineId};
 use bella_core::job::Outcome;
 use bella_core::protocol::{AttemptRef, LogChunk, LogStream};
-use bella_ledger::{LedgerError, LogAppend, LogAppendStatus};
+use bella_ledger::{LedgerError, LogAppend, LogAppendStatus, RetentionPolicy};
 
 fn chunk(
     attempt: &AttemptRef,
@@ -599,4 +599,246 @@ fn append_logs_batch_coalesces_interleaved_attempts_preserving_intra_attempt_ord
         rows_a, 3,
         "A's pre-stderr stdout coalesces while keeping stderr order"
     );
+}
+
+#[test]
+fn maintenance_compacts_finished_logs_file_backed_preserving_reads_tail_and_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = bella_core::ManualClock::at(crate::common::START);
+    let ledger = bella_ledger::Ledger::open(&path, std::sync::Arc::new(clock.clone())).unwrap();
+    let f = crate::common::with_principals(ledger, clock);
+
+    let (_, job, attempt) = running(&f);
+    // Append many small chunks across interleaved streams and steps so compaction
+    // coalesces adjacent runs while preserving exact arrival order.
+    let mut compile_out_off = 0u64;
+    for i in 0..8 {
+        let line = format!("compiling module {i:02}\n");
+        let ack = f
+            .ledger
+            .append_log(&out(&attempt, compile_out_off, line.as_bytes()))
+            .unwrap();
+        compile_out_off = ack.through_offset;
+    }
+    let mut compile_err_off = 0u64;
+    for line in [
+        "error[E0308]: mismatched types\n",
+        " --> src/main.rs:12:5\n",
+        "  | expected u32, found String\n",
+    ] {
+        let ack = f
+            .ledger
+            .append_log(&chunk(
+                &attempt,
+                "compile",
+                LogStream::Stderr,
+                compile_err_off,
+                line.as_bytes(),
+            ))
+            .unwrap();
+        compile_err_off = ack.through_offset;
+    }
+    for i in 8..14 {
+        let line = format!("after error {i:02}\n");
+        let ack = f
+            .ledger
+            .append_log(&out(&attempt, compile_out_off, line.as_bytes()))
+            .unwrap();
+        compile_out_off = ack.through_offset;
+    }
+    let mut test_out_off = 0u64;
+    for i in 0..5 {
+        let line = format!("test summary {i:02}\n");
+        let ack = f
+            .ledger
+            .append_log(&chunk(
+                &attempt,
+                "test",
+                LogStream::Stdout,
+                test_out_off,
+                line.as_bytes(),
+            ))
+            .unwrap();
+        test_out_off = ack.through_offset;
+    }
+
+    f.finish(
+        &attempt,
+        Outcome::Failed {
+            step: Some("compile".into()),
+            exit_code: Some(1),
+        },
+    );
+
+    let raw_file = dir
+        .path()
+        .join("logs")
+        .join(format!("{}.log", attempt.attempt_id));
+    let compacted_file = dir
+        .path()
+        .join("logs")
+        .join(format!("{}.c.log", attempt.attempt_id));
+    assert!(raw_file.exists());
+    assert!(!compacted_file.exists());
+
+    // Capture full output, paginated output, tail, and failure evidence before compaction.
+    let full_before = page(&f, &job, LogQuery::default());
+    let tail_before = page(
+        &f,
+        &job,
+        LogQuery {
+            tail: Some(true),
+            limit_bytes: Some(48),
+            ..LogQuery::default()
+        },
+    );
+    let evidence_before = f.ledger.failure_evidence(&job).unwrap();
+
+    let count_chunks = || -> i64 {
+        f.ledger
+            .with_read(|conn| -> bella_ledger::Result<i64> {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM log_chunks WHERE attempt_id = ?1",
+                    [attempt.attempt_id.as_str()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(count_chunks(), 22);
+
+    // Within the 15-minute grace window: maintenance must NOT compact yet.
+    f.advance_secs(10 * 60);
+    let early = f.ledger.maintenance(RetentionPolicy::default()).unwrap();
+    assert_eq!(early.attempts_compacted, 0);
+    assert_eq!(early.log_chunks_compacted, 0);
+    assert_eq!(count_chunks(), 22);
+    assert!(raw_file.exists());
+    assert!(!compacted_file.exists());
+
+    // Advance past the 15-minute grace window: maintenance compacts the attempt into 4 runs
+    // (compile stdout 0..8, compile stderr 0..3, compile stdout 8..14, test stdout 0..5).
+    f.advance_secs(6 * 60);
+    let report = f.ledger.maintenance(RetentionPolicy::default()).unwrap();
+    assert_eq!(report.attempts_compacted, 1);
+    assert_eq!(report.log_chunks_compacted, 18);
+    assert_eq!(count_chunks(), 4);
+    assert!(!raw_file.exists(), "old .log file should be removed");
+    assert!(
+        compacted_file.exists(),
+        "compacted .c.log file should exist"
+    );
+
+    // A second maintenance pass is a no-op because `logs_compacted = 1`.
+    let repeat = f.ledger.maintenance(RetentionPolicy::default()).unwrap();
+    assert_eq!(repeat.attempts_compacted, 0);
+    assert_eq!(repeat.log_chunks_compacted, 0);
+
+    // Exact read_logs entries, tail, pagination, and evidence match after compaction.
+    let full_after = page(&f, &job, LogQuery::default());
+    assert_eq!(full_after.entries, full_before.entries);
+    assert!(full_after.complete);
+
+    let tail_after = page(
+        &f,
+        &job,
+        LogQuery {
+            tail: Some(true),
+            limit_bytes: Some(48),
+            ..LogQuery::default()
+        },
+    );
+    assert_eq!(tail_after.entries, tail_before.entries);
+
+    let mut paginated = String::new();
+    let mut cursor = None;
+    for _ in 0..200 {
+        let p = page(
+            &f,
+            &job,
+            LogQuery {
+                cursor: cursor.clone(),
+                limit_bytes: Some(31),
+                ..LogQuery::default()
+            },
+        );
+        if p.entries.is_empty() {
+            assert!(p.complete);
+            break;
+        }
+        paginated.push_str(&text(&p));
+        cursor = Some(p.next_cursor);
+    }
+    assert_eq!(paginated, text(&full_before));
+
+    let evidence_after = f.ledger.failure_evidence(&job).unwrap();
+    assert_eq!(evidence_after.total_lines, evidence_before.total_lines);
+    assert_eq!(evidence_after.lines, evidence_before.lines);
+    assert_eq!(evidence_after.step, evidence_before.step);
+    let from_error = page(
+        &f,
+        &job,
+        LogQuery {
+            cursor: Some(evidence_after.cursor.clone()),
+            limit_bytes: Some(64),
+            ..LogQuery::default()
+        },
+    );
+    assert!(
+        text(&from_error).starts_with("error[E0308]: mismatched types\n"),
+        "expected cursor to point at first error, got {:?}",
+        text(&from_error)
+    );
+
+    // Pruning past finished_logs retention removes the compacted .c.log file as well.
+    f.advance_secs(31 * 24 * 3600);
+    let pruned = f.ledger.maintenance(RetentionPolicy::default()).unwrap();
+    assert_eq!(pruned.log_chunks_pruned, 4);
+    assert!(!compacted_file.exists(), "pruning must remove .c.log");
+}
+
+#[test]
+fn maintenance_compacts_in_memory_logs_and_respects_256kib_chunk_cap() {
+    let f = fixture();
+    let (_, job, attempt) = running(&f);
+    // Write 10 contiguous 40 KiB chunks (= 400 KiB). Under the 256 KiB cap,
+    // 6 chunks (240 KiB) coalesce into chunk 1 and 4 chunks (160 KiB) into chunk 2.
+    let block = vec![b'x'; 40 * 1024];
+    let mut offset = 0u64;
+    for _ in 0..10 {
+        let ack = f.ledger.append_log(&out(&attempt, offset, &block)).unwrap();
+        offset = ack.through_offset;
+    }
+    f.finish(&attempt, Outcome::Succeeded);
+
+    f.advance_secs(20 * 60);
+    let report = f.ledger.maintenance(RetentionPolicy::default()).unwrap();
+    assert_eq!(report.attempts_compacted, 1);
+    assert_eq!(report.log_chunks_compacted, 8);
+
+    let lengths = f
+        .ledger
+        .with_read(|conn| -> bella_ledger::Result<Vec<i64>> {
+            let sql = "SELECT len FROM log_chunks WHERE attempt_id = ?1 ORDER BY id ASC";
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt
+                .query_map([attempt.attempt_id.as_str()], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<i64>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(lengths, vec![240 * 1024, 160 * 1024]);
+
+    let full = page(
+        &f,
+        &job,
+        LogQuery {
+            limit_bytes: Some(512 * 1024),
+            ..LogQuery::default()
+        },
+    );
+    assert_eq!(text(&full).len(), 400 * 1024);
+    assert!(text(&full).bytes().all(|b| b == b'x'));
+    assert!(full.complete);
 }

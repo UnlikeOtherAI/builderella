@@ -746,3 +746,71 @@ fn file_backed_log_appends_and_batches_persist_off_writer_lock() {
     );
     assert_eq!(combined, expected);
 }
+
+#[test]
+fn compact_file_compacts_uncompacted_finished_logs_and_shrinks_database() {
+    use bella_core::api::LogQuery;
+    use bella_core::protocol::{LogChunk, LogStream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = ManualClock::at(START);
+    let f = with_principals(open(&path, &clock), clock.clone());
+    let machine = f.machine("builder");
+    let job = f.submit("app");
+    let attempt = f.start(&job, &machine);
+
+    // Append 600 small chunks to inflate `log_chunks` and its indexes in SQLite.
+    let mut expected = String::new();
+    let mut offset = 0u64;
+    for i in 0..600 {
+        let line = format!("compiling crate-{i:04} [ok]\n");
+        let ack = f
+            .ledger
+            .append_log(&LogChunk {
+                attempt: attempt.clone(),
+                step: "compile".into(),
+                stream: LogStream::Stdout,
+                offset,
+                data_b64: crate::common::base64(line.as_bytes()),
+                truncated: false,
+            })
+            .unwrap();
+        offset = ack.through_offset;
+        expected.push_str(&line);
+    }
+    f.finish(&attempt, Outcome::Succeeded);
+    let attempt_id = attempt.attempt_id.clone();
+    drop(f);
+
+    let raw_file = dir.path().join("logs").join(format!("{attempt_id}.log"));
+    let compacted_file = dir.path().join("logs").join(format!("{attempt_id}.c.log"));
+    assert!(raw_file.exists());
+    assert!(!compacted_file.exists());
+
+    // Offline compact_file compacts all finished uncompacted attempts regardless of grace.
+    let report = Ledger::compact_file(&path).unwrap();
+    assert_eq!(report.logs_compacted_attempts, 1);
+    assert_eq!(report.log_chunks_removed, 599);
+    assert!(report.after_bytes < report.before_bytes);
+    assert!(!raw_file.exists());
+    assert!(compacted_file.exists());
+
+    // Reopen and verify exact log output and single compacted row.
+    let reopened = open(&path, &clock);
+    let page = reopened.read_logs(&job, &LogQuery::default()).unwrap();
+    let got: String = page.entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(got, expected);
+    assert!(page.complete);
+
+    let remaining_rows: i64 = reopened
+        .with_read(|conn| -> bella_ledger::Result<i64> {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM log_chunks WHERE attempt_id = ?1",
+                [attempt_id.as_str()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(remaining_rows, 1);
+}

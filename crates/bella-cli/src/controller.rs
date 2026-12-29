@@ -241,15 +241,20 @@ pub fn compact(ctx: &Ctx, args: &ControllerCompactArgs) -> CliResult<Exit> {
             "before_freelist_pages": report.before_freelist_pages,
             "after_freelist_pages": report.after_freelist_pages,
             "incremental_auto_vacuum": report.incremental_auto_vacuum,
+            "logs_compacted_attempts": report.logs_compacted_attempts,
+            "log_chunks_removed": report.log_chunks_removed,
         }),
         || {
             format!(
-                "compacted ledger: {} -> {} bytes (reclaimed {} bytes, freelist {} -> {} pages, incremental_auto_vacuum={})",
+                "compacted ledger: {} -> {} bytes (reclaimed {} bytes, freelist {} -> {} pages, \
+                 log compaction: {} attempts / {} chunks removed, incremental_auto_vacuum={})",
                 report.before_bytes,
                 report.after_bytes,
                 saved,
                 report.before_freelist_pages,
                 report.after_freelist_pages,
+                report.logs_compacted_attempts,
+                report.log_chunks_removed,
                 report.incremental_auto_vacuum,
             )
         },
