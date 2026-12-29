@@ -19,9 +19,15 @@ use axum::response::{IntoResponse, Response};
 use bella_core::api::{MissingObjectsRequest, MissingObjectsResponse};
 use bella_core::store::{ObjectStore, StoreError};
 use bella_core::{Digest, ErrorCode};
+use bella_store::batch::{
+    BATCH_ENTRY_HEADER_LEN, BATCH_HEADER_LEN, MAX_BATCH_BODY_BYTES, MAX_BATCH_OBJECT_BYTES,
+    MAX_BATCH_OBJECTS, OBJECT_BATCH_CONTENT_TYPE, decode_batch, encode_batch_header,
+    write_batch_entry, write_batch_entry_from_reader,
+};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::io::{self, Read};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -330,9 +336,10 @@ pub(crate) async fn download(
                 if let Some(size) = app.store.size(&digest)?
                     && size <= SMALL_RAW_BYTES
                 {
-                    let mut buf = Vec::with_capacity(size as usize);
+                    let mut buf = vec![0u8; size as usize];
                     if let Some(res) = app.store.read_small_verified(&digest, size, &mut buf) {
-                        res?;
+                        let n = res?;
+                        buf.truncate(n);
                         return Ok(RawPayload::Buffered(buf));
                     }
                 }
@@ -430,6 +437,178 @@ pub(crate) async fn missing(
         .blocking(move |app| Ok(app.store.contains_many(&request.digests)?))
         .await?;
     Ok(Json(MissingObjectsResponse { missing }))
+}
+
+/// `POST /objects/batch-get`: return up to [`MAX_BATCH_OBJECTS`] small stored
+/// objects in one `BBAT` v1 frame. Absent, oversized, or over-budget entries
+/// are emitted with `stored_len == 0` so the caller fetches them individually.
+pub(crate) async fn batch_download(
+    State(app): State<App>,
+    _: Reader,
+    ApiJson(request): ApiJson<MissingObjectsRequest>,
+) -> ApiResult<Response> {
+    if request.digests.len() > MAX_BATCH_OBJECTS {
+        return Err(Failure::new(
+            ErrorCode::TooLarge,
+            format!("request at most {MAX_BATCH_OBJECTS} objects per batch"),
+        ));
+    }
+    let mut unique = Vec::with_capacity(request.digests.len());
+    let mut seen = HashSet::with_capacity(request.digests.len());
+    for digest in request.digests {
+        if seen.insert(digest.clone()) {
+            unique.push(digest);
+        }
+    }
+    let _permit = app
+        .object_io_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Failure::internal("object I/O semaphore closed"))?;
+    let bytes = app
+        .blocking(move |app| {
+            let count = u32::try_from(unique.len())
+                .map_err(|_| Failure::bad_request("too many digests in batch"))?;
+            let mut out = Vec::with_capacity(
+                BATCH_HEADER_LEN + unique.len().saturating_mul(BATCH_ENTRY_HEADER_LEN),
+            );
+            encode_batch_header(&mut out, count);
+            let total = unique.len();
+            for (idx, digest) in unique.iter().enumerate() {
+                let remaining_after = total - 1 - idx;
+                let tail_reserve = remaining_after.saturating_mul(BATCH_ENTRY_HEADER_LEN);
+                match app.store.open_compressed(digest) {
+                    Ok((mut file, stored_len)) => {
+                        let fits = stored_len > 0
+                            && stored_len <= MAX_BATCH_OBJECT_BYTES
+                            && usize::try_from(stored_len).ok().is_some_and(|len| {
+                                out.len()
+                                    .saturating_add(BATCH_ENTRY_HEADER_LEN)
+                                    .saturating_add(len)
+                                    .saturating_add(tail_reserve)
+                                    <= MAX_BATCH_BODY_BYTES
+                            });
+                        if fits {
+                            write_batch_entry_from_reader(
+                                &mut out,
+                                digest,
+                                stored_len as u32,
+                                &mut file,
+                            )
+                            .map_err(StoreError::Io)?;
+                        } else {
+                            write_batch_entry(&mut out, digest, &[]).map_err(StoreError::Io)?;
+                        }
+                    }
+                    Err(StoreError::NotFound(_)) => {
+                        write_batch_entry(&mut out, digest, &[]).map_err(StoreError::Io)?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(out)
+        })
+        .await?;
+    let length = bytes.len() as u64;
+    Ok(object_response(
+        OBJECT_BATCH_CONTENT_TYPE,
+        length,
+        Body::from(bytes),
+    ))
+}
+
+/// `POST /objects/batch-put`: verify and store a `BBAT` v1 batch of small
+/// `BOBJ` objects in one request. Already-stored objects are skipped
+/// idempotently; malformed framing is 400 and digest mismatches are 409.
+pub(crate) async fn batch_upload(
+    State(app): State<App>,
+    _: Writer,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<StatusCode> {
+    match media_type(&headers)?.as_deref() {
+        Some(OBJECT_BATCH_CONTENT_TYPE) => {}
+        Some(other) => {
+            return Err(Failure::bad_request(format!(
+                "unsupported content type `{other}`; send `{OBJECT_BATCH_CONTENT_TYPE}`"
+            )));
+        }
+        None => {
+            return Err(Failure::bad_request(format!(
+                "missing content type; send `{OBJECT_BATCH_CONTENT_TYPE}`"
+            )));
+        }
+    }
+    let declared = declared_length(&headers);
+    if let Some(len) = declared
+        && len > MAX_BATCH_BODY_BYTES as u64
+    {
+        return Err(Failure::new(
+            ErrorCode::TooLarge,
+            format!("object batch exceeds the {MAX_BATCH_BODY_BYTES}-byte limit"),
+        ));
+    }
+    let initial_cap = declared
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(MAX_BATCH_BODY_BYTES))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut stream = body.into_data_stream();
+    let idle = app.tuning.upload_idle_timeout;
+    while let Some(chunk) = tokio::time::timeout(idle, stream.next())
+        .await
+        .map_err(|_| {
+            upload_failure(StoreError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no data arrived for too long",
+            )))
+        })?
+    {
+        let chunk = chunk.map_err(|error| {
+            upload_failure(StoreError::Io(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                error,
+            )))
+        })?;
+        if buf.len().saturating_add(chunk.len()) > MAX_BATCH_BODY_BYTES {
+            return Err(Failure::new(
+                ErrorCode::TooLarge,
+                format!("object batch exceeds the {MAX_BATCH_BODY_BYTES}-byte limit"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let entry_count = decode_batch(&buf, false)
+        .map_err(|error| {
+            Failure::bad_request(format!("the object batch is not well formed: {error}"))
+        })?
+        .len();
+    if entry_count == 0 {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let _permit = app
+        .object_io_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Failure::internal("object I/O semaphore closed"))?;
+    app.blocking(move |app| {
+        let entries = decode_batch(&buf, false).map_err(|error| {
+            Failure::bad_request(format!("the object batch is not well formed: {error}"))
+        })?;
+        for (digest, payload) in entries {
+            if app.store.contains(&digest)? {
+                continue;
+            }
+            app.store
+                .put_compressed_bytes(payload, &digest)
+                .map_err(upload_failure)?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

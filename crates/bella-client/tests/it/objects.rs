@@ -861,3 +861,338 @@ async fn an_upload_answered_before_its_body_was_read_succeeds() {
         assert_eq!(put, digest);
     }
 }
+
+struct RealController {
+    handle: bella_controller::ControllerHandle,
+    client: bella_client::Client,
+    store: HttpObjectStore,
+    _dir: tempfile::TempDir,
+}
+
+async fn real_controller() -> RealController {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config =
+        bella_controller::ControllerConfig::new(dir.path(), "127.0.0.1:0".parse().unwrap());
+    config.tls = bella_controller::Tls::Disabled;
+    let handle = bella_controller::Controller::start(config)
+        .await
+        .expect("controller starts");
+    let url =
+        bella_net::ControllerUrl::parse(&format!("http://{}", handle.local_addr), false).unwrap();
+    let token = handle.bootstrap_admin_token.clone().unwrap();
+    let client =
+        bella_client::Client::with_options(&url, None, Some(token), fast_options()).unwrap();
+    let store = HttpObjectStore::new(client.clone(), Handle::current());
+    RealController {
+        handle,
+        client,
+        store,
+        _dir: dir,
+    }
+}
+
+#[tokio::test]
+async fn batch_get_returns_small_objects_and_omits_missing_or_oversized() {
+    let rc = real_controller().await;
+    let small_a = b"small object alpha".to_vec();
+    let small_b = noise(32 * 1024, 41);
+    // Incompressible 300 KiB exceeds MAX_BATCH_OBJECT_BYTES (256 KiB compressed).
+    let oversized = noise(300 * 1024, 42);
+    let absent = Digest::of_bytes(b"never uploaded");
+
+    let digest_a = Digest::of_bytes(&small_a);
+    let digest_b = Digest::of_bytes(&small_b);
+    let digest_over = Digest::of_bytes(&oversized);
+
+    let store = rc.store.clone();
+    let (in_a, in_b, in_over) = (small_a.clone(), small_b.clone(), oversized.clone());
+    on_thread(move || {
+        put_bytes(&store, &in_a).unwrap();
+        put_bytes(&store, &in_b).unwrap();
+        put_bytes(&store, &in_over).unwrap();
+    })
+    .await;
+
+    // Direct `POST /objects/batch-get` response: present small objects have
+    // non-empty BOBJ payloads; missing and oversized objects have len == 0.
+    // Duplicates are deduplicated cleanly.
+    let body = rc
+        .client
+        .batch_get_objects(&MissingObjectsRequest {
+            digests: vec![
+                digest_a.clone(),
+                absent.clone(),
+                digest_over.clone(),
+                digest_b.clone(),
+                digest_a.clone(),
+            ],
+        })
+        .await
+        .unwrap();
+    let entries = bella_store::batch::decode_batch(&body, true).unwrap();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0].0, digest_a);
+    assert_eq!(decode(entries[0].1, &digest_a).unwrap(), small_a);
+    assert_eq!(entries[1].0, absent);
+    assert!(entries[1].1.is_empty());
+    assert_eq!(entries[2].0, digest_over);
+    assert!(entries[2].1.is_empty());
+    assert_eq!(entries[3].0, digest_b);
+    assert_eq!(decode(entries[3].1, &digest_b).unwrap(), small_b);
+
+    // End-to-end `ObjectStore::fetch_compressed_batch_into` delivers only the
+    // present small objects and verifies cleanly into a local FsStore.
+    let store = rc.store.clone();
+    let wanted = vec![
+        digest_a.clone(),
+        absent.clone(),
+        digest_over.clone(),
+        digest_b.clone(),
+    ];
+    let fetched = on_thread(move || {
+        let local_dir = tempfile::tempdir().unwrap();
+        let local = bella_store::FsStore::open_with(
+            local_dir.path(),
+            bella_store::StoreOptions {
+                durable: false,
+                ..bella_store::StoreOptions::default()
+            },
+        )
+        .unwrap();
+        let mut received = HashMap::new();
+        let count = store
+            .fetch_compressed_batch_into(&wanted, &mut |digest, bytes| {
+                local.put_compressed_bytes(bytes, digest)?;
+                received.insert(digest.clone(), get_bytes(&local, digest)?);
+                Ok(())
+            })
+            .unwrap();
+        (count, received)
+    })
+    .await;
+    assert_eq!(fetched.0, Some(2));
+    assert_eq!(fetched.1.get(&digest_a), Some(&small_a));
+    assert_eq!(fetched.1.get(&digest_b), Some(&small_b));
+    assert!(!fetched.1.contains_key(&absent));
+    assert!(!fetched.1.contains_key(&digest_over));
+
+    rc.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_put_uploads_mixed_sizes_is_idempotent_and_rejects_mismatch() {
+    let rc = real_controller().await;
+    let local_dir = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        bella_store::FsStore::open_with(
+            local_dir.path(),
+            bella_store::StoreOptions {
+                durable: false,
+                ..bella_store::StoreOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut payloads: Vec<(Digest, Vec<u8>)> = Vec::new();
+    // Mix of 20 small objects (<= 256 KiB) and 2 large objects (> 256 KiB compressed).
+    for i in 0..20u64 {
+        let content = noise(2048 + (i as usize) * 512, 100 + i);
+        let digest = put_bytes(local.as_ref(), &content).unwrap();
+        payloads.push((digest, content));
+    }
+    for i in 0..2u64 {
+        let content = noise(320 * 1024 + (i as usize) * 4096, 200 + i);
+        let digest = put_bytes(local.as_ref(), &content).unwrap();
+        payloads.push((digest, content));
+    }
+    let expected_uncompressed: u64 = payloads.iter().map(|(_, p)| p.len() as u64).sum();
+    let digests: Vec<Digest> = payloads.iter().map(|(d, _)| d.clone()).collect();
+
+    // First upload via `put_compressed_batch` (packs small into batch-put, large via PUT).
+    let (store, local_ref, upload_digests) = (rc.store.clone(), local.clone(), digests.clone());
+    let uploaded = on_thread(move || {
+        store
+            .put_compressed_batch(&upload_digests, 4, |d| local_ref.open_compressed(d))
+            .unwrap()
+    })
+    .await;
+    assert_eq!(uploaded, expected_uncompressed);
+
+    // Re-uploading the same objects is idempotent.
+    let (store, local_ref, upload_digests) = (rc.store.clone(), local.clone(), digests.clone());
+    let reuploaded = on_thread(move || {
+        store
+            .put_compressed_batch(&upload_digests, 4, |d| local_ref.open_compressed(d))
+            .unwrap()
+    })
+    .await;
+    assert_eq!(reuploaded, expected_uncompressed);
+
+    // Every uploaded object reads back with exact content.
+    let store = rc.store.clone();
+    let check_payloads = payloads.clone();
+    on_thread(move || {
+        for (digest, expected) in check_payloads {
+            assert_eq!(get_bytes(&store, &digest).unwrap(), expected);
+        }
+    })
+    .await;
+
+    // A batch-put entry whose content does not match its digest is rejected with 409 Conflict.
+    let claimed = Digest::of_bytes(b"claimed digest");
+    let wrong_encoded = encode(b"different content");
+    let mut bad_batch = Vec::new();
+    bella_store::batch::encode_batch_header(&mut bad_batch, 1);
+    bella_store::batch::write_batch_entry(&mut bad_batch, &claimed, &wrong_encoded).unwrap();
+    let err = rc
+        .client
+        .batch_put_objects(Bytes::from(bad_batch))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::Conflict), "{err:?}");
+    let store = rc.store.clone();
+    let check_claimed = claimed.clone();
+    assert!(!on_thread(move || store.contains(&check_claimed).unwrap()).await);
+
+    // A malformed batch-put body is rejected with 400 BadRequest.
+    let err = rc
+        .client
+        .batch_put_objects(Bytes::from_static(b"NOPE"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some(ErrorCode::BadRequest), "{err:?}");
+
+    rc.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_get_and_batch_put_fall_back_after_single_404() {
+    let objects = Objects::default();
+    let batch_get_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let batch_put_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let get_hits = batch_get_hits.clone();
+    let put_hits = batch_put_hits.clone();
+    let router = objects
+        .router()
+        .route(
+            "/api/v1/objects/batch-get",
+            post(move || {
+                let hits = get_hits.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    api_error(ErrorCode::NotFound, "the route not found")
+                }
+            }),
+        )
+        .route(
+            "/api/v1/objects/batch-put",
+            post(move || {
+                let hits = put_hits.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    api_error(ErrorCode::NotFound, "the route not found")
+                }
+            }),
+        );
+    let server = Server::http(router).await;
+    let store = HttpObjectStore::new(server.client(), Handle::current());
+
+    // Build 140 small objects (> 1 batch of 128) in a local store and upload
+    // through `put_compressed_batch`. An older controller must see only ONE 404
+    // and receive every object via single-object PUT fallback.
+    let local_dir = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        bella_store::FsStore::open_with(
+            local_dir.path(),
+            bella_store::StoreOptions {
+                durable: false,
+                ..bella_store::StoreOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut digests = Vec::new();
+    let mut total_plain = 0u64;
+    for i in 0..140u32 {
+        let data = format!("fallback object #{i:04}").into_bytes();
+        total_plain += data.len() as u64;
+        digests.push(put_bytes(local.as_ref(), &data).unwrap());
+    }
+
+    let (store_a, local_a, digests_a) = (store.clone(), local.clone(), digests.clone());
+    let uploaded = on_thread(move || {
+        store_a
+            .put_compressed_batch(&digests_a, 4, |d| local_a.open_compressed(d))
+            .unwrap()
+    })
+    .await;
+    assert_eq!(uploaded, total_plain);
+    assert_eq!(batch_put_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    objects.with(|state| assert_eq!(state.puts, 140));
+
+    // A second `put_compressed_batch` on a clone shares the probe result and
+    // sends zero additional batch-put requests.
+    let (store_b, local_b, single) = (store.clone(), local.clone(), vec![digests[0].clone()]);
+    on_thread(move || {
+        store_b
+            .put_compressed_batch(&single, 2, |d| local_b.open_compressed(d))
+            .unwrap()
+    })
+    .await;
+    assert_eq!(batch_put_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // `fetch_compressed_batch_into` sees 404 once, returns Ok(None), and a
+    // second call on a clone makes zero additional batch-get requests.
+    let (store_c, digests_c) = (store.clone(), digests.clone());
+    let first_get = on_thread(move || {
+        store_c
+            .fetch_compressed_batch_into(&digests_c, &mut |_, _| Ok(()))
+            .unwrap()
+    })
+    .await;
+    assert_eq!(first_get, None);
+    assert_eq!(batch_get_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    let (store_d, digests_d) = (store.clone(), digests);
+    let second_get = on_thread(move || {
+        store_d
+            .fetch_compressed_batch_into(&digests_d, &mut |_, _| Ok(()))
+            .unwrap()
+    })
+    .await;
+    assert_eq!(second_get, None);
+    assert_eq!(batch_get_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    drop(server);
+}
+
+#[tokio::test]
+async fn raw_small_object_fast_path_returns_exact_bytes() {
+    let rc = real_controller().await;
+    let out_dir = tempfile::tempdir().unwrap();
+    // Covers empty, 1 byte, typical small source file, exact 64 KiB fast-path
+    // ceiling, and >64 KiB streaming path against the real controller.
+    let samples = vec![
+        ("empty.bin", Vec::new()),
+        ("one.bin", vec![0x42]),
+        ("small.bin", noise(4096, 71)),
+        ("exact_64k.bin", noise(64 * 1024, 72)),
+        ("over_64k.bin", noise(96 * 1024, 73)),
+    ];
+    for (name, content) in samples {
+        let digest = Digest::of_bytes(&content);
+        let store = rc.store.clone();
+        let data = content.clone();
+        on_thread(move || put_bytes(&store, &data).unwrap()).await;
+
+        let target = out_dir.path().join(name);
+        let (store, wanted, path) = (rc.store.clone(), digest.clone(), target.clone());
+        let len = on_thread(move || store.fetch_raw_to_file(&wanted, &path))
+            .await
+            .unwrap();
+        assert_eq!(len, content.len() as u64, "{name}");
+        assert_eq!(std::fs::read(&target).unwrap(), content, "{name}");
+    }
+    rc.handle.shutdown().await;
+}

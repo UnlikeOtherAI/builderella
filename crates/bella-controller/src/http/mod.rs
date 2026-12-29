@@ -28,6 +28,7 @@ use axum::{Json, Router};
 use bella_core::ErrorCode;
 use bella_core::api::API_PREFIX;
 use bella_core::protocol::PROTOCOL_VERSION;
+use bella_store::batch::MAX_BATCH_BODY_BYTES;
 use serde::de::DeserializeOwned;
 use std::str::FromStr;
 
@@ -162,6 +163,14 @@ pub(crate) fn router(app: App) -> Router {
         .route("/enroll", post(identity::enroll))
         .route("/worker/ws", get(worker::upgrade))
         .route("/objects/missing", post(objects::missing).layer(large))
+        .route(
+            "/objects/batch-get",
+            post(objects::batch_download).layer(small),
+        )
+        .route(
+            "/objects/batch-put",
+            post(objects::batch_upload).layer(DefaultBodyLimit::max(MAX_BATCH_BODY_BYTES)),
+        )
         .route(
             "/objects/{digest}",
             put(objects::upload)
