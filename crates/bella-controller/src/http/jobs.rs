@@ -17,7 +17,8 @@ use bella_core::ErrorCode;
 use bella_core::api::{
     ArtifactView, ExplainResponse, FailureEvidence, IDEMPOTENCY_HEADER, JobView, ListJobsQuery,
     ListMessagesQuery, LogPage, LogQuery, Notice, PlacementOption, PlanRequest, PlanResponse,
-    ProjectPolicy, SESSION_HEADER, SubmissionKind, SubmitJobRequest, WaitQuery, WaitResponse,
+    ProjectPolicy, ProjectView, SESSION_HEADER, SubmissionKind, SubmitJobRequest, WaitQuery,
+    WaitResponse,
 };
 use bella_core::ids::{JobId, SessionId};
 use bella_core::job::{
@@ -166,11 +167,11 @@ pub(crate) fn apply_project_policy(
     Ok(())
 }
 
-fn project_policy(app: &App, name: &str) -> ApiResult<ProjectPolicy> {
+fn existing_project(app: &App, name: &str) -> ApiResult<Option<ProjectView>> {
     match app.ledger.project_by_name(name) {
-        Ok(project) => Ok(project.policy),
+        Ok(project) => Ok(Some(project)),
         // The first job creates the project with the default policy.
-        Err(LedgerError::NotFound(_)) => Ok(ProjectPolicy::default()),
+        Err(LedgerError::NotFound(_)) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -207,13 +208,17 @@ pub(crate) async fn submit(
     let thresholds = app.tuning.warnings;
     let (mut view, reason, spec) = app
         .blocking(move |app| {
-            let policy = project_policy(app, &request.project)?;
+            let existing = existing_project(app, &request.project)?;
+            let policy = existing
+                .as_ref()
+                .map(|project| project.policy.clone())
+                .unwrap_or_default();
             apply_project_policy(&mut request.spec, &policy, &request.project)?;
             ensure_complete(app, &request.snapshot_id)?;
             request.spec.compatibility.canonicalize();
             let mut state = fleet_state_for_planning(app, &app.ledger)?;
             resolve_machine_pin(&mut request.spec, &state.machines)?;
-            let project = planned_project(&mut state, &request.project);
+            let project = planned_project(&mut state, existing.as_ref(), &request.project);
             let mut job = planning_job(
                 project.id,
                 request.spec.clone(),
@@ -765,12 +770,28 @@ pub(crate) async fn explain(
 
 fn planned_project(
     state: &mut bella_scheduler::FleetState,
+    existing: Option<&ProjectView>,
     project: &str,
 ) -> bella_scheduler::ProjectState {
-    let known = state
-        .projects
-        .iter()
-        .find(|candidate| candidate.name == project)
+    let known = existing
+        .and_then(|resolved| {
+            state
+                .projects
+                .iter()
+                .find(|candidate| candidate.id == resolved.id)
+        })
+        .or_else(|| {
+            state
+                .projects
+                .iter()
+                .find(|candidate| candidate.name == project)
+        })
+        .or_else(|| {
+            state
+                .projects
+                .iter()
+                .find(|candidate| candidate.name.eq_ignore_ascii_case(project))
+        })
         .cloned();
     match known {
         Some(project) => project,
@@ -829,7 +850,8 @@ pub(crate) async fn plan(
             if let Err(unknown) = resolve_machine_pin(&mut spec, &state.machines) {
                 issues.push(unknown.message().to_string());
             }
-            let project = planned_project(&mut state, &project);
+            let existing = existing_project(app, &project)?;
+            let project = planned_project(&mut state, existing.as_ref(), &project);
             if let Err(denied) = apply_project_policy(&mut spec, &project.policy, &project.name) {
                 issues.push(denied.message().to_string());
             }
