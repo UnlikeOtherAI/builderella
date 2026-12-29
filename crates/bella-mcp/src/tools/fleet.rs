@@ -42,6 +42,7 @@ pub(super) fn output() -> Value {
             "connected": {"type": "boolean"},
             "accepts_builds": {"type": "boolean"},
             "dedicated_to": {"type": "array", "items": {"type": "string"}, "description": "When present, this machine only accepts matching workloads (or jobs explicitly pinned to it)."},
+            "prefer_workloads": {"type": "array", "items": {"type": "string"}, "description": "When present, matching workloads have admission priority on this machine while other compatible jobs may still overflow when idle."},
             "flags": {"type": "array", "items": {"type": "string"}, "description": "Conditions that currently limit the machine, such as draining, on_battery or stale."},
             "cpus": amounts("CPUs"),
             "memory_bytes": amounts("Bytes of memory"),
@@ -174,6 +175,15 @@ fn machine(view: &MachineView) -> (Value, String) {
             .collect();
         entry.insert("dedicated_to".into(), json!(rules));
     }
+    if !view.policy.prefer_workloads.is_empty() {
+        let rules: Vec<String> = view
+            .policy
+            .prefer_workloads
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        entry.insert("prefer_workloads".into(), json!(rules));
+    }
     entry.insert("flags".into(), json!(flags));
     entry.insert(
         "cpus".into(),
@@ -275,10 +285,18 @@ fn machine(view: &MachineView) -> (Value, String) {
         String::new()
     };
 
-    let dedicated = if view.policy.dedicated_to.is_empty() {
-        String::new()
-    } else {
-        format!(" (dedicated to {})", view.policy.dedication_summary())
+    let policy_note = match (
+        view.policy.dedicated_to.is_empty(),
+        view.policy.prefer_workloads.is_empty(),
+    ) {
+        (true, true) => String::new(),
+        (false, true) => format!(" (dedicated to {})", view.policy.dedication_summary()),
+        (true, false) => format!(" (prefers {})", view.policy.preference_summary()),
+        (false, false) => format!(
+            " (dedicated to {}; prefers {})",
+            view.policy.dedication_summary(),
+            view.policy.preference_summary()
+        ),
     };
     let external_note = if view.external_exclusive {
         " [reserved externally: whole machine]".to_string()
@@ -292,7 +310,7 @@ fn machine(view: &MachineView) -> (Value, String) {
         String::new()
     };
     let line = format!(
-        "- {label} [{platform} {}] {}{}, {}{dedicated}{external_note}; cpu free {:.1} of {:.1} ({:.1} reserved){adaptive_note}; memory free {} of {} ({} reserved); enforcement cpu={} memory={} tree={}{}; flags: {}; active attempts: {}",
+        "- {label} [{platform} {}] {}{}, {}{policy_note}{external_note}; cpu free {:.1} of {:.1} ({:.1} reserved){adaptive_note}; memory free {} of {} ({} reserved); enforcement cpu={} memory={} tree={}{}; flags: {}; active attempts: {}",
         name(&view.inventory.os.os_version),
         tag(&view.lifecycle),
         if view.connected {

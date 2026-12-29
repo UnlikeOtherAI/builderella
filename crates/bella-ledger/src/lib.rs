@@ -79,6 +79,7 @@ mod views;
 
 pub use error::LedgerError;
 pub use jobs::JobEvaluationRow;
+pub use machines::PolicyEditOptions;
 pub use records::*;
 pub use rusqlite;
 pub use threads::ThreadMail;

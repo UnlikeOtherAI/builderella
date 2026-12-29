@@ -727,8 +727,23 @@ pub struct MachinePolicyArgs {
     )]
     pub dedicate: Vec<String>,
     /// Remove all dedication rules so the machine accepts any compatible job.
-    #[arg(long)]
+    #[arg(long, alias = "clear-dedicate")]
     pub clear_dedication: bool,
+    /// Soft workload priority: prioritize matching workloads on this machine
+    /// while still allowing other compatible jobs to overflow when idle; repeat
+    /// for several rules (e.g. `platform:macos`, `target:ios`,
+    /// `capability:xcode`, `pool:apple`). Does not accept `pinned`. Replaces
+    /// existing preference rules.
+    #[arg(
+        long = "prefer",
+        alias = "prefer-workload",
+        value_name = "RULE",
+        conflicts_with = "clear_preferences"
+    )]
+    pub prefer: Vec<String>,
+    /// Remove all soft workload preference rules.
+    #[arg(long, alias = "clear-prefer")]
+    pub clear_preferences: bool,
     /// Set the machine's pools; repeat for several. Replaces existing pools.
     #[arg(long = "pool", value_name = "POOL", conflicts_with = "clear_pools")]
     pub pools: Vec<String>,

@@ -15,6 +15,7 @@ use bella_core::api::{
 use bella_core::ids::MachineId;
 use bella_core::machine::{AvailabilityFlag, MachinePolicy};
 use bella_core::protocol::ControllerCommand;
+use bella_ledger::PolicyEditOptions;
 use tracing::info;
 
 /// Current job diagnostics, without reading build logs or changing an attempt.
@@ -106,6 +107,11 @@ fn validate_policy(policy: &MachinePolicy) -> ApiResult<()> {
             )));
         }
     }
+    for rule in &policy.prefer_workloads {
+        if let Err(msg) = rule.validate_preference() {
+            return Err(Failure::bad_request(msg));
+        }
+    }
     Ok(())
 }
 
@@ -123,6 +129,7 @@ pub(crate) async fn update_machine(
     let UpdateMachineRequest {
         change_physical_host,
         change_dedicated_to,
+        change_prefer_workloads,
         name,
         policy,
         drain,
@@ -151,12 +158,15 @@ pub(crate) async fn update_machine(
                 ledger.rename_machine(&machine, name.trim())?;
             }
             let new_policy = match policy {
-                Some(policy) => Some(ledger.update_machine_policy_fields(
+                Some(policy) => Some(ledger.update_machine_policy_with_options(
                     &actor,
                     &machine,
                     &policy,
-                    change_physical_host == Some(true),
-                    change_dedicated_to == Some(true),
+                    PolicyEditOptions {
+                        change_physical_host: change_physical_host == Some(true),
+                        change_dedicated_to: change_dedicated_to == Some(true),
+                        change_prefer_workloads: change_prefer_workloads == Some(true),
+                    },
                 )?),
                 None => None,
             };
@@ -244,6 +254,7 @@ pub(crate) async fn compatibility(
                     connected: m.connected,
                     managed_ceiling: m.managed_ceiling.clone(),
                     dedicated_to: m.policy.dedicated_to.clone(),
+                    prefer_workloads: m.policy.prefer_workloads.clone(),
                 })
                 .collect();
             machines.sort_by(|a, b| a.id.cmp(&b.id));

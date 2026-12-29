@@ -149,6 +149,44 @@ return a machine to general-purpose scheduling. You can also restrict a machine
 to specific projects with `--allow-project <name>` (`--allow-all-projects` to
 undo).
 
+### Soft workload priority (`--prefer`)
+
+When a specialist machine (such as a Mac) should prioritize its native
+workloads whenever any are queued, while still accepting portable overflow when
+idle, use `--prefer` instead of hard `--dedicate`. You can switch from hard
+dedication to soft priority atomically in one command:
+
+```sh
+bella machine policy dictator \
+  --clear-dedication \
+  --prefer platform:macos \
+  --prefer target:ios \
+  --prefer target:macos \
+  --prefer capability:xcode \
+  --prefer capability:ios-simulator \
+  --prefer capability:swift
+```
+
+`--prefer` accepts `platform:<os[-arch]>`, `target:<name>`,
+`capability:<name>`, and `pool:<name>` (it rejects `pinned`). Semantics:
+
+- **Priority at the next admission opportunity, without preemption.** Running
+  overflow jobs finish normally.
+- **No idle lockout.** A preferring machine is only held for preferred work
+  when at least one queued preferred job is actually eligible on that machine
+  (healthy capabilities, no rejection cooldown or timeout avoidance, passes
+  project concurrency and environment limits, and fits the machine's ceiling).
+  If no eligible preferred job needs the machine — or once waiting preferred
+  jobs are placed elsewhere or leave spare capacity — overflow runs
+  immediately in the same scheduling pass.
+- **Documented fairness exception.** Continuous eligible preferred demand on a
+  preferring machine intentionally starves non-preferred portable overflow on
+  that specific host (overflow uses other hosts or waits for preferred demand
+  to drain). Preferred work overrides a portable overflow job's starvation hold
+  on its preferring host.
+
+Use `--clear-preferences` to remove soft workload preferences.
+
 ## Reserving capacity for external workloads
 
 When you need a whole machine or part of a machine's CPU/RAM for workloads

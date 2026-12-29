@@ -863,6 +863,129 @@ async fn dedicated_machine_policy_round_trips_and_filters_plans() {
 }
 
 #[tokio::test]
+async fn prefer_workloads_policy_validates_switches_atomically_and_allows_overflow_plans() {
+    use bella_core::api::{MachineView, PlanRequest, PlanResponse};
+    use bella_core::machine::DedicationRule;
+    use bella_core::platform::{Arch, Os, Platform, PlatformSelector};
+
+    let harness = Harness::start().await;
+    let developer = harness.developer().await;
+    let enrolled = harness.enroll("dictator", 10, 32).await;
+    let machine_path = format!("/machines/{}", enrolled.machine_id);
+    let view = harness.machine(&enrolled.machine_id).await;
+
+    // 1. Start with hard dedication.
+    let mut dedicated_policy = view.policy.clone();
+    dedicated_policy.dedicated_to = vec![DedicationRule::Platform {
+        platform: PlatformSelector::os(Os::Linux),
+    }];
+    let dedicated: MachineView = harness
+        .admin_api()
+        .try_patch(
+            &machine_path,
+            &UpdateMachineRequest {
+                policy: Some(dedicated_policy),
+                change_dedicated_to: Some(true),
+                ..UpdateMachineRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dedicated.policy.dedicated_to.len(), 1);
+
+    // 2. Reject `DedicationRule::PinnedOnly` in `prefer_workloads`.
+    let mut bad_policy = dedicated.policy.clone();
+    bad_policy.prefer_workloads = vec![DedicationRule::PinnedOnly];
+    let err = harness
+        .admin_api()
+        .try_patch::<MachineView>(
+            &machine_path,
+            &UpdateMachineRequest {
+                policy: Some(bad_policy),
+                change_prefer_workloads: Some(true),
+                ..UpdateMachineRequest::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.error.code, ErrorCode::BadRequest);
+
+    // 3. Atomically clear `dedicated_to` and set `prefer_workloads` in ONE PATCH.
+    let mut switch_policy = dedicated.policy.clone();
+    switch_policy.dedicated_to.clear();
+    switch_policy.prefer_workloads = vec![
+        DedicationRule::Platform {
+            platform: PlatformSelector::os(Os::Linux),
+        },
+        DedicationRule::Capability {
+            capability: "Xcode".into(),
+        },
+    ];
+    let switched: MachineView = harness
+        .admin_api()
+        .try_patch(
+            &machine_path,
+            &UpdateMachineRequest {
+                policy: Some(switch_policy),
+                change_dedicated_to: Some(true),
+                change_prefer_workloads: Some(true),
+                ..UpdateMachineRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(switched.policy.revision, dedicated.policy.revision + 1);
+    assert!(switched.policy.dedicated_to.is_empty());
+    assert_eq!(switched.policy.prefer_workloads.len(), 2);
+    assert_eq!(
+        switched.policy.prefer_workloads[1],
+        DedicationRule::Capability {
+            capability: "xcode".into(),
+        }
+    );
+
+    // 4. Legacy / partial PATCH without `change_prefer_workloads` preserves `prefer_workloads`.
+    let mut legacy = switched.policy.clone();
+    legacy.prefer_workloads.clear();
+    legacy.foreground_cpu_percent = 25;
+    let preserved: MachineView = harness
+        .admin_api()
+        .try_patch(
+            &machine_path,
+            &UpdateMachineRequest {
+                policy: Some(legacy),
+                ..UpdateMachineRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(preserved.policy.foreground_cpu_percent, 25);
+    assert_eq!(
+        preserved.policy.prefer_workloads,
+        switched.policy.prefer_workloads
+    );
+
+    // 5. Planning a portable (`hosts = ["any"]`) job treats the preferring machine as feasible.
+    let mut portable = spec();
+    portable.compatibility.build_hosts = vec![PlatformSelector::default()];
+    let plan: PlanResponse = developer
+        .post(
+            "/plan",
+            &PlanRequest {
+                project: "app".into(),
+                spec: portable,
+                origin_platform: Platform {
+                    os: Os::Linux,
+                    arch: Arch::X86_64,
+                },
+            },
+        )
+        .await;
+    assert!(plan.feasible);
+}
+
+#[tokio::test]
 async fn unpin_clears_machine_pins_for_single_job_and_whole_queue() {
     use bella_core::api::{JobView, UnpinJobRequest, UnpinQueueResponse};
     use bella_core::platform::{Os, PlacementChoice, PlatformSelector};

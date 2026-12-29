@@ -222,8 +222,21 @@ fn machine_line(machine: &MachineView) -> String {
     } else {
         String::new()
     };
+    let policy_note = match (
+        machine.policy.dedicated_to.is_empty(),
+        machine.policy.prefer_workloads.is_empty(),
+    ) {
+        (true, true) => String::new(),
+        (false, true) => format!("  dedicated: {}", machine.policy.dedication_summary()),
+        (true, false) => format!("  prefers: {}", machine.policy.preference_summary()),
+        (false, false) => format!(
+            "  dedicated: {}  prefers: {}",
+            machine.policy.dedication_summary(),
+            machine.policy.preference_summary()
+        ),
+    };
     format!(
-        "{:<20} {}  {:<12} {:<10} cpu {}/{}{}  mem {}/{}{memory_cap}{ext_suffix}  {}{}{}",
+        "{:<20} {}  {:<12} {:<10} cpu {}/{}{}  mem {}/{}{memory_cap}{ext_suffix}  {}{}{}{policy_note}",
         machine.name,
         machine.id,
         state,
@@ -450,6 +463,18 @@ fn machine_detail(machine: &MachineView) -> String {
             rules.join(", ")
         ));
     }
+    if !policy.prefer_workloads.is_empty() {
+        let rules: Vec<String> = policy
+            .prefer_workloads
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        lines.push(format!(
+            "  prefers: {} ({})",
+            policy.preference_summary(),
+            rules.join(", ")
+        ));
+    }
     if !policy.pools.is_empty() {
         lines.push(format!("  pools: {}", policy.pools.join(", ")));
     }
@@ -585,6 +610,7 @@ pub fn machine(ctx: &Ctx, command: &MachineCmd) -> CliResult<Exit> {
                 None
             };
             let change_dedicated = args.clear_dedication || !args.dedicate.is_empty();
+            let change_prefer = args.clear_preferences || !args.prefer.is_empty();
             let policy = patched_policy(current.policy, args, allowed_projects)?;
             (
                 id,
@@ -592,6 +618,7 @@ pub fn machine(ctx: &Ctx, command: &MachineCmd) -> CliResult<Exit> {
                     policy: Some(policy),
                     change_physical_host: args.physical_host.as_ref().map(|_| true),
                     change_dedicated_to: change_dedicated.then_some(true),
+                    change_prefer_workloads: change_prefer.then_some(true),
                     ..UpdateMachineRequest::default()
                 },
             )
@@ -678,6 +705,22 @@ fn patched_policy(
             }
         }
         policy.dedicated_to = rules;
+    }
+    if args.clear_preferences {
+        policy.prefer_workloads.clear();
+    } else if !args.prefer.is_empty() {
+        let mut rules = Vec::with_capacity(args.prefer.len());
+        for raw in &args.prefer {
+            let rule: bella_core::machine::DedicationRule = raw
+                .parse()
+                .map_err(|error| CliError::local(format!("--prefer `{raw}`: {error}")))?;
+            rule.validate_preference()
+                .map_err(|error| CliError::local(format!("--prefer `{raw}`: {error}")))?;
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        policy.prefer_workloads = rules;
     }
     if args.clear_pools {
         policy.pools.clear();

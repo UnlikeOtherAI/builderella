@@ -915,6 +915,7 @@ pub(crate) fn queued_snapshots_in_tx(
                 (j.dependency_warnings <> '[]') AS has_dependency_warnings
          FROM jobs j
          WHERE j.phase = 'queued'
+           AND NOT EXISTS (SELECT 1 FROM build_inputs b WHERE b.consumer = j.id AND b.resolved = 0)
          ORDER BY j.seq LIMIT ?1",
         params![i64::from(limit.max(1))],
         |row| {
