@@ -6,8 +6,9 @@ use bella_core::machine::{ExecutorInfo, Inventory, OsInfo};
 use bella_core::platform::{Capability, CapabilityState, IsolationLevel};
 use bella_core::resources::EnforcementReport;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 const COMMISSIONING_FILE: &str = "commissioning.json";
 const INVENTORY_FILE: &str = "inventory.json";
@@ -16,25 +17,49 @@ const INVENTORY_FILE: &str = "inventory.json";
 /// timeouts under heavy build load (for example Xcode or Docker probes) from
 /// flapping and stalling the queue.
 pub(crate) const CAPABILITY_DEMOTE_THRESHOLD: u32 = 3;
+/// Steady-state interval between periodic capability refreshes.
+pub(crate) const NORMAL_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// Fast confirmation interval when a previously healthy capability fails a probe.
+pub(crate) const SUSPECT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// Bounded exponential recovery backoff while any capability is `Unhealthy`,
+/// so transiently timed-out or restarting tools recover quickly without polling
+/// permanently broken tools every minute forever.
+const UNHEALTHY_RECOVERY_INTERVALS: &[Duration] = &[
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(240),
+    NORMAL_REFRESH_INTERVAL,
+];
 
 /// Hysteresis filter for periodic capability refreshes: recovery to `Installed`
-/// publishes immediately, while demotion from `Installed` requires
-/// [`CAPABILITY_DEMOTE_THRESHOLD`] consecutive non-installed observations.
+/// publishes immediately, demotion from `Installed` requires
+/// [`CAPABILITY_DEMOTE_THRESHOLD`] consecutive non-installed observations, and
+/// `Unhealthy` capabilities use bounded exponential recovery backoff.
 #[derive(Default)]
 pub(crate) struct CapabilityHysteresis {
     failure_streaks: BTreeMap<String, u32>,
+    unhealthy_set: BTreeSet<String>,
+    unhealthy_probes: usize,
 }
 
 impl CapabilityHysteresis {
+    /// Initial sleep duration before the first periodic refresh. Starts on the
+    /// fast recovery cadence when startup already observed an `Unhealthy`
+    /// capability (for example a service still booting).
+    pub(crate) fn initial_interval(&mut self, capabilities: &[Capability]) -> Duration {
+        self.recovery_interval(capabilities, false)
+    }
+
     /// Reconcile freshly probed `observed` capabilities against `previous`.
-    /// Returns `(effective_capabilities, any_suspect)` where `any_suspect` is
-    /// true when at least one previously healthy capability failed a probe and
-    /// is awaiting confirmation on a faster retry cadence.
+    /// Returns `(effective_capabilities, next_interval)` where `next_interval`
+    /// is 60 s while a previously healthy capability is awaiting demotion
+    /// confirmation, bounded exponential backoff (`60s -> 120s -> 240s -> 600s`)
+    /// while any capability is `Unhealthy`, and 10 min otherwise.
     pub(crate) fn reconcile(
         &mut self,
         previous: &[Capability],
         observed: Vec<Capability>,
-    ) -> (Vec<Capability>, bool) {
+    ) -> (Vec<Capability>, Duration) {
         let mut by_name: BTreeMap<String, Capability> = observed
             .into_iter()
             .map(|cap| (cap.name.clone(), cap))
@@ -89,7 +114,40 @@ impl CapabilityHysteresis {
                 self.failure_streaks.remove(name);
             }
         }
-        (by_name.into_values().collect(), any_suspect)
+        let effective: Vec<Capability> = by_name.into_values().collect();
+        let next_interval = self.recovery_interval(&effective, any_suspect);
+        (effective, next_interval)
+    }
+
+    fn recovery_interval(&mut self, effective: &[Capability], any_suspect: bool) -> Duration {
+        let current_unhealthy: BTreeSet<String> = effective
+            .iter()
+            .filter(|cap| cap.state == CapabilityState::Unhealthy)
+            .map(|cap| cap.name.clone())
+            .collect();
+        if current_unhealthy.is_empty() {
+            self.unhealthy_set.clear();
+            self.unhealthy_probes = 0;
+            return if any_suspect {
+                SUSPECT_REFRESH_INTERVAL
+            } else {
+                NORMAL_REFRESH_INTERVAL
+            };
+        }
+        if current_unhealthy != self.unhealthy_set {
+            self.unhealthy_set = current_unhealthy;
+            self.unhealthy_probes = 0;
+        }
+        let idx = self
+            .unhealthy_probes
+            .min(UNHEALTHY_RECOVERY_INTERVALS.len() - 1);
+        let interval = UNHEALTHY_RECOVERY_INTERVALS[idx];
+        self.unhealthy_probes = self.unhealthy_probes.saturating_add(1);
+        if any_suspect {
+            interval.min(SUSPECT_REFRESH_INTERVAL)
+        } else {
+            interval
+        }
     }
 }
 
@@ -357,29 +415,58 @@ mod tests {
             state: CapabilityState::Unhealthy,
             attributes: Default::default(),
         };
+        let npm_bad = Capability {
+            name: "npm".into(),
+            version: None,
+            state: CapabilityState::Unhealthy,
+            attributes: Default::default(),
+        };
         let mut h = CapabilityHysteresis::default();
-        // Failure 1 and 2 preserve Installed and request fast retry.
-        let (eff1, suspect1) =
-            h.reconcile(std::slice::from_ref(&xcode_ok), vec![xcode_bad.clone()]);
+        assert_eq!(
+            h.initial_interval(std::slice::from_ref(&xcode_ok)),
+            NORMAL_REFRESH_INTERVAL
+        );
+        // Failure 1 and 2 preserve Installed and request fast 60s confirmation.
+        let (eff1, next1) = h.reconcile(std::slice::from_ref(&xcode_ok), vec![xcode_bad.clone()]);
         assert_eq!(eff1, vec![xcode_ok.clone()]);
-        assert!(suspect1);
-        let (eff2, suspect2) = h.reconcile(&eff1, vec![xcode_bad.clone()]);
+        assert_eq!(next1, SUSPECT_REFRESH_INTERVAL);
+        let (eff2, next2) = h.reconcile(&eff1, vec![xcode_bad.clone()]);
         assert_eq!(eff2, vec![xcode_ok.clone()]);
-        assert!(suspect2);
+        assert_eq!(next2, SUSPECT_REFRESH_INTERVAL);
         // Recovery before threshold resets the streak immediately.
-        let (eff_rec, suspect_rec) = h.reconcile(&eff2, vec![xcode_ok.clone()]);
+        let (eff_rec, next_rec) = h.reconcile(&eff2, vec![xcode_ok.clone()]);
         assert_eq!(eff_rec, vec![xcode_ok.clone()]);
-        assert!(!suspect_rec);
-        // Three consecutive failures demote cleanly.
-        let (e1, _) = h.reconcile(&eff_rec, vec![xcode_bad.clone()]);
-        let (e2, _) = h.reconcile(&e1, vec![xcode_bad.clone()]);
-        let (e3, s3) = h.reconcile(&e2, vec![xcode_bad.clone()]);
+        assert_eq!(next_rec, NORMAL_REFRESH_INTERVAL);
+        // Three consecutive failures demote cleanly and enter bounded recovery backoff.
+        let (e1, n1) = h.reconcile(&eff_rec, vec![xcode_bad.clone()]);
+        let (e2, n2) = h.reconcile(&e1, vec![xcode_bad.clone()]);
+        let (e3, n3) = h.reconcile(&e2, vec![xcode_bad.clone()]);
+        assert_eq!(n1, SUSPECT_REFRESH_INTERVAL);
+        assert_eq!(n2, SUSPECT_REFRESH_INTERVAL);
         assert_eq!(e3, vec![xcode_bad.clone()]);
-        assert!(!s3);
-        // Recovery from Unhealthy -> Installed publishes on the very first probe.
-        let (e4, s4) = h.reconcile(&e3, vec![xcode_ok.clone()]);
-        assert_eq!(e4, vec![xcode_ok]);
-        assert!(!s4);
+        assert_eq!(n3, Duration::from_secs(60));
+        // Continued Unhealthy backs off 120s -> 240s -> 600s -> 600s.
+        let (e4, n4) = h.reconcile(&e3, vec![xcode_bad.clone()]);
+        assert_eq!(n4, Duration::from_secs(120));
+        let (e5, n5) = h.reconcile(&e4, vec![xcode_bad.clone()]);
+        assert_eq!(n5, Duration::from_secs(240));
+        let (e6, n6) = h.reconcile(&e5, vec![xcode_bad.clone()]);
+        assert_eq!(n6, NORMAL_REFRESH_INTERVAL);
+        let (e7, n7) = h.reconcile(&e6, vec![xcode_bad.clone()]);
+        assert_eq!(n7, NORMAL_REFRESH_INTERVAL);
+        // A newly unhealthy capability resets the recovery backoff to 60s.
+        let (e8, n8) = h.reconcile(&e7, vec![xcode_bad.clone(), npm_bad]);
+        assert_eq!(n8, Duration::from_secs(60));
+        // Recovery from Unhealthy -> Installed publishes immediately and restores 10m cadence.
+        let (e9, n9) = h.reconcile(&e8, vec![xcode_ok.clone()]);
+        assert_eq!(e9, vec![xcode_ok]);
+        assert_eq!(n9, NORMAL_REFRESH_INTERVAL);
+        // Startup with an Unhealthy capability also begins on the 60s recovery cadence.
+        let mut h_boot = CapabilityHysteresis::default();
+        assert_eq!(
+            h_boot.initial_interval(std::slice::from_ref(&xcode_bad)),
+            Duration::from_secs(60)
+        );
     }
 
     #[test]
