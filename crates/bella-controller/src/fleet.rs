@@ -92,6 +92,7 @@ fn machine_state(
     now: UnixMillis,
     adaptive: &crate::adaptive::AdaptiveTracker,
     status: MachineStatus,
+    apply_cooldowns: bool,
 ) -> MachineState {
     let conn = shared.hub.ready(&status.view.id);
     let view = status.view;
@@ -109,6 +110,7 @@ fn machine_state(
         }
     }
     let external_reservation_summary = reservation_summary(&view.external_reservations);
+    let in_cooldown = apply_cooldowns && shared.is_machine_in_capacity_cooldown(&view.id, now);
     MachineState {
         platform: view.inventory.os.platform,
         os_version: view.inventory.os.os_version.clone(),
@@ -121,7 +123,7 @@ fn machine_state(
         staying,
         held_attempts: u32::try_from(view.attempts.len()).unwrap_or(u32::MAX),
         connected: view.connected && conn.is_some(),
-        admitting: status.admitting,
+        admitting: status.admitting && !in_cooldown,
         flags: view.flags,
         // Age since the controller last heard from the machine, on the
         // controller's clock: the two machines' clocks are never compared.
@@ -215,12 +217,13 @@ fn build_fleet_state(
         })
         .collect();
 
+    let apply_cooldowns = queue_limit.is_some();
     let machines = {
         let adaptive = lock(&shared.adaptive);
         snapshot
             .machines
             .into_iter()
-            .map(|status| machine_state(shared, now, &adaptive, status))
+            .map(|status| machine_state(shared, now, &adaptive, status, apply_cooldowns))
             .collect()
     };
 

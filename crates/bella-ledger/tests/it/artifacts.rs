@@ -196,3 +196,72 @@ fn live_digests_cover_unfinished_snapshots_and_retained_artifacts() {
             .is_empty()
     );
 }
+
+#[test]
+fn maintenance_prunes_expired_artifacts_and_clears_result_cache_key() {
+    use bella_ledger::RetentionPolicy;
+    use std::time::Duration;
+
+    let f = fixture();
+    let machine = f.machine("builder");
+    let job = f.submit("app");
+    let attempt = f.start(&job, &machine);
+    let digest = Digest::of_bytes(b"big-build-output");
+    f.events(
+        &attempt,
+        1,
+        vec![
+            published(
+                "dist/app.tar.zst",
+                ArtifactKind::Artifact,
+                b"big-build-output",
+            ),
+            exited(Outcome::Succeeded),
+            released(),
+        ],
+    );
+    assert!(f.ledger.live_digests().unwrap().artifacts.contains(&digest));
+
+    // Within retention: artifacts stay live.
+    f.clock.advance(Duration::from_secs(6 * 86_400));
+    let early = f.ledger.maintenance(RetentionPolicy::default()).unwrap();
+    assert_eq!(early.artifacts_pruned, 0);
+    assert!(f.ledger.live_digests().unwrap().artifacts.contains(&digest));
+
+    // Past the 7-day retention window: artifacts are pruned and unreferenced.
+    f.clock.advance(Duration::from_secs(2 * 86_400));
+    let pruned = f.ledger.maintenance(RetentionPolicy::default()).unwrap();
+    assert_eq!(pruned.artifacts_pruned, 1);
+    assert!(!f.ledger.live_digests().unwrap().artifacts.contains(&digest));
+    assert!(f.ledger.job_artifacts(&job).unwrap().is_empty());
+}
+
+#[test]
+fn rejected_offer_exposes_release_reason_and_rejection_detail() {
+    use bella_core::job::QueueReasonCode;
+    use bella_core::protocol::OfferDecision;
+
+    let f = fixture();
+    let machine = f.machine("builder");
+    let job = f.submit("app");
+    let offer = f.offer(&job, &machine);
+    f.ledger
+        .record_offer_reply(
+            &offer,
+            &OfferDecision::Rejected {
+                code: QueueReasonCode::ForegroundProtection,
+                message: "only 6.2 GiB of available memory remains".into(),
+            },
+        )
+        .unwrap();
+
+    let view = f.ledger.job(&job).unwrap();
+    assert_eq!(view.attempts.len(), 1);
+    assert_eq!(view.attempts[0].release_reason.as_deref(), Some("rejected"));
+    assert_eq!(
+        view.attempts[0].rejection_detail.as_deref(),
+        Some(
+            "the machine rejected the offer (foreground_protection): only 6.2 GiB of available memory remains"
+        )
+    );
+}

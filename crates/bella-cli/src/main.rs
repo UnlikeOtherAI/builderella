@@ -42,13 +42,18 @@ fn main() -> ExitCode {
         }
     }
     let cli = Cli::parse();
-    let daemon = matches!(
-        cli.command,
-        Command::Controller(ControllerCmd::Run(_))
-            | Command::Worker(WorkerCmd::Run(_))
-            | Command::Advisor(AdvisorCmd::Run(_))
+    let service_prefix = match &cli.command {
+        Command::Controller(ControllerCmd::Run(_)) => Some("bella-controller"),
+        Command::Worker(WorkerCmd::Run(_)) => Some("bella-worker"),
+        Command::Advisor(AdvisorCmd::Run(_)) => Some("bella-advisor"),
+        _ => None,
+    };
+    let daemon = service_prefix.is_some();
+    logging::init(
+        cli.verbose,
+        if daemon { "info" } else { "warn" },
+        service_prefix,
     );
-    logging::init(cli.verbose, if daemon { "info" } else { "warn" });
     if daemon {
         raise_open_file_limit();
     }

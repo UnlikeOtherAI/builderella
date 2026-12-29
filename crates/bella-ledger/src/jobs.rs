@@ -362,7 +362,8 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
         let mut stmt = c.conn.prepare_cached(
             "SELECT a.job_id, a.id, a.generation, a.machine_id, m.name, a.phase, a.outcome,
                     a.cleanup, a.uncertain, a.start_committed_at, a.reserved, a.usage,
-                    a.offered_at, a.started_at, a.exited_at, a.released_at, a.quarantine_reason
+                    a.offered_at, a.started_at, a.exited_at, a.released_at, a.quarantine_reason,
+                    a.release_reason, a.rejection_detail
              FROM attempts a JOIN machines m ON m.id = a.machine_id
              WHERE a.job_id IN (SELECT value FROM json_each(?1))
              ORDER BY a.job_id, a.generation",
@@ -374,6 +375,8 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
                 continue;
             };
             let q_reason: Option<String> = row.get(16)?;
+            let release_reason: Option<String> = row.get(17)?;
+            let rejection_detail: Option<String> = row.get(18)?;
             let attempt_view = AttemptView {
                 id: id(row, 1)?,
                 generation: uint32(row, 2)?,
@@ -391,6 +394,8 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
                 exited_at: opt_time(row, 14)?,
                 released_at: opt_time(row, 15)?,
                 quarantine_reason: q_reason,
+                release_reason,
+                rejection_detail,
                 steps: Vec::new(),
             };
             let is_q = (attempt_view.cleanup == CleanupState::Quarantined

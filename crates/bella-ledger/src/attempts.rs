@@ -192,11 +192,16 @@ pub(crate) fn release(
         attempt.phase,
         JobPhase::Finished,
     )?;
+    let rejection_detail = how
+        .queue_reason
+        .as_ref()
+        .map(|reason| reason.message.as_str());
     let changed = exec(
         c.conn,
         "UPDATE attempts SET held = 0, released_at = ?1, release_reason = ?2, release_proof = ?3,
-                phase = 'finished', cleanup = 'released', uncertain = 0, outcome = ?4
-         WHERE id = ?5 AND held = 1",
+                phase = 'finished', cleanup = 'released', uncertain = 0, outcome = ?4,
+                rejection_detail = COALESCE(?5, rejection_detail)
+         WHERE id = ?6 AND held = 1",
         params![
             ms(c.now),
             reason,
@@ -208,6 +213,7 @@ pub(crate) fn release(
                 Some(outcome) => Some(to_json(outcome)?),
                 None => None,
             },
+            rejection_detail,
             attempt.id.as_str()
         ],
     )?;

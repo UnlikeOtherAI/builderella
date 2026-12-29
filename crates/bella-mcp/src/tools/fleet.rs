@@ -150,6 +150,9 @@ fn machine(view: &MachineView) -> (Value, String) {
     let flags: Vec<String> = view.flags.iter().take(MAX_FLAGS).map(tag).collect();
     let enforcement = &view.enforcement;
 
+    let accepts_builds =
+        view.lifecycle == bella_core::machine::MachineLifecycle::Ready && view.policy.accept_builds;
+
     let mut entry = Map::new();
     entry.insert("name".into(), json!(label));
     entry.insert("id".into(), json!(view.id.as_str()));
@@ -161,7 +164,7 @@ fn machine(view: &MachineView) -> (Value, String) {
     entry.insert("profile".into(), json!(tag(&view.policy.profile)));
     entry.insert("lifecycle".into(), json!(tag(&view.lifecycle)));
     entry.insert("connected".into(), json!(view.connected));
-    entry.insert("accepts_builds".into(), json!(view.policy.accept_builds));
+    entry.insert("accepts_builds".into(), json!(accepts_builds));
     if !view.policy.dedicated_to.is_empty() {
         let rules: Vec<String> = view
             .policy
@@ -297,7 +300,7 @@ fn machine(view: &MachineView) -> (Value, String) {
         } else {
             ", NOT connected"
         },
-        if view.policy.accept_builds {
+        if accepts_builds {
             "accepts builds"
         } else {
             "does not accept builds"
@@ -492,5 +495,72 @@ mod report_tests {
             format!("worker-{REPORT_PAGE}")
         );
         assert!(last.structured.get("next_offset").is_none());
+    }
+
+    #[test]
+    fn retired_machines_never_report_accepts_builds() {
+        use bella_core::MachineId;
+        use bella_core::machine::{
+            Hardware, Inventory, LocalControl, MachineLifecycle, MachinePolicy, MachineProfile,
+            OsInfo,
+        };
+        use bella_core::platform::Platform;
+        use bella_core::resources::{Enforcement, EnforcementReport, ResourceVector};
+
+        let mut policy = MachinePolicy::defaults_for(MachineProfile::DedicatedBuilder);
+        policy.accept_builds = true;
+        let view = MachineView {
+            id: MachineId::derive(b"retired-machine"),
+            name: "old-linux".into(),
+            lifecycle: MachineLifecycle::Retired,
+            connected: false,
+            flags: Vec::new(),
+            policy,
+            inventory: Inventory {
+                revision: 1,
+                hardware: Hardware {
+                    logical_cpus: 8,
+                    physical_cpus: Some(4),
+                    cpu_model: "test".into(),
+                    memory_bytes: 16 << 30,
+                    disks: Vec::new(),
+                    gpus: Vec::new(),
+                },
+                os: OsInfo {
+                    platform: "linux-x86_64".parse::<Platform>().unwrap(),
+                    os_version: "Ubuntu".into(),
+                    kernel: String::new(),
+                    hostname: "old-linux".into(),
+                },
+                capabilities: Vec::new(),
+                executors: Vec::new(),
+                worker_version: "0.1.0".into(),
+            },
+            enforcement: EnforcementReport {
+                cpu: Enforcement::Hard,
+                memory: Enforcement::Hard,
+                process_tree: Enforcement::Hard,
+                process_count: Enforcement::None,
+                disk: Enforcement::None,
+                verified: true,
+                notes: Vec::new(),
+            },
+            managed_ceiling: ResourceVector::new(8000, 16 << 30, 0),
+            effective_budget: None,
+            reserved: ResourceVector::ZERO,
+            telemetry: None,
+            local_control: LocalControl::default(),
+            last_seen_at: None,
+            attempts: Vec::new(),
+            adaptive: None,
+            external_reservations: Vec::new(),
+            external_reserved: ResourceVector::ZERO,
+            external_exclusive: false,
+        };
+
+        let (entry, line) = machine(&view);
+        assert_eq!(entry["accepts_builds"], json!(false));
+        assert!(line.contains("does not accept builds"), "{line}");
+        assert!(!line.contains("accepts builds"), "{line}");
     }
 }

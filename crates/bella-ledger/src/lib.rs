@@ -593,6 +593,7 @@ impl Ledger {
         let events_before = cutoff(retention.events);
         let logs_before = cutoff(retention.finished_logs);
         let failures_before = cutoff(retention.failures);
+        let artifacts_before = cutoff(retention.artifacts);
 
         let log_dir = self.log_dir.clone();
         let mut removed_attempts: Vec<String> = Vec::new();
@@ -607,14 +608,15 @@ impl Ledger {
             )? as u64;
 
             // Keep the newest event row so `MAX(seq)` never regresses, and cap
-            // each maintenance pass so retention catch-up cannot spike the WAL.
+            // each maintenance pass so retention catch-up cannot spike the WAL
+            // or stall heartbeats.
             report.events_pruned = db::exec(
                 c.conn,
                 "DELETE FROM events
                  WHERE seq IN (
                      SELECT seq FROM events
                      WHERE at < ?1 AND seq < COALESCE((SELECT MAX(seq) FROM events), 0)
-                     LIMIT 50000
+                     LIMIT 10000
                  )",
                 rusqlite::params![events_before],
             )? as u64;
@@ -625,7 +627,7 @@ impl Ledger {
                 "SELECT f.job_id FROM job_failures f
                  WHERE f.finished_at < ?1
                    AND NOT EXISTS (SELECT 1 FROM failure_notes n WHERE n.job_id = f.job_id)
-                 LIMIT 1000",
+                 LIMIT 500",
                 rusqlite::params![failures_before],
                 |r| db::text(r, 0),
             )?;
@@ -645,7 +647,8 @@ impl Ledger {
                 )? as u64;
             }
 
-            // Prune log chunks and streams for old finished attempts. Include
+            // Prune log chunks and streams for old finished attempts in small
+            // bounded batches so write transactions stay short. Include
             // `job_id` in the `log_chunks` DELETE predicate so SQLite seeks
             // `log_chunks_by_job_len(job_id, ...)` instead of full-scanning
             // millions of rows under the writer lock.
@@ -656,7 +659,7 @@ impl Ledger {
                  WHERE j.phase = 'finished' AND j.updated_at < ?1
                    AND a.held = 0
                    AND EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = a.id)
-                 LIMIT 500",
+                 LIMIT 100",
                 rusqlite::params![logs_before],
                 |r| Ok((db::text(r, 0)?, db::text(r, 1)?)),
             )?;
@@ -684,6 +687,45 @@ impl Ledger {
                 )?;
                 removed_attempts = attempt_ids;
             }
+
+            // Prune expired artifacts of finished, released jobs that no
+            // unresolved distributed build consumer still depends on, and clear
+            // `result_cache_key` on those jobs so cached result reuse never
+            // points at an expired artifact.
+            let old_artifact_jobs = db::all_rows(
+                c.conn,
+                "SELECT DISTINCT a.job_id FROM artifacts a
+                 JOIN jobs j ON j.id = a.job_id
+                 WHERE a.created_at < ?1
+                   AND j.phase = 'finished'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM attempts att
+                       WHERE att.job_id = j.id AND att.held = 1
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM build_inputs bi
+                       WHERE bi.producer = j.id AND bi.resolved = 0
+                   )
+                 LIMIT 250",
+                rusqlite::params![artifacts_before],
+                |r| db::text(r, 0),
+            )?;
+            if !old_artifact_jobs.is_empty() {
+                let jobs_json = db::to_json(&old_artifact_jobs)?;
+                db::exec(
+                    c.conn,
+                    "UPDATE jobs SET result_cache_key = NULL
+                     WHERE id IN (SELECT value FROM json_each(?1))
+                       AND result_cache_key IS NOT NULL",
+                    rusqlite::params![&jobs_json],
+                )?;
+                report.artifacts_pruned = db::exec(
+                    c.conn,
+                    "DELETE FROM artifacts
+                     WHERE job_id IN (SELECT value FROM json_each(?1))",
+                    rusqlite::params![&jobs_json],
+                )? as u64;
+            }
             Ok(())
         })?;
 
@@ -707,7 +749,12 @@ impl Ledger {
         // Reclaim freed pages incrementally and refresh planner statistics.
         {
             let state = self.lock_writer();
-            let _ = state.conn.pragma_update(None, "incremental_vacuum", 512i64);
+            let pages = if report.total_pruned() > 0 {
+                2048i64
+            } else {
+                512i64
+            };
+            let _ = state.conn.pragma_update(None, "incremental_vacuum", pages);
             let _ = state.conn.pragma_update(None, "optimize", "0x10002");
         }
         Ok(report)
@@ -721,15 +768,17 @@ pub struct RetentionPolicy {
     pub events: Duration,
     pub finished_logs: Duration,
     pub failures: Duration,
+    pub artifacts: Duration,
 }
 
 impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
             pairing_codes: Duration::from_secs(24 * 3600),
-            events: Duration::from_secs(14 * 24 * 3600),
-            finished_logs: Duration::from_secs(30 * 24 * 3600),
-            failures: Duration::from_secs(30 * 24 * 3600),
+            events: Duration::from_secs(7 * 24 * 3600),
+            finished_logs: Duration::from_secs(7 * 24 * 3600),
+            failures: Duration::from_secs(14 * 24 * 3600),
+            artifacts: Duration::from_secs(7 * 24 * 3600),
         }
     }
 }
@@ -741,6 +790,18 @@ pub struct MaintenanceReport {
     pub events_pruned: u64,
     pub failures_pruned: u64,
     pub log_chunks_pruned: u64,
+    pub artifacts_pruned: u64,
+}
+
+impl MaintenanceReport {
+    /// Total rows removed across all tables in one maintenance pass.
+    pub fn total_pruned(&self) -> u64 {
+        self.pairing_codes_pruned
+            + self.events_pruned
+            + self.failures_pruned
+            + self.log_chunks_pruned
+            + self.artifacts_pruned
+    }
 }
 
 /// Summary of space reclaimed by [`Ledger::compact_file`].

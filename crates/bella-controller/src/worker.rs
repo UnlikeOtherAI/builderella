@@ -233,6 +233,7 @@ async fn session(app: App, socket: WebSocket, machine: MachineId, peer: SocketAd
 
     // Record the closure only if no newer connection has taken over.
     if app.hub.remove(&conn) {
+        app.clear_machine_capacity_rejection(&machine);
         let generation = conn.connection_generation;
         let id = machine.clone();
         match app
@@ -295,6 +296,7 @@ async fn handshake(app: &App, conn: &Arc<Conn>, hello: Hello) -> Result<Session,
     );
     lock(&app.out_of_contact).remove(&machine);
     lock(&app.adaptive).reset_connection(&machine);
+    app.clear_machine_capacity_rejection(&machine);
     for verdict in &verdicts {
         info!(
             attempt_id = %verdict.attempt.attempt_id,
@@ -706,6 +708,7 @@ impl Session {
         };
         let dispatch_state_changed = self.last_dispatch_state.as_ref() != Some(&dispatch_state);
         self.last_dispatch_state = Some(dispatch_state);
+        let cooldown_cleared = self.app.clear_machine_capacity_rejection(&machine);
         let was_out_of_contact = lock(&self.app.out_of_contact).contains(&machine);
         let recorded = self
             .app
@@ -746,7 +749,7 @@ impl Session {
                 }
                 if outcome.events_emitted || was_out_of_contact {
                     self.app.changed();
-                } else if adaptive_changed || dispatch_state_changed {
+                } else if adaptive_changed || dispatch_state_changed || cooldown_cleared {
                     self.app.kick_dispatch();
                 }
                 Flow::Continue
@@ -851,12 +854,19 @@ impl Session {
         // A refusal keeps the job off this machine before the requeue
         // commits; noted afterwards, a dispatch pass in between could offer
         // the job straight back to the machine that just declined it.
-        if !accepted {
-            self.app.note_rejection(
-                &job_id,
-                self.machine(),
-                bella_scheduler::OfferSetback::Declined,
-            );
+        match &decision {
+            OfferDecision::Accepted => {
+                self.app.clear_machine_capacity_rejection(self.machine());
+            }
+            OfferDecision::Rejected { code, .. } => {
+                self.app.note_rejection(
+                    &job_id,
+                    self.machine(),
+                    bella_scheduler::OfferSetback::Declined,
+                );
+                self.app
+                    .note_machine_capacity_rejection(self.machine(), *code);
+            }
         }
         let recorded = self
             .app

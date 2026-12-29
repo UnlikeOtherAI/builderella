@@ -323,6 +323,14 @@ pub struct AttemptView {
     /// attempt is or was quarantined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantine_reason: Option<String>,
+    /// How the attempt's reservation was released (`proof`, `rejected`,
+    /// `expired`, `revoked`, `cancelled`, `forgotten`, `reboot`, `operator`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_reason: Option<String>,
+    /// Why an unstarted offer was declined, expired, revoked or dropped before
+    /// execution began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_detail: Option<String>,
     #[serde(default)]
     pub steps: Vec<StepView>,
 }

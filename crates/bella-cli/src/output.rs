@@ -260,6 +260,9 @@ pub fn job_detail(job: &JobView) -> String {
             }
         }
         lines.push(line);
+        if let Some(detail) = &attempt.rejection_detail {
+            lines.push(format!("  rejected: {detail}"));
+        }
         if let Some(reason) = &attempt.quarantine_reason {
             lines.push(format!("  quarantined: {reason}"));
         }
@@ -399,6 +402,8 @@ mod tests {
             started_at: Some(UnixMillis(1)),
             exited_at: None,
             released_at: None,
+            release_reason: None,
+            rejection_detail: None,
             quarantine_reason: None,
             steps: Vec::new(),
         });

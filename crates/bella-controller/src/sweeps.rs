@@ -136,40 +136,74 @@ async fn compare_each(app: &App, due: Vec<NoteComparison>) -> Result<(), Failure
     .await
 }
 
+/// Bounded maintenance passes run per GC cycle so a huge backlog catches up
+/// without ever holding the SQLite writer lock for long stretches.
+const MAX_MAINTENANCE_PASSES: usize = 40;
+const MAINTENANCE_YIELD: Duration = Duration::from_millis(25);
+const INITIAL_GC_DELAY: Duration = Duration::from_secs(30);
+
+async fn run_maintenance_catchup(app: &App) {
+    let mut pairing_codes = 0u64;
+    let mut events = 0u64;
+    let mut failures = 0u64;
+    let mut log_chunks = 0u64;
+    let mut artifacts = 0u64;
+    let mut passes = 0usize;
+
+    for _ in 0..MAX_MAINTENANCE_PASSES {
+        if app.shutdown.is_cancelled() {
+            break;
+        }
+        match app
+            .db(|ledger| ledger.maintenance(RetentionPolicy::default()))
+            .await
+        {
+            Ok(report) => {
+                let pruned = report.total_pruned();
+                if pruned == 0 {
+                    break;
+                }
+                passes += 1;
+                pairing_codes += report.pairing_codes_pruned;
+                events += report.events_pruned;
+                failures += report.failures_pruned;
+                log_chunks += report.log_chunks_pruned;
+                artifacts += report.artifacts_pruned;
+                tokio::time::sleep(MAINTENANCE_YIELD).await;
+            }
+            Err(error) => {
+                warn!(%error, passes, "ledger maintenance failed");
+                break;
+            }
+        }
+    }
+
+    if passes > 0 {
+        info!(
+            passes,
+            pairing_codes, events, failures, log_chunks, artifacts, "ledger maintenance finished"
+        );
+    }
+}
+
 /// Garbage collection, on its own task because a pass over a large store
-/// takes a while.
+/// takes a while. Maintenance runs first so newly expired artifacts and
+/// snapshots become unreferenced and are reclaimed in the same cycle.
 pub(crate) async fn run_gc(app: App) {
     let period = app.tuning.gc_interval.max(Duration::from_millis(1));
-    let mut due = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let first = period.min(INITIAL_GC_DELAY);
+    let mut due = tokio::time::interval_at(tokio::time::Instant::now() + first, period);
     due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             () = app.shutdown.cancelled() => return,
             _ = due.tick() => {
+                run_maintenance_catchup(&app).await;
+                if app.shutdown.is_cancelled() {
+                    return;
+                }
                 if let Err(failure) = collect_garbage(&app).await {
                     warn!(?failure, "object garbage collection failed");
-                }
-                match app
-                    .db(|ledger| ledger.maintenance(RetentionPolicy::default()))
-                    .await
-                {
-                    Ok(report)
-                        if report.pairing_codes_pruned
-                            + report.events_pruned
-                            + report.failures_pruned
-                            + report.log_chunks_pruned
-                            > 0 =>
-                    {
-                        info!(
-                            pairing_codes = report.pairing_codes_pruned,
-                            events = report.events_pruned,
-                            failures = report.failures_pruned,
-                            log_chunks = report.log_chunks_pruned,
-                            "ledger maintenance finished"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => warn!(%error, "ledger maintenance failed"),
                 }
             }
         }
@@ -300,7 +334,10 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
                     .get(&view.id)
                     .map_or(recorded, |&frame| recorded.max(frame));
                 // Machines get a full window to come back after a
-                // controller restart before they are flagged.
+                // controller restart before they are flagged. Never penalize
+                // adaptive load caps for workers that have not yet reconnected
+                // after a controller restart (`seen <= started_at`).
+                let heard_since_start = seen > started_at;
                 let silent = now.since(seen.max(started_at));
                 let stale = silent >= stale_after;
                 let unreachable = silent >= unreachable_after;
@@ -315,7 +352,7 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
                 if stale && !flagged_stale {
                     changed |= ledger.set_machine_condition(&view.id, AvailabilityFlag::Stale, true)?;
                     warn!(machine_id = %view.id, silent_ms = silent.as_millis() as u64, "machine is stale: no new offers");
-                    if view.has_held_attempts {
+                    if view.has_held_attempts && heard_since_start {
                         let reason = format!(
                             "heartbeat went stale ({}ms silent) while running work",
                             silent.as_millis() as u64
@@ -339,7 +376,7 @@ async fn liveness(app: &App) -> Result<(), LedgerError> {
                         has_held_attempts = view.has_held_attempts,
                         "machine is unreachable: its reservations stay held and its attempts are uncertain"
                     );
-                    if view.has_held_attempts {
+                    if view.has_held_attempts && heard_since_start {
                         let reason = format!(
                             "machine became unreachable ({}ms silent) while running work",
                             silent.as_millis() as u64

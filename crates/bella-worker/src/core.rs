@@ -650,6 +650,7 @@ impl Core {
             _lock: lock,
         });
         core.recover_attempts(recovered);
+        core.spawn_orphan_workspace_sweep(Duration::ZERO);
         Ok(core)
     }
 
@@ -961,7 +962,19 @@ impl Core {
     pub(crate) fn tick(self: &Arc<Self>) {
         let now = self.clock.now();
         self.enforce_authority(now);
-        let control = self.journal.local_control().ok();
+        let mut control = self.journal.local_control().ok();
+        let mut boost_cleared = false;
+        if let Some(ref mut local) = control
+            && local.boost_until.is_some_and(|until| until <= now)
+        {
+            local.boost_until = None;
+            if let Err(error) = self.journal.set_local_control(*local) {
+                tracing::warn!(%error, "could not clear expired boost_until");
+            } else {
+                boost_cleared = true;
+                tracing::info!("cleared expired local boost window");
+            }
+        }
 
         let handles = self.handles();
         let mut managed = ManagedUsage {
@@ -1070,7 +1083,7 @@ impl Core {
             state.budget = Some(budget);
             changed
         };
-        let changed = changed || !told.is_empty();
+        let changed = changed || !told.is_empty() || boost_cleared;
         for (handle, text) in told {
             tracing::warn!(attempt = %handle.id(), "{text}");
             if let Some(logs) = self.logs.get(handle.id()) {
@@ -1224,6 +1237,21 @@ impl Core {
                 }
                 Err(error) => tracing::warn!(%error, "could not collect finished attempts"),
             }
+            // Sweep any spool directories whose attempts are no longer in the
+            // journal or active handles (for example after an interrupted
+            // release or upgrade).
+            let mut known_spools: BTreeSet<String> = self
+                .journal
+                .attempts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|record| record.attempt.attempt_id.as_str().to_string())
+                .collect();
+            for id in self.state().attempts.keys() {
+                known_spools.insert(id.as_str().to_string());
+            }
+            self.logs
+                .remove_orphans(&|name| known_spools.contains(name));
             let _ = self.journal.prune(now, self.tuning.command_retention);
             // Reclaim idle SQLite cache pages and pooled zstd buffers on every
             // GC tick (not only when 0 attempts are running) so continuously
@@ -1237,6 +1265,7 @@ impl Core {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
+            let core_for_sweep = self.clone();
             let cache = self.cache.clone();
             let workspace_caches = self.workspace_caches.clone();
             let retention = self.tuning.cache_retention;
@@ -1248,6 +1277,7 @@ impl Core {
                         tracing::warn!(%error, "object cache collection failed");
                     }
                     workspace_caches.gc(retention);
+                    core_for_sweep.sweep_orphan_workspaces(Duration::from_secs(120));
                     running.store(false, Ordering::Release);
                 });
             if spawned.is_err() {
@@ -1256,7 +1286,92 @@ impl Core {
                     tracing::warn!(%error, "object cache collection failed");
                 }
                 self.workspace_caches.gc(self.tuning.cache_retention);
+                self.sweep_orphan_workspaces(Duration::from_secs(120));
             }
+        }
+    }
+
+    fn spawn_orphan_workspace_sweep(self: &Arc<Self>, min_age: Duration) {
+        let core = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("bella-orphan-ws".into())
+            .spawn(move || core.sweep_orphan_workspaces(min_age));
+        if let Ok(thread) = spawned {
+            self.adopt_thread(thread);
+        } else {
+            self.sweep_orphan_workspaces(min_age);
+        }
+    }
+
+    /// Remove stale attempt workspace directories under `work_root` that are
+    /// no longer tracked by any non-released journal attempt or active handle
+    /// (for example after an interrupted cleanup or crash on Windows).
+    pub(crate) fn sweep_orphan_workspaces(&self, min_age: Duration) {
+        let Ok(entries) = std::fs::read_dir(&self.work_root) else {
+            return;
+        };
+        let mut live_names: BTreeSet<String> = BTreeSet::new();
+        let mut live_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for record in self.journal.attempts().unwrap_or_default() {
+            if record.state == LocalAttemptState::Released {
+                continue;
+            }
+            let text = record.attempt.attempt_id.as_str();
+            live_names.insert(text.to_string());
+            live_names.insert(text[text.len().saturating_sub(12)..].to_string());
+            if let Some(workspace) = record.workspace {
+                let path = PathBuf::from(workspace);
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    live_names.insert(name.to_string());
+                }
+                live_paths.insert(path);
+            }
+        }
+        for id in self.state().attempts.keys() {
+            let text = id.as_str();
+            live_names.insert(text.to_string());
+            live_names.insert(text[text.len().saturating_sub(12)..].to_string());
+        }
+
+        let mut removed = 0u64;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_attempt_workspace_dir_name(&name) {
+                continue;
+            }
+            if live_names.contains(&name) || live_paths.contains(&path) {
+                continue;
+            }
+            if !min_age.is_zero() {
+                let young = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age < min_age);
+                if young {
+                    continue;
+                }
+            }
+            match bella_materialize::remove_tree(&path) {
+                Ok(()) => removed += 1,
+                Err(error) => {
+                    tracing::debug!(workspace = %path.display(), %error, "could not remove orphan attempt workspace");
+                }
+            }
+        }
+        if removed > 0 {
+            tracing::info!(
+                removed,
+                work_root = %self.work_root.display(),
+                "removed orphan attempt workspace(s)"
+            );
         }
     }
 
@@ -1874,6 +1989,10 @@ impl Core {
                     message: serde_json::to_string(&decision).unwrap_or_default(),
                 };
                 let _ = self.journal.record_command(command, &stored);
+                // Push an immediate heartbeat carrying our refreshed budget and
+                // admission flags so the controller updates before offering the
+                // rest of the queue.
+                self.heartbeat_wake.notify_one();
             }
         }
         decision
@@ -1923,7 +2042,7 @@ impl Core {
         }
 
         self.fresh_telemetry();
-        let state = self.state();
+        let mut state = self.state();
         if let Some(reason) = state.history.admission_stopped() {
             return reject(
                 QueueReasonCode::MemoryPressure,
@@ -1952,6 +2071,30 @@ impl Core {
                 config: &self.tuning.protect,
             };
             if let Err(rejection) = bella_protect::admit(&input, &offer.reservation) {
+                // Refresh our published budget/admitting snapshot immediately
+                // from the fresh telemetry we just sampled so the wake-up
+                // heartbeat reports the tighter capacity to the controller.
+                let budget = bella_protect::budget(&input);
+                let stopped = state.history.admission_stopped().is_some();
+                let mut flags = budget.flags.clone();
+                if stopped {
+                    flags.push(AvailabilityFlag::PressureLimited);
+                }
+                if state.disk_full {
+                    flags.push(AvailabilityFlag::DiskLow);
+                }
+                if state
+                    .attempts
+                    .values()
+                    .any(|h| h.state() == LocalAttemptState::Quarantined)
+                {
+                    flags.push(AvailabilityFlag::Quarantined);
+                }
+                flags.sort();
+                flags.dedup();
+                state.admitting = budget.admitting && !stopped && !state.disk_full;
+                state.flags = flags;
+                state.budget = Some(budget);
                 return reject(rejection.code, rejection.message);
             }
         }
@@ -2317,6 +2460,36 @@ pub(crate) fn stop_recorded_steps(
         }
     }
     Ok(())
+}
+
+/// Whether `name` looks like an attempt workspace directory created by
+/// [`crate::runner`] (`<12-hex-chars>` from `short_id` or `att_<32-hex-chars>`).
+/// Never matches `.caches`, user folders like `dist`, or arbitrary names.
+fn is_attempt_workspace_dir_name(name: &str) -> bool {
+    let is_lower_hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (name.len() == 12 && is_lower_hex(name))
+        || (name.len() == 36
+            && name
+                .strip_prefix("att_")
+                .is_some_and(|hex| hex.len() == 32 && is_lower_hex(hex)))
+}
+
+#[cfg(test)]
+mod orphan_workspace_tests {
+    use super::is_attempt_workspace_dir_name;
+
+    #[test]
+    fn matches_only_attempt_workspace_names() {
+        assert!(is_attempt_workspace_dir_name("0123456789ab"));
+        assert!(is_attempt_workspace_dir_name(
+            "att_0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_attempt_workspace_dir_name(".caches"));
+        assert!(!is_attempt_workspace_dir_name("dist"));
+        assert!(!is_attempt_workspace_dir_name("0123456789AB"));
+        assert!(!is_attempt_workspace_dir_name("0123456789a"));
+        assert!(!is_attempt_workspace_dir_name("att_short"));
+    }
 }
 
 #[cfg(test)]

@@ -8,11 +8,13 @@ use crate::hub::Hub;
 use crate::ratelimit::EnrollLimiter;
 use bella_core::api::EventRecord;
 use bella_core::ids::{AttemptId, FleetId, JobId, MachineId, SnapshotId};
+use bella_core::job::QueueReasonCode;
 use bella_core::{Clock, UnixMillis};
 use bella_ledger::{AttemptTarget, Authenticated, Ledger, LedgerError};
 use bella_net::{ControllerUrl, Fingerprint, TokenHash};
 use bella_scheduler::OfferSetback;
 use bytes::Bytes;
+use std::time::Duration;
 
 /// A machine that did not take a job's offer, until when the job stays off
 /// it, and why.
@@ -153,6 +155,11 @@ pub(crate) struct Shared {
     /// Machines that recently did not take a job's offer, each with the time
     /// until which the job is not offered there again, and why.
     pub rejections: Mutex<HashMap<JobId, Vec<Setback>>>,
+    /// Per-machine consecutive host-capacity rejections since the last fresh
+    /// heartbeat or accepted offer, with the cooldown expiry. Prevents storms
+    /// where a whole queue bounces off an overloaded worker before its updated
+    /// heartbeat arrives.
+    pub machine_capacity_rejections: Mutex<HashMap<MachineId, (u32, UnixMillis)>>,
     /// Cancellations awaiting the worker's first sign of cleanup.
     pub pending_cancels: Mutex<HashMap<AttemptId, PendingCommand>>,
     /// When `FinishEnvironment` was last sent for an attempt.
@@ -220,6 +227,7 @@ impl Shared {
             job_results: Notify::new(),
             enroll_limiter: Mutex::new(limiter),
             rejections: Mutex::new(HashMap::new()),
+            machine_capacity_rejections: Mutex::new(HashMap::new()),
             pending_cancels: Mutex::new(HashMap::new()),
             finish_sent: Mutex::new(HashMap::new()),
             out_of_contact: Mutex::new(HashSet::new()),
@@ -316,6 +324,68 @@ impl Shared {
         let entry = rejections.entry(job.clone()).or_default();
         entry.retain(|(id, _, _)| id != machine);
         entry.push((machine.clone(), until, setback));
+    }
+
+    /// Track consecutive host-wide capacity/protection rejections on `machine`
+    /// between heartbeats. After two consecutive rejections without an
+    /// intervening heartbeat or acceptance, dispatch pauses offers to `machine`
+    /// until its fresh heartbeat arrives (or at most 5 s / one heartbeat).
+    pub(crate) fn note_machine_capacity_rejection(
+        &self,
+        machine: &MachineId,
+        code: QueueReasonCode,
+    ) {
+        let host_wide = matches!(
+            code,
+            QueueReasonCode::ForegroundProtection
+                | QueueReasonCode::WaitingForCapacity
+                | QueueReasonCode::MemoryPressure
+                | QueueReasonCode::DiskLow
+                | QueueReasonCode::OnBattery
+                | QueueReasonCode::Overheated
+                | QueueReasonCode::MachinePaused
+                | QueueReasonCode::MachineDraining
+        );
+        if !host_wide {
+            return;
+        }
+        let now = self.now();
+        let cooldown = self.tuning.heartbeat_interval.min(Duration::from_secs(5));
+        let until = now.plus(cooldown);
+        let mut map = lock(&self.machine_capacity_rejections);
+        let entry = map.entry(machine.clone()).or_insert((0, until));
+        if entry.1 <= now {
+            entry.0 = 1;
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+        entry.1 = until;
+    }
+
+    /// Clear any pending capacity-rejection cooldown for `machine`. Returns
+    /// `true` if offers to the machine had been paused by the cooldown.
+    pub(crate) fn clear_machine_capacity_rejection(&self, machine: &MachineId) -> bool {
+        lock(&self.machine_capacity_rejections)
+            .remove(machine)
+            .is_some_and(|(count, _)| count >= 2)
+    }
+
+    /// Whether `machine` is temporarily paused from receiving new offers while
+    /// awaiting a fresh heartbeat after consecutive capacity rejections.
+    pub(crate) fn is_machine_in_capacity_cooldown(
+        &self,
+        machine: &MachineId,
+        now: UnixMillis,
+    ) -> bool {
+        let mut map = lock(&self.machine_capacity_rejections);
+        match map.get(machine).copied() {
+            Some((count, until)) if until > now => count >= 2,
+            Some(_) => {
+                map.remove(machine);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Persist a machine's updated adaptive load record to the ledger.

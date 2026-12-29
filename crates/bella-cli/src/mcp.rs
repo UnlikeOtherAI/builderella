@@ -74,9 +74,11 @@ impl FleetOps for Fleet {
             ),
             req.resources,
         );
-        work::plan(&self.client, &request)
+        let result = work::plan(&self.client, &request)
             .map(|(_, response)| response)
-            .map_err(work::WorkError::into_api_error)
+            .map_err(work::WorkError::into_api_error);
+        bella_store::shrink_pools();
+        result
     }
 
     fn submit(&self, req: SubmitArgs) -> Result<SubmitOutcome, ApiError> {
@@ -117,7 +119,10 @@ impl FleetOps for Fleet {
         workspace: &Path,
         build: bella_mcp::BuildSelection,
     ) -> Result<Vec<bella_mcp::TaskPlan>, ApiError> {
-        work::plan_build(&self.client, workspace, &build).map_err(work::WorkError::into_api_error)
+        let result = work::plan_build(&self.client, workspace, &build)
+            .map_err(work::WorkError::into_api_error);
+        bella_store::shrink_pools();
+        result
     }
 
     fn submit_build(

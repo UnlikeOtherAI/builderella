@@ -176,10 +176,18 @@ fn log_file(dir: &Path, attempt: &str) -> std::path::PathBuf {
     dir.join(format!("{attempt}.log"))
 }
 
-/// Make a newly created entry of `dir` durable. Where a directory cannot
-/// be opened for syncing (Windows), the file system's own metadata
-/// journaling is what makes the entry durable.
-#[cfg(unix)]
+/// Make a newly created entry of `dir` durable. On Apple systems, use plain
+/// `fsync` (matching [`flush`] and SQLite's own commits) instead of
+/// `sync_all` (`F_FULLFSYNC`), which stalls every other writer on the volume
+/// while holding the ledger write lock. Where a directory cannot be opened for
+/// syncing (Windows), the file system's own metadata journaling is what makes
+/// the entry durable.
+#[cfg(target_vendor = "apple")]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    flush(&File::open(dir)?)
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     File::open(dir)?.sync_all()
 }

@@ -29,49 +29,28 @@
 use bella_core::Digest;
 use bella_core::ids::DigestWriter;
 use bella_core::store::{StoreError, VerifyingReader};
-use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use zstd::stream::raw::{
     DParameter, Decoder, Encoder as RawEncoder, InBuffer, Operation, OutBuffer,
 };
 
-const MAX_POOLED: usize = 16;
+/// Bounded global pools so contexts and buffers are reused during bursts while
+/// `shrink_pools()` immediately drops every retained zstd context across all
+/// threads without leaving orphaned `thread_local!` allocations behind.
+const MAX_POOLED: usize = 4;
+const MAX_POOLED_BUF_CAP: usize = CHUNK * 2;
 
-/// Generation counter bumped by [`shrink_pools`] so per-thread fast caches
-/// drop stale buffers/contexts on their next access.
-static POOL_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-/// Global overflow pools so contexts survive across thread pool turnovers
-/// while staying small enough to keep idle RSS minimal.
 static COPY_BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static BULK_ENCODER_POOL: Mutex<Vec<(zstd::bulk::Compressor<'static>, Vec<u8>)>> =
     Mutex::new(Vec::new());
 static STREAM_ENCODER_POOL: Mutex<Vec<(RawEncoder<'static>, Vec<u8>)>> = Mutex::new(Vec::new());
 static DECODER_POOL: Mutex<Vec<(Decoder<'static>, Box<[u8]>)>> = Mutex::new(Vec::new());
 
-type CopyBufSlot = Option<(u64, Vec<u8>)>;
-type BulkEncoderSlot = Option<(u64, zstd::bulk::Compressor<'static>, Vec<u8>)>;
-type StreamEncoderSlot = Option<(u64, RawEncoder<'static>, Vec<u8>)>;
-type DecoderSlot = Option<(u64, Decoder<'static>, Box<[u8]>)>;
-
-thread_local! {
-    static TL_COPY_BUF: RefCell<CopyBufSlot> = const { RefCell::new(None) };
-    static TL_BULK_ENCODER: RefCell<BulkEncoderSlot> = const { RefCell::new(None) };
-    static TL_STREAM_ENCODER: RefCell<StreamEncoderSlot> = const { RefCell::new(None) };
-    static TL_DECODER: RefCell<DecoderSlot> = const { RefCell::new(None) };
-}
-
 /// Release pooled compression/decompression contexts and copy buffers back to
 /// the allocator. Call when a worker, controller, or MCP server finishes heavy
 /// work so dormant processes hold minimal RSS.
 pub fn shrink_pools() {
-    POOL_EPOCH.fetch_add(1, Ordering::Release);
-    let _ = TL_COPY_BUF.try_with(|c| *c.borrow_mut() = None);
-    let _ = TL_BULK_ENCODER.try_with(|c| *c.borrow_mut() = None);
-    let _ = TL_STREAM_ENCODER.try_with(|c| *c.borrow_mut() = None);
-    let _ = TL_DECODER.try_with(|c| *c.borrow_mut() = None);
     COPY_BUF_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -91,17 +70,6 @@ pub fn shrink_pools() {
 }
 
 pub(crate) fn checkout_copy_buf() -> Vec<u8> {
-    let epoch = POOL_EPOCH.load(Ordering::Acquire);
-    let tl = TL_COPY_BUF
-        .try_with(|cell| {
-            let entry = cell.borrow_mut().take();
-            entry.and_then(|(e, buf)| (e == epoch).then_some(buf))
-        })
-        .ok()
-        .flatten();
-    if let Some(buf) = tl {
-        return buf;
-    }
     COPY_BUF_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -110,39 +78,16 @@ pub(crate) fn checkout_copy_buf() -> Vec<u8> {
 }
 
 pub(crate) fn checkin_copy_buf(mut buf: Vec<u8>) {
-    if buf.capacity() <= CHUNK * 2 {
+    if buf.capacity() <= MAX_POOLED_BUF_CAP {
         buf.resize(CHUNK, 0);
-        let epoch = POOL_EPOCH.load(Ordering::Acquire);
-        let mut item = Some(buf);
-        let _ = TL_COPY_BUF.try_with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot.as_ref().is_none_or(|(e, _)| *e != epoch)
-                && let Some(buf) = item.take()
-            {
-                *slot = Some((epoch, buf));
-            }
-        });
-        if let Some(buf) = item {
-            let mut pool = COPY_BUF_POOL.lock().unwrap_or_else(PoisonError::into_inner);
-            if pool.len() < MAX_POOLED {
-                pool.push(buf);
-            }
+        let mut pool = COPY_BUF_POOL.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < MAX_POOLED {
+            pool.push(buf);
         }
     }
 }
 
 fn checkout_bulk_encoder() -> io::Result<(zstd::bulk::Compressor<'static>, Vec<u8>)> {
-    let epoch = POOL_EPOCH.load(Ordering::Acquire);
-    let tl = TL_BULK_ENCODER
-        .try_with(|cell| {
-            let entry = cell.borrow_mut().take();
-            entry.and_then(|(e, comp, buf)| (e == epoch).then_some((comp, buf)))
-        })
-        .ok()
-        .flatten();
-    if let Some(pair) = tl {
-        return Ok(pair);
-    }
     let cached = BULK_ENCODER_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -156,40 +101,19 @@ fn checkout_bulk_encoder() -> io::Result<(zstd::bulk::Compressor<'static>, Vec<u
     }
 }
 
-fn checkin_bulk_encoder(comp: zstd::bulk::Compressor<'static>, buf: Vec<u8>) {
-    let epoch = POOL_EPOCH.load(Ordering::Acquire);
-    let mut item = Some((comp, buf));
-    let _ = TL_BULK_ENCODER.try_with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_none_or(|(e, _, _)| *e != epoch)
-            && let Some((comp, buf)) = item.take()
-        {
-            *slot = Some((epoch, comp, buf));
-        }
-    });
-    if let Some((comp, buf)) = item {
-        let mut pool = BULK_ENCODER_POOL
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if pool.len() < MAX_POOLED {
-            pool.push((comp, buf));
-        }
+fn checkin_bulk_encoder(comp: zstd::bulk::Compressor<'static>, mut buf: Vec<u8>) {
+    if buf.capacity() > MAX_POOLED_BUF_CAP {
+        buf = Vec::with_capacity(CHUNK + 4096);
+    }
+    let mut pool = BULK_ENCODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if pool.len() < MAX_POOLED {
+        pool.push((comp, buf));
     }
 }
 
 fn checkout_stream_encoder() -> io::Result<(RawEncoder<'static>, Vec<u8>)> {
-    let epoch = POOL_EPOCH.load(Ordering::Acquire);
-    let tl = TL_STREAM_ENCODER
-        .try_with(|cell| {
-            let entry = cell.borrow_mut().take();
-            entry.and_then(|(e, enc, buf)| (e == epoch).then_some((enc, buf)))
-        })
-        .ok()
-        .flatten();
-    if let Some((mut enc, buf)) = tl {
-        enc.reinit()?;
-        return Ok((enc, buf));
-    }
     let cached = STREAM_ENCODER_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -203,41 +127,19 @@ fn checkout_stream_encoder() -> io::Result<(RawEncoder<'static>, Vec<u8>)> {
     }
 }
 
-fn checkin_stream_encoder(enc: RawEncoder<'static>, buf: Vec<u8>) {
-    let epoch = POOL_EPOCH.load(Ordering::Acquire);
-    let mut item = Some((enc, buf));
-    let _ = TL_STREAM_ENCODER.try_with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_none_or(|(e, _, _)| *e != epoch)
-            && let Some((enc, buf)) = item.take()
-        {
-            *slot = Some((epoch, enc, buf));
-        }
-    });
-    if let Some((enc, buf)) = item {
-        let mut pool = STREAM_ENCODER_POOL
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if pool.len() < MAX_POOLED {
-            pool.push((enc, buf));
-        }
+fn checkin_stream_encoder(enc: RawEncoder<'static>, mut buf: Vec<u8>) {
+    if buf.capacity() > MAX_POOLED_BUF_CAP {
+        buf = vec![0u8; CHUNK + 4096];
+    }
+    let mut pool = STREAM_ENCODER_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if pool.len() < MAX_POOLED {
+        pool.push((enc, buf));
     }
 }
 
 fn checkout_decoder() -> io::Result<(Decoder<'static>, Box<[u8]>)> {
-    let epoch = POOL_EPOCH.load(Ordering::Acquire);
-    let tl = TL_DECODER
-        .try_with(|cell| {
-            let entry = cell.borrow_mut().take();
-            entry.and_then(|(e, dec, input)| (e == epoch).then_some((dec, input)))
-        })
-        .ok()
-        .flatten();
-    if let Some((mut decoder, input)) = tl {
-        decoder.reinit()?;
-        decoder.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))?;
-        return Ok((decoder, input));
-    }
     let cached = DECODER_POOL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -257,21 +159,9 @@ fn checkout_decoder() -> io::Result<(Decoder<'static>, Box<[u8]>)> {
 }
 
 fn checkin_decoder(decoder: Decoder<'static>, input: Box<[u8]>) {
-    let epoch = POOL_EPOCH.load(Ordering::Acquire);
-    let mut item = Some((decoder, input));
-    let _ = TL_DECODER.try_with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_none_or(|(e, _, _)| *e != epoch)
-            && let Some((decoder, input)) = item.take()
-        {
-            *slot = Some((epoch, decoder, input));
-        }
-    });
-    if let Some((decoder, input)) = item {
-        let mut pool = DECODER_POOL.lock().unwrap_or_else(PoisonError::into_inner);
-        if pool.len() < MAX_POOLED {
-            pool.push((decoder, input));
-        }
+    let mut pool = DECODER_POOL.lock().unwrap_or_else(PoisonError::into_inner);
+    if pool.len() < MAX_POOLED {
+        pool.push((decoder, input));
     }
 }
 
@@ -1048,8 +938,16 @@ mod tests {
             Some(Err(StoreError::Io(e))) if e.kind() == io::ErrorKind::InvalidData
         ));
 
-        // shrink_pools invalidates thread-local caches without breaking subsequent calls.
+        // shrink_pools drops every pooled encoder/decoder/buffer across threads.
+        let handle = std::thread::spawn(move || {
+            let _ = encode_bytes(b"cross-thread pool check");
+        });
+        handle.join().unwrap();
         shrink_pools();
+        assert!(COPY_BUF_POOL.lock().unwrap().is_empty());
+        assert!(BULK_ENCODER_POOL.lock().unwrap().is_empty());
+        assert!(STREAM_ENCODER_POOL.lock().unwrap().is_empty());
+        assert!(DECODER_POOL.lock().unwrap().is_empty());
         let got = decode_small_into(&stored[..], &encoded.digest, encoded.len, &mut out)
             .unwrap()
             .unwrap();

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 /// Builderella: one build-and-test pool from the computers you have.
 #[derive(Debug, Parser)]
-#[command(name = "bella", version, disable_help_subcommand = true)]
+#[command(name = "bella", version = bella_core::BUILD_VERSION, disable_help_subcommand = true)]
 pub struct Cli {
     /// Print one JSON document on standard output instead of text.
     #[arg(long, global = true)]

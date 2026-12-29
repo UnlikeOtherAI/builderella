@@ -837,6 +837,8 @@ mod tests {
             started_at: Some(UnixMillis(NOW - 45_000)),
             exited_at: Some(UnixMillis(NOW - 5_000)),
             released_at: Some(UnixMillis(NOW - 4_000)),
+            release_reason: None,
+            rejection_detail: None,
             quarantine_reason: None,
             steps: vec![],
         });

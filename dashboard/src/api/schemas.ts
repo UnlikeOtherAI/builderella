@@ -468,6 +468,8 @@ export const AttemptView = z.object({
   started_at: opt(millis),
   exited_at: opt(millis),
   released_at: opt(millis),
+  release_reason: opt(z.string()),
+  rejection_detail: opt(z.string()),
   quarantine_reason: opt(z.string()),
   steps: list(StepView),
 });

@@ -1618,3 +1618,58 @@ async fn submission_dependency_warnings_respect_historical_memory_growth() {
         reports.findings
     );
 }
+
+#[tokio::test]
+async fn consecutive_capacity_rejections_pause_machine_until_next_heartbeat() {
+    let harness = Harness::start().await;
+    let developer = harness.developer().await;
+    let mut worker = harness.worker("builder").await;
+
+    // Submit three jobs that each take most of the worker's memory so only
+    // one can be offered at a time.
+    let _j1 = harness
+        .submit(&developer, "app", spec_with_memory(30))
+        .await;
+    let _j2 = harness
+        .submit(&developer, "app", spec_with_memory(30))
+        .await;
+    let _j3 = harness
+        .submit(&developer, "app", spec_with_memory(30))
+        .await;
+
+    // First rejection lets a second queued job try once.
+    let (cmd1, offer1) = worker.expect_offer().await;
+    worker
+        .reply(
+            &cmd1,
+            &offer1,
+            OfferDecision::Rejected {
+                code: QueueReasonCode::ForegroundProtection,
+                message: "foreground pressure".into(),
+            },
+        )
+        .await;
+
+    // Second consecutive host-wide capacity rejection pauses offers to this
+    // worker until its fresh heartbeat arrives, preventing queue-wide storms.
+    let (cmd2, offer2) = worker.expect_offer().await;
+    assert_ne!(offer2.job_id, offer1.job_id);
+    worker
+        .reply(
+            &cmd2,
+            &offer2,
+            OfferDecision::Rejected {
+                code: QueueReasonCode::ForegroundProtection,
+                message: "foreground pressure".into(),
+            },
+        )
+        .await;
+    assert_no_start_or_offer(&mut worker, "while in capacity cooldown before heartbeat").await;
+
+    // Once the worker sends a fresh heartbeat, dispatch immediately offers the
+    // third job against the updated budget.
+    worker.heartbeat().await;
+    let (_, offer3) = worker.expect_offer().await;
+    assert_ne!(offer3.job_id, offer1.job_id);
+    assert_ne!(offer3.job_id, offer2.job_id);
+}
