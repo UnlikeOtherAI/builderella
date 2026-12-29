@@ -78,7 +78,7 @@ description = "Release build of the bella binary for Linux"
 hosts = ["linux"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 1
-memory = "1GiB"
+memory = "2GiB"
 disk = "10GiB"
 timeout = "90m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -101,7 +101,7 @@ description = "CI's dashboard gate: install, typecheck, unit tests and productio
 hosts = ["any"]
 requires = ["node>=22.12", "npm"]
 cpu = 2
-memory = "3GiB"
+memory = "1536MiB"
 disk = "5GiB"
 timeout = "20m"
 cwd = "dashboard"
@@ -119,7 +119,7 @@ steps = [
 description = "Release bella for Apple-silicon macOS (dictator's CLI and worker; no dashboard)"
 hosts = ["macos-aarch64"]
 cpu = 2
-memory = "4GiB"
+memory = "2GiB"
 disk = "10GiB"
 timeout = "90m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
