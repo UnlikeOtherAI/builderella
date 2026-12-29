@@ -1,8 +1,8 @@
 // Readable names for wire values. Every lookup falls back to the raw value,
 // so something a newer server sends is shown as-is rather than hidden.
 
-import type { MachineView, PlatformSelector } from '../api/schemas';
-import { formatBytes, formatDuration } from './format';
+import type { MachineView, PlatformSelector, ReservationShare } from '../api/schemas';
+import { formatBytes, formatCpu, formatDuration } from './format';
 import { diskFloorBytes } from './policy';
 
 export type Tone = 'ok' | 'info' | 'warn' | 'bad' | 'neutral';
@@ -218,6 +218,7 @@ const REASONS: Record<string, string> = {
   missing_capability: 'Missing tool or SDK',
   machine_too_small: 'Machine too small',
   foreground_protection: 'Held back to protect the foreground',
+  external_reservation: 'Reserved for external work',
   memory_pressure: 'Memory pressure',
   disk_low: 'Disk space low',
   stale_telemetry: 'Machine has not reported recently',
@@ -270,6 +271,40 @@ export function reasonTone(code: string): Tone {
 }
 
 // --------------------------------------------------- machines and admission
+
+/** Short human label for an external machine reservation share. */
+export function formatReservationShare(share: ReservationShare): string {
+  if (share.kind === 'whole') return 'Whole machine';
+  if (
+    share.kind === 'percent' &&
+    typeof share.cpu_percent === 'number' &&
+    typeof share.memory_percent === 'number'
+  ) {
+    const diskBytes = typeof share.disk_bytes === 'number' ? share.disk_bytes : 0;
+    const parts: string[] = [];
+    if (share.cpu_percent === share.memory_percent && share.cpu_percent > 0) {
+      parts.push(`${share.cpu_percent}% CPU & memory`);
+    } else {
+      if (share.cpu_percent > 0) parts.push(`${share.cpu_percent}% CPU`);
+      if (share.memory_percent > 0) parts.push(`${share.memory_percent}% memory`);
+    }
+    if (diskBytes > 0) parts.push(`${formatBytes(diskBytes)} disk`);
+    return parts.length > 0 ? parts.join(', ') : 'Empty share';
+  }
+  if (
+    share.kind === 'resources' &&
+    typeof share.cpu_milli === 'number' &&
+    typeof share.memory_bytes === 'number'
+  ) {
+    const diskBytes = typeof share.disk_bytes === 'number' ? share.disk_bytes : 0;
+    const parts: string[] = [];
+    if (share.cpu_milli > 0) parts.push(formatCpu(share.cpu_milli));
+    if (share.memory_bytes > 0) parts.push(`${formatBytes(share.memory_bytes)} memory`);
+    if (diskBytes > 0) parts.push(`${formatBytes(diskBytes)} disk`);
+    return parts.length > 0 ? parts.join(', ') : 'Empty share';
+  }
+  return share.kind;
+}
 
 /**
  * Why a machine is not taking new work right now, in plain sentences. Empty
@@ -356,6 +391,17 @@ export function notAdmittingReasons(machine: MachineView): string[] {
   if (limit !== null && limit !== undefined && machine.attempts.length >= limit) {
     reasons.push(
       `At its limit of ${limit} ${limit === 1 ? 'job' : 'jobs'} at once (${machine.attempts.length} running).`,
+    );
+  }
+  if (machine.external_exclusive) {
+    const exclusive = machine.external_reservations.filter((r) => r.exclusive);
+    const details = exclusive
+      .map((r) => (r.reason ? `${r.owner_name}: ${r.reason}` : r.owner_name))
+      .join('; ');
+    reasons.push(
+      details
+        ? `Reserved exclusively for external work (${details}). Running jobs finish; no new jobs are admitted until it expires or is released.`
+        : 'Reserved exclusively for external work. Running jobs finish; no new jobs are admitted until it expires or is released.',
     );
   }
   return reasons;

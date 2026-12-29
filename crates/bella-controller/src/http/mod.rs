@@ -9,6 +9,7 @@ mod jobs;
 mod notes;
 mod objects;
 mod projects;
+mod reservations;
 pub(crate) mod snapshots;
 
 use crate::auth::Reader;
@@ -132,6 +133,7 @@ async fn version(_: Reader) -> Json<serde_json::Value> {
         "api_prefix": API_PREFIX,
         "component_builds_v1": true,
         "distributed_builds_v1": true,
+        "external_reservations_v1": true,
     }))
 }
 
@@ -202,6 +204,13 @@ pub(crate) fn router(app: App) -> Router {
             "/machines/{id}",
             get(fleet::machine).patch(fleet::update_machine),
         )
+        .route("/machines/{id}/reservations", post(reservations::create))
+        .route("/reservations", get(reservations::list))
+        .route(
+            "/reservations/{id}",
+            get(reservations::show).delete(reservations::release),
+        )
+        .route("/reservations/{id}/renew", post(reservations::renew))
         .route("/queue", get(fleet::queue))
         .route("/queue/unpin", post(jobs::unpin_queue))
         .route("/events", get(events::stream))

@@ -80,9 +80,21 @@ describe('machines', () => {
     expect(screen.getByText(/Draining: running work finishes/)).toBeTruthy();
     const load = screen.getByRole('region', { name: 'Load' });
     expect(within(load).getAllByText('Protected for the owner, unused')).toHaveLength(2);
-    for (const title of ['Running here', 'Health', 'Policy', 'Hardware and software']) {
+    for (const title of ['External reservations', 'Running here', 'Health', 'Policy', 'Hardware and software']) {
       expect(screen.getByRole('region', { name: title })).toBeTruthy();
     }
+  });
+
+  it('creates and releases an external reservation on a machine', async () => {
+    renderApp({ path: `/machines/${machineId('builder-1')}`, role: 'developer' });
+    expect(await heading('builder-1')).toBeTruthy();
+    fireEvent.click(await screen.findByRole('button', { name: 'Reserve capacity' }));
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'DeepTest2 fuzzing' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reserve share' }));
+    expect(await screen.findByText('DeepTest2 fuzzing')).toBeTruthy();
+    expect(screen.getByText('50% CPU & memory')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Release' }));
+    await waitFor(() => expect(screen.queryByText('DeepTest2 fuzzing')).toBeNull());
   });
 
   it('says when a machine does not exist', async () => {

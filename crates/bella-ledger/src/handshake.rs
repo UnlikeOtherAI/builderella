@@ -164,8 +164,31 @@ fn check_physical_budget(
             "physical host has no fresh budget".into(),
         ));
     };
-    let static_ceiling = host.policy.managed_ceiling(&host.inventory.hardware);
-    let effective_ceiling = static_ceiling.min(&budget);
+    let host_external = crate::reservations::active_for_machine(c, host_id)?;
+    if host_external.exclusive {
+        return Err(LedgerError::PolicyDenied(
+            "physical host is reserved exclusively for external workloads".into(),
+        ));
+    }
+    let base_static_ceiling = host.policy.managed_ceiling(&host.inventory.hardware);
+    let static_ceiling = ResourceVector {
+        cpu_milli: base_static_ceiling
+            .cpu_milli
+            .saturating_sub(host_external.reserved.cpu_milli),
+        memory_bytes: base_static_ceiling
+            .memory_bytes
+            .saturating_sub(host_external.reserved.memory_bytes),
+        disk_bytes: base_static_ceiling
+            .disk_bytes
+            .saturating_sub(host_external.reserved.disk_bytes),
+        tokens: base_static_ceiling.tokens,
+    };
+    let mut effective_ceiling = static_ceiling.min(&budget);
+    if host_external.reserved.disk_bytes > 0 && base_static_ceiling.disk_bytes == u64::MAX {
+        effective_ceiling.disk_bytes = effective_ceiling
+            .disk_bytes
+            .saturating_sub(host_external.reserved.disk_bytes);
+    }
 
     let local_reserved = machines::reserved(local);
     let mut shared_cpu_tokens = ResourceVector {
@@ -309,9 +332,40 @@ fn create_offer(
 
     // Capacity and concurrency are checked against what is held right now,
     // inside the transaction that adds the new reservation.
+    let external = crate::reservations::active_for_machine(c, machine_id)?;
+    if external.exclusive {
+        return Err(LedgerError::PolicyDenied(format!(
+            "machine {machine_id} is reserved exclusively for external workloads"
+        )));
+    }
     let held = attempts::held_on_machine(c, machine_id)?;
-    let ceiling = machine.policy.managed_ceiling(&machine.inventory.hardware);
-    let capacity = capacity.min(&ceiling);
+    let base_ceiling = machine.policy.managed_ceiling(&machine.inventory.hardware);
+    let ceiling = ResourceVector {
+        cpu_milli: base_ceiling
+            .cpu_milli
+            .saturating_sub(external.reserved.cpu_milli),
+        memory_bytes: base_ceiling
+            .memory_bytes
+            .saturating_sub(external.reserved.memory_bytes),
+        disk_bytes: base_ceiling
+            .disk_bytes
+            .saturating_sub(external.reserved.disk_bytes),
+        tokens: base_ceiling.tokens,
+    };
+    let mut capacity = capacity.min(&ceiling);
+    if external.reserved.disk_bytes > 0 && base_ceiling.disk_bytes == u64::MAX {
+        if let Some(budget) = &machine.effective_budget {
+            capacity.disk_bytes = capacity.disk_bytes.min(
+                budget
+                    .disk_bytes
+                    .saturating_sub(external.reserved.disk_bytes),
+            );
+        } else {
+            capacity.disk_bytes = capacity
+                .disk_bytes
+                .saturating_sub(external.reserved.disk_bytes);
+        }
+    }
     if let Some(shortfall) = shortfall(&machines::reserved(&held), reservation, &capacity) {
         return Err(LedgerError::Capacity { shortfall });
     }

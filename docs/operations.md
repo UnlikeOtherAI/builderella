@@ -149,6 +149,42 @@ return a machine to general-purpose scheduling. You can also restrict a machine
 to specific projects with `--allow-project <name>` (`--allow-all-projects` to
 undo).
 
+## Reserving capacity for external workloads
+
+When you need a whole machine or part of a machine's CPU/RAM for workloads
+running outside Builderella (interactive local dev, Docker containers, fuzzing,
+or DeepTest sessions), create a time-bounded external reservation rather than
+changing the machine's permanent policy:
+
+```sh
+# Hold half of Maxis for 2 hours (default duration):
+bella reserve create maxis --percent 50 --reason "DeepTest2 session"
+
+# Hold an entire machine exclusively for 4 hours (running builds finish cleanly):
+bella reserve create server1 --whole --for 4h --reason "local fuzzing"
+
+# Hold an exact slice (8 CPUs, 32 GiB RAM) until released (admin only):
+bella reserve create maxis --cpu 8 --memory 32GiB --indefinite --reason "dev stack"
+
+# Inspect, extend, or release:
+bella reserve list
+bella reserve renew rsv_… --for 2h
+bella reserve release rsv_…
+```
+
+- **Running builds are never interrupted:** existing jobs finish normally while
+  new offers respect the reduced capacity (or skip an exclusively reserved host).
+- **Zero double-counting:** Builderella subtracts active external reservations
+  from the machine's static managed ceiling before intersecting with the
+  worker's live protection budget, so idle reservations hold headroom while
+  active external workloads inside their reserved slice are not counted twice.
+- **Temporary by design:** external reservations never cause queued jobs to be
+  permanently rejected as `never_runnable`; queued jobs report
+  `external_reservation` and dispatch automatically on expiry or release.
+- **Baseline reserve shorthand:** for a permanent baseline reserve on a host,
+  use `bella machine policy <machine> --reserve-percent <N>` (sets both
+  `foreground_cpu_percent` and `foreground_memory_percent`).
+
 ## Alerts
 
 The controller can push its [warnings](cli.md#warnings) to a webhook, so a

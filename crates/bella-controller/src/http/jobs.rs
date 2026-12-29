@@ -669,6 +669,10 @@ fn suggestions(code: QueueReasonCode) -> Vec<String> {
             "wait: the condition holding the machine back is temporary",
             "enroll or free another compatible machine",
         ],
+        Code::ExternalReservation => &[
+            "wait for the external reservation to expire or be released (`bella reserve list`)",
+            "use another compatible machine, or release the external reservation when done",
+        ],
         Code::PreviousAttemptUnresolved | Code::CleanupPending | Code::Quarantined => &[
             "wait for the earlier attempt's cleanup to be confirmed",
             "ask an administrator to resolve a quarantined attempt",

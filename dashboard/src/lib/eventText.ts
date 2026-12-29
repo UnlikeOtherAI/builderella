@@ -172,6 +172,11 @@ const KINDS: Record<string, Describe> = {
   'environment.finishing': (d) => `Environment finishing${because(d)}`,
   'environment.ended': (d) => `Environment ended${because(d)}`,
   'environment.quarantined': (d) => `Environment quarantined${because(d)}`,
+
+  'reservation.created': (d, on) => `External reservation created${on}${because(d)}`,
+  'reservation.renewed': (_d, on) => `External reservation renewed${on}`,
+  'reservation.released': (d, on) => `External reservation released${on}${because(d)}`,
+  'reservation.expired': (_d, on) => `External reservation expired${on}`,
 };
 
 /** Every kind with its own sentence, apart from the machine conditions. */

@@ -3,15 +3,16 @@
 use crate::client::{Call, Client};
 use crate::error::ClientError;
 use bella_core::api::{
-    ArtifactView, CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse,
-    EnvironmentView, ExplainResponse, FailureEvidence, FailureNote, FleetOverview,
-    IDEMPOTENCY_HEADER, JobView, ListJobsQuery, ListMessagesQuery, ListNotesQuery, LogPage,
-    LogQuery, MachineView, MissingObjectsRequest, MissingObjectsResponse, NoteRequest, Notice,
-    PairingCodeResponse, PlanRequest, PlanResponse, ProjectPolicy, ProjectView, QueueView,
-    RegisterSnapshotRequest, SnapshotView, SubmitJobRequest, TokenResponse, UpdateMachineRequest,
+    ArtifactView, CreatePairingCodeRequest, CreateReservationRequest, CreateTokenRequest,
+    EnrollRequest, EnrollResponse, EnvironmentView, ExplainResponse, ExternalReservationView,
+    FailureEvidence, FailureNote, FleetOverview, IDEMPOTENCY_HEADER, JobView, ListJobsQuery,
+    ListMessagesQuery, ListNotesQuery, ListReservationsQuery, LogPage, LogQuery, MachineView,
+    MissingObjectsRequest, MissingObjectsResponse, NoteRequest, Notice, PairingCodeResponse,
+    PlanRequest, PlanResponse, ProjectPolicy, ProjectView, QueueView, RegisterSnapshotRequest,
+    RenewReservationRequest, SnapshotView, SubmitJobRequest, TokenResponse, UpdateMachineRequest,
     WaitQuery, WaitResponse, WantedNote, WantedNotesQuery, WhoAmI,
 };
-use bella_core::{EnvironmentId, JobId, MachineId, SnapshotId};
+use bella_core::{EnvironmentId, JobId, MachineId, ReservationId, SnapshotId};
 use reqwest::Method;
 use reqwest::header::{HeaderName, HeaderValue};
 use std::time::{Duration, Instant};
@@ -381,6 +382,55 @@ impl Client {
         let url = self.endpoint(&["machines", id.as_str()])?;
         self.json(&Call::new(Method::PATCH, url).json(request)?)
             .await
+    }
+
+    /// `GET /reservations`: active external machine reservations.
+    pub async fn reservations(
+        &self,
+        query: &ListReservationsQuery,
+    ) -> Result<Vec<ExternalReservationView>, ClientError> {
+        let url = self.endpoint(&["reservations"])?;
+        self.json(&Call::new(Method::GET, url).query(query)?).await
+    }
+
+    /// `GET /reservations/{id}`.
+    pub async fn reservation(
+        &self,
+        id: &ReservationId,
+    ) -> Result<ExternalReservationView, ClientError> {
+        let url = self.endpoint(&["reservations", id.as_str()])?;
+        self.json(&Call::new(Method::GET, url)).await
+    }
+
+    /// `POST /machines/{id}/reservations`: reserve part or all of a machine for external work.
+    pub async fn create_reservation(
+        &self,
+        machine: &MachineId,
+        request: &CreateReservationRequest,
+    ) -> Result<ExternalReservationView, ClientError> {
+        let url = self.endpoint(&["machines", machine.as_str(), "reservations"])?;
+        self.json(&Call::new(Method::POST, url).json(request)?)
+            .await
+    }
+
+    /// `POST /reservations/{id}/renew`: extend an active external reservation.
+    pub async fn renew_reservation(
+        &self,
+        id: &ReservationId,
+        request: &RenewReservationRequest,
+    ) -> Result<ExternalReservationView, ClientError> {
+        let url = self.endpoint(&["reservations", id.as_str(), "renew"])?;
+        self.json(&Call::new(Method::POST, url).retry().json(request)?)
+            .await
+    }
+
+    /// `DELETE /reservations/{id}`: release an active external reservation early.
+    pub async fn release_reservation(
+        &self,
+        id: &ReservationId,
+    ) -> Result<ExternalReservationView, ClientError> {
+        let url = self.endpoint(&["reservations", id.as_str()])?;
+        self.json(&Call::new(Method::DELETE, url).retry()).await
     }
 
     /// `GET /queue`.

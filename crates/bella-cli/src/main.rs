@@ -125,6 +125,7 @@ fn dispatch(ctx: &Ctx, command: &Command) -> CliResult<Exit> {
         Command::Fleet => admin::fleet(ctx),
         Command::Queue => admin::queue(ctx),
         Command::Machine(command) => admin::machine(ctx, command),
+        Command::Reserve(command) => admin::reserve(ctx, command),
         Command::Project(command) => admin::project(ctx, command),
         Command::Mcp(args) => mcp::run(ctx, args),
         Command::SetupAgent {

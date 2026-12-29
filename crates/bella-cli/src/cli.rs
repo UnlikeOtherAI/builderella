@@ -94,6 +94,9 @@ pub enum Command {
     /// Inspect and administer one machine.
     #[command(subcommand)]
     Machine(MachineCmd),
+    /// Reserve a whole machine or a share of its CPU/RAM/disk for external workloads outside Builderella.
+    #[command(subcommand)]
+    Reserve(ReserveCmd),
     /// Projects and their policy.
     #[command(subcommand)]
     Project(ProjectCmd),
@@ -689,6 +692,9 @@ pub struct MachinePolicyArgs {
     /// being offline does not raise `machine_offline` warnings.
     #[arg(long, value_name = "BOOL")]
     pub standby: Option<bool>,
+    /// Shorthand to withhold the same share of both CPU and memory for the foreground, in percent.
+    #[arg(long, value_name = "PERCENT")]
+    pub reserve_percent: Option<u8>,
     /// Share of CPU withheld for the foreground, in percent.
     #[arg(long, value_name = "PERCENT")]
     pub foreground_cpu: Option<u8>,
@@ -740,6 +746,110 @@ pub struct MachinePolicyArgs {
     /// Allow jobs from every project on this machine.
     #[arg(long)]
     pub allow_all_projects: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReserveCmd {
+    /// Reserve a whole machine or a percentage/amount of its CPU, memory, and disk for external work.
+    #[command(visible_alias = "add")]
+    Create(ReserveCreateArgs),
+    /// List active external reservations across the fleet or on one machine.
+    #[command(visible_alias = "ls")]
+    List(ReserveListArgs),
+    /// Inspect one external reservation by id.
+    Show(ReserveIdArg),
+    /// Extend an active external reservation's expiry.
+    Renew(ReserveRenewArgs),
+    /// Release an external reservation early so Builderella can schedule on the capacity again.
+    #[command(visible_alias = "rm")]
+    Release(ReserveReleaseArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ReserveCreateArgs {
+    /// Machine id or unique name.
+    pub machine: String,
+    /// Reserve the whole machine exclusively (no new Builderella jobs until released or expired).
+    #[arg(
+        long,
+        conflicts_with_all = ["percent", "cpu_percent", "memory_percent", "cpu", "memory", "disk"]
+    )]
+    pub whole: bool,
+    /// Percentage of the machine's CPU and memory to reserve (1..=100).
+    #[arg(
+        long,
+        value_name = "PERCENT",
+        conflicts_with_all = ["cpu_percent", "memory_percent", "cpu", "memory"]
+    )]
+    pub percent: Option<u8>,
+    /// Percentage of the machine's logical CPUs to reserve (0..=100).
+    #[arg(long, value_name = "PERCENT", conflicts_with_all = ["cpu", "memory"])]
+    pub cpu_percent: Option<u8>,
+    /// Percentage of the machine's physical memory to reserve (0..=100).
+    #[arg(long, value_name = "PERCENT", conflicts_with_all = ["cpu", "memory"])]
+    pub memory_percent: Option<u8>,
+    /// Explicit CPUs to reserve for external work, e.g. `16` or `4.5`.
+    #[arg(long, value_name = "CPUS")]
+    pub cpu: Option<f64>,
+    /// Explicit memory to reserve for external work, e.g. `64GiB`.
+    #[arg(long, value_name = "SIZE")]
+    pub memory: Option<String>,
+    /// Optional scratch disk space to withhold from Builderella, e.g. `40GiB`.
+    #[arg(long, value_name = "SIZE")]
+    pub disk: Option<String>,
+    /// How long to hold the reservation, e.g. `2h`, `30m`, `8h` (default `2h`).
+    #[arg(
+        long = "for",
+        alias = "duration",
+        value_name = "DURATION",
+        conflicts_with = "indefinite"
+    )]
+    pub duration: Option<String>,
+    /// Keep the reservation active until explicitly released (administrators only).
+    #[arg(long)]
+    pub indefinite: bool,
+    /// Short description of the external workload (e.g. "DeepTest containers").
+    #[arg(long, short = 'r', default_value = "")]
+    pub reason: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ReserveListArgs {
+    /// Optional machine id or unique name to filter by.
+    pub machine: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReserveIdArg {
+    /// Reservation id (e.g. `rsv_...`).
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ReserveRenewArgs {
+    /// Reservation id (e.g. `rsv_...`).
+    pub id: String,
+    /// New lifetime from now, e.g. `2h`, `4h` (default `2h`).
+    #[arg(
+        long = "for",
+        alias = "duration",
+        value_name = "DURATION",
+        conflicts_with = "indefinite"
+    )]
+    pub duration: Option<String>,
+    /// Convert to an indefinite reservation (administrators only).
+    #[arg(long)]
+    pub indefinite: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReserveReleaseArgs {
+    /// Reservation id (e.g. `rsv_...`). Omit when using `--machine`.
+    #[arg(required_unless_present = "machine", conflicts_with = "machine")]
+    pub id: Option<String>,
+    /// Release all active reservations you may release on this machine (id or name).
+    #[arg(long, value_name = "MACHINE")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

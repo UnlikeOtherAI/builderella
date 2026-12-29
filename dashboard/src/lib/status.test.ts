@@ -94,6 +94,55 @@ describe('machine status', () => {
       if (chip) expect(chip.label, flag).not.toContain('_');
     }
   });
+
+  it('shows Reserved status for exclusive external reservations and a chip for partial ones', () => {
+    const base = { ...machine('builder-1'), attempts: [] };
+    const reservation = {
+      id: 'rsv_0123456789abcdef0123456789abcdef',
+      machine_id: base.id,
+      machine_name: base.name,
+      owner_id: 'prn_0123456789abcdef0123456789abcdef',
+      owner_name: 'ondrej',
+      share: { kind: 'whole' as const },
+      exclusive: true,
+      resources: { cpu_milli: 32_000, memory_bytes: 64 * 1024 ** 3, disk_bytes: 0 },
+      reason: 'DeepTest2 session',
+      created_at: 1_000,
+      expires_at: 9_000,
+    };
+    const exclusive = {
+      ...base,
+      external_exclusive: true,
+      external_reserved: reservation.resources,
+      external_reservations: [reservation],
+    };
+    expect(machineStatus(exclusive)).toMatchObject({
+      key: 'reserved',
+      label: 'Reserved',
+      tone: 'warn',
+      precise: 'Reserved for external work: DeepTest2 session',
+    });
+    expect(isOnline(machineStatus(exclusive))).toBe(true);
+
+    const partial = {
+      ...base,
+      external_exclusive: false,
+      external_reserved: { cpu_milli: 16_000, memory_bytes: 32 * 1024 ** 3, disk_bytes: 0 },
+      external_reservations: [
+        {
+          ...reservation,
+          share: { kind: 'percent' as const, cpu_percent: 50, memory_percent: 50, disk_bytes: 0 },
+          exclusive: false,
+        },
+      ],
+    };
+    expect(machineStatus(partial).label).toBe('Idle');
+    expect(machineFlags(partial)[0]).toMatchObject({
+      flag: 'external_reservation',
+      label: 'External: 50% CPU & memory',
+      tone: 'warn',
+    });
+  });
 });
 
 describe('job status', () => {

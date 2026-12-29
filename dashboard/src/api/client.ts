@@ -7,6 +7,7 @@ import {
   ApiErrorBody,
   ArtifactView,
   EnvironmentView,
+  ExternalReservationView,
   FleetCompatibility,
   FleetOverview,
   JobView,
@@ -19,8 +20,10 @@ import {
   UnpinQueueResponse,
   WhoAmI,
   type CreatePairingCodeRequest,
+  type CreateReservationRequest,
   type CreateTokenRequest,
   type ProjectPolicy,
+  type RenewReservationRequest,
   type UpdateMachineRequest,
 } from './schemas';
 
@@ -267,6 +270,14 @@ export const api = {
     request('PUT', `/projects/${seg(name)}`, ProjectView, { body: policy }),
   updateMachine: (id: string, body: UpdateMachineRequest) =>
     request('PATCH', `/machines/${seg(id)}`, MachineView, { body }),
+  reservations: (machine?: string, signal?: AbortSignal) =>
+    request('GET', `/reservations${query({ machine })}`, z.array(ExternalReservationView), { signal }),
+  createReservation: (machineId: string, body: CreateReservationRequest) =>
+    request('POST', `/machines/${seg(machineId)}/reservations`, ExternalReservationView, { body }),
+  renewReservation: (id: string, body: RenewReservationRequest = {}) =>
+    request('POST', `/reservations/${seg(id)}/renew`, ExternalReservationView, { body }),
+  releaseReservation: (id: string) =>
+    request('DELETE', `/reservations/${seg(id)}`, ExternalReservationView),
   createPairingCode: (body: CreatePairingCodeRequest) =>
     request('POST', '/enroll/pairing-codes', PairingCodeResponse, { body }),
   createToken: (body: CreateTokenRequest) => request('POST', '/tokens', TokenResponse, { body }),

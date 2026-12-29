@@ -67,6 +67,17 @@ pub(super) fn output() -> Value {
                 }
             },
             "active_attempts": {"type": "integer"},
+            "external_exclusive": {"type": "boolean", "description": "True when the whole machine is currently reserved for external workloads outside Builderella."},
+            "external_reserved": {
+                "type": "object",
+                "description": "Capacity currently withheld by active external reservations on this machine.",
+                "properties": {
+                    "cpus": {"type": "number"},
+                    "memory_bytes": {"type": "integer"},
+                    "disk_bytes": {"type": "integer"},
+                    "count": {"type": "integer"}
+                }
+            },
             "adaptive": {
                 "type": "object",
                 "description": "Learned load state: rolling average live CPU %, the CPU cap % (lowered after unresponsiveness) and the memory cap % (lowered after the machine ran short of memory and had to pause a job that was within its reservation). Clean runs raise both.",
@@ -106,9 +117,34 @@ pub(super) fn output() -> Value {
 fn machine(view: &MachineView) -> (Value, String) {
     let label = name(&view.name);
     let platform = view.inventory.os.platform.to_string();
-    let capacity = match &view.effective_budget {
-        Some(budget) => view.managed_ceiling.min(budget),
-        None => view.managed_ceiling.clone(),
+    let capacity = if view.external_exclusive {
+        bella_core::resources::ResourceVector::ZERO
+    } else {
+        let capped = bella_core::resources::ResourceVector {
+            cpu_milli: view
+                .managed_ceiling
+                .cpu_milli
+                .saturating_sub(view.external_reserved.cpu_milli),
+            memory_bytes: view
+                .managed_ceiling
+                .memory_bytes
+                .saturating_sub(view.external_reserved.memory_bytes),
+            disk_bytes: view
+                .managed_ceiling
+                .disk_bytes
+                .saturating_sub(view.external_reserved.disk_bytes),
+            tokens: view.managed_ceiling.tokens.clone(),
+        };
+        let mut cap = match &view.effective_budget {
+            Some(budget) => capped.min(budget),
+            None => capped,
+        };
+        if view.external_reserved.disk_bytes > 0 && view.managed_ceiling.disk_bytes == u64::MAX {
+            cap.disk_bytes = cap
+                .disk_bytes
+                .saturating_sub(view.external_reserved.disk_bytes);
+        }
+        cap
     };
     let free = capacity.saturating_sub(&view.reserved);
     let flags: Vec<String> = view.flags.iter().take(MAX_FLAGS).map(tag).collect();
@@ -181,6 +217,20 @@ fn machine(view: &MachineView) -> (Value, String) {
         }),
     );
     entry.insert("active_attempts".into(), json!(view.attempts.len()));
+    if view.external_exclusive {
+        entry.insert("external_exclusive".into(), json!(true));
+    }
+    if !view.external_reservations.is_empty() || !view.external_reserved.is_zero() {
+        entry.insert(
+            "external_reserved".into(),
+            json!({
+                "cpus": cpus(view.external_reserved.cpu_milli),
+                "memory_bytes": view.external_reserved.memory_bytes,
+                "disk_bytes": view.external_reserved.disk_bytes,
+                "count": view.external_reservations.len(),
+            }),
+        );
+    }
     let adaptive_note = if let Some(adaptive) = &view.adaptive {
         let mut obj = Map::new();
         obj.insert(
@@ -227,8 +277,19 @@ fn machine(view: &MachineView) -> (Value, String) {
     } else {
         format!(" (dedicated to {})", view.policy.dedication_summary())
     };
+    let external_note = if view.external_exclusive {
+        " [reserved externally: whole machine]".to_string()
+    } else if !view.external_reserved.is_zero() {
+        format!(
+            " [reserved externally: {:.1} CPUs, {}]",
+            cpus(view.external_reserved.cpu_milli),
+            bytes(view.external_reserved.memory_bytes)
+        )
+    } else {
+        String::new()
+    };
     let line = format!(
-        "- {label} [{platform} {}] {}{}, {}{dedicated}; cpu free {:.1} of {:.1} ({:.1} reserved){adaptive_note}; memory free {} of {} ({} reserved); enforcement cpu={} memory={} tree={}{}; flags: {}; active attempts: {}",
+        "- {label} [{platform} {}] {}{}, {}{dedicated}{external_note}; cpu free {:.1} of {:.1} ({:.1} reserved){adaptive_note}; memory free {} of {} ({} reserved); enforcement cpu={} memory={} tree={}{}; flags: {}; active attempts: {}",
         name(&view.inventory.os.os_version),
         tag(&view.lifecycle),
         if view.connected {

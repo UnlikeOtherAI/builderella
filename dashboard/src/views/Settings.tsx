@@ -142,6 +142,13 @@ function MachinesSection({ admin }: { admin: boolean }) {
                         <td data-label="Profile">{profileLabel(m.policy.profile)}</td>
                         <td data-label="Protected for owner">
                           {m.policy.foreground_cpu_percent}% CPU, {m.policy.foreground_memory_percent}% memory
+                          {m.external_reservations.length > 0 ? (
+                            <span className="cell-sub">
+                              {m.external_exclusive
+                                ? 'Whole machine reserved externally'
+                                : `${m.external_reservations.length} external ${m.external_reservations.length === 1 ? 'reservation' : 'reservations'}`}
+                            </span>
+                          ) : null}
                         </td>
                         <td data-label="Jobs at once">{m.policy.max_concurrent_attempts ?? 'no limit'}</td>
                         <td data-label="Actions" className="cell-actions">

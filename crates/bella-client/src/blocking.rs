@@ -6,14 +6,16 @@ use crate::error::ClientError;
 use crate::events::EventStream;
 use crate::object_store::HttpObjectStore;
 use bella_core::api::{
-    ArtifactView, CreatePairingCodeRequest, CreateTokenRequest, EnrollRequest, EnrollResponse,
-    EnvironmentView, EventRecord, ExplainResponse, FailureEvidence, FailureNote, FleetOverview,
-    JobView, ListJobsQuery, ListMessagesQuery, ListNotesQuery, LogPage, LogQuery, MachineView,
+    ArtifactView, CreatePairingCodeRequest, CreateReservationRequest, CreateTokenRequest,
+    EnrollRequest, EnrollResponse, EnvironmentView, EventRecord, ExplainResponse,
+    ExternalReservationView, FailureEvidence, FailureNote, FleetOverview, JobView, ListJobsQuery,
+    ListMessagesQuery, ListNotesQuery, ListReservationsQuery, LogPage, LogQuery, MachineView,
     MissingObjectsRequest, MissingObjectsResponse, Notice, PairingCodeResponse, PlanRequest,
-    PlanResponse, ProjectPolicy, ProjectView, QueueView, RegisterSnapshotRequest, SnapshotView,
-    SubmitJobRequest, TokenResponse, UpdateMachineRequest, WaitQuery, WaitResponse, WhoAmI,
+    PlanResponse, ProjectPolicy, ProjectView, QueueView, RegisterSnapshotRequest,
+    RenewReservationRequest, SnapshotView, SubmitJobRequest, TokenResponse, UpdateMachineRequest,
+    WaitQuery, WaitResponse, WhoAmI,
 };
-use bella_core::{EnvironmentId, JobId, MachineId, SnapshotId};
+use bella_core::{EnvironmentId, JobId, MachineId, ReservationId, SnapshotId};
 use bella_net::{ClientCredentials, ControllerUrl, Fingerprint};
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
@@ -270,5 +272,18 @@ blocking_calls! {
     fn fleet(&self) -> FleetOverview;
     fn machine(&self, id: &MachineId) -> MachineView;
     fn update_machine(&self, id: &MachineId, request: &UpdateMachineRequest) -> MachineView;
+    fn reservations(&self, query: &ListReservationsQuery) -> Vec<ExternalReservationView>;
+    fn reservation(&self, id: &ReservationId) -> ExternalReservationView;
+    fn create_reservation(
+        &self,
+        machine: &MachineId,
+        request: &CreateReservationRequest,
+    ) -> ExternalReservationView;
+    fn renew_reservation(
+        &self,
+        id: &ReservationId,
+        request: &RenewReservationRequest,
+    ) -> ExternalReservationView;
+    fn release_reservation(&self, id: &ReservationId) -> ExternalReservationView;
     fn queue(&self) -> QueueView;
 }

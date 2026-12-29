@@ -215,6 +215,9 @@ fn machine(host: Host, load: Load) -> MachineView {
         reserved: ResourceVector::ZERO,
         attempts: Vec::new(),
         adaptive: None,
+        external_reservations: Vec::new(),
+        external_reserved: ResourceVector::ZERO,
+        external_exclusive: false,
     }
 }
 

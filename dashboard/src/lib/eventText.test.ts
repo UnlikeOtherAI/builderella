@@ -30,6 +30,7 @@ const LEDGER_KINDS = `
   attempt.rejected attempt.expired attempt.revoked attempt.cancelled attempt.forgotten
   environment.ready environment.renewed environment.finishing environment.ended
   environment.quarantined
+  reservation.created reservation.renewed reservation.released reservation.expired
 `
   .trim()
   .split(/\s+/);

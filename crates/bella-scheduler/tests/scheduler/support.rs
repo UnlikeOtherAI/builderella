@@ -63,6 +63,9 @@ pub fn machine(name: &str, cpus: u64, memory_gib: u64) -> MachineState {
         live_cpu_used_milli: 0,
         adaptive_cpu_scale_bps: 10_000,
         adaptive_memory_scale_bps: 10_000,
+        external_reserved: ResourceVector::ZERO,
+        external_exclusive: false,
+        external_reservation_summary: None,
     }
 }
 

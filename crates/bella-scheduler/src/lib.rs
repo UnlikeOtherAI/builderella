@@ -122,7 +122,7 @@ mod model;
 mod share;
 mod units;
 
-pub use eligibility::effective_capacity;
+pub use eligibility::{effective_capacity, effective_capacity_with_external};
 pub use model::{
     BandWeights, FleetState, HeldAttempt, MachineState, OfferSetback, PlannedOffer, ProjectState,
     QueuedJob, RunHistory, Schedule, SchedulerConfig, SharedSchedule,

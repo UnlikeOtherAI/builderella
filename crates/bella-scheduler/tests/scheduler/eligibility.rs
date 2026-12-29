@@ -1505,3 +1505,152 @@ fn prefer_platform_on_adhoc_job_from_dedicated_mac_runs_on_preferred_linux() {
         .expect("windows is excluded");
     assert_eq!(win_blocker.code, Code::WrongPlatform);
 }
+
+#[test]
+fn external_whole_reservation_blocks_temporarily_and_spills_to_peers() {
+    let p = project("app");
+    let mut reserved_host = machine("maxis", 16, 64);
+    reserved_host.external_exclusive = true;
+    reserved_host.external_reserved = vector(16, 64);
+    reserved_host.external_reservation_summary = Some("whole machine (DeepTest2 session)".into());
+
+    let queued = job("build", &p, 0, spec(4, 8));
+
+    // Alone: blocked temporarily with ExternalReservation (never permanent MachineTooSmall).
+    let plan = schedule(&fleet(
+        vec![reserved_host.clone()],
+        vec![p.clone()],
+        vec![queued.clone()],
+    ));
+    assert!(plan.offers.is_empty());
+    let reason = reason_for(&plan, &queued);
+    assert_eq!(reason.code, Code::ExternalReservation, "{reason:?}");
+    let blocker = blocker_on(reason, "maxis");
+    assert_eq!(blocker.code, Code::ExternalReservation);
+    assert!(!blocker.permanent);
+    assert!(
+        blocker.message.contains("DeepTest2 session"),
+        "{}",
+        blocker.message
+    );
+
+    // With an unreserved peer: spills over immediately.
+    let peer = machine("server1", 8, 32);
+    let plan = schedule(&fleet(
+        vec![reserved_host, peer.clone()],
+        vec![p],
+        vec![queued.clone()],
+    ));
+    assert_eq!(offered_machine(&plan, &queued), peer.id);
+}
+
+#[test]
+fn external_partial_reservation_subtracts_without_double_counting_live_load() {
+    let p = project("app");
+    // 16-CPU, 64 GiB managed ceiling; 50% reserved externally (8 CPUs, 32 GiB).
+    let mut m = machine("server1", 16, 64);
+    m.external_reserved = vector(8, 32);
+    m.external_reservation_summary = Some("50% CPU & memory (local dev)".into());
+
+    // Live worker effective_budget = (10 CPUs, 40 GiB) because external work is actively
+    // using 6 CPUs / 24 GiB inside its 8-CPU / 32 GiB reserve.
+    // Effective capacity = min(ceiling - ext, budget) = min((8, 32), (10, 40)) = (8, 32)
+    // — zero double-counting!
+    m.effective_budget = Some(vector(10, 40));
+    let eff = bella_scheduler::effective_capacity_with_external(
+        &m.managed_ceiling,
+        m.effective_budget.as_ref(),
+        &m.external_reserved,
+    );
+    assert_eq!(eff.cpu_milli, 8000);
+    assert_eq!(eff.memory_bytes, 32 * GIB);
+
+    // An 8-CPU / 32 GiB job fits right inside the remaining capacity.
+    let fits = job("fits", &p, 0, spec(8, 32));
+    let plan = schedule(&fleet(vec![m.clone()], vec![p.clone()], vec![fits.clone()]));
+    assert_eq!(offered_machine(&plan, &fits), m.id);
+
+    // A 10-CPU job fits the baseline 16-CPU ceiling, so it is blocked TEMPORARILY
+    // by ExternalReservation rather than permanently rejected as MachineTooSmall.
+    let larger = job("larger", &p, 0, spec(10, 8));
+    let plan = schedule(&fleet(
+        vec![m.clone()],
+        vec![p.clone()],
+        vec![larger.clone()],
+    ));
+    assert!(plan.offers.is_empty());
+    let reason = reason_for(&plan, &larger);
+    assert_eq!(reason.code, Code::ExternalReservation, "{reason:?}");
+    let blocker = blocker_on(reason, "server1");
+    assert_eq!(blocker.code, Code::ExternalReservation);
+    assert!(!blocker.permanent);
+    assert!(
+        blocker.message.contains("reserved for external work"),
+        "{}",
+        blocker.message
+    );
+
+    // If the external workload bursts past its reserve so worker budget drops to (6, 24),
+    // effective capacity shrinks safely to (6, 24).
+    let mut bursted = m;
+    bursted.effective_budget = Some(vector(6, 24));
+    let eff_burst = bella_scheduler::effective_capacity_with_external(
+        &bursted.managed_ceiling,
+        bursted.effective_budget.as_ref(),
+        &bursted.external_reserved,
+    );
+    assert_eq!(eff_burst.cpu_milli, 6000);
+    assert_eq!(eff_burst.memory_bytes, 24 * GIB);
+}
+
+#[test]
+fn host_external_reservation_propagates_to_guest_vm() {
+    let p = project("app");
+    let mut host = machine("host", 16, 64);
+    let mut guest = machine("guest", 8, 32);
+    guest.policy.physical_host = Some(host.id.clone());
+
+    // Exclusive external reservation on host blocks guest temporarily.
+    host.external_exclusive = true;
+    host.external_reserved = vector(16, 64);
+    host.external_reservation_summary = Some("whole machine (host maint)".into());
+    let queued = job("build", &p, 0, spec(2, 4));
+    let plan = schedule(&fleet(
+        vec![host.clone(), guest.clone()],
+        vec![p.clone()],
+        vec![queued.clone()],
+    ));
+    assert!(plan.offers.is_empty());
+    let reason = reason_for(&plan, &queued);
+    assert_eq!(reason.code, Code::ExternalReservation, "{reason:?}");
+    let guest_blocker = blocker_on(reason, "guest");
+    assert_eq!(guest_blocker.code, Code::ExternalReservation);
+    assert!(!guest_blocker.permanent);
+
+    // Partial external reservation on host (14 CPUs) leaves only 2 CPUs on host for guest.
+    host.external_exclusive = false;
+    host.external_reserved = vector(14, 48);
+    host.external_reservation_summary = Some("14 CPUs (host fuzzing)".into());
+    let too_big = job("need-4", &p, 0, spec(4, 8));
+    let plan = schedule(&fleet(
+        vec![host.clone(), guest.clone()],
+        vec![p.clone()],
+        vec![too_big.clone()],
+    ));
+    assert!(plan.offers.is_empty());
+    assert_eq!(
+        blocker_on(reason_for(&plan, &too_big), "guest").code,
+        Code::ExternalReservation
+    );
+
+    let fits = job("need-2", &p, 0, spec(2, 8));
+    let plan = schedule(&fleet(
+        vec![host, guest.clone()],
+        vec![p],
+        vec![fits.clone()],
+    ));
+    assert!(
+        plan.offers.iter().any(|o| o.job_id == fits.id),
+        "2-CPU job fits within remaining physical host budget"
+    );
+}

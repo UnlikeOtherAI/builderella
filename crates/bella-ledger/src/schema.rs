@@ -28,6 +28,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0012_perf_and_storage.sql"),
     include_str!("../migrations/0013_job_auto_size.sql"),
     include_str!("../migrations/0014_drop_redundant_indexes.sql"),
+    include_str!("../migrations/0015_external_reservations.sql"),
 ];
 
 /// Bring `component` up to `migrations.len()`. Must run inside a

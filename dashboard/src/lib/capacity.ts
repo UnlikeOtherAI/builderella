@@ -1,34 +1,43 @@
 // Arithmetic behind the stacked capacity bars on the Fleet view.
 //
-// One bar describes one resource of one physical machine. It separates four
+// One bar describes one resource of one physical machine. It separates five
 // things that are easy to confuse:
 //
-//   managed_used     what managed work is measured to be using
-//   reserved_unused  capacity promised to managed work but not in use yet
-//   external         everything else on the host: the owner's applications
-//   protected        the part of the foreground share nothing is using
+//   managed_used       what managed work is measured to be using
+//   reserved_unused    capacity promised to managed work but not in use yet
+//   external           everything else on the host: the owner's applications
+//   external_reserved  capacity explicitly reserved for external workloads, unused
+//   protected          the part of the foreground share nothing is using
 //
-// The protected share is withheld for the owner, and the owner's activity is
-// what consumes it, so only its unused remainder is drawn as its own
-// segment. Drawing the whole share next to external activity would count
-// the same capacity twice.
+// Both the foreground protected share and explicit external reservations are
+// withheld for non-Builderella work, and external activity is what consumes
+// them, so only their unused remainders are drawn as their own segments.
+// Drawing the whole shares next to external activity would count the same
+// capacity twice.
 
 import type { MachineView } from '../api/schemas';
 import { foregroundShare } from './policy';
 
-export type SegmentKind = 'managed_used' | 'reserved_unused' | 'external' | 'protected';
+export type SegmentKind =
+  | 'managed_used'
+  | 'reserved_unused'
+  | 'external'
+  | 'external_reserved'
+  | 'protected';
 
 export interface CapacityInput {
   /** Hardware total of the resource. */
   total: number;
   /** Measured managed use; `null` without telemetry. */
   managedUsed: number | null;
-  /** Sum of held reservations. */
+  /** Sum of held job reservations. */
   reserved: number;
   /** Measured use outside managed work; `null` without telemetry. */
   external: number | null;
   /** What policy withholds for the foreground. */
   protectedShare: number;
+  /** Capacity explicitly reserved for external workloads outside Builderella. */
+  externalReserved?: number;
 }
 
 export interface Segment {
@@ -45,7 +54,7 @@ export interface Capacity {
   segments: Segment[];
   free: number;
   freeFraction: number;
-  /** How far the four segments together exceed the machine. Zero when they fit. */
+  /** How far the segments together exceed the machine. Zero when they fit. */
   overBy: number;
   /** Where the hardware total falls on the bar when over-committed, 0..1. */
   totalMarker: number | null;
@@ -56,10 +65,14 @@ export interface Capacity {
   protectedShare: number;
   /** The part of the protected share that external activity occupies. */
   protectedInUse: number;
+  /** Capacity explicitly reserved for external workloads (capped to the non-protected remainder). */
+  externalReservedShare: number;
+  /** The part of the external reservation that external activity occupies. */
+  externalReservedInUse: number;
 }
 
-const clean = (value: number | null) =>
-  value !== null && Number.isFinite(value) && value > 0 ? value : 0;
+const clean = (value: number | null | undefined) =>
+  value !== null && value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
 
 /**
  * Lay out one capacity bar. The segment fractions plus the free fraction
@@ -74,17 +87,30 @@ export function computeCapacity(input: CapacityInput): Capacity {
   const reserved = clean(input.reserved);
   const external = clean(input.external);
   const protectedShare = clean(input.protectedShare);
+  // External reservations carve out from what Builderella could otherwise use
+  // (`total - protectedShare`), so a whole-machine reservation does not appear
+  // over-committed on top of the foreground share.
+  const externalReservedShare = Math.min(clean(input.externalReserved), Math.max(total - protectedShare, 0));
 
   const reservedUnused = Math.max(reserved - managedUsed, 0);
-  const protectedInUse = Math.min(external, protectedShare);
+  // External host activity consumes explicit external reservations first, then
+  // the baseline foreground protected share — never double-counting either.
+  const externalReservedInUse = Math.min(external, externalReservedShare);
+  const externalReservedUnused = externalReservedShare - externalReservedInUse;
+  const remainingExternal = Math.max(external - externalReservedInUse, 0);
+  const protectedInUse = Math.min(remainingExternal, protectedShare);
   const protectedUnused = protectedShare - protectedInUse;
 
   const values: [SegmentKind, number][] = [
     ['managed_used', managedUsed],
     ['reserved_unused', reservedUnused],
     ['external', external],
-    ['protected', protectedUnused],
   ];
+  if (externalReservedShare > 0) {
+    values.push(['external_reserved', externalReservedUnused]);
+  }
+  values.push(['protected', protectedUnused]);
+
   const committed = values.reduce((sum, [, value]) => sum + value, 0);
   const scale = Math.max(total, committed);
   const fraction = (value: number) => (scale > 0 ? value / scale : 0);
@@ -103,6 +129,8 @@ export function computeCapacity(input: CapacityInput): Capacity {
     managedOverReservation: Math.max(managedUsed - reserved, 0),
     protectedShare,
     protectedInUse,
+    externalReservedShare,
+    externalReservedInUse,
   };
 }
 
@@ -116,18 +144,22 @@ export function machineCapacity(machine: MachineView): MachineCapacity {
   const { hardware } = machine.inventory;
   const telemetry = machine.telemetry ?? null;
   const share = foregroundShare(machine.policy, hardware);
+  const cpuTotal = hardware.logical_cpus * 1000;
   const memoryTotal =
     telemetry && telemetry.memory_total_bytes > 0 ? telemetry.memory_total_bytes : hardware.memory_bytes;
+  const extCpu = machine.external_exclusive ? cpuTotal : (machine.external_reserved?.cpu_milli ?? 0);
+  const extMem = machine.external_exclusive ? memoryTotal : (machine.external_reserved?.memory_bytes ?? 0);
 
   return {
     cpu: computeCapacity({
-      total: hardware.logical_cpus * 1000,
+      total: cpuTotal,
       managedUsed: telemetry ? telemetry.cpu_managed_milli : null,
       reserved: machine.reserved.cpu_milli,
       external: telemetry
         ? Math.max(telemetry.cpu_used_milli - telemetry.cpu_managed_milli, 0)
         : null,
       protectedShare: share.cpu_milli,
+      externalReserved: extCpu,
     }),
     memory: computeCapacity({
       total: memoryTotal,
@@ -142,15 +174,15 @@ export function machineCapacity(machine: MachineView): MachineCapacity {
           )
         : null,
       protectedShare: share.memory_bytes,
+      externalReserved: extMem,
     }),
   };
 }
 
 /**
- * The same bar in the three words of a summary: in use (managed work plus
- * everything else on the host), reserved but not yet used, and available.
- * The unused part of the share protected for the owner is its own segment,
- * drawn at the end.
+ * The same bar in the words of a summary: in use (managed work plus
+ * everything else on the host), reserved for jobs, available, reserved for
+ * external workloads, and protected for the owner.
  */
 export interface LoadSummary {
   total: number;
@@ -158,9 +190,16 @@ export interface LoadSummary {
   inUse: number | null;
   reserved: number;
   available: number;
+  externalReservedUnused: number;
   protectedUnused: number;
   /** Shares of the drawn bar, 0..1, summing to 1 (or 0 for an empty machine). */
-  fractions: { inUse: number; reserved: number; available: number; protected: number };
+  fractions: {
+    inUse: number;
+    reserved: number;
+    available: number;
+    externalReserved: number;
+    protected: number;
+  };
   /** In use plus reserved, as a share of the machine; can pass 1 when over-committed. */
   load: number;
   overBy: number;
@@ -171,6 +210,7 @@ export function summarizeLoad(capacity: Capacity): LoadSummary {
   const managed = part('managed_used');
   const external = part('external');
   const reserved = part('reserved_unused');
+  const externalReserved = part('external_reserved');
   const protectedUnused = part('protected');
   const used = managed.value + external.value;
   return {
@@ -178,11 +218,13 @@ export function summarizeLoad(capacity: Capacity): LoadSummary {
     inUse: capacity.measured ? used : null,
     reserved: reserved.value,
     available: capacity.free,
+    externalReservedUnused: externalReserved.value,
     protectedUnused: protectedUnused.value,
     fractions: {
       inUse: managed.fraction + external.fraction,
       reserved: reserved.fraction,
       available: capacity.freeFraction,
+      externalReserved: externalReserved.fraction,
       protected: protectedUnused.fraction,
     },
     load: capacity.total > 0 ? (used + reserved.value) / capacity.total : 0,

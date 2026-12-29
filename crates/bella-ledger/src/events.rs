@@ -27,6 +27,7 @@ pub(crate) fn append(
         EntityKind::Job => "job",
         EntityKind::Attempt => "attempt",
         EntityKind::Environment => "environment",
+        EntityKind::Reservation => "reservation",
         EntityKind::Cloud => "cloud",
     };
     let mut stmt = conn.prepare_cached(
@@ -78,6 +79,7 @@ fn record(row: &Row<'_>) -> Result<EventRecord> {
         "job" => EntityKind::Job,
         "attempt" => EntityKind::Attempt,
         "environment" => EntityKind::Environment,
+        "reservation" => EntityKind::Reservation,
         "cloud" => EntityKind::Cloud,
         other => {
             return Err(crate::LedgerError::Corrupt(format!(

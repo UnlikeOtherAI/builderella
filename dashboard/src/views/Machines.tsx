@@ -33,7 +33,7 @@ function StatusHelp() {
   return (
     <Help label="What the machine statuses mean">
       <span className="help-list">
-        {(['busy', 'idle', 'stale', 'offline', 'draining', 'paused', 'retired'] as const).map((key) => (
+        {(['busy', 'idle', 'reserved', 'stale', 'offline', 'draining', 'paused', 'retired'] as const).map((key) => (
           <span key={key}>
             <strong>{MACHINE_WORDS[key].label}</strong>: {MACHINE_WORDS[key].meaning}
           </span>
@@ -63,6 +63,12 @@ function MachinesBody({ fleet }: { fleet: FleetOverview }) {
     );
   }
   const online = fleet.machines.filter((m) => isOnline(machineStatus(m))).length;
+  const hasExternalReserved = fleet.machines.some(
+    (m) =>
+      m.external_exclusive ||
+      (m.external_reserved?.cpu_milli ?? 0) > 0 ||
+      (m.external_reserved?.memory_bytes ?? 0) > 0,
+  );
   return (
     <>
       {fleet.reconciling ? (
@@ -72,7 +78,7 @@ function MachinesBody({ fleet }: { fleet: FleetOverview }) {
       ) : null}
       <Card
         title={`${online} of ${fleet.machines.length} online`}
-        actions={<LoadLegend />}
+        actions={<LoadLegend showExternalReserved={hasExternalReserved} />}
         flush
       >
         <div className="table-wrap">

@@ -330,6 +330,202 @@ fn target_token_matches(token: &str, rule: &str) -> bool {
     }
 }
 
+/// How an external reservation specifies capacity withheld from Builderella
+/// for workloads running outside the fleet (local dev, containers, fuzzing, etc.).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReservationShare {
+    /// Reserve the entire machine exclusively; no new Builderella jobs are
+    /// admitted while this reservation is active.
+    Whole,
+    /// Reserve a percentage of the machine's hardware CPU and/or memory
+    /// (`0..=100`), optionally plus explicit scratch disk bytes.
+    Percent {
+        #[serde(default)]
+        cpu_percent: u8,
+        #[serde(default)]
+        memory_percent: u8,
+        #[serde(default)]
+        disk_bytes: u64,
+    },
+    /// Reserve explicit CPU (milli-CPUs), memory (bytes), and/or scratch disk
+    /// (bytes).
+    Resources {
+        #[serde(default)]
+        cpu_milli: u64,
+        #[serde(default)]
+        memory_bytes: u64,
+        #[serde(default)]
+        disk_bytes: u64,
+    },
+}
+
+impl ReservationShare {
+    /// Validate that the share specifies a legal, non-empty reservation.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Whole => Ok(()),
+            Self::Percent {
+                cpu_percent,
+                memory_percent,
+                disk_bytes,
+            } => {
+                if *cpu_percent > 100 {
+                    return Err("cpu_percent must be between 0 and 100".into());
+                }
+                if *memory_percent > 100 {
+                    return Err("memory_percent must be between 0 and 100".into());
+                }
+                if *cpu_percent == 0 && *memory_percent == 0 && *disk_bytes == 0 {
+                    return Err(
+                        "a percentage reservation must reserve at least one of CPU, memory or disk"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            Self::Resources {
+                cpu_milli,
+                memory_bytes,
+                disk_bytes,
+            } => {
+                if *cpu_milli == 0 && *memory_bytes == 0 && *disk_bytes == 0 {
+                    return Err(
+                        "a resource reservation must reserve at least one of CPU, memory or disk"
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether this reservation excludes all new Builderella jobs on the machine.
+    pub fn is_exclusive(&self) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Percent {
+                cpu_percent,
+                memory_percent,
+                ..
+            } => *cpu_percent >= 100 && *memory_percent >= 100,
+            Self::Resources { .. } => false,
+        }
+    }
+
+    /// Resolve this share against the machine's physical hardware into
+    /// `(exclusive, withheld_resources)`.
+    pub fn resolve(&self, hardware: &Hardware) -> (bool, ResourceVector) {
+        match self {
+            Self::Whole => (
+                true,
+                ResourceVector::new(
+                    u64::from(hardware.logical_cpus) * 1000,
+                    hardware.memory_bytes,
+                    0,
+                ),
+            ),
+            Self::Percent {
+                cpu_percent,
+                memory_percent,
+                disk_bytes,
+            } => {
+                let cpu =
+                    u64::from(hardware.logical_cpus) * 1000 * u64::from((*cpu_percent).min(100))
+                        / 100;
+                let memory = (hardware.memory_bytes / 100) * u64::from((*memory_percent).min(100));
+                (
+                    self.is_exclusive(),
+                    ResourceVector::new(cpu, memory, *disk_bytes),
+                )
+            }
+            Self::Resources {
+                cpu_milli,
+                memory_bytes,
+                disk_bytes,
+            } => (
+                false,
+                ResourceVector::new(*cpu_milli, *memory_bytes, *disk_bytes),
+            ),
+        }
+    }
+
+    /// Compact human-readable description of the share.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Whole => "whole machine".into(),
+            Self::Percent {
+                cpu_percent,
+                memory_percent,
+                disk_bytes,
+            } => {
+                let mut parts = Vec::new();
+                if *cpu_percent == *memory_percent && *cpu_percent > 0 {
+                    parts.push(format!("{cpu_percent}% CPU & memory"));
+                } else {
+                    if *cpu_percent > 0 {
+                        parts.push(format!("{cpu_percent}% CPU"));
+                    }
+                    if *memory_percent > 0 {
+                        parts.push(format!("{memory_percent}% memory"));
+                    }
+                }
+                if *disk_bytes > 0 {
+                    let gib = *disk_bytes / GIB;
+                    if gib > 0 && *disk_bytes % GIB == 0 {
+                        parts.push(format!("{gib} GiB disk"));
+                    } else {
+                        parts.push(format!("{} MiB disk", (*disk_bytes).div_ceil(1024 * 1024)));
+                    }
+                }
+                if parts.is_empty() {
+                    "empty".into()
+                } else {
+                    parts.join(", ")
+                }
+            }
+            Self::Resources {
+                cpu_milli,
+                memory_bytes,
+                disk_bytes,
+            } => {
+                let mut parts = Vec::new();
+                if *cpu_milli > 0 {
+                    if *cpu_milli % 1000 == 0 {
+                        parts.push(format!("{} CPUs", *cpu_milli / 1000));
+                    } else {
+                        parts.push(format!("{:.1} CPUs", *cpu_milli as f64 / 1000.0));
+                    }
+                }
+                if *memory_bytes > 0 {
+                    let gib = *memory_bytes / GIB;
+                    if gib > 0 && *memory_bytes % GIB == 0 {
+                        parts.push(format!("{gib} GiB memory"));
+                    } else {
+                        parts.push(format!(
+                            "{} MiB memory",
+                            (*memory_bytes).div_ceil(1024 * 1024)
+                        ));
+                    }
+                }
+                if *disk_bytes > 0 {
+                    let gib = *disk_bytes / GIB;
+                    if gib > 0 && *disk_bytes % GIB == 0 {
+                        parts.push(format!("{gib} GiB disk"));
+                    } else {
+                        parts.push(format!("{} MiB disk", (*disk_bytes).div_ceil(1024 * 1024)));
+                    }
+                }
+                if parts.is_empty() {
+                    "empty".into()
+                } else {
+                    parts.join(", ")
+                }
+            }
+        }
+    }
+}
+
 /// Machine-owner policy. A project recipe can never lower these floors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinePolicy {
@@ -885,6 +1081,83 @@ mod tests {
         assert_eq!(
             "pinned".parse::<DedicationRule>().unwrap(),
             DedicationRule::PinnedOnly
+        );
+    }
+
+    #[test]
+    fn reservation_share_validates_and_resolves() {
+        let hw = Hardware {
+            logical_cpus: 32,
+            physical_cpus: Some(16),
+            cpu_model: String::new(),
+            memory_bytes: 128 * GIB,
+            disks: Vec::new(),
+            gpus: Vec::new(),
+        };
+
+        let whole = ReservationShare::Whole;
+        assert!(whole.validate().is_ok());
+        let (excl, res) = whole.resolve(&hw);
+        assert!(excl);
+        assert_eq!(res.cpu_milli, 32_000);
+        assert_eq!(res.memory_bytes, 128 * GIB);
+        assert_eq!(whole.summary(), "whole machine");
+
+        let half = ReservationShare::Percent {
+            cpu_percent: 50,
+            memory_percent: 50,
+            disk_bytes: 0,
+        };
+        assert!(half.validate().is_ok());
+        let (excl, res) = half.resolve(&hw);
+        assert!(!excl);
+        assert_eq!(res.cpu_milli, 16_000);
+        assert_eq!(res.memory_bytes, (128 * GIB / 100) * 50);
+        assert_eq!(half.summary(), "50% CPU & memory");
+
+        let full_pct = ReservationShare::Percent {
+            cpu_percent: 100,
+            memory_percent: 100,
+            disk_bytes: 0,
+        };
+        assert!(full_pct.is_exclusive());
+
+        let explicit = ReservationShare::Resources {
+            cpu_milli: 8_000,
+            memory_bytes: 32 * GIB,
+            disk_bytes: 20 * GIB,
+        };
+        assert!(explicit.validate().is_ok());
+        let (excl, res) = explicit.resolve(&hw);
+        assert!(!excl);
+        assert_eq!(res, ResourceVector::new(8_000, 32 * GIB, 20 * GIB));
+
+        assert!(
+            ReservationShare::Percent {
+                cpu_percent: 101,
+                memory_percent: 0,
+                disk_bytes: 0,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ReservationShare::Percent {
+                cpu_percent: 0,
+                memory_percent: 0,
+                disk_bytes: 0,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ReservationShare::Resources {
+                cpu_milli: 0,
+                memory_bytes: 0,
+                disk_bytes: 0,
+            }
+            .validate()
+            .is_err()
         );
     }
 }

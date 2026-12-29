@@ -630,6 +630,16 @@ impl Api {
             .await
     }
 
+    pub async fn try_delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, Refusal> {
+        self.send(self.builder(reqwest::Method::DELETE, path)).await
+    }
+
+    pub async fn delete<T: DeserializeOwned>(&self, path: &str) -> T {
+        self.try_delete(path)
+            .await
+            .unwrap_or_else(|refusal| panic!("DELETE {path} was refused: {refusal:?}"))
+    }
+
     /// Upload raw bytes as an object; panics unless it is stored.
     pub async fn put_object(&self, digest: &Digest, content: &[u8]) {
         let status = self

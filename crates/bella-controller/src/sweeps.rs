@@ -54,6 +54,7 @@ async fn run_sweeps(app: &App) {
                 report("liveness", liveness(app).await);
                 report("cancellation", cancellations(app).await);
                 report("environment leases", environment_leases(app).await);
+                report("external reservations", expire_reservations(app).await);
             }
         }
     }
@@ -518,6 +519,34 @@ async fn environment_leases(app: &App) -> Result<(), LedgerError> {
             send_finish(app, &target, "finish requested");
         }
     }
+    Ok(())
+}
+
+/// Expire external machine reservations whose lease deadline has passed and
+/// wake the scheduler so queued jobs can claim the freed capacity.
+async fn expire_reservations(app: &App) -> Result<(), LedgerError> {
+    let now = app.now();
+    if !app
+        .db(move |ledger| ledger.has_expiring_reservations(now))
+        .await?
+    {
+        return Ok(());
+    }
+    let expired = app
+        .db(move |ledger| ledger.expire_reservations(now))
+        .await?;
+    if expired.is_empty() {
+        return Ok(());
+    }
+    for reservation in expired {
+        info!(
+            reservation_id = %reservation.id,
+            machine_id = %reservation.machine_id,
+            machine_name = %reservation.machine_name,
+            "external reservation expired; capacity returned to fleet"
+        );
+    }
+    app.changed();
     Ok(())
 }
 

@@ -51,6 +51,36 @@ pub fn effective_capacity(
     }
 }
 
+/// Effective capacity available to Builderella jobs after withholding active
+/// external reservations.
+///
+/// External CPU and memory reservations reduce the static ceiling *before*
+/// intersecting with the worker's live protection budget so that actual CPU or
+/// memory already consumed by the external workload is never double-counted
+/// while idle reserved capacity is still withheld. Explicit external scratch
+/// disk reservations also subtract from the worker's reported disk budget when
+/// the static disk ceiling is unbounded (`u64::MAX`).
+pub fn effective_capacity_with_external(
+    ceiling: &ResourceVector,
+    budget: Option<&ResourceVector>,
+    external: &ResourceVector,
+) -> ResourceVector {
+    if external.is_zero() {
+        return effective_capacity(ceiling, budget);
+    }
+    let capped_ceiling = ResourceVector {
+        cpu_milli: ceiling.cpu_milli.saturating_sub(external.cpu_milli),
+        memory_bytes: ceiling.memory_bytes.saturating_sub(external.memory_bytes),
+        disk_bytes: ceiling.disk_bytes.saturating_sub(external.disk_bytes),
+        tokens: ceiling.tokens.clone(),
+    };
+    let mut cap = effective_capacity(&capped_ceiling, budget);
+    if external.disk_bytes > 0 && ceiling.disk_bytes == u64::MAX {
+        cap.disk_bytes = cap.disk_bytes.saturating_sub(external.disk_bytes);
+    }
+    cap
+}
+
 /// Normalize an adaptive CPU scale into `1000..=10_000` basis points.
 /// `0` or values `>= 10_000` mean 100% (no reduction).
 pub(crate) fn normalized_scale_bps(scale_bps: u16) -> u16 {
@@ -129,8 +159,10 @@ pub(crate) struct PhysicalLoad {
     pub all_memory_reserved: u64,
     /// Combined `staying` memory across the physical host and all its guests.
     pub all_memory_staying: u64,
-    /// Static physical host memory ceiling (hardware minus host foreground).
+    /// Static physical host memory ceiling (hardware minus host foreground and external reserve).
     pub host_memory_ceiling: u64,
+    /// External reservations held on the physical host.
+    pub external_reserved: ResourceVector,
 }
 
 impl MachineState {
@@ -152,12 +184,18 @@ fn ratio_bps(used: u64, cap: u64) -> u64 {
 
 impl MachineLoad {
     pub(crate) fn of(machine: &MachineState) -> Self {
-        let mut load = Self {
-            physical: None,
-            capacity: effective_capacity(
+        let capacity = if machine.external_exclusive {
+            ResourceVector::ZERO
+        } else {
+            effective_capacity_with_external(
                 &machine.managed_ceiling,
                 machine.effective_budget.as_ref(),
-            ),
+                &machine.external_reserved,
+            )
+        };
+        let mut load = Self {
+            physical: None,
+            capacity,
             reserved: machine.reserved.clone(),
             held_attempts: machine.held_attempts,
             live_cpu_used_milli: machine.live_cpu_used_milli,
@@ -530,6 +568,15 @@ fn compute_global_temp(machine: &MachineState, stale_telemetry_ms: u64) -> Optio
             "its previous attempts are still being reconciled".to_string(),
         ));
     }
+    if machine.external_exclusive {
+        let detail = match &machine.external_reservation_summary {
+            Some(summary) if !summary.is_empty() => {
+                format!("reserved exclusively for external work ({summary})")
+            }
+            _ => "reserved exclusively for external work".to_string(),
+        };
+        return Some((Code::ExternalReservation, detail));
+    }
     if has(Flag::Upgrading) {
         return Some((
             Code::MachineUpgrading,
@@ -745,7 +792,15 @@ impl<'a> Fleet<'a> {
         let host_os = host.platform.os;
         let machine_os = machine.platform.os;
         let cross_os_guest = machine.policy.physical_host.is_some() && machine_os != host_os;
-        let host_eff = effective_capacity(&host.managed_ceiling, host.effective_budget.as_ref());
+        let host_eff = if host.external_exclusive {
+            ResourceVector::ZERO
+        } else {
+            effective_capacity_with_external(
+                &host.managed_ceiling,
+                host.effective_budget.as_ref(),
+                &host.external_reserved,
+            )
+        };
         let capacity = if cross_os_guest {
             ResourceVector {
                 cpu_milli: host_eff.cpu_milli,
@@ -769,7 +824,11 @@ impl<'a> Fleet<'a> {
             cross_os_guest,
             all_memory_reserved: 0,
             all_memory_staying: 0,
-            host_memory_ceiling: host.managed_ceiling.memory_bytes,
+            host_memory_ceiling: host
+                .managed_ceiling
+                .memory_bytes
+                .saturating_sub(host.external_reserved.memory_bytes),
+            external_reserved: host.external_reserved.clone(),
         };
         let mut guest_live_cpu = 0u64;
         for &member_idx in group_members {
@@ -850,6 +909,7 @@ impl<'a> Fleet<'a> {
         !host.connected
             || (!host.admitting && !host_pressure_only)
             || !host.reconciled
+            || host.external_exclusive
             || host.effective_budget.is_none()
             || host
                 .telemetry_age_ms
@@ -1225,7 +1285,23 @@ impl<'a> Fleet<'a> {
                     "request exceeds the physical host ceiling",
                 ));
             }
-            if self.host_blocks_guest(host, machine) {
+            if host.external_exclusive {
+                let mut msg = format!(
+                    "physical host {} is reserved exclusively for external work",
+                    self.machine_idx[host_idx].label
+                );
+                if let Some(summary) = &host.external_reservation_summary
+                    && !summary.is_empty()
+                {
+                    msg.push_str(&format!(" ({summary})"));
+                }
+                physical_temp_blocker = Some(blocker_labeled(
+                    &idx.label,
+                    Code::ExternalReservation,
+                    false,
+                    msg,
+                ));
+            } else if self.host_blocks_guest(host, machine) {
                 physical_temp_blocker = Some(blocker_labeled(
                     &idx.label,
                     Code::ForegroundProtection,
@@ -1683,26 +1759,39 @@ pub(crate) fn load_blocker_labeled(
             } else {
                 units::dimension_of(peak, dim)
             };
-            return Some(blocker_labeled(
-                machine_label,
-                Code::WaitingForCapacity,
-                false,
-                format!(
-                    "shared physical host budget needs {}, {} free across host and guests",
-                    units::amount(dim, wanted),
-                    units::amount(
-                        dim,
-                        short
-                            .available
-                            .saturating_sub(units::dimension_of(&p.reserved, dim))
-                    )
-                ),
-            ));
+            let ext_dim = units::dimension_of(&p.external_reserved, dim);
+            let code = if ext_dim > 0 {
+                Code::ExternalReservation
+            } else {
+                Code::WaitingForCapacity
+            };
+            let mut message = format!(
+                "shared physical host budget needs {}, {} free across host and guests",
+                units::amount(dim, wanted),
+                units::amount(
+                    dim,
+                    short
+                        .available
+                        .saturating_sub(units::dimension_of(&p.reserved, dim))
+                )
+            );
+            if ext_dim > 0 {
+                message.push_str(&format!(
+                    "; {} reserved on physical host for external work",
+                    units::amount(dim, ext_dim)
+                ));
+            }
+            return Some(blocker_labeled(machine_label, code, false, message));
         }
         if p.all_memory_reserved.saturating_add(peak.memory_bytes) > p.host_memory_ceiling {
+            let code = if p.external_reserved.memory_bytes > 0 {
+                Code::ExternalReservation
+            } else {
+                Code::WaitingForCapacity
+            };
             return Some(blocker_labeled(
                 machine_label,
-                Code::WaitingForCapacity,
+                code,
                 false,
                 format!(
                     "shared physical host budget needs {}, {} free across host and guests",
@@ -1760,19 +1849,37 @@ pub(crate) fn load_blocker_labeled(
             )
         };
         let ceiling = units::dimension_of(&machine.managed_ceiling, dim);
-        if capacity < ceiling {
+        let ext_reserved = units::dimension_of(&machine.external_reserved, dim);
+        let mut code = Code::WaitingForCapacity;
+        if ext_reserved > 0 {
+            let without_external = units::dimension_of(
+                &effective_capacity(&machine.managed_ceiling, machine.effective_budget.as_ref()),
+                dim,
+            );
+            if reserved.saturating_add(wanted) <= without_external {
+                code = Code::ExternalReservation;
+            }
+            if let Some(summary) = &machine.external_reservation_summary
+                && !summary.is_empty()
+            {
+                message.push_str(&format!(
+                    "; {} reserved for external work ({summary})",
+                    units::amount(dim, ext_reserved)
+                ));
+            } else {
+                message.push_str(&format!(
+                    "; {} reserved for external work",
+                    units::amount(dim, ext_reserved)
+                ));
+            }
+        } else if capacity < ceiling {
             message.push_str(&format!(
                 "; the worker currently grants {} of its {} ceiling",
                 units::bare(dim, capacity),
                 units::bare(dim, ceiling)
             ));
         }
-        return Some(blocker_labeled(
-            machine_label,
-            Code::WaitingForCapacity,
-            false,
-            message,
-        ));
+        return Some(blocker_labeled(machine_label, code, false, message));
     }
     if load.held_attempts > 0 && load.adaptive_cpu_scale_bps < 10_000 {
         let cap = scaled_cpu_milli(load.capacity.cpu_milli, load.adaptive_cpu_scale_bps);

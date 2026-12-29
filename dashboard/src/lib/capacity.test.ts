@@ -121,6 +121,55 @@ describe('computeCapacity', () => {
     expect(c.segments.every((s) => s.value === 0)).toBe(true);
     expect(c.free).toBe(8_000);
   });
+
+  it('subtracts external reservations without double-counting live external load', () => {
+    // 32 CPUs, 10% foreground (3.2), 50% external reservation (16) -> 12.8 free when idle.
+    const idle = computeCapacity({
+      total: 32_000,
+      managedUsed: 0,
+      reserved: 0,
+      external: 0,
+      protectedShare: 3_200,
+      externalReserved: 16_000,
+    });
+    expect(value(idle, 'external_reserved')).toBe(16_000);
+    expect(value(idle, 'protected')).toBe(3_200);
+    expect(idle.free).toBe(12_800);
+    expect(idle.overBy).toBe(0);
+    expect(drawn(idle)).toBeCloseTo(1, 10);
+
+    // When the external workload uses 10 CPUs inside its 16-CPU reservation, free stays 12.8.
+    const active = computeCapacity({
+      total: 32_000,
+      managedUsed: 0,
+      reserved: 0,
+      external: 10_000,
+      protectedShare: 3_200,
+      externalReserved: 16_000,
+    });
+    expect(value(active, 'external')).toBe(10_000);
+    expect(value(active, 'external_reserved')).toBe(6_000);
+    expect(value(active, 'protected')).toBe(3_200);
+    expect(active.externalReservedInUse).toBe(10_000);
+    expect(active.free).toBe(12_800);
+    expect(active.overBy).toBe(0);
+    expect(drawn(active)).toBeCloseTo(1, 10);
+
+    // A whole-machine reservation fills the non-protected remainder cleanly with zero over-commit.
+    const whole = computeCapacity({
+      total: 32_000,
+      managedUsed: 0,
+      reserved: 0,
+      external: 0,
+      protectedShare: 3_200,
+      externalReserved: 32_000,
+    });
+    expect(value(whole, 'external_reserved')).toBe(28_800);
+    expect(value(whole, 'protected')).toBe(3_200);
+    expect(whole.free).toBe(0);
+    expect(whole.overBy).toBe(0);
+    expect(drawn(whole)).toBeCloseTo(1, 10);
+  });
 });
 
 describe('machineCapacity on the fixture fleet', () => {

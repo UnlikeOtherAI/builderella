@@ -72,6 +72,7 @@ pub use profile::{Profile, UtilizationHistory};
 mod reconcile;
 mod records;
 mod reports;
+mod reservations;
 mod schema;
 mod threads;
 mod views;

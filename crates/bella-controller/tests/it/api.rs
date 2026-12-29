@@ -1307,3 +1307,202 @@ async fn an_eviction_lowers_the_memory_cap_and_is_no_clean_run() {
     let kept = harness.machine(&machine_id).await.adaptive.unwrap();
     assert_eq!((kept.memory_scale_bps, kept.evictions), (8_500, 1));
 }
+
+#[tokio::test]
+async fn external_reservations_rbac_scheduler_dispatch_and_expiry() {
+    use bella_core::api::{
+        CreateReservationRequest, ExternalReservationView, JobView, RenewReservationRequest,
+    };
+    use bella_core::job::{JobPhase, Outcome, QueueReasonCode};
+    use bella_core::machine::ReservationShare;
+    use bella_core::resources::{ResourceEnvelope, ResourceVector};
+
+    let harness = Harness::start().await;
+    let mut worker = harness.worker("maxis").await; // 16 CPUs, 64 GiB (dedicated ceiling 14.4 / 57.6 GiB)
+    let machine_id = worker.machine_id.clone();
+
+    // Version advertises external_reservations_v1.
+    let version: serde_json::Value = harness.admin_api().get("/version").await;
+    assert_eq!(version["external_reservations_v1"], true);
+
+    let viewer = harness.api(&harness.token(Role::Viewer).await);
+    let dev1 = harness.developer().await;
+    let dev2 = harness.developer().await;
+    let admin = harness.admin_api();
+
+    let whole_req = CreateReservationRequest {
+        share: ReservationShare::Whole,
+        duration_secs: Some(10),
+        indefinite: false,
+        reason: "DeepTest2 session".into(),
+    };
+
+    // Viewer cannot create reservations.
+    let refusal = viewer
+        .try_post::<ExternalReservationView>(
+            &format!("/machines/{machine_id}/reservations"),
+            &whole_req,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.status, 403);
+
+    // Developer cannot create indefinite or >24h reservations.
+    let refusal = dev1
+        .try_post::<ExternalReservationView>(
+            &format!("/machines/{machine_id}/reservations"),
+            &CreateReservationRequest {
+                share: ReservationShare::Whole,
+                duration_secs: None,
+                indefinite: true,
+                reason: "forever".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.status, 403);
+
+    let refusal = dev1
+        .try_post::<ExternalReservationView>(
+            &format!("/machines/{machine_id}/reservations"),
+            &CreateReservationRequest {
+                share: ReservationShare::Whole,
+                duration_secs: Some(48 * 3600),
+                indefinite: false,
+                reason: "too long".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.status, 400);
+
+    // Dev1 reserves the whole machine for 30 minutes.
+    let rsv: ExternalReservationView = dev1
+        .post(&format!("/machines/{machine_id}/reservations"), &whole_req)
+        .await;
+    assert!(rsv.exclusive);
+    assert_eq!(rsv.machine_id, machine_id);
+
+    // Machine view reflects the reservation.
+    let m = harness.machine(&machine_id).await;
+    assert!(m.external_exclusive);
+    assert_eq!(m.external_reservations.len(), 1);
+
+    // Dev2 cannot renew or release dev1's reservation.
+    assert_eq!(
+        dev2.try_post::<ExternalReservationView>(
+            &format!("/reservations/{}/renew", rsv.id),
+            &RenewReservationRequest {
+                duration_secs: Some(3600),
+                indefinite: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .status,
+        403
+    );
+    assert_eq!(
+        dev2.try_delete::<ExternalReservationView>(&format!("/reservations/{}", rsv.id))
+            .await
+            .unwrap_err()
+            .status,
+        403
+    );
+
+    // Submitting a job while whole-reserved queues it with ExternalReservation (not never_runnable).
+    let waiting: JobView = harness.submit(&dev1, "app", spec()).await;
+    let explained = harness
+        .job_until(&waiting.id, "queue reason is external_reservation", |j| {
+            j.queue_reason
+                .as_ref()
+                .is_some_and(|r| r.code == QueueReasonCode::ExternalReservation)
+        })
+        .await;
+    assert_eq!(explained.phase, JobPhase::Queued);
+    assert!(
+        explained
+            .warnings
+            .iter()
+            .all(|w| w.code != bella_core::api::WarningCode::NeverRunnable),
+        "temporary external reservation must not trigger never_runnable: {:?}",
+        explained.warnings
+    );
+
+    // Advance the clock past the 10 s lease (still within the 15 s telemetry freshness
+    // window, so the worker stays connected and fresh) -> expiry sweep expires the
+    // reservation and dispatches the waiting job immediately.
+    harness.advance(Duration::from_secs(11));
+    harness
+        .machine_until(&machine_id, "external reservation expires", |m| {
+            !m.external_exclusive && m.external_reservations.is_empty()
+        })
+        .await;
+    let offer = worker.start_next().await;
+    assert_eq!(offer.job_id, waiting.id);
+    worker.finish(&offer.attempt, Outcome::Succeeded).await;
+    harness
+        .job_until(&waiting.id, "waiting job finishes after expiry", |j| {
+            j.phase == JobPhase::Finished
+        })
+        .await;
+
+    // Now test a partial 50% reservation (8 CPUs, 32 GiB withheld from 14.4 CPUs / 57.6 GiB ceiling
+    // -> 6.4 CPUs / 25.6 GiB left for Builderella).
+    let partial: ExternalReservationView = admin
+        .post(
+            &format!("/machines/{machine_id}/reservations"),
+            &CreateReservationRequest {
+                share: ReservationShare::Percent {
+                    cpu_percent: 50,
+                    memory_percent: 50,
+                    disk_bytes: 0,
+                },
+                duration_secs: None,
+                indefinite: true,
+                reason: "half host for containers".into(),
+            },
+        )
+        .await;
+    assert!(!partial.exclusive);
+    assert!(partial.expires_at.is_none());
+
+    // A 4-CPU job fits immediately alongside the 50% external reservation.
+    let mut small_spec = spec();
+    small_spec.envelope = ResourceEnvelope::fixed(ResourceVector::new(4000, 8 * GIB, 0));
+    let small_job = harness.submit(&dev1, "app", small_spec).await;
+    let small_offer = worker.start_next().await;
+    assert_eq!(small_offer.job_id, small_job.id);
+    worker
+        .finish(&small_offer.attempt, Outcome::Succeeded)
+        .await;
+    harness
+        .job_until(&small_job.id, "small job finishes", |j| {
+            j.phase == JobPhase::Finished
+        })
+        .await;
+
+    // An 8-CPU job waits with ExternalReservation until the partial reservation is released.
+    let mut big_spec = spec();
+    big_spec.envelope = ResourceEnvelope::fixed(ResourceVector::new(8000, 8 * GIB, 0));
+    let big_job = harness.submit(&dev1, "app", big_spec).await;
+    harness
+        .job_until(
+            &big_job.id,
+            "big job blocked by external reservation",
+            |j| {
+                j.queue_reason
+                    .as_ref()
+                    .is_some_and(|r| r.code == QueueReasonCode::ExternalReservation)
+            },
+        )
+        .await;
+
+    // Releasing the reservation immediately unblocks and dispatches the 8-CPU job.
+    let released: ExternalReservationView =
+        admin.delete(&format!("/reservations/{}", partial.id)).await;
+    assert!(released.released_at.is_some());
+    let big_offer = worker.start_next().await;
+    assert_eq!(big_offer.job_id, big_job.id);
+    worker.finish(&big_offer.attempt, Outcome::Succeeded).await;
+}

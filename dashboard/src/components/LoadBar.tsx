@@ -15,6 +15,9 @@ export function loadText(summary: LoadSummary, format: (value: number) => string
     `${format(summary.reserved)} reserved and not yet used`,
     `${format(summary.available)} available`,
   ];
+  if (summary.externalReservedUnused > 0) {
+    parts.push(`${format(summary.externalReservedUnused)} reserved for external work`);
+  }
   if (summary.protectedUnused > 0) parts.push(`${format(summary.protectedUnused)} protected for the owner`);
   return `${parts.join(', ')}, of ${format(summary.total)}.${
     summary.overBy > 0 ? ` Over-committed by ${format(summary.overBy)}.` : ''
@@ -28,6 +31,9 @@ function Track({ summary, thin = false }: { summary: LoadSummary; thin?: boolean
       {f.inUse > 0 ? <span className="bar-part bar-use" style={{ flexGrow: f.inUse }} /> : null}
       {f.reserved > 0 ? <span className="bar-part bar-reserved" style={{ flexGrow: f.reserved }} /> : null}
       {f.available > 0 ? <span className="bar-part bar-free" style={{ flexGrow: f.available }} /> : null}
+      {f.externalReserved > 0 ? (
+        <span className="bar-part bar-ext-reserved" style={{ flexGrow: f.externalReserved }} />
+      ) : null}
       {f.protected > 0 ? <span className="bar-part bar-protected" style={{ flexGrow: f.protected }} /> : null}
     </span>
   );
@@ -82,7 +88,7 @@ export function MiniLoad({ cpu, memory }: { cpu: Capacity; memory: Capacity }) {
   );
 }
 
-export function LoadLegend() {
+export function LoadLegend({ showExternalReserved = false }: { showExternalReserved?: boolean } = {}) {
   return (
     <ul className="legend" aria-label="What the bar colours mean">
       <li>
@@ -97,6 +103,12 @@ export function LoadLegend() {
         <span className="swatch bar-free" aria-hidden="true" />
         Available
       </li>
+      {showExternalReserved ? (
+        <li>
+          <span className="swatch bar-ext-reserved" aria-hidden="true" />
+          Reserved externally
+        </li>
+      ) : null}
       <li>
         <span className="swatch bar-protected" aria-hidden="true" />
         Protected for the owner
@@ -111,6 +123,7 @@ const SEGMENT_LABEL: Record<SegmentKind, string> = {
   managed_used: 'Jobs, measured use',
   reserved_unused: 'Reserved for jobs, not yet used',
   external: "Everything else on the machine (the owner's apps, the OS)",
+  external_reserved: 'Reserved for external work, unused',
   protected: 'Protected for the owner, unused',
 };
 
@@ -118,6 +131,7 @@ const SEGMENT_CLASS: Record<SegmentKind, string> = {
   managed_used: 'bar-use',
   reserved_unused: 'bar-reserved',
   external: 'bar-external',
+  external_reserved: 'bar-ext-reserved',
   protected: 'bar-protected',
 };
 
@@ -170,6 +184,9 @@ export function LoadBreakdown({
             </dt>
             <dd>
               {format(segment.value)}
+              {segment.kind === 'external_reserved' ? (
+                <span className="muted"> of {format(capacity.externalReservedShare)}</span>
+              ) : null}
               {segment.kind === 'protected' ? (
                 <span className="muted"> of {format(capacity.protectedShare)}</span>
               ) : null}

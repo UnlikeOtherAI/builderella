@@ -233,7 +233,12 @@ impl Default for MachineHeld {
     }
 }
 
-fn assemble_status(c: &Ctx<'_>, row: MachineRow, held: MachineHeld) -> MachineStatus {
+fn assemble_status(
+    c: &Ctx<'_>,
+    row: MachineRow,
+    held: MachineHeld,
+    external: crate::reservations::ActiveMachineReservations,
+) -> MachineStatus {
     let mut flags: Vec<AvailabilityFlag> = row
         .worker_flags
         .iter()
@@ -263,6 +268,9 @@ fn assemble_status(c: &Ctx<'_>, row: MachineRow, held: MachineHeld) -> MachineSt
         reserved: held.reserved,
         attempts: held.active,
         adaptive: None,
+        external_reservations: external.list,
+        external_reserved: external.reserved,
+        external_exclusive: external.exclusive,
     };
     MachineStatus {
         view,
@@ -309,7 +317,8 @@ fn status(c: &Ctx<'_>, row: MachineRow) -> Result<MachineStatus> {
         held.reserved.add_assign_saturating(&view.reserved);
         held.active.push(view);
     }
-    Ok(assemble_status(c, row, held))
+    let external = crate::reservations::active_for_machine(c, &row.id)?;
+    Ok(assemble_status(c, row, held, external))
 }
 
 fn statuses_and_held_cached(
@@ -397,11 +406,18 @@ fn statuses_and_held_cached(
         }
     }
 
+    let mut ext_by_machine = if !rows.is_empty() {
+        crate::reservations::active_by_machine(c)?
+    } else {
+        HashMap::new()
+    };
+
     let statuses = rows
         .into_iter()
         .map(|row| {
             let held = by_machine.remove(&row.id).unwrap_or_default();
-            assemble_status(c, row, held)
+            let external = ext_by_machine.remove(&row.id).unwrap_or_default();
+            assemble_status(c, row, held, external)
         })
         .collect();
     Ok((statuses, summaries))

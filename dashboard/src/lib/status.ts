@@ -6,7 +6,15 @@
 
 import type { JobView, MachineView, Outcome, QueueReason } from '../api/schemas';
 import { describeOutcome } from './job';
-import { flagLabel, lifecycleLabel, phaseLabel, reasonLabel, reasonTone, type Tone } from './labels';
+import {
+  flagLabel,
+  formatReservationShare,
+  lifecycleLabel,
+  phaseLabel,
+  reasonLabel,
+  reasonTone,
+  type Tone,
+} from './labels';
 
 export interface Status {
   /** A key of the vocabulary, or `unknown` for a value shown raw. */
@@ -35,6 +43,7 @@ export type MachineStatusKey =
   | 'offline'
   | 'draining'
   | 'paused'
+  | 'reserved'
   | 'retired';
 
 export const MACHINE_WORDS: Record<MachineStatusKey, Word> = {
@@ -57,6 +66,11 @@ export const MACHINE_WORDS: Record<MachineStatusKey, Word> = {
     meaning: 'Finishing what it runs and taking nothing new.',
   },
   paused: { label: 'Paused', tone: 'neutral', meaning: 'Takes no new jobs; running work continues.' },
+  reserved: {
+    label: 'Reserved',
+    tone: 'warn',
+    meaning: 'Held exclusively for external work outside Builderella. Running jobs finish; no new jobs start.',
+  },
   retired: { label: 'Retired', tone: 'neutral', meaning: 'Removed from the fleet.' },
 };
 
@@ -89,6 +103,11 @@ export function machineStatus(machine: MachineView): Status {
   if (flags.has('draining') || machine.local_control.draining) return word('draining', 'Draining');
   if (flags.has('user_paused') || machine.local_control.paused) return word('paused', 'Paused by owner');
   if (flags.has('builds_disabled') || !machine.policy.accept_builds) return word('paused', 'Builds disabled');
+  if (machine.external_exclusive) {
+    const first = machine.external_reservations.find((r) => r.exclusive) ?? machine.external_reservations[0];
+    const reason = first?.reason ? `: ${first.reason}` : '';
+    return word('reserved', `Reserved for external work${reason}`);
+  }
   const count = machine.attempts.length;
   if (count > 0) return word('busy', `Running ${count} ${count === 1 ? 'job' : 'jobs'}`);
   return word('idle', 'Connected, nothing running');
@@ -96,7 +115,7 @@ export function machineStatus(machine: MachineView): Status {
 
 /** In contact and reporting, whatever it is doing. */
 export function isOnline(status: Status): boolean {
-  return ['online', 'busy', 'idle', 'draining', 'paused'].includes(status.key);
+  return ['online', 'busy', 'idle', 'draining', 'paused', 'reserved'].includes(status.key);
 }
 
 /** Flags already said by the status word, which a flag list need not repeat. */
@@ -160,7 +179,7 @@ export function machineFlags(machine: MachineView, status = machineStatus(machin
     const index = FLAG_RANK.indexOf(flag);
     return index === -1 ? FLAG_RANK.length : index;
   };
-  return machine.flags
+  const chips: FlagChip[] = machine.flags
     .filter((flag) => !said.has(flag))
     .sort((a, b) => rank(a) - rank(b))
     .map((flag) => ({
@@ -169,6 +188,22 @@ export function machineFlags(machine: MachineView, status = machineStatus(machin
       tone: FLAG_TONE[flag] ?? 'neutral',
       detail: flagLabel(flag),
     }));
+  if (!machine.external_exclusive && machine.external_reservations.length > 0) {
+    const label =
+      machine.external_reservations.length === 1
+        ? `External: ${formatReservationShare(machine.external_reservations[0]!.share)}`
+        : `${machine.external_reservations.length} external reserves`;
+    const detail = machine.external_reservations
+      .map((r) => `${formatReservationShare(r.share)}${r.reason ? ` (${r.reason})` : ''}`)
+      .join('; ');
+    chips.unshift({
+      flag: 'external_reservation',
+      label,
+      tone: 'warn',
+      detail,
+    });
+  }
+  return chips;
 }
 
 // -------------------------------------------------------------------- jobs

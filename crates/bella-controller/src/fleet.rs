@@ -58,6 +58,32 @@ fn stays(attempt: &ActiveAttemptView, now: UnixMillis) -> bool {
     }
 }
 
+fn reservation_summary(
+    reservations: &[bella_core::api::ExternalReservationView],
+) -> Option<String> {
+    if reservations.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = reservations
+        .iter()
+        .take(2)
+        .map(|r| {
+            let share = r.share.summary();
+            if r.reason.trim().is_empty() {
+                format!("{share} by {}", r.owner_name)
+            } else {
+                format!("{share} — {}", r.reason.trim())
+            }
+        })
+        .collect();
+    let extra = reservations.len().saturating_sub(2);
+    if extra > 0 {
+        Some(format!("{}; +{extra} more", parts.join("; ")))
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
 /// The scheduler's view of one machine. A machine counts as connected and
 /// reconciled only while the hub holds a connection for it that is past
 /// `Welcome` and `Reconcile`.
@@ -82,6 +108,7 @@ fn machine_state(
             staying.add_assign_saturating(&attempt.reserved);
         }
     }
+    let external_reservation_summary = reservation_summary(&view.external_reservations);
     MachineState {
         platform: view.inventory.os.platform,
         os_version: view.inventory.os.os_version.clone(),
@@ -113,6 +140,9 @@ fn machine_state(
         live_cpu_used_milli,
         adaptive_cpu_scale_bps,
         adaptive_memory_scale_bps,
+        external_reserved: view.external_reserved,
+        external_exclusive: view.external_exclusive,
+        external_reservation_summary,
     }
 }
 

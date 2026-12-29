@@ -498,6 +498,8 @@ pub enum QueueReasonCode {
     FairShare,
     /// Capacity is being held back so an older, larger job can start.
     ReservedForOlderJob,
+    /// Part or all of the machine is reserved for external workloads outside Builderella.
+    ExternalReservation,
     PreviousAttemptUnresolved,
     CleanupPending,
     Quarantined,

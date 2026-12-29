@@ -6,8 +6,10 @@ import { api, getToken, subscribeToken, type ListJobsQuery } from './client';
 import { usePollInterval } from './live';
 import type {
   CreatePairingCodeRequest,
+  CreateReservationRequest,
   CreateTokenRequest,
   ProjectPolicy,
+  RenewReservationRequest,
   UpdateMachineRequest,
 } from './schemas';
 import { serverNow, setServerTime } from '../lib/clock';
@@ -262,6 +264,42 @@ export function useUpdateMachine(id: string) {
   return useMutation({
     mutationFn: (body: UpdateMachineRequest) => api.updateMachine(id, body),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['fleet'] }),
+  });
+}
+
+export function useCreateReservation(machineId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateReservationRequest) => api.createReservation(machineId, body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['fleet'] });
+      void queryClient.invalidateQueries({ queryKey: ['queue'] });
+      void queryClient.invalidateQueries({ queryKey: ['fleet-compatibility'] });
+    },
+  });
+}
+
+export function useRenewReservation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body?: RenewReservationRequest }) =>
+      api.renewReservation(id, body),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['fleet'] });
+      void queryClient.invalidateQueries({ queryKey: ['queue'] });
+    },
+  });
+}
+
+export function useReleaseReservation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.releaseReservation(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['fleet'] });
+      void queryClient.invalidateQueries({ queryKey: ['queue'] });
+      void queryClient.invalidateQueries({ queryKey: ['fleet-compatibility'] });
+    },
   });
 }
 

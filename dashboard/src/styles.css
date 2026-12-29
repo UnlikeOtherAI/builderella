@@ -42,6 +42,7 @@
   --bar-use: #2f5fd0;
   --bar-reserved: #9fb6ec;
   --bar-external: #6c7686;
+  --bar-ext-reserved: #d48806;
   --bar-protected: #b6bcc6;
   --log-bg: #fafbfc;
 
@@ -93,6 +94,7 @@
     --bar-use: #7aa2ff;
     --bar-reserved: #3b5591;
     --bar-external: #8d96a5;
+    --bar-ext-reserved: #e5a93a;
     --bar-protected: #4a515e;
     --log-bg: #12151a;
   }
@@ -137,6 +139,7 @@
   --bar-use: #7aa2ff;
   --bar-reserved: #3b5591;
   --bar-external: #8d96a5;
+  --bar-ext-reserved: #e5a93a;
   --bar-protected: #4a515e;
   --log-bg: #12151a;
 }
@@ -1301,6 +1304,14 @@ textarea {
     135deg,
     var(--bar-protected) 0 2px,
     transparent 2px 5px
+  );
+}
+
+.bar-ext-reserved {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--bar-ext-reserved) 0 3px,
+    transparent 3px 6px
   );
 }
 

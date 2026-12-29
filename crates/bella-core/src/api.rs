@@ -43,13 +43,18 @@
 //! GET    /fleet                                FleetOverview
 //! GET    /machines/{id}                        MachineView
 //! PATCH  /machines/{id}                        UpdateMachineRequest -> MachineView        (admin)
+//! GET    /reservations                         Vec<ExternalReservationView> (`?machine=`)
+//! POST   /machines/{id}/reservations           CreateReservationRequest -> ExternalReservationView
+//! GET    /reservations/{id}                    ExternalReservationView
+//! POST   /reservations/{id}/renew              RenewReservationRequest -> ExternalReservationView
+//! DELETE /reservations/{id}                    ExternalReservationView
 //! GET    /queue                                QueueView
 //! GET    /events                               server-sent events of EventRecord (`?after=<seq>`)
 //! ```
 
 use crate::ids::{
     ArtifactId, AttemptId, BootId, Digest, EnvironmentId, FleetId, JobId, MachineId, PrincipalId,
-    ProjectId, SessionId, SnapshotId,
+    ProjectId, ReservationId, SessionId, SnapshotId,
 };
 use crate::job::{
     CleanupState, CloudMode, JobPhase, JobSpec, MachineBlocker, Outcome, Priority, QueueReason,
@@ -58,7 +63,7 @@ use crate::job::{
 use crate::lease::Lease;
 use crate::machine::{
     AvailabilityFlag, Inventory, LocalControl, MachineLifecycle, MachinePolicy, MachineProfile,
-    Telemetry,
+    ReservationShare, Telemetry,
 };
 use crate::platform::Platform;
 use crate::protocol::{ArtifactKind, Endpoint, LogStream, StepState, UsageSummary};
@@ -1222,6 +1227,73 @@ pub struct MachineView {
     /// Learned load-adaptation state (rolling CPU average and adaptive cap).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive: Option<AdaptiveLoadView>,
+    /// Active reservations holding capacity on this machine for workloads outside Builderella.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_reservations: Vec<ExternalReservationView>,
+    /// Sum of CPU, memory and disk withheld by active external reservations.
+    #[serde(default, skip_serializing_if = "ResourceVector::is_zero")]
+    pub external_reserved: ResourceVector,
+    /// True when at least one active external reservation excludes all new Builderella work.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_exclusive: bool,
+}
+
+/// An active or released reservation holding part or all of a machine for
+/// workloads running outside Builderella.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalReservationView {
+    pub id: ReservationId,
+    pub machine_id: MachineId,
+    pub machine_name: String,
+    pub owner_id: PrincipalId,
+    pub owner_name: String,
+    pub share: ReservationShare,
+    /// True when this reservation withholds the entire machine from Builderella.
+    pub exclusive: bool,
+    /// Resolved CPU, memory and scratch disk withheld from Builderella.
+    pub resources: ResourceVector,
+    /// Short human description of the external workload.
+    #[serde(default)]
+    pub reason: String,
+    pub created_at: UnixMillis,
+    /// Automatic expiry timestamp. `None` means active until explicitly released (admin only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<UnixMillis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<UnixMillis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateReservationRequest {
+    pub share: ReservationShare,
+    /// Duration from now in seconds. When omitted (and `indefinite` is false),
+    /// defaults to 2 hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    /// Keep the reservation active until explicitly released (administrators only).
+    #[serde(default)]
+    pub indefinite: bool,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenewReservationRequest {
+    /// New lifetime from now in seconds. When omitted (and `indefinite` is false),
+    /// defaults to 2 hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    /// Convert to an indefinite reservation (administrators only).
+    #[serde(default)]
+    pub indefinite: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListReservationsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1306,6 +1378,7 @@ pub enum EntityKind {
     Job,
     Attempt,
     Environment,
+    Reservation,
     Cloud,
 }
 

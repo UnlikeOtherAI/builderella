@@ -3,19 +3,20 @@
 
 use crate::cli::{
     CloudArg, LoginArgs, MachineCmd, MachinePolicyArgs, Profile, ProjectCmd, ProjectSetArgs,
-    RoleArg, TokenCmd,
+    ReserveCmd, RoleArg, TokenCmd,
 };
 use crate::ctx::Ctx;
 use crate::error::{CliError, CliResult, Exit, wire_name};
 use crate::output::{ago, job_line};
 use bella_client::BlockingClient;
-use bella_core::MachineId;
 use bella_core::api::{
-    CreateTokenRequest, MachineView, ProjectPolicy, ProjectView, Role, UpdateMachineRequest,
+    CreateReservationRequest, CreateTokenRequest, ExternalReservationView, ListReservationsQuery,
+    MachineView, ProjectPolicy, ProjectView, RenewReservationRequest, Role, UpdateMachineRequest,
 };
 use bella_core::job::CloudMode;
-use bella_core::machine::MachineProfile;
+use bella_core::machine::{MachineProfile, ReservationShare};
 use bella_core::protocol::PROTOCOL_VERSION;
+use bella_core::{MachineId, ReservationId};
 use bella_net::{ClientCredentials, ControllerUrl, Fingerprint, ServerIdentity};
 use bella_recipe::units::{format_cpus, parse_duration_secs};
 use serde_json::json;
@@ -210,8 +211,19 @@ fn machine_line(machine: &MachineView) -> String {
         ),
         _ => String::new(),
     };
+    let ext_suffix = if machine.external_exclusive {
+        "  ext whole".to_string()
+    } else if !machine.external_reserved.is_zero() {
+        format!(
+            "  ext {}/{}",
+            format_cpus(machine.external_reserved.cpu_milli),
+            crate::output::human_bytes(machine.external_reserved.memory_bytes)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{:<20} {}  {:<12} {:<10} cpu {}/{}{}  mem {}/{}{memory_cap}  {}{}{}",
+        "{:<20} {}  {:<12} {:<10} cpu {}/{}{}  mem {}/{}{memory_cap}{ext_suffix}  {}{}{}",
         machine.name,
         machine.id,
         state,
@@ -460,6 +472,24 @@ fn machine_detail(machine: &MachineView) -> String {
     if let Some(seen) = machine.last_seen_at {
         lines.push(format!("  last seen {}", ago(seen)));
     }
+    if !machine.external_reservations.is_empty() {
+        lines.push(format!(
+            "  external reservations ({}): {}",
+            machine.external_reservations.len(),
+            if machine.external_exclusive {
+                "whole machine reserved exclusively".to_string()
+            } else {
+                format!(
+                    "{} CPU / {} memory withheld",
+                    format_cpus(machine.external_reserved.cpu_milli),
+                    crate::output::human_bytes(machine.external_reserved.memory_bytes)
+                )
+            }
+        ));
+        for r in &machine.external_reservations {
+            lines.push(format!("    {}", reservation_line(r)));
+        }
+    }
     for attempt in &machine.attempts {
         lines.push(format!(
             "  running {} {} / {} ({}){}",
@@ -589,6 +619,7 @@ fn patched_policy(
         policy.standby = value;
     }
     for (flag, value) in [
+        ("reserve-percent", args.reserve_percent),
         ("foreground-cpu", args.foreground_cpu),
         ("foreground-memory", args.foreground_memory),
         ("disk-floor-percent", args.disk_floor_percent),
@@ -598,6 +629,10 @@ fn patched_policy(
                 "--{flag} is a percentage up to 100"
             )));
         }
+    }
+    if let Some(value) = args.reserve_percent {
+        policy.foreground_cpu_percent = value;
+        policy.foreground_memory_percent = value;
     }
     if let Some(value) = args.foreground_cpu {
         policy.foreground_cpu_percent = value;
@@ -656,6 +691,210 @@ fn patched_policy(
         policy.allowed_projects = allowed;
     }
     Ok(policy)
+}
+
+fn reservation_line(r: &ExternalReservationView) -> String {
+    let expiry = match (r.released_at, r.expires_at) {
+        (Some(at), _) => format!(
+            "released {} ({})",
+            crate::output::utc(at),
+            r.release_reason.as_deref().unwrap_or("released")
+        ),
+        (None, Some(until)) => format!("expires {}", crate::output::utc(until)),
+        (None, None) => "indefinite".into(),
+    };
+    let res = if r.exclusive {
+        "whole machine".to_string()
+    } else {
+        let mut parts = Vec::new();
+        if r.resources.cpu_milli > 0 {
+            parts.push(format_cpus(r.resources.cpu_milli));
+        }
+        if r.resources.memory_bytes > 0 {
+            parts.push(crate::output::human_bytes(r.resources.memory_bytes));
+        }
+        if r.resources.disk_bytes > 0 {
+            parts.push(format!(
+                "{} disk",
+                crate::output::human_bytes(r.resources.disk_bytes)
+            ));
+        }
+        format!("{} ({})", r.share.summary(), parts.join(", "))
+    };
+    let reason = if r.reason.trim().is_empty() {
+        String::new()
+    } else {
+        format!("  \"{}\"", r.reason.trim())
+    };
+    format!(
+        "{}  {:<16}  {:<28}  by {:<12}  {}{}",
+        r.id, r.machine_name, res, r.owner_name, expiry, reason
+    )
+}
+
+pub fn reserve(ctx: &Ctx, command: &ReserveCmd) -> CliResult<Exit> {
+    let client = ctx.blocking()?;
+    match command {
+        ReserveCmd::Create(args) => {
+            let machine_id = resolve_machine(&client, &args.machine)?;
+            let disk_bytes = match &args.disk {
+                Some(text) => bella_recipe::units::parse_bytes(text)
+                    .map_err(|error| CliError::local(format!("--disk: {error}")))?,
+                None => 0,
+            };
+            let share = if args.whole {
+                ReservationShare::Whole
+            } else if let Some(percent) = args.percent {
+                if percent == 0 || percent > 100 {
+                    return Err(CliError::local("--percent must be between 1 and 100"));
+                }
+                ReservationShare::Percent {
+                    cpu_percent: percent,
+                    memory_percent: percent,
+                    disk_bytes,
+                }
+            } else if args.cpu_percent.is_some() || args.memory_percent.is_some() {
+                let cpu_percent = args.cpu_percent.unwrap_or(0);
+                let memory_percent = args.memory_percent.unwrap_or(0);
+                if cpu_percent > 100 || memory_percent > 100 {
+                    return Err(CliError::local(
+                        "--cpu-percent and --memory-percent must be between 0 and 100",
+                    ));
+                }
+                ReservationShare::Percent {
+                    cpu_percent,
+                    memory_percent,
+                    disk_bytes,
+                }
+            } else if args.cpu.is_some() || args.memory.is_some() || disk_bytes > 0 {
+                let cpu_milli = match args.cpu {
+                    Some(cpus) => {
+                        if !cpus.is_finite() || cpus < 0.0 {
+                            return Err(CliError::local("--cpu must be zero or positive"));
+                        }
+                        (cpus * 1000.0).round() as u64
+                    }
+                    None => 0,
+                };
+                let memory_bytes = match &args.memory {
+                    Some(text) => bella_recipe::units::parse_bytes(text)
+                        .map_err(|error| CliError::local(format!("--memory: {error}")))?,
+                    None => 0,
+                };
+                ReservationShare::Resources {
+                    cpu_milli,
+                    memory_bytes,
+                    disk_bytes,
+                }
+            } else {
+                return Err(CliError::local(
+                    "specify one of --whole, --percent <N>, --cpu-percent/--memory-percent, or \
+                     --cpu/--memory/--disk",
+                ));
+            };
+            share.validate().map_err(CliError::local)?;
+            let duration_secs = match &args.duration {
+                Some(text) => Some(
+                    parse_duration_secs(text)
+                        .map_err(|error| CliError::local(format!("--for: {error}")))?,
+                ),
+                None => None,
+            };
+            let request = CreateReservationRequest {
+                share,
+                duration_secs,
+                indefinite: args.indefinite,
+                reason: args.reason.clone(),
+            };
+            let view = client.create_reservation(&machine_id, &request)?;
+            ctx.out.emit(&view, || reservation_line(&view));
+            Ok(Exit::Success)
+        }
+        ReserveCmd::List(args) => {
+            let machine = match &args.machine {
+                Some(name) => Some(resolve_machine(&client, name)?),
+                None => None,
+            };
+            let list = client.reservations(&ListReservationsQuery { machine })?;
+            ctx.out.emit(&list, || {
+                if list.is_empty() {
+                    "No active external reservations.".into()
+                } else {
+                    list.iter()
+                        .map(reservation_line)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            });
+            Ok(Exit::Success)
+        }
+        ReserveCmd::Show(args) => {
+            let id: ReservationId = args
+                .id
+                .parse()
+                .map_err(|error| CliError::local(format!("reservation id: {error}")))?;
+            let view = client.reservation(&id)?;
+            ctx.out.emit(&view, || reservation_line(&view));
+            Ok(Exit::Success)
+        }
+        ReserveCmd::Renew(args) => {
+            let id: ReservationId = args
+                .id
+                .parse()
+                .map_err(|error| CliError::local(format!("reservation id: {error}")))?;
+            let duration_secs = match &args.duration {
+                Some(text) => Some(
+                    parse_duration_secs(text)
+                        .map_err(|error| CliError::local(format!("--for: {error}")))?,
+                ),
+                None => None,
+            };
+            let view = client.renew_reservation(
+                &id,
+                &RenewReservationRequest {
+                    duration_secs,
+                    indefinite: args.indefinite,
+                },
+            )?;
+            ctx.out.emit(&view, || reservation_line(&view));
+            Ok(Exit::Success)
+        }
+        ReserveCmd::Release(args) => {
+            if let Some(raw_id) = &args.id {
+                let id: ReservationId = raw_id
+                    .parse()
+                    .map_err(|error| CliError::local(format!("reservation id: {error}")))?;
+                let view = client.release_reservation(&id)?;
+                ctx.out.emit(&view, || reservation_line(&view));
+                Ok(Exit::Success)
+            } else if let Some(machine_name) = &args.machine {
+                let machine_id = resolve_machine(&client, machine_name)?;
+                let active = client.reservations(&ListReservationsQuery {
+                    machine: Some(machine_id),
+                })?;
+                let mut released = Vec::with_capacity(active.len());
+                for item in active {
+                    released.push(client.release_reservation(&item.id)?);
+                }
+                ctx.out.emit(&released, || {
+                    if released.is_empty() {
+                        format!("No active external reservations on {machine_name}.")
+                    } else {
+                        released
+                            .iter()
+                            .map(reservation_line)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                });
+                Ok(Exit::Success)
+            } else {
+                Err(CliError::local(
+                    "give a reservation id or --machine <MACHINE>",
+                ))
+            }
+        }
+    }
 }
 
 fn project_text(project: &ProjectView) -> String {

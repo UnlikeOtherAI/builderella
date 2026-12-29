@@ -9,11 +9,15 @@
 import type { RawResponse, Transport } from './client';
 import {
   Fixtures,
+  type CreateReservationRequest,
   type EnvironmentView,
+  type ExternalReservationView,
   type JobView,
   type LogPage,
   type MachinePolicy,
+  type MachineView,
   type ProjectPolicy,
+  type RenewReservationRequest,
 } from './schemas';
 import { leaseStatus } from '../lib/lease';
 import { managedCeiling } from '../lib/policy';
@@ -191,6 +195,91 @@ export function createMock(rawFixtures: unknown, options: MockOptions = {}): Moc
     return ok(machine);
   }
 
+  function recomputeMachineExternal(machine: MachineView): void {
+    let cpu = 0;
+    let mem = 0;
+    let disk = 0;
+    let exclusive = false;
+    for (const r of machine.external_reservations) {
+      if (r.exclusive) exclusive = true;
+      cpu += r.resources.cpu_milli;
+      mem += r.resources.memory_bytes;
+      disk += r.resources.disk_bytes;
+    }
+    machine.external_exclusive = exclusive;
+    machine.external_reserved =
+      cpu > 0 || mem > 0 || disk > 0 ? { cpu_milli: cpu, memory_bytes: mem, disk_bytes: disk } : undefined;
+  }
+
+  function createReservation(machineId: string, body: unknown): RawResponse {
+    if (state.whoami.role === 'viewer') {
+      return fail(403, 'forbidden', 'A viewer cannot reserve machines.');
+    }
+    const machine = state.fleet.machines.find((m) => m.id === machineId || m.name === machineId);
+    if (!machine) return notFound('machine');
+    const req = (body ?? {}) as CreateReservationRequest;
+    if (!req.share) return fail(400, 'bad_request', 'share is required');
+    if (req.indefinite && !isAdmin()) {
+      return fail(403, 'forbidden', 'Indefinite reservations require the admin role.');
+    }
+    const hw = machine.inventory.hardware;
+    let exclusive = false;
+    let resources = { cpu_milli: 0, memory_bytes: 0, disk_bytes: 0 };
+    if (req.share.kind === 'whole') {
+      exclusive = true;
+      resources = { cpu_milli: hw.logical_cpus * 1000, memory_bytes: hw.memory_bytes, disk_bytes: 0 };
+    } else if (req.share.kind === 'percent') {
+      const cpuPct = Math.min(Math.max(req.share.cpu_percent ?? 0, 0), 100);
+      const memPct = Math.min(Math.max(req.share.memory_percent ?? 0, 0), 100);
+      const diskBytes = req.share.disk_bytes ?? 0;
+      if (cpuPct === 0 && memPct === 0 && diskBytes === 0) {
+        return fail(400, 'bad_request', 'reservation must specify non-zero capacity');
+      }
+      exclusive = cpuPct >= 100 && memPct >= 100;
+      resources = {
+        cpu_milli: Math.floor((hw.logical_cpus * 1000 * cpuPct) / 100),
+        memory_bytes: Math.floor(hw.memory_bytes / 100) * memPct,
+        disk_bytes: diskBytes,
+      };
+    } else if (req.share.kind === 'resources') {
+      const cpu = req.share.cpu_milli ?? 0;
+      const mem = req.share.memory_bytes ?? 0;
+      const disk = req.share.disk_bytes ?? 0;
+      if (cpu === 0 && mem === 0 && disk === 0) {
+        return fail(400, 'bad_request', 'reservation must specify non-zero capacity');
+      }
+      resources = { cpu_milli: cpu, memory_bytes: mem, disk_bytes: disk };
+    }
+    const at = now();
+    const durationSecs = req.indefinite ? null : (req.duration_secs ?? 7200);
+    const view: ExternalReservationView = {
+      id: `rsv_${randomHex(32)}`,
+      machine_id: machine.id,
+      machine_name: machine.name,
+      owner_id: state.whoami.principal_id,
+      owner_name: state.whoami.name,
+      share: req.share,
+      exclusive,
+      resources,
+      reason: (req.reason ?? '').trim(),
+      created_at: at,
+      expires_at: durationSecs === null ? undefined : at + durationSecs * 1000,
+    };
+    machine.external_reservations.push(view);
+    recomputeMachineExternal(machine);
+    return ok(view);
+  }
+
+  function findReservation(id: string): { machine: MachineView; reservation: ExternalReservationView; index: number } | null {
+    for (const machine of state.fleet.machines) {
+      const index = machine.external_reservations.findIndex((r) => r.id === id);
+      if (index !== -1) {
+        return { machine, reservation: machine.external_reservations[index]!, index };
+      }
+    }
+    return null;
+  }
+
   function putProject(name: string, body: unknown): RawResponse {
     const policy = body as ProjectPolicy;
     if (typeof policy?.weight !== 'number' || policy.weight < 1) {
@@ -237,11 +326,42 @@ export function createMock(rawFixtures: unknown, options: MockOptions = {}): Moc
     if (key === 'GET projects' && !b) return ok(state.projects);
     if (key === 'PUT projects' && b) return isAdmin() ? putProject(b, body) : forbidden();
 
-    if (key === 'GET machines' && b) {
+    if (key === 'GET machines' && b && !c) {
       const machine = state.fleet.machines.find((m) => m.id === b);
       return machine ? ok(machine) : notFound('machine');
     }
+    if (key === 'POST machines' && b && c === 'reservations') return createReservation(b, body);
     if (key === 'PATCH machines' && b) return isAdmin() ? updateMachine(b, body) : forbidden();
+
+    if (key === 'GET reservations' && !b) {
+      const filterMachine = params.get('machine');
+      const all = state.fleet.machines
+        .filter((m) => !filterMachine || m.id === filterMachine || m.name === filterMachine)
+        .flatMap((m) => m.external_reservations);
+      return ok(all);
+    }
+    if (a === 'reservations' && b) {
+      const found = findReservation(b);
+      if (!found) return notFound('reservation');
+      if (method === 'GET' && !c) return ok(found.reservation);
+      if (state.whoami.role === 'viewer') return fail(403, 'forbidden', 'A viewer cannot change reservations.');
+      if (!isAdmin() && found.reservation.owner_id !== state.whoami.principal_id) {
+        return fail(403, 'forbidden', 'Only the reservation owner or an admin can change this reservation.');
+      }
+      if (method === 'POST' && c === 'renew') {
+        const req = (body ?? {}) as RenewReservationRequest;
+        if (req.indefinite && !isAdmin()) {
+          return fail(403, 'forbidden', 'Indefinite reservations require the admin role.');
+        }
+        found.reservation.expires_at = req.indefinite ? undefined : now() + (req.duration_secs ?? 7200) * 1000;
+        return ok(found.reservation);
+      }
+      if (method === 'DELETE' && !c) {
+        const [removed] = found.machine.external_reservations.splice(found.index, 1);
+        recomputeMachineExternal(found.machine);
+        return ok({ ...removed!, released_at: now(), release_reason: 'released' });
+      }
+    }
 
     if (key === 'GET jobs' && !b) {
       let jobs = state.jobs;

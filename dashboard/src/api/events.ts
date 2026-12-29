@@ -262,6 +262,9 @@ export function staleKeys(event: EventRecord): string[][] {
     case 'environment':
       keys.push(['environments'], ['environment'], ['fleet']);
       break;
+    case 'reservation':
+      keys.push(['fleet'], ['queue'], ['fleet-compatibility']);
+      break;
     case 'project':
       keys.push(['projects'], ['queue']);
       break;

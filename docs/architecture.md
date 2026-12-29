@@ -157,6 +157,17 @@ work at low priority, allows one heavy job, and never borrows the reserve.
 On macOS this is admission policy plus pressure response, labelled
 `advisory`. The local loop keeps running when the controller is unreachable.
 
+Operators and developers can also create time-bounded (or, for administrators,
+indefinite) **external machine reservations** (`rsv_…`, `ReservationShare`
+`Whole`, `Percent`, or `Resources`) to withhold part or all of a host for
+workloads running outside Builderella. Active external reservations subtract
+from the static `managed_ceiling` before intersecting with the worker's live
+`effective_budget` (preventing double-counting when the external workload uses
+its slice), propagate from physical hosts to guests, are enforced atomically in
+the ledger's offer transaction, and surface as temporary
+`QueueReasonCode::ExternalReservation` blockers rather than permanent
+`MachineTooSmall` rejections.
+
 ## 5. Platform model
 
 Four separate fields, never one platform string: build host, artifact

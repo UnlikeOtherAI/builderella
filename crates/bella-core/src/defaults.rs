@@ -41,6 +41,11 @@ pub const ENV_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const ENV_LEASE: Duration = Duration::from_secs(30 * 60);
 pub const ENV_MAX_LIFETIME: Duration = Duration::from_secs(4 * 60 * 60);
 
+/// External machine reservation lease defaults.
+pub const EXTERNAL_RESERVATION_DEFAULT_SECS: u64 = 2 * 60 * 60;
+pub const EXTERNAL_RESERVATION_MAX_DEVELOPER_SECS: u64 = 24 * 60 * 60;
+pub const EXTERNAL_RESERVATION_MAX_ADMIN_SECS: u64 = 365 * 24 * 60 * 60;
+
 /// Pairing codes are single use and short lived.
 pub const PAIRING_CODE_TTL: Duration = Duration::from_secs(10 * 60);
 

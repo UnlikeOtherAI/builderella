@@ -75,6 +75,14 @@ pub struct MachineState {
     /// by side, in basis points, lowered after the machine had to pause one.
     /// `0` or `>= 10_000` means 100% (no reduction).
     pub adaptive_memory_scale_bps: u16,
+    /// Sum of CPU, memory and disk currently withheld by active external
+    /// reservations for workloads running outside Builderella.
+    pub external_reserved: ResourceVector,
+    /// True when an active external reservation withholds the entire machine
+    /// exclusively from Builderella.
+    pub external_exclusive: bool,
+    /// Compact human summary of active external reservations, for queue reasons.
+    pub external_reservation_summary: Option<String>,
 }
 
 /// Where earlier runs of the same work finished, and where they ran out of

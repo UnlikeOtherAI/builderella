@@ -204,6 +204,9 @@ fn bench_scheduler() {
                 live_cpu_used_milli: 0,
                 adaptive_cpu_scale_bps: 10_000,
                 adaptive_memory_scale_bps: 10_000,
+                external_reserved: ResourceVector::ZERO,
+                external_exclusive: false,
+                external_reservation_summary: None,
             }
         })
         .collect();

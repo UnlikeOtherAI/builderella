@@ -1478,3 +1478,38 @@ fn submit_job_and_submit_build_surface_past_utilization_optimization_advice() {
         "{build_text}"
     );
 }
+
+#[test]
+fn list_fleet_reflects_external_reservations_read_only() {
+    let mut f = fixture();
+    // `machine_view` has ceiling 8 CPUs / 24 GiB, effective_budget 6 CPUs / 20 GiB, reserved 2 CPUs / 4 GiB.
+    let mut partial = machine_view("server1", "linux-x86_64");
+    partial.external_reserved = bella_core::resources::ResourceVector::new(4000, 12 * GIB, 0);
+    // ceiling - external = (4 CPUs, 12 GiB), min with budget (6, 20) = (4, 12), minus job reserved (2, 4) = (2, 8).
+
+    let mut whole = machine_view("maxis", "windows-x86_64");
+    whole.external_exclusive = true;
+    whole.external_reserved = bella_core::resources::ResourceVector::new(8000, 24 * GIB, 0);
+
+    f.fleet.set_fleet(fleet_overview(vec![partial, whole]));
+    let res = f.client.call_ok("list_fleet", json!({}));
+    let data = structured(&res);
+
+    let s1 = &data["machines"][0];
+    assert!(s1.get("external_exclusive").is_none());
+    assert_eq!(s1["cpus"]["free"], 2.0);
+    assert_eq!(s1["memory_bytes"]["free"], 8 * GIB);
+    assert_eq!(
+        s1["external_reserved"],
+        json!({"cpus": 4.0, "memory_bytes": 12 * GIB, "disk_bytes": 0, "count": 0})
+    );
+
+    let maxis = &data["machines"][1];
+    assert_eq!(maxis["external_exclusive"], true);
+    assert_eq!(maxis["cpus"]["free"], 0.0);
+    assert_eq!(maxis["memory_bytes"]["free"], 0);
+
+    let out = text(&res);
+    assert!(out.contains("reserved externally: 4.0 CPUs"), "{out}");
+    assert!(out.contains("reserved externally: whole machine"), "{out}");
+}
