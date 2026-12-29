@@ -946,3 +946,70 @@ fn job_reports_distinguish_child_output_contact_and_scope_usage() {
     f.events(&attempt, 2, vec![exited(Outcome::Succeeded), released()]);
     assert!(kinds().is_empty());
 }
+
+#[test]
+fn job_reports_suppress_telemetry_unavailable_during_prepare_and_startup_grace() {
+    use bella_core::api::FindingKind::*;
+    use bella_core::protocol::{AttemptReport, LocalAttemptState};
+
+    let f = fixture();
+    let machine = f.machine("builder");
+    let job = f.submit("app");
+    let attempt = f.start(&job, &machine);
+    let kinds = || {
+        f.ledger
+            .reports()
+            .unwrap()
+            .findings
+            .into_iter()
+            .map(|finding| finding.kind)
+            .collect::<Vec<_>>()
+    };
+    let beat = |seq: u64, state: LocalAttemptState, sampled: bool| {
+        let mut hb = crate::common::heartbeat(&machine, &boot(1), 1, seq);
+        hb.sent_at = f.now();
+        hb.attempts.push(AttemptReport {
+            attempt: attempt.clone(),
+            job_id: job.clone(),
+            state,
+            last_event_seq: 1,
+            reserved: vector(1000, 1),
+            usage_sampled_at: sampled.then_some(f.now()),
+            usage: sampled.then(|| bella_core::protocol::UsageSummary {
+                cpu_time_ms: 100,
+                memory_current_bytes: 64 << 20,
+                ..Default::default()
+            }),
+        });
+        f.ledger.record_heartbeat(&hb).unwrap();
+    };
+
+    // Immediately after start commit (preparing, before first heartbeat): no false positive.
+    assert!(kinds().is_empty());
+
+    // Heartbeat arrives during `preparing` without scope usage: still no false positive,
+    // even past the 30s window while inputs are being materialized.
+    f.advance_secs(15);
+    beat(1, LocalAttemptState::Preparing, false);
+    assert!(kinds().is_empty());
+    f.advance_secs(20);
+    beat(2, LocalAttemptState::Preparing, false);
+    assert!(kinds().is_empty());
+
+    // Attempt enters `executing`; initial heartbeat without a usage sample is tolerated
+    // within the 30s startup grace window, then flagged once the grace window expires.
+    f.events(&attempt, 1, vec![AttemptEvent::Started { scope: scope() }]);
+    beat(3, LocalAttemptState::Running, false);
+    assert!(kinds().is_empty());
+    f.advance_secs(20);
+    beat(4, LocalAttemptState::Running, false);
+    assert!(kinds().is_empty());
+    f.advance_secs(10);
+    beat(5, LocalAttemptState::Running, false);
+    assert_eq!(kinds(), [TelemetryUnavailable]);
+
+    // Once a timestamped sample arrives, the finding clears.
+    f.advance_secs(5);
+    beat(6, LocalAttemptState::Running, true);
+    assert!(kinds().is_empty());
+}

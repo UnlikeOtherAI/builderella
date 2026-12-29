@@ -49,11 +49,16 @@ const HELD_ATTEMPTS: &str =
     "SELECT j.id AS job_id, p.name AS project, j.recipe, m.name AS machine, m.connected,
             a.id AS attempt_id, a.phase, a.uncertain, a.log_truncated,
             a.phase='executing' AND a.outcome IS NULL AND j.environment_id IS NULL AS check_silence,
+            a.start_committed_at, a.started_at,
             a.observation_started_at, a.last_child_output_at, a.last_step_progress_at,
             a.observation_resumed_at, a.attempt_contact_at, a.usage_sample_at, a.measured_cpu_milli, a.reserved, a.usage
      FROM attempts a JOIN jobs j ON j.id=a.job_id JOIN projects p ON p.id=j.project_id
        JOIN machines m ON m.id=a.machine_id
      WHERE a.held=1 AND a.phase != 'offered' ORDER BY j.seq, a.generation";
+
+fn within_grace(now: u64, since: Option<u64>, window_ms: u64) -> bool {
+    since.is_some_and(|t| t <= now && now - t < window_ms)
+}
 
 fn attempt_findings(row: &rusqlite::Row<'_>, now: u64) -> Result<Vec<JobFinding>> {
     let job_id: bella_core::JobId = id(row, "job_id")?;
@@ -61,6 +66,7 @@ fn attempt_findings(row: &rusqlite::Row<'_>, now: u64) -> Result<Vec<JobFinding>
     let project = text(row, "project")?;
     let recipe = text(row, "recipe")?;
     let machine = text(row, "machine")?;
+    let phase = text(row, "phase")?;
     let mut entries = Vec::new();
     let mut add = |kind, message| {
         entries.push(JobFinding {
@@ -73,21 +79,28 @@ fn attempt_findings(row: &rusqlite::Row<'_>, now: u64) -> Result<Vec<JobFinding>
             message,
         })
     };
-    if text(row, "phase")? == "quarantined" {
+    if phase == "quarantined" {
         add(
             FindingKind::CleanupUnverified,
             "The worker could not prove cleanup. The reservation is still held.".into(),
         );
     }
     let contact = opt_uint(row, "attempt_contact_at")?;
+    let start_committed = opt_uint(row, "start_committed_at")?;
+    let awaiting_first_contact =
+        contact.is_none() && within_grace(now, start_committed, SAMPLE_FRESH_MS);
     if flag(row, "uncertain")?
         || !flag(row, "connected")?
-        || !contact.is_some_and(|t| t <= now && now - t <= SAMPLE_FRESH_MS)
+        || (!awaiting_first_contact
+            && !contact.is_some_and(|t| t <= now && now - t <= SAMPLE_FRESH_MS))
     {
         add(
             FindingKind::TelemetryUnavailable,
             "Worker contact for this attempt is unconfirmed.".into(),
         );
+        return Ok(entries);
+    }
+    if awaiting_first_contact {
         return Ok(entries);
     }
     if flag(row, "check_silence")?
@@ -110,7 +123,19 @@ fn attempt_findings(row: &rusqlite::Row<'_>, now: u64) -> Result<Vec<JobFinding>
             }
         }
     }
+    // Workers only collect scope CPU/memory samples once the child process has started.
+    // While materializing inputs (`preparing`) or during the initial grace window after
+    // command start before the first sample arrives, a missing timestamp is expected.
+    if phase == "preparing" {
+        return Ok(entries);
+    }
     let sample = opt_uint(row, "usage_sample_at")?;
+    let execution_start = opt_uint(row, "observation_started_at")?
+        .or(opt_uint(row, "started_at")?)
+        .or(start_committed);
+    if sample.is_none() && within_grace(now, execution_start, SAMPLE_FRESH_MS) {
+        return Ok(entries);
+    }
     if !sample.is_some_and(|t| t <= now && now - t <= SAMPLE_FRESH_MS) {
         add(
             FindingKind::TelemetryUnavailable,
