@@ -8,14 +8,15 @@ use crate::db::{
     Ctx, all_rows, count, exec, id, int, ms, opt_json, opt_row, opt_text, text, time, to_json, uint,
 };
 use crate::evidence::{self, Evidence, Line};
+use crate::work::Work;
 use crate::{Ledger, LedgerError, Result, jobs, logs};
 use bella_core::UnixMillis;
 use bella_core::api::{
     ErrorSummary, EvidenceLine, FailureEvidence, FailureHelp, FailureHistory, JobView,
     PassedElsewhere, SessionInfo, Warning, WarningCode, WarningScope,
 };
-use bella_core::ids::{Digest, JobId, SnapshotId};
-use bella_core::job::{AD_HOC_RECIPE, CommandSpec, JobPhase, JobSpec, Outcome};
+use bella_core::ids::{JobId, SnapshotId};
+use bella_core::job::{CommandSpec, JobPhase, Outcome};
 use bella_core::protocol::LogStream;
 use rusqlite::params;
 use std::time::Duration;
@@ -224,40 +225,6 @@ pub(crate) fn stored(c: &Ctx<'_>, job: &JobId) -> Result<Option<Findings>> {
     Ok(Some(found))
 }
 
-/// Two jobs do the same work when they run the same recipe, or for jobs
-/// without one the same commands.
-pub(crate) struct Work {
-    pub key: String,
-    pub recipe: String,
-    /// The commands as stored, for ad-hoc jobs only.
-    pub steps: Option<String>,
-}
-
-impl Work {
-    pub fn of(spec: &JobSpec) -> Result<Self> {
-        if !spec.is_ad_hoc() {
-            return Ok(Self {
-                key: spec.recipe.clone(),
-                recipe: spec.recipe.clone(),
-                steps: None,
-            });
-        }
-        let steps = to_json(&spec.steps)?;
-        Ok(Self {
-            key: format!("{AD_HOC_RECIPE}:{}", Digest::of_bytes(steps.as_bytes())),
-            recipe: spec.recipe.clone(),
-            steps: Some(steps),
-        })
-    }
-
-    pub fn noun(&self) -> String {
-        match self.steps {
-            Some(_) => "this command".into(),
-            None => format!("`{}`", self.recipe),
-        }
-    }
-}
-
 pub(crate) struct Match {
     pub job: JobId,
     pub snapshot: String,
@@ -314,7 +281,7 @@ pub(crate) fn matches(
 
 /// Whether the work succeeded between two finished jobs.
 fn passed(c: &Ctx<'_>, project: &str, work: &Work, after: u64, before: u64) -> Result<bool> {
-    let adhoc_key = work.steps.as_ref().map(|_| work.key.as_str());
+    let adhoc_key = work.command_key();
     Ok(count(
         c.conn,
         "SELECT COUNT(*) FROM jobs
@@ -339,7 +306,7 @@ pub(crate) fn passed_elsewhere(
     job: &JobView,
     work: &Work,
 ) -> Result<Option<PassedElsewhere>> {
-    let adhoc_key = work.steps.as_ref().map(|_| work.key.as_str());
+    let adhoc_key = work.command_key();
     opt_row(
         c.conn,
         "SELECT j.id, m.name FROM jobs j

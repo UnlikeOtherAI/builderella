@@ -4,6 +4,7 @@
 
 use crate::cache::ObjectCache;
 use crate::lock::InstanceLock;
+use crate::observations::Observations;
 use crate::runner;
 use crate::spool::LogHub;
 use crate::workspace_cache::WorkspaceCachePool;
@@ -146,7 +147,7 @@ pub(crate) struct AttemptHandle {
     stop_changed: Condvar,
     /// The scope that owns the attempt's processes, once created.
     pub scope: Mutex<Option<Box<dyn Scope>>>,
-    usage: Mutex<(UsageSummary, Option<UnixMillis>)>,
+    observations: Mutex<Observations>,
     pub disk_bytes: AtomicU64,
     /// The protection loop holds the processes where they are. Changed only
     /// under the lock of `scope`.
@@ -165,8 +166,6 @@ pub(crate) struct AttemptHandle {
     /// Why the last cleanup pass could not release the attempt.
     quarantine: Mutex<Option<String>>,
     last_cleanup_try: Mutex<Option<Instant>>,
-    /// Declared workspace cache names (warm, cold) and mounted paths excluded from scratch disk checks.
-    cache_state: Mutex<(Vec<String>, Vec<String>, Vec<PathBuf>)>,
 }
 
 impl AttemptHandle {
@@ -177,7 +176,7 @@ impl AttemptHandle {
             stop: Mutex::new(StopState::default()),
             stop_changed: Condvar::new(),
             scope: Mutex::new(None),
-            usage: Mutex::new((UsageSummary::default(), None)),
+            observations: Mutex::default(),
             disk_bytes: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             idle_ms: AtomicU64::new(0),
@@ -188,28 +187,17 @@ impl AttemptHandle {
             resumable: AtomicBool::new(false),
             quarantine: Mutex::new(None),
             last_cleanup_try: Mutex::new(None),
-            cache_state: Mutex::new((Vec::new(), Vec::new(), Vec::new())),
         })
     }
 
-    pub(crate) fn set_cache_state(
-        &self,
-        warm: Vec<String>,
-        cold: Vec<String>,
-        mounted_paths: Vec<PathBuf>,
-    ) {
-        *self
-            .cache_state
+    pub(crate) fn observations(&self) -> MutexGuard<'_, Observations> {
+        self.observations
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = (warm, cold, mounted_paths);
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn mounted_cache_paths(&self) -> Vec<PathBuf> {
-        self.cache_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .2
-            .clone()
+        self.observations().paths()
     }
 
     pub(crate) fn id(&self) -> &AttemptId {
@@ -313,58 +301,29 @@ impl AttemptHandle {
     }
 
     fn sampled_usage(&self) -> (UsageSummary, Option<UnixMillis>) {
-        let (mut usage, sampled_at) = self
-            .usage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let (mut usage, sampled_at) = self.observations().snapshot();
         usage.disk_bytes = self.disk_bytes.load(Ordering::SeqCst);
         usage.paused = self.is_paused();
         usage.idle_ms = self.idle_ms.load(Ordering::SeqCst);
-        let cache_state = self
-            .cache_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        usage.warm_caches = cache_state.0.clone();
-        usage.cold_caches = cache_state.1.clone();
         (usage, sampled_at)
     }
 
-    /// Remember a measurement, keeping the highest peak seen.
-    pub(crate) fn record_usage(&self, mut measured: UsageSummary, now: UnixMillis) {
-        let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
-        measured.memory_peak_bytes = measured
-            .memory_peak_bytes
-            .max(measured.memory_current_bytes)
-            .max(usage.0.memory_peak_bytes);
-        measured.cpu_time_ms = measured.cpu_time_ms.max(usage.0.cpu_time_ms);
-        *usage = (measured, Some(now));
+    pub(crate) fn record_usage(&self, measured: UsageSummary, now: UnixMillis) {
+        self.observations().record(measured, now);
     }
 
-    /// Measure the scope if nobody else is using it right now, returning
-    /// `(cpu_time_ms, memory_current_bytes)` without cloning cache lists.
+    /// Protection needs the current counters even while the scope is preparing.
     fn refresh_and_read_cpu_mem(&self, now: UnixMillis) -> (u64, u64) {
-        let measured = match self.scope.try_lock() {
-            Ok(guard) => guard.as_ref().and_then(|scope| scope.usage().ok()),
-            Err(_) => None,
-        };
-        let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(mut measured) = measured {
-            measured.memory_peak_bytes = measured
-                .memory_peak_bytes
-                .max(measured.memory_current_bytes)
-                .max(usage.0.memory_peak_bytes);
-            measured.cpu_time_ms = measured.cpu_time_ms.max(usage.0.cpu_time_ms);
-            *usage = (measured, Some(now));
+        if let Ok(guard) = self.scope.try_lock()
+            && let Some(measured) = guard.as_ref().and_then(|scope| scope.usage().ok())
+        {
+            self.record_usage(measured, now);
         }
-        (usage.0.cpu_time_ms, usage.0.memory_current_bytes)
+        self.observations().cpu_memory()
     }
 
-    /// Last sampled `(cpu_time_ms, sampled_at)` without touching the scope or
-    /// cloning cache name vectors.
     pub(crate) fn cached_cpu_time_ms(&self) -> (u64, Option<UnixMillis>) {
-        let usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
-        (usage.0.cpu_time_ms, usage.1)
+        self.observations().cpu()
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -1568,12 +1527,22 @@ impl Core {
         let now = self.clock.now();
         let state = self.state();
         for report in &mut attempts {
-            if let Some(handle) = state.attempts.get(&report.attempt.attempt_id)
-                && handle.started.load(Ordering::SeqCst)
+            if report.usage.is_none()
+                && let Some(handle) = state.attempts.get(&report.attempt.attempt_id)
             {
                 let (usage, sampled_at) = handle.sampled_usage();
-                report.usage = Some(usage);
-                report.usage_sampled_at = sampled_at;
+                // Journaled exit data wins. A mount is observable even if the
+                // scope has yet to yield its first CPU or memory sample.
+                if matches!(
+                    report.state,
+                    LocalAttemptState::Running | LocalAttemptState::EnvironmentHeld
+                ) || sampled_at.is_some()
+                    || !usage.warm_caches.is_empty()
+                    || !usage.cold_caches.is_empty()
+                {
+                    report.usage = Some(usage);
+                    report.usage_sampled_at = sampled_at;
+                }
             }
         }
         let effective_budget = match &state.budget {

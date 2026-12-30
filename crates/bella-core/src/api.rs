@@ -313,6 +313,10 @@ pub struct AttemptView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageSummary>,
     pub offered_at: UnixMillis,
+    /// Controller clock when command start was confirmed. Use for live
+    /// elapsed time only. Worker timestamps form their own clock domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_started_at: Option<UnixMillis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<UnixMillis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -472,6 +476,9 @@ pub struct JobView {
     /// such as `dockerd`, populated even on list views that omit `spec`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub delegates_to_daemon: bool,
+    /// Declared environment, including jobs still waiting for their lease.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_environment: bool,
     pub id: JobId,
     pub project_id: ProjectId,
     pub project_name: String,

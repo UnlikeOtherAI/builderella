@@ -69,6 +69,9 @@ fn a05_a_memory_limit_hit_is_resource_exhausted_not_a_failure() {
         }
         other => panic!("expected ResourceExhausted, got {other:?}"),
     }
+    assert!(h.ctl.events_of(&id).iter().any(|event|
+        matches!(event, AttemptEvent::Exited { usage, .. } if usage.exhausted_memory_limit_bytes == Some(GIB))
+    ));
     // The step itself still shows how it ended.
     assert_eq!(
         h.ctl.step_states(&id, "oom"),

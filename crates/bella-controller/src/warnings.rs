@@ -12,7 +12,7 @@ use bella_core::ids::JobId;
 use bella_core::job::{JobPhase, QueueReason, QueueReasonCode as Code};
 use bella_core::machine::{AvailabilityFlag, MachineLifecycle, MachineProfile};
 use bella_core::platform::CapabilityState;
-use bella_ledger::QueuedWarningSummary;
+use bella_ledger::JobWarningSummary;
 use std::time::Duration;
 
 /// When waiting turns into a warning.
@@ -70,6 +70,11 @@ fn job_warning(code: WarningCode, message: String, fix: String, since: UnixMilli
     }
 }
 
+/// Capacity can rule out a placement. It cannot prove a lower reservation
+/// would be sufficient for this workload.
+pub(crate) const CAPACITY_FIX: &str =
+    "enroll a larger machine or split the work into smaller tasks that fit";
+
 /// What a job that can never run needs, read from the most telling machine
 /// blocker: platform mismatches are what keeps most machines out of most
 /// jobs, so another reason is preferred when there is one.
@@ -108,7 +113,7 @@ pub(crate) fn never_runnable_fix(reason: &QueueReason, job: &JobId) -> String {
             "widen the recipe's `hosts` to a platform the fleet has, or enroll a machine for \
              it; {resubmit}"
         ),
-        Code::MachineTooSmall => format!("lower the job's cpu or memory request, {resubmit}"),
+        Code::MachineTooSmall => CAPACITY_FIX.into(),
         Code::SourceLanOnly => {
             "connect a machine on the local network that can run it; the job then starts by itself"
                 .into()
@@ -196,8 +201,8 @@ fn for_queued_fields(
         WarningCode::QueuedTooLong,
         format!("queued for {}: {why}", duration(waited)),
         format!(
-            "read every machine's blocker with `bella explain {id}` (explain_queue over MCP); \
-             free or add capacity, or lower the job's request",
+            "check each machine's blocker with `bella explain {id}` (explain_queue over MCP). \
+             Wait for a compatible worker or free up capacity.",
         ),
         created_at,
     )]
@@ -224,13 +229,13 @@ pub(crate) fn for_job(
 
 /// Warnings about one lightweight queued-job summary.
 pub(crate) fn for_summary(
-    job: &QueuedWarningSummary,
+    job: &JobWarningSummary,
     now: UnixMillis,
     thresholds: &WarningThresholds,
 ) -> Vec<Warning> {
     for_queued_fields(
         &job.id,
-        true,
+        job.queued(),
         job.cancel_requested,
         job.created_at,
         job.queue_reason.as_ref(),
@@ -297,38 +302,29 @@ pub(crate) fn for_fleet(
     now: UnixMillis,
     thresholds: &WarningThresholds,
 ) -> Vec<Warning> {
-    let (warnings, _) = for_fleet_inner(queued, machines, skip, now, thresholds, |job| {
-        for_job(job, None, now, thresholds)
-    });
-    warnings
+    for_fleet_summaries(
+        &crate::optimize::tests::summaries(queued),
+        machines,
+        skip,
+        now,
+        thresholds,
+    )
+    .0
 }
 
 /// Fleet warnings plus queue-backlog optimization hints computed from
-/// lightweight `QueuedWarningSummary` rows in one pass.
+/// lightweight `JobWarningSummary` rows in one pass.
 pub(crate) fn for_fleet_summaries(
-    queued: &[QueuedWarningSummary],
+    queued: &[JobWarningSummary],
     machines: &[MachineView],
     skip: Option<&JobId>,
     now: UnixMillis,
     thresholds: &WarningThresholds,
 ) -> (Vec<Warning>, Vec<bella_core::api::OptimizationHint>) {
-    for_fleet_inner(queued, machines, skip, now, thresholds, |job| {
-        for_summary(job, now, thresholds)
-    })
-}
-
-fn for_fleet_inner<T: crate::optimize::QueuedSummary>(
-    queued: &[T],
-    machines: &[MachineView],
-    skip: Option<&JobId>,
-    now: UnixMillis,
-    thresholds: &WarningThresholds,
-    job_warnings: impl Fn(&T) -> Vec<Warning>,
-) -> (Vec<Warning>, Vec<bella_core::api::OptimizationHint>) {
-    let mut groups: Vec<(WarningCode, Vec<&T>, UnixMillis)> = Vec::new();
-    for job in queued.iter().filter(|job| Some(job.job_id()) != skip) {
-        for warning in job_warnings(job) {
-            let since = warning.since.unwrap_or(job.created_at());
+    let mut groups: Vec<(WarningCode, Vec<&JobWarningSummary>, UnixMillis)> = Vec::new();
+    for job in queued.iter().filter(|job| Some(&job.id) != skip) {
+        for warning in for_summary(job, now, thresholds) {
+            let since = warning.since.unwrap_or(job.created_at);
             match groups.iter_mut().find(|(code, ..)| *code == warning.code) {
                 Some((_, jobs, oldest)) => {
                     jobs.push(job);
@@ -346,9 +342,9 @@ fn for_fleet_inner<T: crate::optimize::QueuedSummary>(
             .map(|job| {
                 format!(
                     "{} ({}, {})",
-                    job.job_id(),
-                    job.project_name(),
-                    duration(now.since(job.created_at()))
+                    job.id,
+                    job.project_name,
+                    duration(now.since(job.created_at))
                 )
             })
             .collect();
@@ -369,7 +365,7 @@ fn for_fleet_inner<T: crate::optimize::QueuedSummary>(
             fix: Some(
                 "each job's own warning (`bella job <id>` or get_job) says what to change".into(),
             ),
-            jobs: jobs.iter().map(|job| job.job_id().clone()).collect(),
+            jobs: jobs.iter().map(|job| job.id.clone()).collect(),
             machines: Vec::new(),
             since: Some(since),
         });
@@ -412,7 +408,7 @@ fn for_fleet_inner<T: crate::optimize::QueuedSummary>(
             since: offline.iter().filter_map(|(m, _)| m.last_seen_at).min(),
         });
     }
-    let (backlog_hints, backlog_warnings) = crate::optimize::queue_backlog_items(queued, now);
+    let (backlog_hints, backlog_warnings) = crate::optimize::scoped_backlog(queued, skip, now);
     warnings.extend(backlog_warnings);
 
     if let Some(drift) = version_drift_warning(machines, crate::http::CONTROLLER_VERSION) {
@@ -724,6 +720,11 @@ mod tests {
             &limits(),
         );
         assert_eq!(old[0].code, WarningCode::QueuedTooLong);
+        let fix = old[0].fix.as_deref().unwrap();
+        assert!(
+            fix.contains("bella explain") && !fix.contains("lower"),
+            "{fix}"
+        );
         assert!(
             old[0].message.starts_with("queued for 1 h 35 min: "),
             "{}",

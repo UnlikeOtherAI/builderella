@@ -452,17 +452,13 @@ impl CapabilityRequirement {
     }
 }
 
-/// Capabilities whose work runs in a separate daemon, outside the job's
-/// process tree: `docker` builds and containers run inside `dockerd`.
-const DAEMON_CAPABILITIES: &[&str] = &["docker"];
-
 impl Compatibility {
     /// Whether the job hands its heavy work to a daemon outside its own
     /// process tree. The worker then measures only the client, so measured
     /// CPU and memory say nothing about what the job needs.
     pub fn delegates_work_to_daemon(&self) -> bool {
         self.requires.iter().any(|requirement| {
-            DAEMON_CAPABILITIES
+            crate::measurement::DAEMON_CLIENTS
                 .iter()
                 .any(|name| requirement.name.eq_ignore_ascii_case(name))
         })

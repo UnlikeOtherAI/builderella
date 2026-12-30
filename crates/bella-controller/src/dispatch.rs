@@ -11,11 +11,10 @@ use crate::fleet::fleet_state_with_stored_warnings;
 use crate::state::App;
 use crate::warnings;
 use bella_core::UnixMillis;
-use bella_core::ids::{Digest, JobId, MachineId, ProjectId};
+use bella_core::ids::{JobId, MachineId};
 use bella_core::job::{QueueReason, QueueReasonCode};
-use bella_core::platform::Platform;
 use bella_core::protocol::ControllerCommand;
-use bella_ledger::profile::ad_hoc_command_signature;
+use bella_ledger::profile::ProfileKey;
 use bella_ledger::{Ledger, LedgerError, OfferRecord, OfferRequest};
 use bella_scheduler::{FleetState, OfferSetback, PlannedOffer, QueuedJob, RunHistory};
 use std::collections::{HashMap, HashSet};
@@ -100,15 +99,15 @@ async fn recover(app: &App) -> Result<(), LedgerError> {
     Ok(())
 }
 
-#[derive(Hash, PartialEq, Eq)]
-struct HistoryKey {
-    project: ProjectId,
-    recipe: String,
-    commands: Option<Digest>,
-    origin: Platform,
-    memory_bytes: u64,
-    cpu_milli: u64,
-    timeout_secs: u64,
+fn reduce_cpu(job: &mut QueuedJob, suggested: Option<u64>) {
+    if job.attempts_made == 0
+        && let Some(milli) = suggested
+        && milli < job.spec.envelope.peak.cpu_milli
+    {
+        let spec = Arc::make_mut(&mut job.spec);
+        spec.envelope.peak.cpu_milli = milli;
+        spec.envelope.initial.cpu_milli = spec.envelope.initial.cpu_milli.min(milli);
+    }
 }
 
 /// Give each queued job what earlier runs of the same work show: how long
@@ -116,32 +115,18 @@ struct HistoryKey {
 /// reads are bounded, and a job without history is placed as before.
 pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
     let mut queue = std::mem::take(&mut state.queue);
-    let mut profiles: HashMap<HistoryKey, bella_ledger::Profile> = HashMap::new();
-    let mut to_grow: Vec<(usize, u64)> = Vec::new();
+    let mut profiles: HashMap<ProfileKey, bella_ledger::Profile> = HashMap::new();
+    let mut to_grow = Vec::new();
     for (idx, job) in queue.iter_mut().enumerate() {
-        // Every bare command carries the same recipe name, so its steps tell
-        // it apart.
-        let commands = job
-            .spec
-            .is_ad_hoc()
-            .then(|| ad_hoc_command_signature(&job.spec));
-        let key = HistoryKey {
-            project: job.project.clone(),
-            recipe: job.spec.recipe.clone(),
-            commands,
-            origin: job.origin_platform,
-            memory_bytes: job.spec.envelope.peak.memory_bytes,
-            cpu_milli: job.spec.envelope.peak.cpu_milli,
-            timeout_secs: job.spec.timeout_secs,
+        let Ok(key) = ProfileKey::new(&job.project, &job.spec, job.origin_platform) else {
+            continue;
         };
         if profiles.len() >= MAX_PROFILES && !profiles.contains_key(&key) {
             continue;
         }
-        let profile = profiles.entry(key).or_insert_with(|| {
-            ledger
-                .execution_profile(&job.project, &job.spec, job.origin_platform)
-                .unwrap_or_default()
-        });
+        let profile = profiles
+            .entry(key)
+            .or_insert_with_key(|key| ledger.profile_for_key(key).unwrap_or_default());
         job.service_ms = profile.service_ms.clone();
         job.history = RunHistory {
             timed_out_on: profile.timed_out_on.clone(),
@@ -151,14 +136,12 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
         if let Some(seen) = profile.suggested_memory_bytes
             && seen > declared
         {
-            to_grow.push((idx, seen));
+            to_grow.push((idx, seen, profile.suggested_cpu_milli));
             continue;
         }
-        // Apply historical downward memory and CPU right-sizing only on first
-        // attempts when the recipe permits automatic sizing; retries,
-        // `auto_size = false` recipes and jobs whose work runs in a daemon
-        // (`docker`) always receive the full declared reservation.
-        if job.attempts_made > 0 || !job.spec.sizes_automatically() {
+        // The profile enforces the measurement and opt-out policy. A
+        // retry always receives at least the full declared reservation.
+        if job.attempts_made > 0 {
             continue;
         }
         if let Some(sized_mem) = profile.suggested_memory_bytes
@@ -168,18 +151,12 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
             spec.envelope.peak.memory_bytes = sized_mem;
             spec.envelope.initial.memory_bytes = spec.envelope.initial.memory_bytes.min(sized_mem);
         }
-        if let Some(sized_cpu) = profile.suggested_cpu_milli
-            && sized_cpu < job.spec.envelope.peak.cpu_milli
-        {
-            let spec = Arc::make_mut(&mut job.spec);
-            spec.envelope.peak.cpu_milli = sized_cpu;
-            spec.envelope.initial.cpu_milli = spec.envelope.initial.cpu_milli.min(sized_cpu);
-        }
+        reduce_cpu(job, profile.suggested_cpu_milli);
     }
     if !to_grow.is_empty() {
-        let grow_jobs: Vec<QueuedJob> = to_grow.iter().map(|&(i, _)| queue[i].clone()).collect();
+        let grow_jobs: Vec<QueuedJob> = to_grow.iter().map(|&(i, ..)| queue[i].clone()).collect();
         let verdicts = bella_scheduler::evaluate_batch(state, &grow_jobs);
-        for ((idx, seen), eval) in to_grow.into_iter().zip(verdicts) {
+        for ((idx, seen, sized_cpu), eval) in to_grow.into_iter().zip(verdicts) {
             let job = &mut queue[idx];
             let declared = job.spec.envelope.peak.memory_bytes;
             let possible: HashSet<MachineId> = eval
@@ -205,31 +182,7 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
                 spec.envelope.peak.memory_bytes = grown;
                 spec.envelope.maximum.memory_bytes = spec.envelope.maximum.memory_bytes.max(grown);
             }
-            if job.attempts_made == 0 && job.spec.sizes_automatically() {
-                // CPU right-sizing still applies even when memory grew.
-                let commands = job
-                    .spec
-                    .is_ad_hoc()
-                    .then(|| ad_hoc_command_signature(&job.spec));
-                let key = HistoryKey {
-                    project: job.project.clone(),
-                    recipe: job.spec.recipe.clone(),
-                    commands,
-                    origin: job.origin_platform,
-                    memory_bytes: declared,
-                    cpu_milli: job.spec.envelope.peak.cpu_milli,
-                    timeout_secs: job.spec.timeout_secs,
-                };
-                if let Some(profile) = profiles.get(&key)
-                    && let Some(sized_cpu) = profile.suggested_cpu_milli
-                    && sized_cpu < job.spec.envelope.peak.cpu_milli
-                {
-                    let spec = Arc::make_mut(&mut job.spec);
-                    spec.envelope.peak.cpu_milli = sized_cpu;
-                    spec.envelope.initial.cpu_milli =
-                        spec.envelope.initial.cpu_milli.min(sized_cpu);
-                }
-            }
+            reduce_cpu(job, sized_cpu);
         }
     }
     state.queue = queue;

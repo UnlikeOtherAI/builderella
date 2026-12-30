@@ -461,10 +461,13 @@ pub struct SchedulerSnapshot {
     pub queued: Vec<QueuedJobSnapshot>,
 }
 
-/// Lightweight queued-job projection for warning/backlog summaries (`/fleet`,
-/// `POST /jobs`, alerts), avoiding attempt/step/envelope/share queries.
-#[derive(Clone, Debug)]
-pub struct QueuedWarningSummary {
+/// The queue and in-flight work that can supersede it, without loading
+/// attempts, steps, resource envelopes or specifications.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobWarningSummary {
+    pub phase: JobPhase,
+    pub submit_seq: u64,
+    pub is_environment: bool,
     pub id: JobId,
     pub project_id: ProjectId,
     pub project_name: String,
@@ -479,6 +482,9 @@ pub struct QueuedWarningSummary {
     pub queued_at: UnixMillis,
     pub queue_reason: Option<bella_core::job::QueueReason>,
 }
+
+/// Queue-only consumers such as alerts receive the same projection.
+pub type QueuedWarningSummary = JobWarningSummary;
 
 /// One planned offer to commit inside [`crate::Ledger::create_offers_batch`].
 #[derive(Clone, Debug)]

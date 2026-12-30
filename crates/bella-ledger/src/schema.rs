@@ -31,6 +31,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0015_external_reservations.sql"),
     include_str!("../migrations/0016_retention_and_rejections.sql"),
     include_str!("../migrations/0017_log_compaction.sql"),
+    include_str!("../migrations/0018_observation_policy.sql"),
 ];
 
 /// Bring `component` up to `migrations.len()`. Must run inside a
@@ -234,7 +235,7 @@ pub(crate) fn backfill_storage(conn: &Connection) -> Result<()> {
         let (work_key, pc_digest) =
             match crate::db::from_json::<bella_core::job::JobSpec>(&raw_spec) {
                 Ok(spec) => {
-                    let wk = crate::failures::Work::of(&spec)?.key;
+                    let wk = crate::work::Work::of(&spec)?.key;
                     let pc = bella_core::ids::Digest::of_bytes(
                         crate::db::to_json(&(&spec.placement, &spec.compatibility))?.as_bytes(),
                     );
@@ -250,5 +251,43 @@ pub(crate) fn backfill_storage(conn: &Connection) -> Result<()> {
             params![digest.as_str(), work_key, pc_digest, jid],
         )?;
     }
-    Ok(())
+    backfill_observation_policy(conn)
+}
+
+/// One decode per distinct pre-upgrade specification. Drain a bounded set of
+/// keys at a time through the partial index. After upgrade it stays empty.
+fn backfill_observation_policy(conn: &Connection) -> Result<()> {
+    loop {
+        let digests = all_rows(
+            conn,
+            "SELECT DISTINCT spec_digest FROM jobs WHERE delegates_to_daemon IS NULL LIMIT 128",
+            params![],
+            |row| text(row, 0),
+        )?;
+        if digests.is_empty() {
+            return Ok(());
+        }
+        for digest in digests {
+            let blob: Vec<u8> = conn.query_row(
+                "SELECT spec FROM job_specs WHERE digest=?1",
+                params![digest],
+                |row| row.get(0),
+            )?;
+            let spec = crate::jobs::decode_spec_blob(None, Some(&blob))?;
+            let daemon = spec.delegates_work_to_daemon();
+            exec(
+                conn,
+                "UPDATE jobs SET delegates_to_daemon=?2, is_environment=?3, auto_size=?4,
+                        work_key=COALESCE(work_key,?5)
+                 WHERE spec_digest=?1 AND delegates_to_daemon IS NULL",
+                params![
+                    digest,
+                    daemon,
+                    spec.environment.is_some(),
+                    spec.auto_size && !daemon,
+                    crate::work::Work::of(&spec)?.key
+                ],
+            )?;
+        }
+    }
 }

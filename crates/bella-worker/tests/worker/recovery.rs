@@ -247,13 +247,23 @@ fn shimmed_multi_step_job_survives_worker_restart_and_completes_next_step() {
     let finish1 = h.outside("step1.finish");
     let mut step2 = helper("second", "lines|2|0");
     step2.depends_on = vec!["first".to_string()];
-    let offer = h.launch(spec(vec![
+    let cache_env = h.outside("restored-env.txt");
+    let mut spec = spec(vec![
         helper(
             "first",
             &format!("gate|{started1}|{finish1}|before-restart|during-restart"),
         ),
         step2,
-    ]));
+        helper("env", &format!("env|{cache_env}")).needs(&["second"]),
+    ]);
+    spec.caches.push(bella_core::job::CacheMount {
+        name: "build".into(),
+        path: "target".into(),
+        mode: Default::default(),
+        scope: Default::default(),
+        env: Some("RESTORED_CACHE".into()),
+    });
+    let offer = h.launch(spec);
     let id = offer.attempt.attempt_id.clone();
 
     h.ctl
@@ -304,6 +314,20 @@ fn shimmed_multi_step_job_survives_worker_restart_and_completes_next_step() {
     assert!(proof.scope_empty && proof.workspace_removed, "{proof:?}");
     assert_eq!(h.ctl.outcome(&id), Some(Outcome::Succeeded));
 
+    let variables = std::fs::read_to_string(&cache_env).unwrap();
+    assert!(
+        variables
+            .lines()
+            .any(|line| line.starts_with("RESTORED_CACHE=") && line.ends_with("target"))
+    );
+    assert!(
+        h.ctl.events_of(&id).iter().any(|event| matches!(event,
+            bella_core::protocol::AttemptEvent::Exited { usage, .. }
+                if usage.coverage == Some(bella_core::measurement::MeasurementCoverage::Unavailable)
+                && usage.cold_caches == ["build"] && usage.execution_ms.is_none()
+        )),
+        "resumed mounts stay visible but incomplete counters cannot justify a cut"
+    );
     let first_log = h
         .ctl
         .log(&id, "first", bella_core::protocol::LogStream::Stdout);

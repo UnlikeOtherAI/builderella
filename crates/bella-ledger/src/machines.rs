@@ -1048,7 +1048,10 @@ impl Ledger {
                 worker_flags,
                 local_control,
             ) = hb_row;
-            if matches!(lifecycle, MachineLifecycle::Retired | MachineLifecycle::Revoked) {
+            if matches!(
+                lifecycle,
+                MachineLifecycle::Retired | MachineLifecycle::Revoked
+            ) {
                 return Err(LedgerError::Unauthorized(format!(
                     "machine {machine} is no longer enrolled"
                 )));
@@ -1093,67 +1096,10 @@ impl Ledger {
                     params![int(heartbeat.connection_generation)?, machine.as_str()],
                 )?;
             }
-            let valid_sample =
+            let reconciled =
                 !boot_changed && !regressed && !new_connection && reconciled_epoch == Some(c.epoch);
             for report in &heartbeat.attempts {
-                if let Some(usage) = &report.usage {
-                    let sampled = report.usage_sampled_at.filter(|t| {
-                        valid_sample
-                            && t.0 <= heartbeat.sent_at.0
-                            && heartbeat.sent_at.0 - t.0 <= 30_000
-                    });
-                    let observed = sampled.map(|t| {
-                        crate::db::clamp_int(c.now.0.saturating_sub(heartbeat.sent_at.0 - t.0))
-                    });
-                    exec(
-                        c.conn,
-                        "UPDATE attempts SET
-                           observation_resumed_at = CASE WHEN NOT ?5 OR
-                             (?4 - COALESCE(attempt_contact_at, observation_started_at, ?4)) NOT BETWEEN 0 AND 30000
-                             THEN ?4 ELSE observation_resumed_at END,
-                           attempt_contact_at = CASE WHEN ?5 THEN ?4 END,
-                           measured_cpu_milli = CASE
-                             WHEN ?9 IS NULL THEN NULL
-                             WHEN ?9 = usage_sent_at THEN measured_cpu_milli
-                             WHEN (?9 - usage_sent_at) BETWEEN 1000 AND 30000
-                               AND (?7 - usage_sample_at) BETWEEN 0 AND 30000
-                               AND ?8 >= cpu_time_ms
-                             THEN CAST((?8 - cpu_time_ms) * 1000.0
-                                   / (?9 - usage_sent_at) AS INTEGER) END,
-                           usage_sample_at = CASE WHEN ?9 = usage_sent_at THEN usage_sample_at ELSE ?7 END,
-                           usage_sent_at = ?9,
-                           cpu_time_ms = ?8,
-                           usage = ?6
-                         WHERE id = ?1 AND machine_id = ?2 AND generation = ?3 AND held = 1",
-                        params![
-                            report.attempt.attempt_id.as_str(),
-                            machine.as_str(),
-                            report.attempt.generation,
-                            ms(c.now),
-                            valid_sample,
-                            to_json(usage)?,
-                            observed,
-                            crate::db::clamp_int(usage.cpu_time_ms),
-                            sampled.map(ms),
-                        ],
-                    )?;
-                } else {
-                    exec(
-                        c.conn,
-                        "UPDATE attempts SET observation_resumed_at=CASE WHEN NOT ?5 OR
-                           (?4 - COALESCE(attempt_contact_at, observation_started_at, ?4)) NOT BETWEEN 0 AND 30000
-                           THEN ?4 ELSE observation_resumed_at END,
-                           attempt_contact_at=CASE WHEN ?5 THEN ?4 END
-                         WHERE id=?1 AND machine_id=?2 AND generation=?3 AND held=1",
-                        params![
-                            report.attempt.attempt_id.as_str(),
-                            machine.as_str(),
-                            report.attempt.generation,
-                            ms(c.now),
-                            valid_sample
-                        ],
-                    )?;
-                }
+                crate::telemetry::accept(c, heartbeat, report, reconciled)?;
             }
             let mut events_emitted = false;
             if flags != worker_flags {

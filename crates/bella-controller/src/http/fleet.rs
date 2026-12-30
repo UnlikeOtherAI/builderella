@@ -37,7 +37,7 @@ pub(crate) async fn overview(
     let mut overview = app
         .db(move |ledger| {
             let mut overview = ledger.fleet_overview(CONTROLLER_VERSION, reconciling)?;
-            let queued = ledger.queued_warning_summaries()?;
+            let queued = ledger.advisor_summaries()?;
             let (fleet_warnings, backlog_hints) =
                 warnings::for_fleet_summaries(&queued, &overview.machines, None, now, &thresholds);
             overview.warnings = fleet_warnings;

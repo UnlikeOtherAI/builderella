@@ -1054,3 +1054,191 @@ fn job_reports_suppress_telemetry_unavailable_during_prepare_and_startup_grace()
     beat(6, LocalAttemptState::Running, true);
     assert!(kinds().is_empty());
 }
+
+#[test]
+fn contact_scope_and_cleanup_have_independent_clocks() {
+    use bella_core::UnixMillis;
+    use bella_core::api::FindingKind::*;
+    use bella_core::protocol::{AttemptReport, LocalAttemptState};
+
+    let f = fixture();
+    let machine = f.machine("builder");
+    let job = f.submit("app");
+    let attempt = f.start(&job, &machine);
+    let kinds = || {
+        f.ledger
+            .reports()
+            .unwrap()
+            .findings
+            .into_iter()
+            .map(|finding| finding.kind)
+            .collect::<Vec<_>>()
+    };
+    let beat = |seq, state, sampled_at| {
+        let mut hb = crate::common::heartbeat(&machine, &boot(1), 1, seq);
+        hb.sent_at = UnixMillis(f.now().0 + 3_600_000);
+        hb.attempts.push(AttemptReport {
+            attempt: attempt.clone(),
+            job_id: job.clone(),
+            state,
+            last_event_seq: 1,
+            reserved: vector(1000, 1),
+            usage_sampled_at: sampled_at,
+            usage: Some(bella_core::protocol::UsageSummary {
+                memory_current_bytes: 1 << 30,
+                ..Default::default()
+            }),
+        });
+        f.ledger.record_heartbeat(&hb).unwrap();
+    };
+
+    f.advance_secs(29);
+    assert!(kinds().is_empty());
+    f.advance_secs(1);
+    assert_eq!(
+        kinds(),
+        [TelemetryUnavailable],
+        "no contact since commitment"
+    );
+    f.events(&attempt, 1, vec![AttemptEvent::Preparing]);
+    beat(
+        1,
+        LocalAttemptState::Preparing,
+        Some(UnixMillis(f.now().0 + 3_600_000)),
+    );
+    assert!(
+        kinds().is_empty(),
+        "the empty preparation scope is not a sample"
+    );
+    f.events(&attempt, 2, vec![step("compile", StepState::Running, None)]);
+    f.advance_secs(45);
+    beat(2, LocalAttemptState::Running, None);
+    assert!(
+        kinds().is_empty(),
+        "step selection precedes successful spawn"
+    );
+    let worker_start = UnixMillis(f.now().0 + 3_600_000);
+    f.ledger
+        .record_attempt_event(&bella_core::protocol::AttemptEventMsg {
+            attempt: attempt.clone(),
+            seq: 3,
+            at: worker_start,
+            event: AttemptEvent::Started { scope: scope() },
+        })
+        .unwrap();
+    f.advance_secs(29);
+    beat(3, LocalAttemptState::Running, None);
+    assert!(kinds().is_empty());
+    f.advance_secs(1);
+    beat(4, LocalAttemptState::Running, None);
+    assert_eq!(kinds(), [TelemetryUnavailable]);
+    let measured = UnixMillis(f.now().0 + 3_600_000);
+    beat(5, LocalAttemptState::Running, Some(measured));
+    assert_eq!(kinds(), [HighMemory]);
+    f.advance_secs(25);
+    beat(6, LocalAttemptState::Running, Some(measured));
+    f.advance_secs(6);
+    assert_eq!(
+        kinds(),
+        [TelemetryUnavailable],
+        "replay is not a new sample"
+    );
+    f.events(&attempt, 4, vec![AttemptEvent::Collecting]);
+    assert!(kinds().is_empty());
+    f.events(&attempt, 5, vec![exited(Outcome::Succeeded)]);
+    f.advance_secs(45);
+    beat(7, LocalAttemptState::Cleaning, None);
+    assert!(kinds().is_empty());
+    assert_eq!(
+        f.ledger.attempt(&attempt.attempt_id).unwrap().usage,
+        Some(usage()),
+        "a cleanup heartbeat must not overwrite exit measurements"
+    );
+    f.events(
+        &attempt,
+        6,
+        vec![AttemptEvent::Quarantined {
+            reason: "held".into(),
+        }],
+    );
+    assert_eq!(kinds(), [CleanupUnverified]);
+    f.advance_secs(31);
+    assert_eq!(kinds(), [CleanupUnverified, TelemetryUnavailable]);
+    assert_eq!(f.held(&machine), vector(1000, 1));
+}
+
+#[test]
+fn contact_is_scoped_to_the_held_generation_and_delayed_samples_keep_their_age() {
+    use bella_core::UnixMillis;
+    use bella_core::api::FindingKind::{HighMemory, TelemetryUnavailable};
+    use bella_core::protocol::{AttemptReport, LocalAttemptState, UsageSummary};
+
+    let f = fixture();
+    let machine = f.machine("one");
+    let other = f.machine("two");
+    let job = f.submit("app");
+    let unrelated = f.submit("unrelated");
+    let attempt = f.start(&job, &machine);
+    f.events(&attempt, 1, vec![AttemptEvent::Started { scope: scope() }]);
+    f.advance_secs(40);
+    let report = AttemptReport {
+        attempt: attempt.clone(),
+        job_id: job,
+        state: LocalAttemptState::Running,
+        last_event_seq: 1,
+        reserved: vector(1000, 1),
+        usage_sampled_at: Some(f.now()),
+        usage: Some(UsageSummary {
+            memory_current_bytes: 1 << 30,
+            ..Default::default()
+        }),
+    };
+    let beat = |machine, seq, report| {
+        let mut hb = crate::common::heartbeat(machine, &boot(1), 1, seq);
+        hb.sent_at = f.now();
+        hb.attempts.push(report);
+        f.ledger.record_heartbeat(&hb).unwrap();
+    };
+    let finding = || {
+        let mut findings = f.ledger.reports().unwrap().findings;
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        findings.remove(0)
+    };
+    beat(&other, 1, report.clone());
+    let mut wrong = report.clone();
+    wrong.attempt.generation += 1;
+    beat(&machine, 1, wrong);
+    let mut wrong = report.clone();
+    wrong.job_id = unrelated;
+    beat(&machine, 2, wrong);
+    assert!(finding().message.contains("contact"));
+    assert!(
+        f.ledger
+            .attempt(&attempt.attempt_id)
+            .unwrap()
+            .usage
+            .is_none()
+    );
+
+    let mut skewed = report.clone();
+    skewed.usage_sampled_at = Some(UnixMillis(f.now().0 + 1));
+    beat(&machine, 3, skewed);
+    assert!(finding().message.contains("measurement"));
+    assert_eq!(
+        f.ledger
+            .attempt(&attempt.attempt_id)
+            .unwrap()
+            .usage
+            .unwrap()
+            .coverage,
+        Some(bella_core::measurement::MeasurementCoverage::Unavailable)
+    );
+    let mut delayed = report;
+    delayed.usage_sampled_at = Some(UnixMillis(f.now().0 - 29_000));
+    beat(&machine, 4, delayed);
+    assert_eq!(finding().kind, HighMemory);
+    f.advance_secs(2);
+    let stale = finding();
+    assert_eq!(stale.kind, TelemetryUnavailable);
+    assert!(stale.message.contains("measurement"));
+}

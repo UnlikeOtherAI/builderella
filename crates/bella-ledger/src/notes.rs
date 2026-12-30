@@ -10,7 +10,8 @@ use crate::db::{
     Ctx, all_rows, clamp_int, count, digest, enum_text, enumeration, exec, id, int, json, ms,
     opt_json, opt_text, opt_uint, text, time, to_json, uint, uint32,
 };
-use crate::failures::{self, Work};
+use crate::failures;
+use crate::work::Work;
 use crate::{Ledger, LedgerError, Result, jobs};
 use bella_core::api::{
     FailureClass, FailureNote, JobView, MAX_CAUSE_CHARS, MAX_NOTE_LINES, NoteFix, NoteRequest,

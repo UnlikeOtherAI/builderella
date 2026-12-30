@@ -578,3 +578,39 @@ fn an_environment_nobody_finishes_is_reported() {
     f.advance_secs(60);
     assert!(mail(&f).is_empty());
 }
+
+#[test]
+fn a_replayed_idle_counter_cannot_trigger_an_idle_notice() {
+    let f = fixture();
+    let machine = f.machine("one");
+    let mut task = spec();
+    task.timeout_secs = 60 * 60;
+    let job = submit(&f, "idle", "1", task);
+    let attempt = started(&f, &job, &machine);
+    f.events(&attempt, 1, vec![AttemptEvent::Started { scope: scope() }]);
+    f.advance_secs(11 * 60);
+    let beat = |seq, sample| {
+        let mut hb = heartbeat(&machine, &boot(1), 1, seq);
+        hb.sent_at = f.now();
+        hb.attempts.push(AttemptReport {
+            attempt: attempt.clone(),
+            job_id: job.clone(),
+            state: LocalAttemptState::Running,
+            last_event_seq: 1,
+            reserved: vector(1000, 1),
+            usage_sampled_at: Some(sample),
+            usage: Some(UsageSummary {
+                idle_ms: 11 * 60_000,
+                ..Default::default()
+            }),
+        });
+        f.ledger.record_heartbeat(&hb).unwrap();
+    };
+    let before = f.now();
+    beat(1, before);
+    f.advance_secs(31);
+    beat(2, before);
+    assert!(mail(&f).is_empty());
+    beat(3, f.now());
+    assert!(told(&f).contains("has done nothing on one for 11 min"));
+}

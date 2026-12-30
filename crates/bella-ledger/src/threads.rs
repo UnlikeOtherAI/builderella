@@ -9,10 +9,11 @@
 //! carries build output or text from a repository.
 
 use crate::db::{
-    Ctx, all_rows, clamp_int, count, enum_text, exec, flag, id, ms, opt_row, opt_uint, time,
-    to_json, uint,
+    Ctx, all_rows, clamp_int, count, enum_text, exec, flag, id, ms, opt_row, time, to_json, uint,
 };
-use crate::failures::{self, Alike, Work};
+use crate::failures::{self, Alike};
+use crate::health::Health;
+use crate::work::Work;
 use crate::{Ledger, Result, distribution, jobs};
 use bella_core::api::{Audience, FailureHistory, JobView, MessageRule, NoticeState, SessionInfo};
 use bella_core::ids::{Digest, JobId, SessionId};
@@ -97,7 +98,7 @@ pub(crate) fn plain(name: &str) -> bool {
 fn job(own: &Own) -> String {
     let id = &own.view.id;
     match (
-        own.work.steps.is_none() && plain(&own.work.recipe),
+        own.work.command_key().is_none() && plain(&own.work.recipe),
         plain(&own.view.project_name),
     ) {
         (true, true) => format!("{id} (`{}` of {})", own.work.recipe, own.view.project_name),
@@ -199,21 +200,18 @@ fn millis(span: Duration) -> u64 {
 /// Whether the thread submitted this work again. For a job that never ran,
 /// a run on other machines counts as well.
 fn superseded(c: &Ctx<'_>, own: &Own, on_any_machine: bool) -> Result<bool> {
-    let adhoc_key = own.work.steps.as_ref().map(|_| own.work.key.as_str());
     Ok(count(
         c.conn,
         "SELECT COUNT(*) FROM jobs j JOIN jobs n ON n.session_id = j.session_id AND n.seq > j.seq
-             AND n.project_id = j.project_id AND n.recipe = j.recipe
-         WHERE j.id = ?1 AND (?2 IS NULL OR n.work_key = ?2)
-           AND (?3 OR n.placement_compat_digest IS j.placement_compat_digest)",
-        params![own.view.id.as_str(), adhoc_key, on_any_machine],
+             AND n.project_id = j.project_id AND n.work_key = j.work_key
+         WHERE j.id = ?1 AND (?2 OR n.placement_compat_digest IS j.placement_compat_digest)",
+        params![own.view.id.as_str(), on_any_machine],
     )? > 0)
 }
 
 /// How often the thread was told today that this work failed, since it last
 /// passed there.
 fn reported(c: &Ctx<'_>, session: &SessionId, own: &Own) -> Result<u64> {
-    let adhoc_key = own.work.steps.as_ref().map(|_| own.work.key.as_str());
     count(
         c.conn,
         "SELECT COUNT(*) FROM notices n JOIN jobs j ON j.id = n.job_id
@@ -221,16 +219,14 @@ fn reported(c: &Ctx<'_>, session: &SessionId, own: &Own) -> Result<u64> {
            AND n.work_key = ?2 AND n.sent_at >= ?3 AND n.job_id != ?4
            AND j.seq > (SELECT COALESCE(MAX(p.seq), 0) FROM jobs p
                         WHERE p.session_id = ?1 AND p.project_id = j.project_id
-                          AND p.recipe = ?5 AND p.phase = 'finished' AND p.outcome = ?6
-                          AND (?7 IS NULL OR p.work_key = ?7))",
+                          AND p.work_key = ?5 AND p.phase = 'finished' AND p.outcome = ?6)",
         params![
             session.as_str(),
             own.lane,
             clamp_int(c.now.0.saturating_sub(millis(DAY))),
             own.view.id.as_str(),
-            own.work.recipe,
-            to_json(&Outcome::Succeeded)?,
-            adhoc_key
+            own.work.key,
+            to_json(&Outcome::Succeeded)?
         ],
     )
 }
@@ -537,7 +533,7 @@ fn piles(c: &Ctx<'_>, own: &[&Own]) -> Vec<Draft> {
         }
         let older: Vec<&JobId> = pile[..pile.len() - 1].iter().map(|o| &o.view.id).collect();
         let sources: HashSet<_> = pile.iter().map(|o| &o.view.snapshot_id).collect();
-        let what = if one.work.steps.is_none() && plain(&one.work.recipe) {
+        let what = if one.work.command_key().is_none() && plain(&one.work.recipe) {
             format!("`{}`", one.work.recipe)
         } else {
             "the same command".into()
@@ -567,7 +563,7 @@ fn piles(c: &Ctx<'_>, own: &[&Own]) -> Vec<Draft> {
 }
 
 /// Why a job that should be over, or should show progress, does not end.
-fn not_clearing(c: &Ctx<'_>, own: &Own) -> Result<Option<Draft>> {
+fn not_clearing(c: &Ctx<'_>, own: &Own, health: Option<&Health>) -> Result<Option<Draft>> {
     let view = &own.view;
     let id = &view.id;
     let on = machine(view);
@@ -612,10 +608,8 @@ fn not_clearing(c: &Ctx<'_>, own: &Own) -> Result<Option<Draft>> {
                 ),
             )
         })
-    } else if let Some(found) = in_the_way(c, view, on) {
-        Some(found)
     } else {
-        unresponsive(c, view, on)?
+        health.and_then(|state| unresponsive(c, view, on, state))
     };
     Ok(found.map(|(kind, text)| Draft {
         key: format!("{kind}:{id}"),
@@ -628,7 +622,7 @@ fn not_clearing(c: &Ctx<'_>, own: &Own) -> Result<Option<Draft>> {
 
 /// What a running job takes beyond what it asked for. It goes on; whoever
 /// submitted it can see to it that the next run fits.
-fn over_limit(c: &Ctx<'_>, own: &Own) -> Option<Draft> {
+fn over_limit(c: &Ctx<'_>, own: &Own, health: &Health) -> Option<Draft> {
     let view = &own.view;
     let spec = view.spec.as_ref()?;
     let attempt = view
@@ -639,7 +633,7 @@ fn over_limit(c: &Ctx<'_>, own: &Own) -> Option<Draft> {
     }
     let asked = &spec.envelope.peak;
     let (mut over, mut fix, mut paused) = (Vec::new(), Vec::new(), false);
-    if let Some(usage) = &attempt.usage {
+    if let Some(usage) = attempt.usage.as_ref().filter(|_| health.has_fresh_sample()) {
         paused = usage.paused;
         if exceeds(usage.memory_peak_bytes, asked.memory_bytes) {
             over.push(format!(
@@ -659,9 +653,7 @@ fn over_limit(c: &Ctx<'_>, own: &Own) -> Option<Draft> {
         }
     }
     let limit = Duration::from_secs(spec.timeout_secs);
-    let ran = attempt
-        .started_at
-        .map_or(Duration::ZERO, |at| c.now.since(at));
+    let ran = c.now.since(health.executing_since()?);
     if spec.environment.is_none() && ran > limit {
         over.push(format!(
             "{} of time (its limit is {})",
@@ -710,57 +702,54 @@ fn cancelled_at(c: &Ctx<'_>, view: &JobView) -> Result<Option<bella_core::UnixMi
     )
 }
 
-fn unresponsive(c: &Ctx<'_>, view: &JobView, on: &str) -> Result<Option<(&'static str, String)>> {
+fn unresponsive(
+    c: &Ctx<'_>,
+    view: &JobView,
+    on: &str,
+    health: &Health,
+) -> Option<(&'static str, String)> {
     let id = &view.id;
-    let observed = opt_row(
-        c.conn,
-        "SELECT a.uncertain, COALESCE(a.attempt_contact_at, a.start_committed_at), a.log_truncated, a.observation_started_at,
-                a.observation_resumed_at, a.last_child_output_at, a.last_step_progress_at,
-                a.phase = 'executing' AND a.outcome IS NULL
-         FROM attempts a WHERE a.job_id = ?1 AND a.held = 1 AND a.start_committed_at IS NOT NULL",
-        params![id.as_str()],
-        |row| {
-            let mut progress = None;
-            for column in 3..=6 {
-                progress = progress.max(opt_uint(row, column)?);
-            }
-            // Without a start or with a cut log, silence says nothing.
-            let known = opt_uint(row, 3)?.is_some() && !flag(row, 2)? && flag(row, 7)?;
-            Ok((flag(row, 0)?, opt_uint(row, 1)?, progress.filter(|_| known)))
-        },
-    )?;
-    let ago = |at: u64| Duration::from_millis(c.now.0.saturating_sub(at));
-    let idle = view
-        .current_attempt()
-        .and_then(|attempt| attempt.usage.as_ref())
-        .map_or(Duration::ZERO, |usage| Duration::from_millis(usage.idle_ms));
-    Ok(match observed {
-        Some((false, ..)) if idle >= IDLE && view.phase == JobPhase::Executing => Some((
-            "idle",
-            format!(
-                " has done nothing on {on} for {}: no output and almost no CPU. It probably waits \
-                 for something that does not come. Look at it (`bella logs {id}`, read_logs) and \
-                 cancel it if it hangs. Bella stops it only once it is past its time limit too.",
-                minutes(idle)
-            ),
-        )),
-        Some((true, Some(contact), _)) if ago(contact) >= OUT_OF_CONTACT => Some((
+    if let Some(last) = health.disconnected_since() {
+        let elapsed = c.now.since(last);
+        return (elapsed >= OUT_OF_CONTACT).then(|| (
             "contact",
             format!(
                 " started on {on}, which has been out of contact for {}. It cannot end before the \
                  machine is back. If you cannot wait, submit it again.",
-                minutes(ago(contact))
+                minutes(elapsed)
             ),
-        )),
-        Some((false, _, Some(progress))) if ago(progress) >= SILENT => Some((
+        ));
+    }
+    if health.has_fresh_sample() {
+        if let Some(found) = in_the_way(c, view, on) {
+            return Some(found);
+        }
+        let idle = view
+            .current_attempt()
+            .and_then(|a| a.usage.as_ref())
+            .map_or(Duration::ZERO, |u| Duration::from_millis(u.idle_ms));
+        if idle >= IDLE {
+            return Some((
+                "idle",
+                format!(
+                    " has done nothing on {on} for {}: no output and almost no CPU. It probably waits \
+                     for something that does not come. Look at it (`bella logs {id}`, read_logs) and \
+                     cancel it if it hangs. Bella stops it only once it is past its time limit too.",
+                    minutes(idle)
+                ),
+            ));
+        }
+    }
+    let quiet = c.now.since(health.progress_at()?);
+    (quiet >= SILENT).then(|| {
+        (
             "silent",
             format!(
-                " has printed nothing on {on} for {} and still uses CPU. Look at what it does \
-                 (`bella logs {id}`, read_logs) and cancel it if it hangs.",
-                minutes(ago(progress))
+                " has printed nothing on {on} for {}. Check its progress with `bella logs {id}` \
+             (read_logs) before deciding whether to cancel.",
+                minutes(quiet)
             ),
-        )),
-        _ => None,
+        )
     })
 }
 
@@ -770,14 +759,18 @@ fn in_the_way(c: &Ctx<'_>, view: &JobView, on: &str) -> Option<(&'static str, St
     let attempt = view
         .current_attempt()
         .filter(|attempt| view.phase == JobPhase::Executing && !attempt.uncertain)?;
-    let ran = c.now.since(attempt.started_at?);
+    let observed = crate::observation::Observation::for_job(view, c.now)?;
+    if !observed.eligible() {
+        return None;
+    }
+    let ran = Duration::from_millis(observed.elapsed_ms);
     let kept = &attempt.reserved;
     let large = kept.cpu_milli >= MANY_CPUS || kept.memory_bytes >= MUCH_MEMORY;
     if ran < IN_THE_WAY || !large || kept.cpu_milli == 0 {
         return None;
     }
-    let used_milli = attempt.usage.as_ref()?.cpu_time_ms.saturating_mul(1000) / millis(ran).max(1);
-    let percent = used_milli.saturating_mul(100) / kept.cpu_milli;
+    let percent = u128::from(observed.usage?.cpu_time_ms) * 100_000
+        / (u128::from(observed.elapsed_ms) * u128::from(kept.cpu_milli));
     (percent < 10).then(|| {
         (
             "in-the-way",
@@ -785,7 +778,7 @@ fn in_the_way(c: &Ctx<'_>, view: &JobView, on: &str) -> Option<(&'static str, St
                 " has kept {} CPUs and {} of memory on {on} for {} and used {percent}% of those \
                  CPUs. No other job can have them meanwhile. If it is a server that you try things \
                  against, end it (cancel_job or `bella cancel`) once you are done, and start it \
-                 again when you need it. If it has to stay, reserve less for the next run.",
+                 again when you need it.",
                 kept.cpu_milli as f64 / 1000.0,
                 gib(kept.memory_bytes),
                 minutes(ran)
@@ -819,8 +812,13 @@ fn drafts(c: &Ctx<'_>, patience: Duration) -> Result<Vec<(SessionInfo, Vec<Draft
         drafts.extend(stuck(c, &open, patience)?);
         drafts.extend(piles(c, &open));
         for one in &open {
-            drafts.extend(not_clearing(c, one)?);
-            drafts.extend(over_limit(c, one));
+            let health = Health::for_view(c, &one.view)?;
+            drafts.extend(not_clearing(c, one, health.as_ref())?);
+            drafts.extend(
+                health
+                    .as_ref()
+                    .and_then(|health| over_limit(c, one, health)),
+            );
         }
         // What is not about one job alone is said once a day, whichever jobs
         // it is about by then.

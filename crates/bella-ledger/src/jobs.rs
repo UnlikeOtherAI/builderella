@@ -8,8 +8,8 @@ use crate::db::{
 use crate::events::emit;
 use crate::identity::{load_principal, require_role};
 use crate::{
-    JobCounts, Ledger, LedgerError, QueuedJob, QueuedJobSnapshot, QueuedWarningSummary, Result,
-    phase, projects,
+    JobCounts, JobWarningSummary, Ledger, LedgerError, QueuedJob, QueuedJobSnapshot, Result, phase,
+    projects,
 };
 use bella_core::UnixMillis;
 use bella_core::api::{
@@ -102,7 +102,7 @@ pub(crate) fn store_spec(c: &Ctx<'_>, spec: &JobSpec) -> Result<(Digest, String,
             params![digest.as_str(), compressed],
         )?;
     }
-    let work_key = crate::failures::Work::of(spec)?.key;
+    let work_key = crate::work::Work::of(spec)?.key;
     let pc_digest = Digest::of_bytes(to_json(&(&spec.placement, &spec.compatibility))?.as_bytes());
     Ok((digest, work_key, pc_digest))
 }
@@ -252,32 +252,16 @@ pub(crate) fn requeue(
 
 // -------------------------------------------------------------------- views
 
-const JOB_VIEW_NO_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
-     j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
-     j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
-     j.environment_id, j.last_event, j.dependency_warnings, \
-     (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     j.has_caches, j.pinned_machine, j.auto_size \
-     FROM jobs j JOIN projects p ON p.id = j.project_id";
-
-const JOB_VIEW_WITH_SPEC: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
-     j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
-     j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
-     j.environment_id, j.last_event, j.dependency_warnings, \
-     (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     j.has_caches, j.pinned_machine, j.auto_size, \
-     j.spec, js.spec \
-     FROM jobs j JOIN projects p ON p.id = j.project_id \
-     LEFT JOIN job_specs js ON js.digest = j.spec_digest";
-
-const JOB_VIEW_QUEUED: &str = "SELECT j.id, j.project_id, p.name AS project_name, j.principal_id, \
-     j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup, \
-     j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at, \
-     j.environment_id, j.last_event, j.dependency_warnings, \
-     (j.result_cache_key IS NOT NULL) AS result_cacheable, \
-     j.has_caches, j.pinned_machine, j.auto_size, \
-     j.queued_at \
-     FROM jobs j JOIN projects p ON p.id = j.project_id";
+// All three projections expose the same policy columns. Only a detail
+// read joins the compressed specification table.
+const JOB_COLUMNS: &str = "j.id, j.project_id, p.name AS project_name, j.principal_id,
+     j.session, j.snapshot_id, j.recipe, j.priority, j.phase, j.outcome, j.cleanup,
+     j.cancel_requested, j.queue_reason, j.envelope, j.created_at, j.updated_at,
+     j.environment_id, j.last_event, j.dependency_warnings,
+     (j.result_cache_key IS NOT NULL) AS result_cacheable,
+     j.has_caches, j.pinned_machine, j.auto_size, j.delegates_to_daemon,
+     (j.is_environment OR j.environment_id IS NOT NULL) AS is_environment";
+const JOB_FROM: &str = "FROM jobs j JOIN projects p ON p.id = j.project_id";
 
 fn initial_cache_status(result_cacheable: bool, has_caches: bool) -> Option<CacheStatus> {
     if has_caches {
@@ -290,21 +274,11 @@ fn initial_cache_status(result_cacheable: bool, has_caches: bool) -> Option<Cach
 }
 
 fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
-    let phase: JobPhase = enumeration(row, 8)?;
-    let result_cacheable = flag(row, 19)?;
-    let has_caches = flag(row, 20)?;
-    let pinned_machine: Option<String> = row.get(21)?;
-    let auto_size = flag(row, 22)?;
-    let spec = if with_spec {
-        let raw = row.get_ref(23)?.as_str().ok();
-        let blob = row.get_ref(24)?.as_blob().ok();
-        Some(decode_spec_blob(raw, blob)?)
-    } else {
-        None
-    };
-    let delegates_to_daemon = spec
-        .as_ref()
-        .is_some_and(|s| s.compatibility.delegates_work_to_daemon());
+    let phase: JobPhase = enumeration(row, "phase")?;
+    let result_cacheable = flag(row, "result_cacheable")?;
+    let has_caches = flag(row, "has_caches")?;
+    let pinned_machine: Option<String> = row.get("pinned_machine")?;
+    let auto_size = flag(row, "auto_size")?;
     Ok(JobView {
         failure_help: None,
         failure_errors: None,
@@ -314,33 +288,40 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         optimization_hints: Vec::new(),
         pinned_machine,
         auto_size,
-        delegates_to_daemon,
-        id: id(row, 0)?,
-        project_id: id(row, 1)?,
-        project_name: text(row, 2)?,
-        principal_id: id(row, 3)?,
-        session: opt_json(row, 4)?,
-        snapshot_id: snapshot_id(row, 5)?,
-        recipe: text(row, 6)?,
-        priority: enumeration(row, 7)?,
+        delegates_to_daemon: flag(row, "delegates_to_daemon")?,
+        is_environment: flag(row, "is_environment")?,
+        id: id(row, "id")?,
+        project_id: id(row, "project_id")?,
+        project_name: text(row, "project_name")?,
+        principal_id: id(row, "principal_id")?,
+        session: opt_json(row, "session")?,
+        snapshot_id: snapshot_id(row, "snapshot_id")?,
+        recipe: text(row, "recipe")?,
+        priority: enumeration(row, "priority")?,
         phase,
-        outcome: opt_json(row, 9)?,
-        cleanup: enumeration(row, 10)?,
-        cancel_requested: flag(row, 11)?,
+        outcome: opt_json(row, "outcome")?,
+        cleanup: enumeration(row, "cleanup")?,
+        cancel_requested: flag(row, "cancel_requested")?,
         queue_reason: if phase == JobPhase::Queued {
-            opt_json(row, 12)?
+            opt_json(row, "queue_reason")?
         } else {
             None
         },
-        envelope: json(row, 13)?,
-        created_at: time(row, 14)?,
-        updated_at: time(row, 15)?,
+        envelope: json(row, "envelope")?,
+        created_at: time(row, "created_at")?,
+        updated_at: time(row, "updated_at")?,
         attempts: Vec::new(),
-        environment_id: opt_id(row, 16)?,
-        last_event: uint(row, 17)?,
-        dependency_warnings: json(row, 18)?,
+        environment_id: opt_id(row, "environment_id")?,
+        last_event: uint(row, "last_event")?,
+        dependency_warnings: json(row, "dependency_warnings")?,
         warnings: Vec::new(),
-        spec,
+        spec: if with_spec {
+            let raw = row.get_ref("raw_spec")?.as_str().ok();
+            let blob = row.get_ref("packed_spec")?.as_blob().ok();
+            Some(decode_spec_blob(raw, blob)?)
+        } else {
+            None
+        },
     })
 }
 
@@ -368,7 +349,7 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
             "SELECT a.job_id, a.id, a.generation, a.machine_id, m.name, a.phase, a.outcome,
                     a.cleanup, a.uncertain, a.start_committed_at, a.reserved, a.usage,
                     a.offered_at, a.started_at, a.exited_at, a.released_at, a.quarantine_reason,
-                    a.release_reason, a.rejection_detail
+                    a.release_reason, a.rejection_detail, a.observation_started_at
              FROM attempts a JOIN machines m ON m.id = a.machine_id
              WHERE a.job_id IN (SELECT value FROM json_each(?1))
              ORDER BY a.job_id, a.generation",
@@ -395,6 +376,7 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
                 reserved: json(row, 10)?,
                 usage: opt_json(row, 11)?,
                 offered_at: time(row, 12)?,
+                observation_started_at: opt_time(row, 19)?,
                 started_at: opt_time(row, 13)?,
                 exited_at: opt_time(row, 14)?,
                 released_at: opt_time(row, 15)?,
@@ -455,85 +437,32 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
             quarantine_reason(c, &job_id, &attempt_str)?;
     }
 
-    // Refine cache_status from the latest attempt's actual mounted cache telemetry.
-    for view in views.iter_mut() {
-        if let Some(usage) = view.current_attempt().and_then(|a| a.usage.as_ref()) {
-            if !usage.warm_caches.is_empty() {
-                view.cache_status = Some(CacheStatus::WarmCache);
-            } else if !usage.cold_caches.is_empty() {
-                view.cache_status = Some(CacheStatus::ColdCache);
+    for view in views {
+        // A retry can be queued with a completed attempt from the previous generation.
+        if view.phase != JobPhase::Queued
+            && let Some(usage) = view.current_attempt().and_then(|a| a.usage.as_ref())
+        {
+            let daemon = usage.coverage
+                == Some(bella_core::measurement::MeasurementCoverage::ExternalDaemon);
+            view.cache_status = crate::observation::mounted_status(usage).or(view.cache_status);
+            if daemon {
+                view.delegates_to_daemon = true;
+                view.auto_size = false;
             }
         }
     }
 
-    attach_daemon_flags_batch(c, views)?;
-
-    Ok(())
-}
-
-/// Populate `delegates_to_daemon` for list/queue views that omit `spec`.
-/// Only jobs with `auto_size == false` can delegate to an external daemon
-/// (`sizes_automatically()` is always `false` for them), so normal jobs incur
-/// zero extra SQL work, and specs are decompressed at most once per digest.
-fn attach_daemon_flags_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Result<()> {
-    let mut candidate_indices: HashMap<&str, usize> = HashMap::new();
-    for (idx, view) in views.iter().enumerate() {
-        if view.spec.is_none() && !view.auto_size {
-            candidate_indices.insert(view.id.as_str(), idx);
-        }
-    }
-    if candidate_indices.is_empty() {
-        return Ok(());
-    }
-    let ids: Vec<&str> = candidate_indices.keys().copied().collect();
-    let mut by_digest: HashMap<String, bool> = HashMap::new();
-    let mut updates: Vec<(usize, bool)> = Vec::with_capacity(ids.len());
-    for chunk in ids.chunks(500) {
-        let ids_json = to_json(&chunk)?;
-        let mut stmt = c.conn.prepare_cached(
-            "SELECT j.id, j.spec_digest, j.spec, js.spec
-             FROM jobs j
-             LEFT JOIN job_specs js ON js.digest = j.spec_digest
-             WHERE j.id IN (SELECT value FROM json_each(?1))",
-        )?;
-        let mut rows = stmt.query(params![ids_json])?;
-        while let Some(row) = rows.next()? {
-            let jid = row
-                .get_ref(0)?
-                .as_str()
-                .map_err(|e| LedgerError::Corrupt(format!("expected text job_id: {e}")))?;
-            let Some(&idx) = candidate_indices.get(jid) else {
-                continue;
-            };
-            let digest = row.get_ref(1)?.as_str().ok().unwrap_or("");
-            let delegates = if !digest.is_empty()
-                && let Some(&cached) = by_digest.get(digest)
-            {
-                cached
-            } else {
-                let raw = row.get_ref(2)?.as_str().ok();
-                let blob = row.get_ref(3)?.as_blob().ok();
-                let spec = decode_spec_blob(raw, blob)?;
-                let value = spec.compatibility.delegates_work_to_daemon();
-                if !digest.is_empty() {
-                    by_digest.insert(digest.to_string(), value);
-                }
-                value
-            };
-            updates.push((idx, delegates));
-        }
-    }
-    for (idx, delegates) in updates {
-        views[idx].delegates_to_daemon = delegates;
-    }
     Ok(())
 }
 
 pub(crate) fn view(c: &Ctx<'_>, job: &JobId, with_spec: bool) -> Result<JobView> {
     let sql = if with_spec {
-        format!("{JOB_VIEW_WITH_SPEC} WHERE j.id = ?1")
+        format!(
+            "SELECT {JOB_COLUMNS}, j.spec AS raw_spec, js.spec AS packed_spec {JOB_FROM}
+            LEFT JOIN job_specs js ON js.digest = j.spec_digest WHERE j.id = ?1"
+        )
     } else {
-        format!("{JOB_VIEW_NO_SPEC} WHERE j.id = ?1")
+        format!("SELECT {JOB_COLUMNS} {JOB_FROM} WHERE j.id = ?1")
     };
     let mut view = opt_row(c.conn, &sql, params![job.as_str()], |row| {
         view_from(row, with_spec)
@@ -543,49 +472,110 @@ pub(crate) fn view(c: &Ctx<'_>, job: &JobId, with_spec: bool) -> Result<JobView>
     Ok(view)
 }
 
-/// Queued jobs in submission order with their `queued_at` timestamp, batch-loaded.
-pub(crate) fn queued_views(c: &Ctx<'_>) -> Result<Vec<(bella_core::UnixMillis, JobView)>> {
-    let rows = all_rows(
-        c.conn,
-        &format!("{JOB_VIEW_QUEUED} WHERE j.phase = 'queued' ORDER BY j.seq"),
-        params![],
-        |row| Ok((time(row, 23)?, view_from(row, false)?)),
-    )?;
-    let mut queued_at = Vec::with_capacity(rows.len());
-    let mut views = Vec::with_capacity(rows.len());
-    for (at, v) in rows {
-        queued_at.push(at);
-        views.push(v);
+const QUEUED: &str = "j.phase = 'queued'";
+pub(crate) const ACTIVE_WORK: &str = "j.phase IN ('queued','offered','preparing','executing')";
+
+/// A queue response includes only waiting entries. Its warnings also need
+/// to know about a newer run that has already left the queue. Read both in
+/// submission order without fetching any in-flight attempts or steps.
+pub(crate) fn queued_views(
+    c: &Ctx<'_>,
+    mut summaries: Option<&mut Vec<JobWarningSummary>>,
+) -> Result<Vec<(UnixMillis, JobView)>> {
+    let mut times = Vec::new();
+    let mut views = Vec::new();
+    let phases = if summaries.is_some() {
+        ACTIVE_WORK
+    } else {
+        QUEUED
+    };
+    let mut statement = c.conn.prepare_cached(&format!(
+        "SELECT {JOB_COLUMNS}, j.queued_at, j.work_key, j.seq {JOB_FROM}
+         WHERE {phases} ORDER BY j.seq"
+    ))?;
+    let mut rows = statement.query(params![])?;
+    while let Some(row) = rows.next()? {
+        if let Some(output) = &mut summaries
+            && enumeration::<JobPhase, _>(row, "phase")? != JobPhase::Queued
+        {
+            output.push(warning_summary(row)?);
+            continue;
+        }
+        let at = time(row, "queued_at")?;
+        let view = view_from(row, false)?;
+        if let Some(output) = &mut summaries {
+            output.push(JobWarningSummary::from_view(
+                &view,
+                at,
+                uint(row, "seq")?,
+                opt_text(row, "work_key")?,
+            ));
+        }
+        times.push(at);
+        views.push(view);
     }
     attach_attempts_batch(c, &mut views)?;
-    Ok(queued_at.into_iter().zip(views).collect())
+    Ok(times.into_iter().zip(views).collect())
 }
 
-pub(crate) fn queued_warning_summaries(c: &Ctx<'_>) -> Result<Vec<QueuedWarningSummary>> {
+impl JobWarningSummary {
+    pub fn from_view(
+        job: &JobView,
+        queued_at: UnixMillis,
+        submit_seq: u64,
+        work_key: Option<String>,
+    ) -> Self {
+        Self {
+            phase: job.phase,
+            submit_seq,
+            queued_at,
+            work_key,
+            is_environment: job.is_environment || job.environment_id.is_some(),
+            id: job.id.clone(),
+            project_id: job.project_id.clone(),
+            project_name: job.project_name.clone(),
+            principal_id: job.principal_id.clone(),
+            session: job.session.clone(),
+            snapshot_id: job.snapshot_id.clone(),
+            recipe: job.recipe.clone(),
+            cancel_requested: job.cancel_requested,
+            created_at: job.created_at,
+            queue_reason: job.queue_reason.clone(),
+        }
+    }
+}
+
+pub(crate) const WARNING_COLUMNS: &str =
+    "j.id, j.project_id, p.name AS project_name, j.principal_id, j.session, j.snapshot_id, j.recipe,
+     j.phase, j.cancel_requested, j.created_at, j.queued_at, j.queue_reason, j.work_key, j.seq,
+     (j.is_environment OR j.environment_id IS NOT NULL) AS is_environment";
+
+pub(crate) fn warning_summary(row: &Row<'_>) -> Result<JobWarningSummary> {
+    Ok(JobWarningSummary {
+        phase: enumeration(row, "phase")?,
+        id: id(row, "id")?,
+        project_id: id(row, "project_id")?,
+        project_name: text(row, "project_name")?,
+        principal_id: id(row, "principal_id")?,
+        session: opt_json(row, "session")?,
+        snapshot_id: snapshot_id(row, "snapshot_id")?,
+        recipe: text(row, "recipe")?,
+        cancel_requested: flag(row, "cancel_requested")?,
+        created_at: time(row, "created_at")?,
+        queued_at: time(row, "queued_at")?,
+        queue_reason: opt_json(row, "queue_reason")?,
+        work_key: opt_text(row, "work_key")?,
+        submit_seq: uint(row, "seq")?,
+        is_environment: flag(row, "is_environment")?,
+    })
+}
+
+fn warning_summaries(c: &Ctx<'_>, phases: &str) -> Result<Vec<JobWarningSummary>> {
     all_rows(
         c.conn,
-        "SELECT j.id, j.project_id, p.name, j.principal_id, j.session, j.snapshot_id,
-                j.recipe, j.cancel_requested, j.created_at, j.queued_at, j.queue_reason, j.work_key
-         FROM jobs j JOIN projects p ON p.id = j.project_id
-         WHERE j.phase = 'queued'
-         ORDER BY j.seq",
+        &format!("SELECT {WARNING_COLUMNS} {JOB_FROM} WHERE {phases} ORDER BY j.seq"),
         params![],
-        |row| {
-            Ok(QueuedWarningSummary {
-                id: id(row, 0)?,
-                project_id: id(row, 1)?,
-                project_name: text(row, 2)?,
-                principal_id: id(row, 3)?,
-                session: opt_json(row, 4)?,
-                snapshot_id: snapshot_id(row, 5)?,
-                recipe: text(row, 6)?,
-                cancel_requested: flag(row, 7)?,
-                created_at: time(row, 8)?,
-                queued_at: time(row, 9)?,
-                queue_reason: opt_json(row, 10)?,
-                work_key: opt_text(row, 11)?,
-            })
-        },
+        warning_summary,
     )
 }
 
@@ -816,6 +806,8 @@ fn submit(
 
     let (spec_digest, work_key, pc_digest) = store_spec(c, spec)?;
     let has_caches = !spec.caches.is_empty();
+    let delegates_to_daemon = spec.delegates_work_to_daemon();
+    let auto_size = spec.auto_size && !delegates_to_daemon;
     let pinned_machine = match &spec.placement {
         PlacementChoice::Machine { machine } => Some(machine.clone()),
         _ => None,
@@ -834,9 +826,10 @@ fn submit(
               recipe, priority, spec, spec_digest, has_caches, pinned_machine, auto_size,
               work_key, placement_compat_digest, timeout_secs, has_thread, queue_reason,
               envelope, retry_class, max_attempts, max_log_bytes, phase,
-              cleanup, created_at, queued_at, updated_at, dependency_warnings, result_cache_key)
+              cleanup, created_at, queued_at, updated_at, dependency_warnings, result_cache_key,
+              delegates_to_daemon, is_environment)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, 'queued', 'not_started', ?23, ?23, ?23, ?24, ?25)",
+                 ?18, ?19, ?20, ?21, ?22, 'queued', 'not_started', ?23, ?23, ?23, ?24, ?25, ?26, ?27)",
         params![
             job.as_str(),
             project.id.as_str(),
@@ -853,7 +846,7 @@ fn submit(
             spec_digest.as_str(),
             has_caches,
             pinned_machine.as_deref(),
-            spec.sizes_automatically(),
+            auto_size,
             work_key,
             pc_digest.as_str(),
             clamp_int(spec.timeout_secs),
@@ -866,6 +859,8 @@ fn submit(
             ms(c.now),
             to_json(&warnings)?,
             cache_key.as_ref().map(Digest::as_str),
+            delegates_to_daemon,
+            spec.environment.is_some(),
         ],
     )?;
     bind_request_key(c, principal, idempotency_key, &request_digest, &job)?;
@@ -894,8 +889,9 @@ fn submit(
             cache_status: initial_cache_status(cache_key.is_some(), has_caches),
             optimization_hints: Vec::new(),
             pinned_machine,
-            auto_size: spec.sizes_automatically(),
-            delegates_to_daemon: spec.compatibility.delegates_work_to_daemon(),
+            auto_size,
+            delegates_to_daemon,
+            is_environment: spec.environment.is_some(),
             id: job,
             project_id: project.id,
             project_name: project.name,
@@ -1268,8 +1264,14 @@ impl Ledger {
     }
 
     /// Fast lightweight projection of queued jobs for warning/backlog summaries.
-    pub fn queued_warning_summaries(&self) -> Result<Vec<QueuedWarningSummary>> {
-        self.read_single(queued_warning_summaries)
+    pub fn queued_warning_summaries(&self) -> Result<Vec<JobWarningSummary>> {
+        self.read_single(|c| warning_summaries(c, QUEUED))
+    }
+
+    /// Active submissions for queue warnings and supersession. In-flight
+    /// jobs are reference points only and never count as waiting.
+    pub fn advisor_summaries(&self) -> Result<Vec<JobWarningSummary>> {
+        self.read_single(|c| warning_summaries(c, ACTIVE_WORK))
     }
 
     /// Publish newly observed dependency changes while the original job is still in the queue.
@@ -1347,7 +1349,7 @@ impl Ledger {
             }
             values.push(rusqlite::types::Value::Integer(limit));
 
-            let mut sql = String::from(JOB_VIEW_NO_SPEC);
+            let mut sql = format!("SELECT {JOB_COLUMNS} {JOB_FROM}");
             if !clauses.is_empty() {
                 sql.push_str(" WHERE ");
                 sql.push_str(&clauses.join(" AND "));

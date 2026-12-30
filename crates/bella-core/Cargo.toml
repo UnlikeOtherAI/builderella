@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+bella-command = { path = "../bella-command" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
