@@ -247,8 +247,13 @@ impl Ledger {
             )?;
             findings.extend(uncached_running.into_iter().flatten().take(20));
 
-            // Compare work within the same project and owner. Ad-hoc jobs can
-            // supersede only an earlier snapshot of the same stored work.
+            // Detect queued backlogs of >= 2 jobs AND older executing runs superseded
+            // by a newer active job on a different snapshot for the same
+            // (project, recipe, owner[, work_key]) so callers can review and prune
+            // obsolete work. Ad-hoc jobs supersede only an earlier snapshot of the
+            // same stored work. Independent threads working on separate branches in
+            // the same project do not supersede each other, and parallel runs on the
+            // same snapshot are ignored.
             const OWNER_EXPR: &str = "CASE \
                 WHEN NULLIF(TRIM(json_extract(j.session, '$.thread_ref')), '') IS NOT NULL \
                     THEN 'thread:' || TRIM(json_extract(j.session, '$.thread_ref')) \
@@ -256,27 +261,64 @@ impl Ledger {
                     THEN 'session:' || TRIM(j.session_id) \
                 ELSE 'principal:' || j.principal_id \
             END";
-            let queued_sql = format!(
-                "SELECT p.name, j.recipe, {OWNER_EXPR} AS owner_key, j.id, j.snapshot_id,
+            let active_sql = format!(
+                "SELECT p.name, j.recipe, {OWNER_EXPR} AS owner_key, j.id, j.phase, j.snapshot_id,
+                        a.id AS attempt_id, m.name AS machine,
                         CASE WHEN j.recipe IN ('', ?1) THEN j.work_key END
-                 FROM jobs j JOIN projects p ON p.id = j.project_id
-                 WHERE j.phase = 'queued' AND j.cancel_requested = 0
+                 FROM jobs j
+                 JOIN projects p ON p.id = j.project_id
+                 LEFT JOIN attempts a
+                   ON a.job_id = j.id AND a.held = 1 AND a.phase IN ('offered', 'preparing', 'executing')
+                 LEFT JOIN machines m ON m.id = a.machine_id
+                 WHERE j.phase IN ('queued', 'offered', 'preparing', 'executing')
+                   AND j.cancel_requested = 0
+                   AND j.environment_id IS NULL
                    AND (j.recipe NOT IN ('', ?1) OR j.work_key IS NOT NULL)
                  ORDER BY j.created_at ASC, j.seq ASC"
             );
             type GroupKey = (String, String, String, Option<String>);
-            type QueuedEntry = (bella_core::JobId, String);
-            let queued_rows = all_rows(c.conn, &queued_sql, params![AD_HOC_RECIPE], |row| {
-                let group: GroupKey = (text(row, 0)?, text(row, 1)?, text(row, 2)?, opt_text(row, 5)?);
-                let entry: QueuedEntry = (id(row, 3)?, text(row, 4)?);
-                Ok((group, entry))
+            struct ActiveEntry {
+                job_id: bella_core::JobId,
+                phase: String,
+                snapshot_id: String,
+                attempt_id: Option<bella_core::AttemptId>,
+                machine: Option<String>,
+            }
+            let active_rows = all_rows(c.conn, &active_sql, params![AD_HOC_RECIPE], |row| {
+                let attempt_id = row
+                    .get::<_, Option<String>>(6)?
+                    .map(|raw| {
+                        raw.parse::<bella_core::AttemptId>().map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                6,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Ok((
+                    (
+                        text(row, 0)?,
+                        text(row, 1)?,
+                        text(row, 2)?,
+                        opt_text(row, 8)?,
+                    ),
+                    ActiveEntry {
+                        job_id: id(row, 3)?,
+                        phase: text(row, 4)?,
+                        snapshot_id: text(row, 5)?,
+                        attempt_id,
+                        machine: row.get::<_, Option<String>>(7)?,
+                    },
+                ))
             })?;
-            let mut by_group: std::collections::BTreeMap<GroupKey, Vec<QueuedEntry>> =
+            let mut by_group: std::collections::BTreeMap<GroupKey, Vec<ActiveEntry>> =
                 std::collections::BTreeMap::new();
-            for (group, entry) in queued_rows {
+            for (group, entry) in active_rows {
                 by_group.entry(group).or_default().push(entry);
             }
-            let mut groups: Vec<(GroupKey, Vec<QueuedEntry>)> = by_group
+            let mut groups: Vec<(GroupKey, Vec<ActiveEntry>)> = by_group
                 .into_iter()
                 .filter(|(_, rows)| rows.len() >= 2)
                 .collect();
@@ -286,38 +328,80 @@ impl Ledger {
                     .cmp(&rows_a.len())
                     .then_with(|| k_a.cmp(k_b))
             });
-            for ((project, recipe, _, work_key), rows) in groups {
-                let cnt = rows.len();
-                let older_ids: Vec<bella_core::JobId> = if work_key.is_some() {
-                    let Some((_, newest_snap)) = rows.last() else {
+            for ((project, recipe, _owner_key, work_key), rows) in groups {
+                let queued_rows: Vec<&ActiveEntry> =
+                    rows.iter().filter(|entry| entry.phase == "queued").collect();
+                if queued_rows.len() >= 2 {
+                    let cnt = queued_rows.len();
+                    let older_ids: Vec<bella_core::JobId> = if work_key.is_some() {
+                        let Some(newest) = queued_rows.last() else {
+                            continue;
+                        };
+                        queued_rows
+                            .iter()
+                            .filter(|entry| entry.snapshot_id != newest.snapshot_id)
+                            .map(|entry| entry.job_id.clone())
+                            .collect()
+                    } else {
+                        queued_rows[..queued_rows.len().saturating_sub(1)]
+                            .iter()
+                            .map(|entry| entry.job_id.clone())
+                            .collect()
+                    };
+                    if let Some(oldest) = older_ids.first() {
+                        let older: Vec<&str> = older_ids
+                            .iter()
+                            .take(5)
+                            .map(bella_core::JobId::as_str)
+                            .collect();
+                        let message = format!(
+                            "Project `{project}` has {cnt} queued `{recipe}` jobs. Review whether older jobs ({}) are superseded and cancel obsolete ones with cancel_job.",
+                            older.join(", ")
+                        );
+                        findings.push(JobFinding {
+                            job_id: oldest.clone(),
+                            project: project.clone(),
+                            recipe: recipe.clone(),
+                            machine: "queue".into(),
+                            attempt_id: None,
+                            kind: FindingKind::ProjectQueueBacklog,
+                            message,
+                        });
+                    }
+                }
+
+                // Flag older in-flight jobs (offered/preparing/executing) from the same
+                // owner+recipe when a newer active job is already running or waiting on
+                // a different snapshot.
+                let Some(newest) = rows.last() else {
+                    continue;
+                };
+                let newer_ids: Vec<&str> = rows
+                    .iter()
+                    .filter(|entry| entry.snapshot_id == newest.snapshot_id)
+                    .map(|entry| entry.job_id.as_str())
+                    .take(5)
+                    .collect();
+                for entry in &rows {
+                    if entry.phase == "queued" || entry.snapshot_id == newest.snapshot_id {
+                        continue;
+                    }
+                    let (Some(attempt_id), Some(machine)) =
+                        (entry.attempt_id.clone(), entry.machine.clone())
+                    else {
                         continue;
                     };
-                    rows.iter()
-                        .filter(|(_, snap)| snap != newest_snap)
-                        .map(|(job_id, _)| job_id.clone())
-                        .collect()
-                } else {
-                    rows[..rows.len().saturating_sub(1)]
-                        .iter()
-                        .map(|(job_id, _)| job_id.clone())
-                        .collect()
-                };
-                if let Some(oldest) = older_ids.first() {
-                    let older: Vec<&str> = older_ids
-                        .iter()
-                        .take(5)
-                        .map(bella_core::JobId::as_str)
-                        .collect();
                     let message = format!(
-                        "Project `{project}` has {cnt} queued `{recipe}` jobs. Review whether older jobs ({}) are superseded and cancel obsolete ones with cancel_job.",
-                        older.join(", ")
+                        "Active `{recipe}` job ({}) for `{project}` runs an older snapshot while newer active job(s) ({}) from the same thread/session are already running or queued. Review and cancel if superseded with cancel_job.",
+                        entry.phase,
+                        newer_ids.join(", ")
                     );
                     findings.push(JobFinding {
-                        job_id: oldest.clone(),
-                        project,
-                        recipe,
-                        machine: "queue".into(),
-                        attempt_id: None,
+                        job_id: entry.job_id.clone(),
+                        project: project.clone(),
+                        recipe: recipe.clone(),
+                        machine,
+                        attempt_id: Some(attempt_id),
                         kind: FindingKind::ProjectQueueBacklog,
                         message,
                     });
