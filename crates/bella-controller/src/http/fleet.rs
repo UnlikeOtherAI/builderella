@@ -209,13 +209,15 @@ pub(crate) async fn update_machine(
 
 /// `GET /queue`.
 pub(crate) async fn queue(State(app): State<App>, _viewer: Viewer) -> ApiResult<Json<QueueView>> {
-    let mut view = app.db(|ledger| ledger.queue_view()).await?;
+    let (mut view, summaries) = app
+        .db(|ledger| ledger.queue_view_with_warning_summaries())
+        .await?;
     let now = app.now();
     for entry in &mut view.entries {
         warnings::annotate(&mut entry.job, now, &app.tuning.warnings);
         optimize::annotate_job(&mut entry.job, now);
     }
-    let (backlog_hints, _) = optimize::queue_backlog_items(&view.entries, now);
+    let (backlog_hints, _) = optimize::queue_backlog_items(&summaries, now);
     view.optimization_hints = backlog_hints;
     Ok(Json(view))
 }
