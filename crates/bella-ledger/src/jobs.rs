@@ -279,13 +279,13 @@ const JOB_VIEW_QUEUED: &str = "SELECT j.id, j.project_id, p.name AS project_name
      j.queued_at \
      FROM jobs j JOIN projects p ON p.id = j.project_id";
 
-fn initial_cache_status(result_cacheable: bool, has_caches: bool) -> CacheStatus {
+fn initial_cache_status(result_cacheable: bool, has_caches: bool) -> Option<CacheStatus> {
     if has_caches {
-        CacheStatus::ColdCache
+        None
     } else if result_cacheable {
-        CacheStatus::ResultCacheable
+        Some(CacheStatus::ResultCacheable)
     } else {
-        CacheStatus::Uncached
+        Some(CacheStatus::Uncached)
     }
 }
 
@@ -300,7 +300,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         failure_errors: None,
         failure_history: None,
         submission: None,
-        cache_status: Some(initial_cache_status(result_cacheable, has_caches)),
+        cache_status: initial_cache_status(result_cacheable, has_caches),
         optimization_hints: Vec::new(),
         pinned_machine,
         auto_size,
@@ -798,7 +798,7 @@ fn submit(
     Ok((
         JobView {
             submission: Some(SubmissionKind::Created),
-            cache_status: Some(initial_cache_status(cache_key.is_some(), has_caches)),
+            cache_status: initial_cache_status(cache_key.is_some(), has_caches),
             optimization_hints: Vec::new(),
             pinned_machine,
             auto_size: spec.sizes_automatically(),

@@ -449,7 +449,8 @@ pub struct JobView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<SubmissionKind>,
     /// Whether this job reused a result, ran with warm/cold workspace caches,
-    /// or ran completely uncached. Earlier controllers omit it.
+    /// or ran completely uncached. For workspace caches this is absent until
+    /// the worker reports a mount. Earlier controllers can also omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_status: Option<CacheStatus>,
     /// Deterministic caching, sizing, placement, and backlog hints for humans and LLMs.
