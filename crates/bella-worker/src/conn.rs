@@ -53,10 +53,12 @@ pub(crate) async fn run(
 ///
 /// Applies capability hysteresis: when a previously healthy capability fails a
 /// probe (for example timing out under heavy CPU load), retries on a 60s
-/// confirmation cadence instead of flapping immediately to `Unhealthy`.
+/// confirmation cadence instead of flapping immediately to `Unhealthy`, and
+/// uses bounded exponential backoff (`60s -> 120s -> 240s -> 600s`) while any
+/// capability is `Unhealthy` so transient failures recover quickly.
 async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
     let mut hysteresis = crate::inventory::CapabilityHysteresis::default();
-    let mut next_interval = Duration::from_secs(10 * 60);
+    let mut next_interval = hysteresis.initial_interval(&core.inventory.borrow().capabilities);
     // Run periodic background probes with lower concurrency and a wider
     // deadline so multi-process shims (such as Windows `npm.cmd`) and Rust
     // toolchains do not starve each other or time out under heavy build load.
@@ -71,12 +73,8 @@ async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
         match blocking(move || bella_probe::detect_capabilities(&opts)).await {
             Ok(observed) => {
                 let previous = core.inventory.borrow().capabilities.clone();
-                let (capabilities, any_suspect) = hysteresis.reconcile(&previous, observed);
-                next_interval = if any_suspect {
-                    Duration::from_secs(60)
-                } else {
-                    Duration::from_secs(10 * 60)
-                };
+                let (capabilities, interval) = hysteresis.reconcile(&previous, observed);
+                next_interval = interval;
                 let worker = core.clone();
                 let dir = data_dir.to_owned();
                 if let Err(error) = blocking(move || {
@@ -89,7 +87,7 @@ async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
             }
             Err(error) => {
                 tracing::warn!(%error, "could not refresh worker capabilities");
-                next_interval = Duration::from_secs(10 * 60);
+                next_interval = crate::inventory::NORMAL_REFRESH_INTERVAL;
             }
         }
     }

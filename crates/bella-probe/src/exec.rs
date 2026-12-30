@@ -410,11 +410,14 @@ mod tree {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, NORMAL_PRIORITY_CLASS};
 
-    /// Probes never open a console window, also when the worker has none.
+    /// Probes never open a console window, also when the worker has none, and
+    /// run at normal priority so Task Scheduler's default `BelowNormal` worker
+    /// priority does not starve short toolchain version checks (`npm --version`,
+    /// `docker info`) under heavy build load.
     pub fn prepare(command: &mut Command) {
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS);
     }
 
     /// A job object holding the child and everything it starts. Closing the
