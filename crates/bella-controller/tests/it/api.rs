@@ -1506,3 +1506,51 @@ async fn external_reservations_rbac_scheduler_dispatch_and_expiry() {
     assert_eq!(big_offer.job_id, big_job.id);
     worker.finish(&big_offer.attempt, Outcome::Succeeded).await;
 }
+
+#[tokio::test]
+async fn machine_policy_tokens_are_validated_and_reflected_in_budget() {
+    let harness = Harness::start().await;
+    let admin = harness.admin_api();
+    let enrolled = harness.enroll("gpu-box", 8, 16).await;
+    let path = format!("/machines/{}", enrolled.machine_id);
+    let view = harness.machine(&enrolled.machine_id).await;
+
+    // Invalid token name and zero count are rejected with 400.
+    for (name, count) in [("GPU", 1), ("", 1), ("gpu", 0)] {
+        let mut bad = view.policy.clone();
+        bad.tokens.insert(name.into(), count);
+        let refusal = admin
+            .try_patch::<serde_json::Value>(
+                &path,
+                &UpdateMachineRequest {
+                    policy: Some(bad),
+                    ..UpdateMachineRequest::default()
+                },
+            )
+            .await
+            .expect_err("invalid token policy must be rejected");
+        assert_eq!(
+            refusal.status, 400,
+            "token {name}={count} must return 400: {refusal:?}"
+        );
+    }
+
+    // Valid tokens persist and appear in managed_ceiling.
+    let mut good = view.policy.clone();
+    good.tokens.insert("gpu".into(), 1);
+    good.tokens.insert("ios-simulator".into(), 2);
+    let updated: bella_core::api::MachineView = admin
+        .try_patch(
+            &path,
+            &UpdateMachineRequest {
+                policy: Some(good),
+                ..UpdateMachineRequest::default()
+            },
+        )
+        .await
+        .expect("valid token policy is accepted");
+    assert_eq!(updated.policy.tokens.get("gpu"), Some(&1));
+    assert_eq!(updated.policy.tokens.get("ios-simulator"), Some(&2));
+    assert_eq!(updated.managed_ceiling.token("gpu"), 1);
+    assert_eq!(updated.managed_ceiling.token("ios-simulator"), 2);
+}

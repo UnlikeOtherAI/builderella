@@ -746,6 +746,17 @@ pub struct MachinePolicyArgs {
     /// Allow jobs from every project on this machine.
     #[arg(long)]
     pub allow_all_projects: bool,
+    /// Set countable machine tokens (`NAME=COUNT`, e.g. `gpu=1` or
+    /// `ios-simulator=2`); repeat for several. Replaces existing tokens.
+    #[arg(
+        long = "token",
+        value_name = "NAME=COUNT",
+        conflicts_with = "clear_tokens"
+    )]
+    pub tokens: Vec<String>,
+    /// Remove all countable tokens from this machine.
+    #[arg(long)]
+    pub clear_tokens: bool,
 }
 
 #[derive(Debug, Subcommand)]
