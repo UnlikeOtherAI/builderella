@@ -175,11 +175,16 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
         );
     let is_service_env =
         job.environment_id.is_some() || job.spec.as_ref().is_some_and(|s| s.environment.is_some());
+    let delegates_to_daemon = job.delegates_to_daemon
+        || job
+            .spec
+            .as_ref()
+            .is_some_and(|s| s.compatibility.delegates_work_to_daemon());
 
     // 1. Caching visibility & guidance.
     if !is_cancelled_or_rejected && !is_service_env {
         match job.cache_status {
-            Some(CacheStatus::Uncached) => {
+            Some(CacheStatus::Uncached) if !delegates_to_daemon => {
                 let short_run = current
                     .and_then(|attempt| {
                         let started_at = attempt.started_at?;
@@ -1442,6 +1447,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn skips_uncached_hint_for_short_runs_and_keeps_it_for_queued_or_longer_runs() {
         let make_attempt =
             |phase: JobPhase, started_offset: u64, exited_offset: Option<u64>| AttemptView {
@@ -1481,10 +1487,34 @@ mod tests {
         annotate_job(&mut fast_done, UnixMillis(NOW));
         assert!(
             !fast_done
+=======
+    fn daemon_delegated_jobs_skip_uncached_build_warning() {
+        use bella_core::job::JobSpec;
+        use bella_core::platform::CapabilityRequirement;
+        use std::collections::BTreeMap;
+
+        // List-view job (`spec: None`) with `delegates_to_daemon = true` suppresses UncachedBuild.
+        let mut list_docker = make_job(
+            "docker-list",
+            "nessie",
+            "prod-image-web",
+            "finished",
+            90_000,
+        );
+        list_docker.cache_status = Some(CacheStatus::Uncached);
+        list_docker.delegates_to_daemon = true;
+        list_docker.auto_size = false;
+        list_docker.outcome = Some(Outcome::Succeeded);
+        list_docker.cleanup = CleanupState::Released;
+        annotate_job(&mut list_docker, UnixMillis(NOW));
+        assert!(
+            !list_docker
+>>>>>>> 28cf394 (fix(optimize,reports): skip UncachedBuild warnings for daemon-delegated jobs)
                 .optimization_hints
                 .iter()
                 .any(|h| h.code == OptimizationCode::UncachedBuild),
             "{:?}",
+<<<<<<< HEAD
             fast_done.optimization_hints
         );
 
@@ -1497,10 +1527,48 @@ mod tests {
         annotate_job(&mut early_exec, UnixMillis(NOW));
         assert!(
             !early_exec
+=======
+            list_docker.optimization_hints
+        );
+
+        // Detail-view job whose spec requires `docker` also suppresses UncachedBuild.
+        let mut detail_docker = make_job(
+            "docker-detail",
+            "auditor",
+            "tool-images",
+            "finished",
+            90_000,
+        );
+        detail_docker.cache_status = Some(CacheStatus::Uncached);
+        let mut spec: JobSpec = serde_json::from_value(json!({
+            "recipe": "tool-images",
+            "recipe_digest": "bb".repeat(32),
+            "steps": [{
+                "name": "main",
+                "kind": "task",
+                "command": { "type": "shell", "script": "docker build ." }
+            }],
+            "envelope": ResourceEnvelope::fixed(ResourceVector::new(2000, 4 * GIB, 0)),
+            "max_attempts": 1,
+            "timeout_secs": 1800,
+            "cleanup_timeout_secs": 60
+        }))
+        .unwrap();
+        spec.compatibility.requires.push(CapabilityRequirement {
+            name: "docker".into(),
+            version: None,
+            attributes: BTreeMap::new(),
+        });
+        detail_docker.spec = Some(spec);
+        annotate_job(&mut detail_docker, UnixMillis(NOW));
+        assert!(
+            !detail_docker
+>>>>>>> 28cf394 (fix(optimize,reports): skip UncachedBuild warnings for daemon-delegated jobs)
                 .optimization_hints
                 .iter()
                 .any(|h| h.code == OptimizationCode::UncachedBuild),
             "{:?}",
+<<<<<<< HEAD
             early_exec.optimization_hints
         );
 
@@ -1513,10 +1581,22 @@ mod tests {
         annotate_job(&mut long_exec, UnixMillis(NOW));
         assert!(
             long_exec
+=======
+            detail_docker.optimization_hints
+        );
+
+        // A non-daemon uncached job still emits UncachedBuild.
+        let mut plain = make_job("plain-uncached", "nessie", "t3-check", "finished", 90_000);
+        plain.cache_status = Some(CacheStatus::Uncached);
+        annotate_job(&mut plain, UnixMillis(NOW));
+        assert!(
+            plain
+>>>>>>> 28cf394 (fix(optimize,reports): skip UncachedBuild warnings for daemon-delegated jobs)
                 .optimization_hints
                 .iter()
                 .any(|h| h.code == OptimizationCode::UncachedBuild),
             "{:?}",
+<<<<<<< HEAD
             long_exec.optimization_hints
         );
 
@@ -1531,6 +1611,9 @@ mod tests {
                 .any(|h| h.code == OptimizationCode::UncachedBuild),
             "{:?}",
             queued.optimization_hints
+=======
+            plain.optimization_hints
+>>>>>>> 28cf394 (fix(optimize,reports): skip UncachedBuild warnings for daemon-delegated jobs)
         );
     }
 }

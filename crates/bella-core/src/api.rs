@@ -433,6 +433,10 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobView {
     /// Advisory only. A log hint never changes admission, inventory or outcome.
@@ -464,6 +468,10 @@ pub struct JobView {
     /// (default `true`; omitted from JSON when `true`), populated even on list views.
     #[serde(default = "default_auto_size", skip_serializing_if = "is_true")]
     pub auto_size: bool,
+    /// Whether the job delegates work (and layer caching) to an external daemon
+    /// such as `dockerd`, populated even on list views that omit `spec`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub delegates_to_daemon: bool,
     pub id: JobId,
     pub project_id: ProjectId,
     pub project_name: String,

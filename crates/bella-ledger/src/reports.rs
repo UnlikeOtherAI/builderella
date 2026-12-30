@@ -209,23 +209,32 @@ impl Ledger {
 
             // Surface long-running builds without declared Builderella caches.
             // Tools may manage separate caches that the ledger cannot observe.
+            // Skip jobs that delegate their build/layer caching to an external daemon (e.g. Docker).
             const UNCACHED_REPORT_MS: i64 = 15 * 60 * 1000;
             let uncached_running = all_rows(
                 c.conn,
-                "SELECT j.id, p.name AS project, j.recipe, m.name AS machine, a.id AS attempt_id
+                "SELECT j.id, p.name AS project, j.recipe, m.name AS machine, a.id AS attempt_id,
+                        j.spec, js.spec
                  FROM attempts a
                  JOIN jobs j ON j.id = a.job_id
                  JOIN projects p ON p.id = j.project_id
                  JOIN machines m ON m.id = a.machine_id
+                 LEFT JOIN job_specs js ON js.digest = j.spec_digest
                  WHERE a.held = 1 AND a.phase = 'executing' AND a.outcome IS NULL
                    AND j.environment_id IS NULL AND j.cancel_requested = 0
                    AND a.started_at IS NOT NULL AND (?1 - a.started_at) >= ?2
                    AND j.result_cache_key IS NULL
                    AND j.has_caches = 0
-                 ORDER BY j.seq LIMIT 20",
+                 ORDER BY j.seq",
                 params![c.now.0 as i64, UNCACHED_REPORT_MS],
                 |row| {
-                    Ok(JobFinding {
+                    let raw = row.get_ref(5)?.as_str().ok();
+                    let blob = row.get_ref(6)?.as_blob().ok();
+                    let spec = crate::jobs::decode_spec_blob(raw, blob)?;
+                    if spec.compatibility.delegates_work_to_daemon() {
+                        return Ok(None);
+                    }
+                    Ok(Some(JobFinding {
                         job_id: id(row, 0)?,
                         project: text(row, 1)?,
                         recipe: text(row, 2)?,
@@ -233,10 +242,10 @@ impl Ledger {
                         attempt_id: Some(id(row, 4)?),
                         kind: FindingKind::UncachedBuild,
                         message: "Running 15 minutes or more without a Builderella result cache or declared workspace cache. Build tools may reuse their own caches.".into(),
-                    })
+                    }))
                 },
             )?;
-            findings.extend(uncached_running);
+            findings.extend(uncached_running.into_iter().flatten().take(20));
 
             // Compare work within the same project and owner. Ad-hoc jobs can
             // supersede only an earlier snapshot of the same stored work.

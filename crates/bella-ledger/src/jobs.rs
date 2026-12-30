@@ -295,6 +295,16 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
     let has_caches = flag(row, 20)?;
     let pinned_machine: Option<String> = row.get(21)?;
     let auto_size = flag(row, 22)?;
+    let spec = if with_spec {
+        let raw = row.get_ref(23)?.as_str().ok();
+        let blob = row.get_ref(24)?.as_blob().ok();
+        Some(decode_spec_blob(raw, blob)?)
+    } else {
+        None
+    };
+    let delegates_to_daemon = spec
+        .as_ref()
+        .is_some_and(|s| s.compatibility.delegates_work_to_daemon());
     Ok(JobView {
         failure_help: None,
         failure_errors: None,
@@ -304,6 +314,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         optimization_hints: Vec::new(),
         pinned_machine,
         auto_size,
+        delegates_to_daemon,
         id: id(row, 0)?,
         project_id: id(row, 1)?,
         project_name: text(row, 2)?,
@@ -329,13 +340,7 @@ fn view_from(row: &Row<'_>, with_spec: bool) -> Result<JobView> {
         last_event: uint(row, 17)?,
         dependency_warnings: json(row, 18)?,
         warnings: Vec::new(),
-        spec: if with_spec {
-            let raw = row.get_ref(23)?.as_str().ok();
-            let blob = row.get_ref(24)?.as_blob().ok();
-            Some(decode_spec_blob(raw, blob)?)
-        } else {
-            None
-        },
+        spec,
     })
 }
 
@@ -461,6 +466,66 @@ pub(crate) fn attach_attempts_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Resul
         }
     }
 
+    attach_daemon_flags_batch(c, views)?;
+
+    Ok(())
+}
+
+/// Populate `delegates_to_daemon` for list/queue views that omit `spec`.
+/// Only jobs with `auto_size == false` can delegate to an external daemon
+/// (`sizes_automatically()` is always `false` for them), so normal jobs incur
+/// zero extra SQL work, and specs are decompressed at most once per digest.
+fn attach_daemon_flags_batch(c: &Ctx<'_>, views: &mut [JobView]) -> Result<()> {
+    let mut candidate_indices: HashMap<&str, usize> = HashMap::new();
+    for (idx, view) in views.iter().enumerate() {
+        if view.spec.is_none() && !view.auto_size {
+            candidate_indices.insert(view.id.as_str(), idx);
+        }
+    }
+    if candidate_indices.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = candidate_indices.keys().copied().collect();
+    let mut by_digest: HashMap<String, bool> = HashMap::new();
+    let mut updates: Vec<(usize, bool)> = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(500) {
+        let ids_json = to_json(&chunk)?;
+        let mut stmt = c.conn.prepare_cached(
+            "SELECT j.id, j.spec_digest, j.spec, js.spec
+             FROM jobs j
+             LEFT JOIN job_specs js ON js.digest = j.spec_digest
+             WHERE j.id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = stmt.query(params![ids_json])?;
+        while let Some(row) = rows.next()? {
+            let jid = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|e| LedgerError::Corrupt(format!("expected text job_id: {e}")))?;
+            let Some(&idx) = candidate_indices.get(jid) else {
+                continue;
+            };
+            let digest = row.get_ref(1)?.as_str().ok().unwrap_or("");
+            let delegates = if !digest.is_empty()
+                && let Some(&cached) = by_digest.get(digest)
+            {
+                cached
+            } else {
+                let raw = row.get_ref(2)?.as_str().ok();
+                let blob = row.get_ref(3)?.as_blob().ok();
+                let spec = decode_spec_blob(raw, blob)?;
+                let value = spec.compatibility.delegates_work_to_daemon();
+                if !digest.is_empty() {
+                    by_digest.insert(digest.to_string(), value);
+                }
+                value
+            };
+            updates.push((idx, delegates));
+        }
+    }
+    for (idx, delegates) in updates {
+        views[idx].delegates_to_daemon = delegates;
+    }
     Ok(())
 }
 
@@ -830,6 +895,7 @@ fn submit(
             optimization_hints: Vec::new(),
             pinned_machine,
             auto_size: spec.sizes_automatically(),
+            delegates_to_daemon: spec.compatibility.delegates_work_to_daemon(),
             id: job,
             project_id: project.id,
             project_name: project.name,
