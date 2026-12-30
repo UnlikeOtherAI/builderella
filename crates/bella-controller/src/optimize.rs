@@ -114,6 +114,8 @@ const OVERRESERVED_CPU_MAX_PCT: u64 = 35;
 const MEM_EFFICIENCY_MIN_WALL_MS: u64 = 10_000;
 /// Minimum wall time before evaluating CPU usage efficiency.
 const CPU_EFFICIENCY_MIN_WALL_MS: u64 = 15_000;
+/// Minimum wall time before flagging a started job as missing a build cache.
+const UNCACHED_HINT_MIN_WALL_MS: u64 = 10_000;
 /// Same `(project, recipe)` queued count that suggests older runs may be superseded.
 const RECIPE_BACKLOG_THRESHOLD: usize = 2;
 /// Total queued jobs for one project that triggers a project-level prune suggestion.
@@ -178,25 +180,34 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
     if !is_cancelled_or_rejected && !is_service_env {
         match job.cache_status {
             Some(CacheStatus::Uncached) => {
-                let verb = if job.phase == JobPhase::Queued {
-                    "is queued"
-                } else if job.phase.is_terminal() {
-                    "ran"
-                } else {
-                    "is running"
-                };
-                hints.push(OptimizationHint {
-                    code: OptimizationCode::UncachedBuild,
-                    severity: OptimizationSeverity::Info,
-                    title: "No Builderella-managed cache".into(),
-                    message: format!(
-                        "This job {verb} without a Builderella result cache or declared workspace cache. Build tools may reuse their own caches."
-                    ),
-                    action: Some(
-                        "If this work repeatedly rebuilds unchanged inputs, declare a compatible workspace cache in builderella.toml. Enable result caching only for reproducible outputs with a pinned `cache_context`.".into(),
-                    ),
-                    related_jobs: Vec::new(),
-                });
+                let short_run = current
+                    .and_then(|attempt| {
+                        let started_at = attempt.started_at?;
+                        let end = attempt.exited_at.unwrap_or(now);
+                        Some(end.0.saturating_sub(started_at.0) < UNCACHED_HINT_MIN_WALL_MS)
+                    })
+                    .unwrap_or(false);
+                if !short_run {
+                    let verb = if job.phase == JobPhase::Queued {
+                        "is queued"
+                    } else if job.phase.is_terminal() {
+                        "ran"
+                    } else {
+                        "is running"
+                    };
+                    hints.push(OptimizationHint {
+                        code: OptimizationCode::UncachedBuild,
+                        severity: OptimizationSeverity::Info,
+                        title: "No Builderella-managed cache".into(),
+                        message: format!(
+                            "This job {verb} without a Builderella result cache or declared workspace cache. Build tools may reuse their own caches."
+                        ),
+                        action: Some(
+                            "If this work repeatedly rebuilds unchanged inputs, declare a compatible workspace cache in builderella.toml. Enable result caching only for reproducible outputs with a pinned `cache_context`.".into(),
+                        ),
+                        related_jobs: Vec::new(),
+                    });
+                }
             }
             Some(CacheStatus::ColdCache | CacheStatus::WarmCache) => {
                 if let Some(usage) = current.and_then(|a| a.usage.as_ref())
@@ -1428,5 +1439,98 @@ mod tests {
         assert_eq!(hints[0].related_jobs, older_snap_ids);
         assert_eq!(warns.len(), 1, "{warns:?}");
         assert_eq!(warns[0].jobs, older_snap_ids);
+    }
+
+    #[test]
+    fn skips_uncached_hint_for_short_runs_and_keeps_it_for_queued_or_longer_runs() {
+        let make_attempt =
+            |phase: JobPhase, started_offset: u64, exited_offset: Option<u64>| AttemptView {
+                id: AttemptId::derive(b"att-short"),
+                generation: 1,
+                machine_id: MachineId::derive(b"m"),
+                machine_name: "server1".into(),
+                phase,
+                outcome: exited_offset.map(|_| Outcome::Succeeded),
+                cleanup: if exited_offset.is_some() {
+                    CleanupState::Released
+                } else {
+                    CleanupState::NotStarted
+                },
+                uncertain: false,
+                start_committed: true,
+                reserved: ResourceVector::new(2000, 2 * GIB, 0),
+                usage: Some(UsageSummary::default()),
+                offered_at: UnixMillis(NOW - started_offset - 500),
+                started_at: Some(UnixMillis(NOW - started_offset)),
+                exited_at: exited_offset.map(|o| UnixMillis(NOW - o)),
+                released_at: exited_offset.map(|o| UnixMillis(NOW - o)),
+                release_reason: None,
+                rejection_detail: None,
+                quarantine_reason: None,
+                steps: vec![],
+            };
+
+        // Fast finished check (270ms): should not warn about missing workspace caches.
+        let mut fast_done = make_job("fast-done", "app", "upload-checks", "finished", 5_000);
+        fast_done.cache_status = Some(CacheStatus::Uncached);
+        fast_done.outcome = Some(Outcome::Succeeded);
+        fast_done.cleanup = CleanupState::Released;
+        fast_done
+            .attempts
+            .push(make_attempt(JobPhase::Finished, 1_270, Some(1_000)));
+        annotate_job(&mut fast_done, UnixMillis(NOW));
+        assert!(
+            !fast_done
+                .optimization_hints
+                .iter()
+                .any(|h| h.code == OptimizationCode::UncachedBuild),
+            "{:?}",
+            fast_done.optimization_hints
+        );
+
+        // Freshly started executing job (3s): waits until threshold before warning.
+        let mut early_exec = make_job("early-exec", "app", "upload-checks", "executing", 4_000);
+        early_exec.cache_status = Some(CacheStatus::Uncached);
+        early_exec
+            .attempts
+            .push(make_attempt(JobPhase::Executing, 3_000, None));
+        annotate_job(&mut early_exec, UnixMillis(NOW));
+        assert!(
+            !early_exec
+                .optimization_hints
+                .iter()
+                .any(|h| h.code == OptimizationCode::UncachedBuild),
+            "{:?}",
+            early_exec.optimization_hints
+        );
+
+        // Longer executing job (12s): emits UncachedBuild warning.
+        let mut long_exec = make_job("long-exec", "app", "build", "executing", 13_000);
+        long_exec.cache_status = Some(CacheStatus::Uncached);
+        long_exec
+            .attempts
+            .push(make_attempt(JobPhase::Executing, 12_000, None));
+        annotate_job(&mut long_exec, UnixMillis(NOW));
+        assert!(
+            long_exec
+                .optimization_hints
+                .iter()
+                .any(|h| h.code == OptimizationCode::UncachedBuild),
+            "{:?}",
+            long_exec.optimization_hints
+        );
+
+        // Queued uncached job (no attempt started yet): keeps UncachedBuild advisory.
+        let mut queued = make_job("queued-uncached", "app", "build", "queued", 1_000);
+        queued.cache_status = Some(CacheStatus::Uncached);
+        annotate_job(&mut queued, UnixMillis(NOW));
+        assert!(
+            queued
+                .optimization_hints
+                .iter()
+                .any(|h| h.code == OptimizationCode::UncachedBuild),
+            "{:?}",
+            queued.optimization_hints
+        );
     }
 }
