@@ -5,9 +5,13 @@
 //! projects and sessions by id), so equal inputs give equal outputs however
 //! the caller ordered its vectors.
 
-use crate::eligibility::{Fleet, MachineLoad, held_back_blocker_labeled, load_blocker_labeled};
+use crate::eligibility::{
+    Fleet, MachineLoad, held_back_blocker_labeled, load_blocker_labeled,
+    preferred_workload_blocker_labeled,
+};
 use crate::model::{
-    FleetState, PlannedOffer, ProjectState, QueuedJob, Schedule, SchedulerConfig, SharedSchedule,
+    FleetState, MachineState, PlannedOffer, ProjectState, QueuedJob, Schedule, SchedulerConfig,
+    SharedSchedule,
 };
 use crate::share::cmp_weighted;
 use crate::units;
@@ -37,6 +41,7 @@ type MachineRankKey = (
     bool,
     Option<Reverse<(u64, u64)>>,
     u32,
+    bool,
     bool,
     bool,
     u64,
@@ -304,6 +309,9 @@ struct Hold {
     job: JobId,
     waited_ms: u64,
     urgent: bool,
+    /// Whether the holding job matches this machine's `prefer_workloads`.
+    /// Preferred workloads override a non-preferred overflow job's hold.
+    preferred: bool,
 }
 
 /// Per-shape precomputed eligibility and cached immutable standing blockers.
@@ -325,9 +333,30 @@ struct Pass<'a> {
     jobs: Vec<&'a QueuedJob>,
     /// Dense shape index per job (`0..shapes.len()`).
     job_shapes: Vec<usize>,
+    /// Dense project index per job (`0..projects.len()`).
+    job_projects: Vec<usize>,
+    /// Whether each job has been offered in this pass.
+    offered: Vec<bool>,
     shapes: Vec<ShapeInfo>,
     loads: Vec<MachineLoad>,
-    /// Per-machine version bumped whenever that machine's load or hold changes.
+    /// Whether any machine in the fleet configures `prefer_workloads`.
+    any_preferring: bool,
+    /// Per machine: job indices that match `machine.policy.prefer_workloads`,
+    /// have no standing eligibility blocker on this machine, and satisfy
+    /// `will_have_room` on this machine.
+    preferred_waiters: Vec<Vec<usize>>,
+    /// Per machine: whether non-preferred overflow jobs are currently withheld
+    /// from this machine for eligible waiting preferred workloads.
+    withheld_for_preferred: Vec<bool>,
+    /// True during Phase 1 when initially protected preferring machines are
+    /// withheld from non-preferred jobs and overflow candidates are deferred.
+    deferring_phase: bool,
+    /// Starving overflow jobs deferred from Phase 1 to Phase 2.
+    deferred_starving: Vec<usize>,
+    /// Non-starving overflow jobs deferred from Phase 1 to Phase 2.
+    deferred_fresh: Vec<usize>,
+    /// Per-machine version bumped whenever that machine's load, hold, or
+    /// preference-protection status changes.
     machine_versions: Vec<u64>,
     /// Dense project table: `0..projects.len()`.
     project_ids: HashMap<&'a ProjectId, usize>,
@@ -462,8 +491,22 @@ fn run_pass<'a>(fleet: &'a Fleet<'a>, jobs: Vec<&'a QueuedJob>) -> SharedSchedul
             .copied()
             .any(|mi| !fleet.has_standing_blocker_mi(job, mi) && pass.will_have_room(job, mi))
     });
+    let has_initial_protection = pass.withheld_for_preferred.iter().any(|&w| w);
+    pass.deferring_phase = has_initial_protection;
     pass.run(&starving, true);
     pass.run(&fresh, false);
+
+    if has_initial_protection {
+        pass.deferring_phase = false;
+        pass.reason_cache.clear();
+        pass.refresh_preferred_protection();
+        let mut deferred_starving = std::mem::take(&mut pass.deferred_starving);
+        let mut deferred_fresh = std::mem::take(&mut pass.deferred_fresh);
+        deferred_starving.sort_unstable();
+        deferred_fresh.sort_unstable();
+        pass.run(&deferred_starving, true);
+        pass.run(&deferred_fresh, false);
+    }
     pass.out
 }
 
@@ -574,14 +617,44 @@ impl<'a> Pass<'a> {
         let band_share: [u64; BANDS] =
             std::array::from_fn(|b| fleet.totals.dominant_share(&band_reserved[b]));
 
-        let loads = (0..machine_count).map(|mi| fleet.load_mi(mi)).collect();
+        let loads: Vec<MachineLoad> = (0..machine_count).map(|mi| fleet.load_mi(mi)).collect();
+        let job_projects: Vec<usize> = jobs.iter().map(|job| project_ids[&job.project]).collect();
+        let offered = vec![false; jobs.len()];
+        let any_preferring = fleet
+            .machines
+            .iter()
+            .any(|m| !m.policy.prefer_workloads.is_empty());
+        let mut preferred_waiters = vec![Vec::new(); machine_count];
+        if any_preferring {
+            for (mi, &machine) in fleet.machines.iter().enumerate() {
+                if machine.policy.prefer_workloads.is_empty() {
+                    continue;
+                }
+                for (idx, &job) in jobs.iter().enumerate() {
+                    if machine.policy.prefers_workload(&job.spec)
+                        && !fleet.has_standing_blocker_mi(job, mi)
+                        && will_have_room_for(job, machine, &loads[mi])
+                    {
+                        preferred_waiters[mi].push(idx);
+                    }
+                }
+            }
+        }
 
-        Self {
+        let mut pass = Self {
             fleet,
             jobs,
             job_shapes,
+            job_projects,
+            offered,
             shapes,
             loads,
+            any_preferring,
+            preferred_waiters,
+            withheld_for_preferred: vec![false; machine_count],
+            deferring_phase: false,
+            deferred_starving: Vec::new(),
+            deferred_fresh: Vec::new(),
             machine_versions: vec![0; machine_count],
             project_ids,
             projects,
@@ -597,7 +670,45 @@ impl<'a> Pass<'a> {
             open_scratch: Vec::with_capacity(machine_count),
             waiting_only_here,
             out: SharedSchedule::default(),
+        };
+        pass.refresh_preferred_protection();
+        pass
+    }
+
+    /// Whether machine `mi` still has at least one unplaced, gate-passing
+    /// preferred job that is eligible and will fit on `mi`.
+    fn is_protected_for_preferred(&self, mi: usize) -> bool {
+        self.preferred_waiters[mi].iter().any(|&p_idx| {
+            !self.offered[p_idx]
+                && self
+                    .gate(self.jobs[p_idx], self.job_projects[p_idx])
+                    .is_none()
+        })
+    }
+
+    /// Recompute `withheld_for_preferred` across preferring machines and bump
+    /// `machine_versions` for any machine whose protection status changed so
+    /// cached explanations stay exact.
+    fn refresh_preferred_protection(&mut self) {
+        if !self.any_preferring {
+            return;
         }
+        for mi in 0..self.fleet.machines.len() {
+            if self.preferred_waiters[mi].is_empty() {
+                continue;
+            }
+            let protected = self.is_protected_for_preferred(mi);
+            if self.withheld_for_preferred[mi] != protected {
+                self.withheld_for_preferred[mi] = protected;
+                self.bump_machine_version(mi);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_withheld_for_preferred(&self, job: &QueuedJob, mi: usize) -> bool {
+        self.withheld_for_preferred[mi]
+            && !self.fleet.machines[mi].policy.prefers_workload(&job.spec)
     }
 
     #[inline]
@@ -841,6 +952,8 @@ impl<'a> Pass<'a> {
             }
             _ => false,
         };
+        let overflow_on_preferring = !machine.policy.prefer_workloads.is_empty()
+            && !machine.policy.prefers_workload(&job.spec);
         let protected = machine.policy.profile == MachineProfile::ProtectedWorkstation;
         let own = u32::from(self.shapes[shape_id].sole_machine == Some(mi));
         let depended_on = self.waiting_only_here[mi].saturating_sub(own);
@@ -859,6 +972,7 @@ impl<'a> Pass<'a> {
             urgent.then_some(Reverse((free_cpu, free_mem))),
             depended_on,
             over_spillover,
+            overflow_on_preferring,
             protected,
             saturated_load_bps,
             service_ms,
@@ -867,10 +981,20 @@ impl<'a> Pass<'a> {
         )
     }
 
-    /// What keeps a job of this urgency off a machine. Urgent work passes a
-    /// job that is overdue but not urgent itself.
-    fn hold_against(&self, mi: usize, urgent: bool) -> Option<&Hold> {
-        self.holds.get(&mi).filter(|hold| hold.urgent || !urgent)
+    /// What keeps a job off a machine. Urgent work passes a non-urgent hold,
+    /// and a job preferred on this machine overrides a non-preferred overflow
+    /// job's hold.
+    fn hold_against(&self, mi: usize, job: &QueuedJob, urgent: bool) -> Option<&Hold> {
+        let preferred = self.fleet.machines[mi].policy.prefers_workload(&job.spec);
+        self.holds.get(&mi).filter(|hold| {
+            if urgent && !hold.urgent {
+                return false;
+            }
+            if preferred && !hold.preferred {
+                return false;
+            }
+            true
+        })
     }
 
     /// Returns `true` if the job was offered (mutating project/session/band loads).
@@ -904,14 +1028,19 @@ impl<'a> Pass<'a> {
         }
 
         // Fast zero-allocation pass: inspect only machines passing shape-level standing checks.
+        let mut saw_open_withheld = false;
         let mut best: Option<(MachineRankKey, usize)> = None;
         if !urgent && !job.service_ms.is_empty() {
             self.open_scratch.clear();
             let mut any_open_measured = false;
             for &mi in &self.shapes[shape_id].standing_ok {
-                if self.hold_against(mi, urgent).is_none()
+                if self.hold_against(mi, job, urgent).is_none()
                     && fleet.can_accept_now_dynamic(job, mi, &self.loads[mi])
                 {
+                    if self.is_withheld_for_preferred(job, mi) {
+                        saw_open_withheld = true;
+                        continue;
+                    }
                     self.open_scratch.push(mi);
                     if job.service_ms.contains_key(&fleet.machines[mi].id) {
                         any_open_measured = true;
@@ -945,10 +1074,14 @@ impl<'a> Pass<'a> {
             }
         } else {
             for &mi in &self.shapes[shape_id].standing_ok {
-                if self.hold_against(mi, urgent).is_some() {
+                if self.hold_against(mi, job, urgent).is_some() {
                     continue;
                 }
                 if fleet.can_accept_now_dynamic(job, mi, &self.loads[mi]) {
+                    if self.is_withheld_for_preferred(job, mi) {
+                        saw_open_withheld = true;
+                        continue;
+                    }
                     let key = self.machine_rank_key(shape_id, job, mi, urgent, None);
                     if best.as_ref().is_none_or(|(b, _)| key < *b) {
                         best = Some((key, mi));
@@ -960,6 +1093,15 @@ impl<'a> Pass<'a> {
         if let Some((_, mi)) = best {
             self.offer(idx, band, pi, si, mi);
             return true;
+        }
+
+        if self.deferring_phase && saw_open_withheld {
+            if starving {
+                self.deferred_starving.push(idx);
+            } else {
+                self.deferred_fresh.push(idx);
+            }
+            return false;
         }
 
         // Lazily populate immutable shape-level standing blockers once per shape.
@@ -982,6 +1124,7 @@ impl<'a> Pass<'a> {
         // Slow path: job cannot be placed right now; build exact per-machine blockers.
         let mut blockers = Vec::with_capacity(machine_count);
         let mut holdable = Vec::new();
+        let mut saw_holdable_withheld = false;
         let mut possible: BTreeSet<&MachineId> = BTreeSet::new();
         let mut kept_free: BTreeSet<&MachineId> = BTreeSet::new();
         let has_job_standing =
@@ -1007,14 +1150,16 @@ impl<'a> Pass<'a> {
             {
                 if self.will_have_room(job, mi) {
                     possible.insert(machine.host());
-                    if self.hold_against(mi, urgent).is_some() {
+                    if self.hold_against(mi, job, urgent).is_some() {
                         kept_free.insert(machine.host());
+                    } else if self.is_withheld_for_preferred(job, mi) {
+                        saw_holdable_withheld = true;
                     } else {
                         holdable.push(mi);
                     }
                 }
                 blockers.push(found);
-            } else if let Some(hold) = self.hold_against(mi, urgent) {
+            } else if let Some(hold) = self.hold_against(mi, job, urgent) {
                 possible.insert(machine.host());
                 kept_free.insert(machine.host());
                 blockers.push(held_back_blocker_labeled(
@@ -1026,7 +1171,21 @@ impl<'a> Pass<'a> {
                         units::duration_ms(hold.waited_ms)
                     ),
                 ));
+            } else if self.is_withheld_for_preferred(job, mi) {
+                possible.insert(machine.host());
+                blockers.push(preferred_workload_blocker_labeled(
+                    m_label,
+                    format!(
+                        "held for higher-priority preferred workloads on {m_label} ({})",
+                        machine.policy.preference_summary()
+                    ),
+                ));
             }
+        }
+
+        if self.deferring_phase && starving && holdable.is_empty() && saw_holdable_withheld {
+            self.deferred_starving.push(idx);
+            return false;
         }
 
         let mut reason = summarize(blockers);
@@ -1042,23 +1201,27 @@ impl<'a> Pass<'a> {
             ));
             let host_group = &fleet.machine_idx[mi].host_group;
             if host_group.is_empty() {
+                let preferred = fleet.machines[mi].policy.prefers_workload(&job.spec);
                 self.holds.insert(
                     mi,
                     Hold {
                         job: job.id.clone(),
                         waited_ms,
                         urgent,
+                        preferred,
                     },
                 );
                 self.bump_machine_version(mi);
             } else {
                 for &index in host_group {
+                    let preferred = fleet.machines[index].policy.prefers_workload(&job.spec);
                     self.holds.insert(
                         index,
                         Hold {
                             job: job.id.clone(),
                             waited_ms,
                             urgent,
+                            preferred,
                         },
                     );
                     self.bump_machine_version(index);
@@ -1137,6 +1300,11 @@ impl<'a> Pass<'a> {
             self.waiting_only_here[only] = self.waiting_only_here[only].saturating_sub(1);
         }
 
+        self.offered[idx] = true;
+        if !self.deferring_phase {
+            self.refresh_preferred_protection();
+        }
+
         self.out.offers.push(PlannedOffer {
             job_id: job.id.clone(),
             machine_id: machine.id.clone(),
@@ -1147,14 +1315,7 @@ impl<'a> Pass<'a> {
     }
 
     fn will_have_room(&self, job: &QueuedJob, mi: usize) -> bool {
-        let peak = &job.spec.envelope.peak;
-        let load = &self.loads[mi];
-        peak.fits_within_sub(&load.capacity, &self.fleet.machines[mi].staying)
-            && load.physical.as_ref().is_none_or(|p| {
-                peak.fits_within_sub_shared(&p.capacity, &p.staying, !p.cross_os_guest)
-                    && peak.memory_bytes
-                        <= p.host_memory_ceiling.saturating_sub(p.all_memory_staying)
-            })
+        will_have_room_for(job, self.fleet.machines[mi], &self.loads[mi])
     }
 
     /// Among machines the job is only waiting for room on, the one it would
@@ -1175,6 +1336,15 @@ impl<'a> Pass<'a> {
             (missing, load.held_attempts, mi)
         })
     }
+}
+
+fn will_have_room_for(job: &QueuedJob, machine: &MachineState, load: &MachineLoad) -> bool {
+    let peak = &job.spec.envelope.peak;
+    peak.fits_within_sub(&load.capacity, &machine.staying)
+        && load.physical.as_ref().is_none_or(|p| {
+            peak.fits_within_sub_shared(&p.capacity, &p.staying, !p.cross_os_guest)
+                && peak.memory_bytes <= p.host_memory_ceiling.saturating_sub(p.all_memory_staying)
+        })
 }
 
 /// The largest part of the request, in parts per million of that dimension,

@@ -999,3 +999,144 @@ fn machine_dedication_survives_legacy_policy_edits_and_gates_offers() {
     assert!(after.dedicated_to.is_empty());
     f.try_offer(&generic, &mac, &vector(1000, 1)).unwrap();
 }
+
+#[test]
+fn prefer_workloads_rejects_pinned_and_supports_atomic_switch_from_dedication() {
+    use bella_core::machine::DedicationRule;
+    use bella_core::platform::{Os, PlatformSelector};
+    use bella_ledger::PolicyEditOptions;
+
+    let f = fixture();
+    let mac = f.machine("dictator");
+    let mut p = f.ledger.machine_policy(&mac).unwrap();
+
+    // Start with hard dedication.
+    p.dedicated_to = vec![DedicationRule::Platform {
+        platform: PlatformSelector::os(Os::Macos),
+    }];
+    let dedicated = f
+        .ledger
+        .update_machine_policy_with_options(
+            &f.admin,
+            &mac,
+            &p,
+            PolicyEditOptions {
+                change_dedicated_to: true,
+                ..PolicyEditOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(dedicated.dedicated_to.len(), 1);
+    assert!(dedicated.prefer_workloads.is_empty());
+
+    // `PinnedOnly` is rejected in `prefer_workloads` without altering stored policy.
+    let mut invalid = dedicated.clone();
+    invalid.prefer_workloads = vec![DedicationRule::PinnedOnly];
+    assert!(matches!(
+        f.ledger.update_machine_policy_with_options(
+            &f.admin,
+            &mac,
+            &invalid,
+            PolicyEditOptions {
+                change_prefer_workloads: true,
+                ..PolicyEditOptions::default()
+            },
+        ),
+        Err(LedgerError::Invalid(_))
+    ));
+    assert_eq!(f.ledger.machine_policy(&mac).unwrap(), dedicated);
+
+    // Atomically clear `dedicated_to` and set `prefer_workloads` in one transaction.
+    let mut switched = dedicated.clone();
+    switched.dedicated_to.clear();
+    switched.prefer_workloads = vec![
+        DedicationRule::Platform {
+            platform: PlatformSelector::os(Os::Macos),
+        },
+        DedicationRule::Capability {
+            capability: "Xcode".into(),
+        },
+    ];
+    let after_switch = f
+        .ledger
+        .update_machine_policy_with_options(
+            &f.admin,
+            &mac,
+            &switched,
+            PolicyEditOptions {
+                change_dedicated_to: true,
+                change_prefer_workloads: true,
+                ..PolicyEditOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(after_switch.revision, dedicated.revision + 1);
+    assert!(after_switch.dedicated_to.is_empty());
+    assert_eq!(after_switch.prefer_workloads.len(), 2);
+    assert_eq!(
+        after_switch.prefer_workloads[1],
+        DedicationRule::Capability {
+            capability: "xcode".into()
+        }
+    );
+
+    // A partial edit changing only `dedicated_to` preserves `prefer_workloads`.
+    let mut edit_dedicate = after_switch.clone();
+    edit_dedicate.dedicated_to = vec![DedicationRule::Pool {
+        pool: "apple".into(),
+    }];
+    edit_dedicate.prefer_workloads.clear();
+    let kept_prefer = f
+        .ledger
+        .update_machine_policy_with_options(
+            &f.admin,
+            &mac,
+            &edit_dedicate,
+            PolicyEditOptions {
+                change_dedicated_to: true,
+                ..PolicyEditOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(kept_prefer.dedicated_to.len(), 1);
+    assert_eq!(kept_prefer.prefer_workloads, after_switch.prefer_workloads);
+
+    // A partial edit changing only `prefer_workloads` preserves `dedicated_to`.
+    let mut edit_prefer = kept_prefer.clone();
+    edit_prefer.dedicated_to.clear();
+    edit_prefer.prefer_workloads = vec![DedicationRule::Target {
+        target: "iOS".into(),
+    }];
+    let kept_dedicate = f
+        .ledger
+        .update_machine_policy_with_options(
+            &f.admin,
+            &mac,
+            &edit_prefer,
+            PolicyEditOptions {
+                change_prefer_workloads: true,
+                ..PolicyEditOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(kept_dedicate.dedicated_to, kept_prefer.dedicated_to);
+    assert_eq!(
+        kept_dedicate.prefer_workloads,
+        vec![DedicationRule::Target {
+            target: "ios".into()
+        }]
+    );
+
+    // A legacy edit omitting both opt-in flags preserves both fields.
+    let mut legacy = kept_dedicate.clone();
+    legacy.dedicated_to.clear();
+    legacy.prefer_workloads.clear();
+    legacy.foreground_cpu_percent = 25;
+    let preserved = f
+        .ledger
+        .update_machine_policy(&f.admin, &mac, &legacy, false)
+        .unwrap();
+    assert_eq!(preserved.foreground_cpu_percent, 25);
+    assert_eq!(preserved.dedicated_to, kept_dedicate.dedicated_to);
+    assert_eq!(preserved.prefer_workloads, kept_dedicate.prefer_workloads);
+}

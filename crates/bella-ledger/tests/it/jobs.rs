@@ -1012,3 +1012,46 @@ fn queue_backlog_reports_scope_to_thread_and_snapshot() {
         .unwrap();
     assert!(!adhoc.message.contains(unrelated_job.id.as_str()));
 }
+
+#[test]
+fn queued_snapshots_excludes_unresolved_distributed_inputs_before_limit() {
+    use bella_core::api::{ArtifactInput, BuildClaim};
+
+    let f = fixture();
+    let worker = f.machine("builder");
+    let producer = f.submit("app");
+
+    // Consumer queued immediately after producer (lower seq than `independent`),
+    // waiting on an unresolved distributed build input from `producer`.
+    let mut consumer_spec = spec();
+    consumer_spec.source_lan_only = true;
+    let mut req = f.request("app", consumer_spec);
+    req.build = Some(BuildClaim {
+        key: "consumer-build".into(),
+        digest: Digest::of_bytes(b"consumer"),
+        share: false,
+        imports: vec![ArtifactInput {
+            job_id: producer.clone(),
+            path: "out/lib.a".into(),
+        }],
+    });
+    let consumer = f.ledger.submit_job(&f.dev, Some("consumer"), &req).unwrap();
+
+    // Independent job queued AFTER the blocked consumer.
+    let independent = f.submit("app");
+
+    // With limit = 2 (smaller than 3 total queued rows), `consumer` must be
+    // excluded BEFORE `LIMIT` so both `producer` and `independent` appear.
+    let snap = f.ledger.scheduler_snapshot(Some(2)).unwrap();
+    let ids: Vec<_> = snap.queued.iter().map(|j| j.job_id.clone()).collect();
+    assert_eq!(ids, vec![producer.clone(), independent.clone()]);
+    assert!(!ids.contains(&consumer.id));
+
+    // Even after `producer` is offered (leaving `consumer` at the lowest seq
+    // among queued rows), `LIMIT 1` must return `independent`, never an empty
+    // list caused by `consumer` consuming the single LIMIT slot.
+    f.try_offer(&producer, &worker, &vector(1000, 1)).unwrap();
+    let snap_after = f.ledger.scheduler_snapshot(Some(1)).unwrap();
+    let ids_after: Vec<_> = snap_after.queued.iter().map(|j| j.job_id.clone()).collect();
+    assert_eq!(ids_after, vec![independent]);
+}

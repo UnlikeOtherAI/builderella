@@ -473,6 +473,7 @@ async fn every_route_round_trips(tls: bool) {
     let update = UpdateMachineRequest {
         change_physical_host: None,
         change_dedicated_to: None,
+        change_prefer_workloads: None,
         name: Some("builder-one".into()),
         policy: Some(machine.policy.clone()),
         drain: Some(true),

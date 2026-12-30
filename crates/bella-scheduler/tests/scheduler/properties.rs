@@ -532,3 +532,39 @@ fn a_running_fleet_never_overcommits_across_ticks() {
         }
     }
 }
+
+#[test]
+fn generated_fleets_with_prefer_workloads_preserve_all_invariants() {
+    use bella_core::machine::DedicationRule;
+
+    for seed in 0..120 {
+        let mut state = random_fleet(seed);
+        let mut rng = Rng::new(seed ^ 0xBEEF);
+        for machine in &mut state.machines {
+            if machine.platform == MAC && rng.chance(2) {
+                machine.policy.prefer_workloads = vec![
+                    DedicationRule::Platform {
+                        platform: PlatformSelector::os(Os::Macos),
+                    },
+                    DedicationRule::Capability {
+                        capability: "xcode".to_string(),
+                    },
+                ];
+            } else if rng.chance(5) {
+                machine.policy.prefer_workloads = vec![DedicationRule::Pool {
+                    pool: "release".to_string(),
+                }];
+            }
+        }
+        let expected = schedule(&state);
+        check(seed, &state, &expected);
+        for round in 0..2 {
+            let reordered = shuffled(&state, seed * 11 + round);
+            assert_eq!(
+                schedule(&reordered),
+                expected,
+                "seed {seed}, shuffle {round}"
+            );
+        }
+    }
+}

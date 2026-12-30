@@ -1529,7 +1529,12 @@ impl<'a> Fleet<'a> {
                 if !machine.policy.in_pool(pool) {
                     let mut pools: Vec<&str> =
                         machine.policy.pools.iter().map(String::as_str).collect();
-                    for rule in &machine.policy.dedicated_to {
+                    for rule in machine
+                        .policy
+                        .dedicated_to
+                        .iter()
+                        .chain(&machine.policy.prefer_workloads)
+                    {
                         if let bella_core::machine::DedicationRule::Pool { pool: p } = rule
                             && !pools.contains(&p.as_str())
                         {
@@ -1932,6 +1937,14 @@ fn rounded_shortfall(dimension: &str, needed: u64, available: u64) -> String {
 /// A blocker for a machine that is being kept free for another job.
 pub(crate) fn held_back_blocker_labeled(machine_label: &str, message: String) -> MachineBlocker {
     blocker_labeled(machine_label, Code::ReservedForOlderJob, false, message)
+}
+
+/// A blocker for a machine currently held for higher-priority preferred workloads.
+pub(crate) fn preferred_workload_blocker_labeled(
+    machine_label: &str,
+    message: String,
+) -> MachineBlocker {
+    blocker_labeled(machine_label, Code::WaitingForCapacity, false, message)
 }
 
 #[allow(dead_code)]

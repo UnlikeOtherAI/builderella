@@ -101,6 +101,30 @@ impl DedicationRule {
         }
     }
 
+    /// Whether this rule is valid inside [`MachinePolicy::prefer_workloads`].
+    ///
+    /// [`Self::PinnedOnly`] is rejected because soft preferences match
+    /// workloads by their declared properties rather than inheriting
+    /// hard-dedication pin exemptions.
+    pub fn is_valid_preference(&self) -> bool {
+        !matches!(self, Self::PinnedOnly) && self.is_valid()
+    }
+
+    /// Validate that this rule is allowed in [`MachinePolicy::prefer_workloads`].
+    pub fn validate_preference(&self) -> Result<(), String> {
+        if matches!(self, Self::PinnedOnly) {
+            return Err(
+                "`pinned` is not allowed in `prefer_workloads`; soft workload preferences match \
+                 jobs by platform, target, capability, or pool"
+                    .to_string(),
+            );
+        }
+        if !self.is_valid() {
+            return Err(format!("invalid workload preference rule `{self}`"));
+        }
+        Ok(())
+    }
+
     /// Whether `spec` satisfies this dedication rule on its own.
     pub fn matches_spec(&self, spec: &JobSpec) -> bool {
         match self {
@@ -577,6 +601,12 @@ pub struct MachinePolicy {
     /// machine). Empty means general-purpose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dedicated_to: Vec<DedicationRule>,
+    /// Soft workload priority: matching workloads have admission priority on
+    /// this machine whenever any eligible preferred job is waiting, while
+    /// non-matching compatible workloads may still overflow here when no
+    /// eligible preferred job needs it. Does not allow [`DedicationRule::PinnedOnly`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefer_workloads: Vec<DedicationRule>,
     /// Longest an attempt may keep running without controller contact,
     /// regardless of what its recipe asks for.
     pub max_disconnected_secs: u64,
@@ -612,6 +642,7 @@ impl MachinePolicy {
             tokens: BTreeMap::new(),
             pools: Vec::new(),
             dedicated_to: Vec::new(),
+            prefer_workloads: Vec::new(),
             max_disconnected_secs: 15 * 60,
             cleanup_grace_secs: 10,
             standby: false,
@@ -688,12 +719,13 @@ impl MachinePolicy {
     }
 
     /// Whether this machine belongs to `pool`, either via `pools` or via a
-    /// `pool:<name>` rule in `dedicated_to`.
+    /// `pool:<name>` rule in `dedicated_to` or `prefer_workloads`.
     pub fn in_pool(&self, pool: &str) -> bool {
         self.pools.iter().any(|p| p == pool)
             || self
                 .dedicated_to
                 .iter()
+                .chain(&self.prefer_workloads)
                 .any(|rule| matches!(rule, DedicationRule::Pool { pool: p } if p == pool))
     }
 
@@ -712,10 +744,31 @@ impl MachinePolicy {
         self.dedicated_to.iter().any(|rule| rule.matches_spec(spec))
     }
 
+    /// Whether `spec` matches this machine's soft workload preference rules.
+    ///
+    /// Unlike [`Self::accepts_workload`], an empty `prefer_workloads` returns
+    /// `false`, explicit machine pins do not receive a silent exemption, and
+    /// [`DedicationRule::PinnedOnly`] never matches.
+    pub fn prefers_workload(&self, spec: &JobSpec) -> bool {
+        self.prefer_workloads
+            .iter()
+            .any(|rule| !matches!(rule, DedicationRule::PinnedOnly) && rule.matches_spec(spec))
+    }
+
     /// Human-readable summary of `dedicated_to`, e.g.
     /// `"macos builds, ios targets, `xcode` jobs"`.
     pub fn dedication_summary(&self) -> String {
         self.dedicated_to
+            .iter()
+            .map(DedicationRule::describe)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Human-readable summary of `prefer_workloads`, e.g.
+    /// `"macos builds, ios targets, `xcode` jobs"`.
+    pub fn preference_summary(&self) -> String {
+        self.prefer_workloads
             .iter()
             .map(DedicationRule::describe)
             .collect::<Vec<_>>()
@@ -1159,5 +1212,67 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn prefer_workloads_rejects_pinned_only_and_has_no_pin_exemption() {
+        assert!(!DedicationRule::PinnedOnly.is_valid_preference());
+        assert!(DedicationRule::PinnedOnly.validate_preference().is_err());
+
+        let mac_rule: DedicationRule = "platform:macos".parse().unwrap();
+        let xcode_rule: DedicationRule = "capability:xcode".parse().unwrap();
+        let pool_rule: DedicationRule = "pool:apple".parse().unwrap();
+        assert!(mac_rule.is_valid_preference());
+        assert!(xcode_rule.validate_preference().is_ok());
+
+        let mut policy = MachinePolicy::defaults_for(MachineProfile::DedicatedBuilder);
+        // Empty `prefer_workloads` never matches anything.
+        assert!(!policy.prefers_workload(&base_spec()));
+        // Empty `prefer_workloads` is omitted from serialized JSON for backwards compatibility.
+        let json = serde_json::to_string(&policy).unwrap();
+        assert!(!json.contains("prefer_workloads"), "{json}");
+        let round_tripped: MachinePolicy = serde_json::from_str(&json).unwrap();
+        assert!(round_tripped.prefer_workloads.is_empty());
+
+        policy.prefer_workloads = vec![
+            mac_rule,
+            xcode_rule,
+            pool_rule,
+            // Even if constructed directly, `PinnedOnly` never matches.
+            DedicationRule::PinnedOnly,
+        ];
+        assert!(policy.in_pool("apple"));
+
+        // Explicit machine pin on a portable job does NOT silently inherit
+        // hard-dedication exemption.
+        let mut pinned_portable = base_spec();
+        pinned_portable.compatibility.build_hosts = vec![PlatformSelector::default()];
+        pinned_portable.placement = PlacementChoice::Machine {
+            machine: "dictator".into(),
+        };
+        assert!(!policy.prefers_workload(&pinned_portable));
+
+        // Soft `PlacementChoice::Prefer` does not match `platform:macos`.
+        let mut soft_pref = base_spec();
+        soft_pref.compatibility.build_hosts = vec![PlatformSelector::default()];
+        soft_pref.placement = PlacementChoice::Prefer {
+            platform: PlatformSelector::os(Os::Macos),
+        };
+        assert!(!policy.prefers_workload(&soft_pref));
+
+        // Matching macOS / Xcode / pool workloads are preferred.
+        let mut mac_spec = base_spec();
+        mac_spec.compatibility.build_hosts = vec![PlatformSelector::os(Os::Macos)];
+        assert!(policy.prefers_workload(&mac_spec));
+
+        let mut xcode_spec = base_spec();
+        xcode_spec.compatibility.requires = vec![CapabilityRequirement::named("Xcode")];
+        assert!(policy.prefers_workload(&xcode_spec));
+
+        let mut pooled_spec = base_spec();
+        pooled_spec.placement = PlacementChoice::Pool {
+            pool: "apple".into(),
+        };
+        assert!(policy.prefers_workload(&pooled_spec));
     }
 }

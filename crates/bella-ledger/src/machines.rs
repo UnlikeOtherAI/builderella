@@ -28,6 +28,15 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
+/// Explicit opt-in flags for protected [`MachinePolicy`] fields so legacy
+/// edits preserve them and newer clients can update several atomically.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolicyEditOptions {
+    pub change_physical_host: bool,
+    pub change_dedicated_to: bool,
+    pub change_prefer_workloads: bool,
+}
+
 pub(crate) struct MachineRow {
     pub id: MachineId,
     pub name: String,
@@ -759,7 +768,16 @@ impl Ledger {
         machine: &MachineId,
         policy: &MachinePolicy,
     ) -> Result<MachinePolicy> {
-        self.update_machine_policy_fields(actor, machine, policy, true, true)
+        self.update_machine_policy_with_options(
+            actor,
+            machine,
+            policy,
+            PolicyEditOptions {
+                change_physical_host: true,
+                change_dedicated_to: true,
+                change_prefer_workloads: true,
+            },
+        )
     }
 
     /// Preserve membership atomically on ordinary policy edits.
@@ -770,7 +788,16 @@ impl Ledger {
         policy: &MachinePolicy,
         change_physical_host: bool,
     ) -> Result<MachinePolicy> {
-        self.update_machine_policy_fields(actor, machine, policy, change_physical_host, false)
+        self.update_machine_policy_with_options(
+            actor,
+            machine,
+            policy,
+            PolicyEditOptions {
+                change_physical_host,
+                change_dedicated_to: false,
+                change_prefer_workloads: false,
+            },
+        )
     }
 
     /// Replace a machine's policy while optionally preserving opt-in fields
@@ -783,14 +810,36 @@ impl Ledger {
         change_physical_host: bool,
         change_dedicated_to: bool,
     ) -> Result<MachinePolicy> {
+        self.update_machine_policy_with_options(
+            actor,
+            machine,
+            policy,
+            PolicyEditOptions {
+                change_physical_host,
+                change_dedicated_to,
+                change_prefer_workloads: false,
+            },
+        )
+    }
+
+    /// Replace a machine's policy in one transaction with explicit opt-in
+    /// flags for protected fields so legacy edits preserve them and newer
+    /// clients can update several fields atomically.
+    pub fn update_machine_policy_with_options(
+        &self,
+        actor: &PrincipalId,
+        machine: &MachineId,
+        policy: &MachinePolicy,
+        options: PolicyEditOptions,
+    ) -> Result<MachinePolicy> {
         self.write(|c| {
             let actor = require_role(c, actor, Role::Admin)?;
             let row = load(c, machine)?;
             let mut next = policy.clone();
-            if !change_physical_host {
+            if !options.change_physical_host {
                 next.physical_host.clone_from(&row.policy.physical_host);
             }
-            if !change_dedicated_to {
+            if !options.change_dedicated_to {
                 next.dedicated_to.clone_from(&row.policy.dedicated_to);
             } else {
                 let mut normalized = Vec::with_capacity(next.dedicated_to.len());
@@ -806,6 +855,20 @@ impl Ledger {
                     }
                 }
                 next.dedicated_to = normalized;
+            }
+            if !options.change_prefer_workloads {
+                next.prefer_workloads
+                    .clone_from(&row.policy.prefer_workloads);
+            } else {
+                let mut normalized = Vec::with_capacity(next.prefer_workloads.len());
+                for rule in next.prefer_workloads {
+                    let rule = rule.canonical();
+                    rule.validate_preference().map_err(LedgerError::Invalid)?;
+                    if !normalized.contains(&rule) {
+                        normalized.push(rule);
+                    }
+                }
+                next.prefer_workloads = normalized;
             }
             next.revision = row.policy.revision;
             if next == row.policy {

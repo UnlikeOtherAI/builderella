@@ -385,14 +385,38 @@ input.
   No machine is kept free if attempts that already run for 45 minutes take
   the room: 19 in 20 end sooner, and the rest may be servers for tests that
   stay for hours.
+* Soft workload priority (`MachinePolicy::prefer_workloads`): a machine may
+  prioritize matching workloads (by platform, target, capability, or pool;
+  `PinnedOnly` is rejected and explicit `PlacementChoice::Machine` pins do
+  not inherit hard-dedication exemption) at the next admission opportunity
+  without preemption. When at least one unplaced preferred job passes all
+  job-level gates, has no standing eligibility blocker on that machine
+  (healthy capabilities, no active rejection cooldown, no timeout
+  avoidance), and satisfies `will_have_room`, non-preferred overflow jobs
+  yield that machine during the pass (deferred and revisited in the same
+  pass once preferred demand is offered, so overflow still runs immediately
+  when preferred work is placed elsewhere, exhausts its project concurrency
+  or environment quota, or leaves spare room). Preferred work overrides a
+  non-preferred overflow job's starvation hold on its preferring host; soft
+  `PlacementChoice::Prefer` remains a ranking tie-breaker among open
+  machines and yields when eligible preferred work is waiting; `Urgent`
+  orders jobs within preferred work and within overflow work without
+  bypassing host workload preference. Soft preference is temporary
+  contention (`WaitingForCapacity`), never permanent incompatibility.
+  **Documented fairness exception:** continuous eligible preferred demand on
+  a preferring machine intentionally allows portable overflow starvation on
+  that specific host, since overflow runs on other hosts or yields to the
+  machine's preferred workloads.
 * Placement honors an explicit platform preference among eligible workers.
   In the urgent band, rank those workers by available CPU, then RAM, after
   protection budgets and reservations. Break ties using ordinary placement:
   keep scarce capabilities free, spill overflow off machines at or above the
   CPU spillover threshold (75% of reserved or rolling live host CPU, shared
-  across physical host and guests) onto calmer machines, prefer a dedicated
-  builder, then least-saturated CPU when all candidates are above threshold,
-  then historical service time, most headroom and the lowest machine ID.
+  across physical host and guests) onto calmer machines, keep non-preferred
+  overflow off preferring machines while calm general builders are open,
+  prefer a dedicated builder, then least-saturated CPU when all candidates
+  are above threshold, then historical service time, most headroom and the
+  lowest machine ID.
   When a machine becomes unresponsive or hits pressure under load, the
   controller backs down its learned adaptive CPU scale (AIMD) and recovers
   it additively across subsequent clean runs. Offers within one call never

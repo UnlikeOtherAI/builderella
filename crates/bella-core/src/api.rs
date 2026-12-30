@@ -938,6 +938,8 @@ pub struct CompatibilityMachine {
     pub managed_ceiling: ResourceVector,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dedicated_to: Vec<crate::machine::DedicationRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefer_workloads: Vec<crate::machine::DedicationRule>,
 }
 
 /// One machine's deterministic placement verdict for one job.
@@ -1336,6 +1338,10 @@ pub struct UpdateMachineRequest {
     /// unrelated policy field cannot drop dedication rules.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_dedicated_to: Option<bool>,
+    /// Opt in to editing `policy.prefer_workloads`. A legacy client replacing
+    /// an unrelated policy field cannot drop workload preference rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_prefer_workloads: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Replaces the policy; the controller assigns the new revision.
