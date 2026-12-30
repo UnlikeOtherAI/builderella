@@ -1438,6 +1438,12 @@ impl Ledger {
         })
     }
 
+    /// Read the placement a pinned specification would get from the default
+    /// unpin operation, without changing any job.
+    pub fn default_unpinned_placement(&self, spec: &JobSpec) -> Result<Option<PlacementChoice>> {
+        self.read(|c| default_unpinned_placement(c, spec))
+    }
+
     /// Clear a queued job's `--machine` pin so the scheduler can place it on
     /// any compatible worker. Allowed for the submitting principal or a fleet
     /// administrator.
@@ -1507,6 +1513,21 @@ impl Ledger {
     }
 }
 
+fn default_unpinned_placement(c: &Ctx<'_>, spec: &JobSpec) -> Result<Option<PlacementChoice>> {
+    let PlacementChoice::Machine { machine } = &spec.placement else {
+        return Ok(None);
+    };
+    if !spec.compatibility.build_hosts.is_empty() {
+        return Ok(Some(PlacementChoice::Any));
+    }
+    Ok(Some(match resolve_machine_os(c, machine)? {
+        Some(os) => PlacementChoice::Require {
+            platform: PlatformSelector::os(os),
+        },
+        None => PlacementChoice::Any,
+    }))
+}
+
 fn unpin_spec_in_tx(
     c: &Ctx<'_>,
     job_id: &JobId,
@@ -1524,21 +1545,12 @@ fn unpin_spec_in_tx(
                 PlacementChoice::Require { platform }
             }
         }
-        None => match &previous {
-            PlacementChoice::Machine { machine: pinned } => {
-                if !spec.compatibility.build_hosts.is_empty() {
-                    PlacementChoice::Any
-                } else {
-                    match resolve_machine_os(c, pinned)? {
-                        Some(os) => PlacementChoice::Require {
-                            platform: PlatformSelector::os(os),
-                        },
-                        None => PlacementChoice::Any,
-                    }
-                }
-            }
-            _ => return Ok(false),
-        },
+        None => {
+            let Some(placement) = default_unpinned_placement(c, spec)? else {
+                return Ok(false);
+            };
+            placement
+        }
     };
     if replacement == previous {
         return Ok(false);

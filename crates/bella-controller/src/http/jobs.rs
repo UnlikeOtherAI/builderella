@@ -24,6 +24,7 @@ use bella_core::ids::{JobId, SessionId};
 use bella_core::job::{
     CloudMode, JobPhase, JobSpec, Priority, QueueReason, QueueReasonCode, StepKind,
 };
+use bella_core::platform::PlacementChoice;
 use bella_core::protocol::ControllerCommand;
 use bella_core::store::ObjectStore;
 use bella_ledger::{CancelOutcome, LedgerError};
@@ -753,6 +754,7 @@ pub(crate) async fn explain(
                     )
                 });
             let mut sug = suggestions(reason.code);
+            sug.extend(unpin_suggestion(&app.ledger, &state, &id)?);
             for hint in backlog_hints {
                 sug.push(hint.line());
             }
@@ -766,6 +768,54 @@ pub(crate) async fn explain(
         })
         .await?;
     Ok(Json(response))
+}
+
+fn unpin_suggestion(
+    ledger: &bella_ledger::Ledger,
+    state: &bella_scheduler::FleetState,
+    id: &JobId,
+) -> Result<Option<String>, LedgerError> {
+    let Some(queued) = state.queue.iter().find(|job| job.id == *id) else {
+        return Ok(None);
+    };
+    let PlacementChoice::Machine { machine } = &queued.spec.placement else {
+        return Ok(None);
+    };
+    let Some(placement) = ledger.default_unpinned_placement(&queued.spec)? else {
+        return Ok(None);
+    };
+    let mut unpinned = queued.clone();
+    Arc::make_mut(&mut unpinned.spec).placement = placement;
+    let pinned = state
+        .machines
+        .iter()
+        .find(|candidate| candidate.id.as_str() == machine)
+        .or_else(|| {
+            state
+                .machines
+                .iter()
+                .find(|candidate| candidate.name == *machine)
+        })
+        .map(|candidate| &candidate.id);
+    let mut temporarily_blocked = false;
+    for (machine_id, verdict) in bella_scheduler::evaluate(state, &unpinned) {
+        if pinned == Some(&machine_id) {
+            continue;
+        }
+        match verdict {
+            Ok(()) => {
+                return Ok(Some(
+                    "Another worker can fit this job. Consider removing the pin if the work can run on another host.".into(),
+                ));
+            }
+            Err(blocker) => temporarily_blocked |= !blocker.permanent,
+        }
+    }
+    Ok(Some(if temporarily_blocked {
+        "Removing the pin would add workers that are temporarily unavailable.".into()
+    } else {
+        "Removing the pin would leave this job without another compatible worker.".into()
+    }))
 }
 
 fn planned_project(

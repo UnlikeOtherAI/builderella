@@ -366,12 +366,11 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
             code: OptimizationCode::SingleHostPin,
             severity: OptimizationSeverity::Warning,
             title: "Pinned to one machine".into(),
-            message: format!(
-                "Pinned to machine `{machine}`; cannot distribute across idle peers."
-            ),
-            action: Some(
-                "Remove `--machine` / `machine` unless local hardware or signing requires that exact host; let the recipe's `hosts` distribute across compatible workers, and only specify `platform` when there is no other option (or `platform: \"any\"` with `require: true` for portable bare commands).".into(),
-            ),
+            message: format!("Only machine `{machine}` can take this submission."),
+            action: Some(format!(
+                "Run `bella explain {}` (explain_queue over MCP) while the job is queued to check whether removing the pin would open other workers.",
+                job.id
+            )),
             related_jobs: Vec::new(),
         });
     }
