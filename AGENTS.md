@@ -4,6 +4,13 @@ Read `docs/architecture.md` first. It is the contract between crates.
 
 ## Rules
 
+- Never layer patches on patches — always fix the root cause. Whenever you
+  find or work on an issue, explicitly evaluate whether the proposed change is
+  a localized patch (suppressing a symptom, adding another special-case guard
+  or narrow heuristic) or addresses the architectural root cause. If a wider
+  refactor is needed so the fix fits cleanly into the overall architecture
+  without adding accidental complexity, do the refactor instead of stacking
+  another localized patch.
 - Rust 2024, MSRV 1.89. Every crate must build and pass tests on Linux,
   macOS and Windows unless its section in the architecture says otherwise.
 - `bella-core` is the shared contract. Other crates do not redefine its
