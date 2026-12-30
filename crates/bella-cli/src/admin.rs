@@ -571,7 +571,7 @@ pub fn machine(ctx: &Ctx, command: &MachineCmd) -> CliResult<Exit> {
                 for item in &args.allow_projects {
                     let project_id = if let Ok(id) = item.parse::<bella_core::ProjectId>() {
                         id
-                    } else if let Some(found) = projects.iter().find(|p| p.name == *item) {
+                    } else if let Some(found) = crate::work::find_project(&projects, item) {
                         found.id.clone()
                     } else {
                         return Err(CliError::local(format!("no project is named `{item}`")));
@@ -982,22 +982,21 @@ pub fn project(ctx: &Ctx, command: &ProjectCmd) -> CliResult<Exit> {
             });
         }
         ProjectCmd::Show(arg) => {
-            let project = client
-                .projects()?
-                .into_iter()
-                .find(|project| project.name == arg.name)
+            let projects = client.projects()?;
+            let project = crate::work::find_project(&projects, &arg.name)
+                .cloned()
                 .ok_or_else(|| CliError::local(format!("no project is named `{}`", arg.name)))?;
             ctx.out.emit(&project, || project_text(&project));
         }
         ProjectCmd::Set(args) => {
-            let current = client
-                .projects()?
-                .into_iter()
-                .find(|project| project.name == args.name)
-                .map(|project| project.policy)
+            let projects = client.projects()?;
+            let existing = crate::work::find_project(&projects, &args.name);
+            let current = existing
+                .map(|project| project.policy.clone())
                 .unwrap_or_default();
+            let canonical_name = existing.map_or(args.name.as_str(), |p| p.name.as_str());
             let policy = patched_project(current, args);
-            let project = client.put_project(&args.name, &policy)?;
+            let project = client.put_project(canonical_name, &policy)?;
             ctx.out.emit(&project, || project_text(&project));
         }
     }

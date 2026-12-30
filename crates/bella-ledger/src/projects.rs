@@ -40,10 +40,27 @@ pub(crate) fn list(c: &Ctx<'_>) -> Result<Vec<ProjectView>> {
     )
 }
 
+/// Look up a project by name: exact match first (preserving direct lookup if
+/// legacy case-only duplicates exist), falling back to an ASCII
+/// case-insensitive match on the oldest matching project so variants such as
+/// `Nessie` vs `nessie` never split caches or fair-share accounting.
 pub(crate) fn by_name(c: &Ctx<'_>, name: &str) -> Result<Option<ProjectView>> {
-    opt_row(
+    if let Some(exact) = opt_row(
         c.conn,
         &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE name = ?1"),
+        params![name],
+        project_from,
+    )? {
+        return Ok(Some(exact));
+    }
+    opt_row(
+        c.conn,
+        &format!(
+            "SELECT {PROJECT_COLUMNS} FROM projects \
+             WHERE lower(name) = lower(?1) \
+             ORDER BY created_at ASC, id ASC \
+             LIMIT 1"
+        ),
         params![name],
         project_from,
     )

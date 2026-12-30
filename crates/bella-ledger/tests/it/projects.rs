@@ -126,3 +126,30 @@ fn a_snapshot_is_registered_once() {
     assert_eq!(f.ledger.last_event_seq().unwrap(), events);
     assert!(f.ledger.project_by_name("other").is_err());
 }
+
+#[test]
+fn project_lookup_is_case_insensitive_and_avoids_case_duplicates() {
+    let f = fixture();
+    let created = f.ledger.get_or_create_project("nessie").unwrap();
+    f.advance_secs(60);
+
+    // Differently-cased submissions reuse the existing project instead of
+    // creating a duplicate project that splits caches and fair-share.
+    assert_eq!(f.ledger.get_or_create_project("Nessie").unwrap(), created);
+    assert_eq!(f.ledger.get_or_create_project("NESSIE").unwrap(), created);
+    assert_eq!(f.ledger.project_by_name("Nessie").unwrap(), created);
+    assert_eq!(f.ledger.projects().unwrap().len(), 1);
+
+    let policy = ProjectPolicy {
+        weight: 200,
+        ..ProjectPolicy::default()
+    };
+    let updated = f
+        .ledger
+        .update_project_policy(&f.admin, "NESSIE", &policy)
+        .unwrap();
+    assert_eq!(updated.id, created.id);
+    assert_eq!(updated.name, "nessie");
+    assert_eq!(updated.policy, policy);
+    assert_eq!(f.ledger.projects().unwrap().len(), 1);
+}

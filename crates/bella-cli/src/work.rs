@@ -12,8 +12,8 @@
 use bella_capture::{CapturePolicy, CaptureResult, RootSpec};
 use bella_client::{BlockingClient, ClientError};
 use bella_core::api::{
-    JobView, PlanRequest, PlanResponse, ProjectPolicy, RegisterSnapshotRequest, SessionInfo,
-    SnapshotView, SubmitJobRequest,
+    JobView, PlanRequest, PlanResponse, ProjectPolicy, ProjectView, RegisterSnapshotRequest,
+    SessionInfo, SnapshotView, SubmitJobRequest,
 };
 use bella_core::job::{CommandSpec, JobSpec};
 use bella_core::platform::Platform;
@@ -145,12 +145,31 @@ fn load_recipe_file(workspace: &Path) -> Result<Option<(PathBuf, RecipeFile)>, W
     }
 }
 
-/// Reusable workspace recipe file and project policy table so multi-component
+/// Look up a project in a controller list: exact match first (preserving direct
+/// lookup when legacy case-only duplicates exist), falling back to the oldest
+/// ASCII case-insensitive match.
+pub(crate) fn find_project<'a>(projects: &'a [ProjectView], name: &str) -> Option<&'a ProjectView> {
+    projects
+        .iter()
+        .find(|project| project.name == name)
+        .or_else(|| {
+            projects
+                .iter()
+                .filter(|project| project.name.eq_ignore_ascii_case(name))
+                .min_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+        })
+}
+
+/// Reusable workspace recipe file and project list so multi-component
 /// planning and submission read `builderella.toml` and `GET /projects` once.
 pub(crate) struct PrepareCache {
     workspace: PathBuf,
     found: Option<(PathBuf, RecipeFile)>,
-    policies: HashMap<String, ProjectPolicy>,
+    projects: Vec<ProjectView>,
 }
 
 impl PrepareCache {
@@ -168,20 +187,23 @@ impl PrepareCache {
             )));
         }
         let found = load_recipe_file(&workspace)?;
-        let policies = client
-            .projects()?
-            .into_iter()
-            .map(|view| (view.name, view.policy))
-            .collect();
+        let projects = client.projects()?;
         Ok(Self {
             workspace,
             found,
-            policies,
+            projects,
         })
     }
 
+    pub(crate) fn canonical_name(&self, project: &str) -> String {
+        find_project(&self.projects, project)
+            .map_or_else(|| project.to_string(), |view| view.name.clone())
+    }
+
     pub(crate) fn policy(&self, project: &str) -> ProjectPolicy {
-        self.policies.get(project).cloned().unwrap_or_default()
+        find_project(&self.projects, project)
+            .map(|view| view.policy.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -243,13 +265,20 @@ pub(crate) fn prepare_cached(
         }
     };
 
-    let project = match (&request.project, found) {
+    let requested_project = match (&request.project, found) {
+        // When `--project` only differs in ASCII case from `builderella.toml`'s
+        // declared `[project].name`, keep the recipe file's canonical casing so
+        // callers passing `--project Nessie` still hit `nessie`'s warm caches.
+        (Some(project), Some((_, file))) if project.eq_ignore_ascii_case(&file.project.name) => {
+            file.project.name.clone()
+        }
         (Some(project), _) => project.clone(),
         (None, Some((_, file))) => file.project.name.clone(),
         (None, None) => infer_project_name(workspace).ok_or_else(|| {
             WorkError::Local("cannot name the project after this directory; pass --project".into())
         })?,
     };
+    let project = cache.canonical_name(&requested_project);
 
     let policy = cache.policy(&project);
     let limits = PolicyLimits::for_project(&policy);
@@ -1311,5 +1340,77 @@ mod component_tests {
         std::fs::create_dir_all(&submod).unwrap();
         std::fs::write(submod.join(".git"), "gitdir: ../.git/modules/executor\n").unwrap();
         assert_eq!(infer_project_name(&submod).as_deref(), Some("executor"));
+    }
+
+    #[test]
+    fn prepare_canonicalizes_project_case_against_recipe_and_existing_projects() {
+        let recipe_file = bella_recipe::parse(
+            r#"
+[project]
+name = "nessie"
+
+[recipes.lint]
+hosts = ["any"]
+cpu = 1
+memory = "1GiB"
+run = ["echo", "ok"]
+"#,
+        )
+        .unwrap();
+
+        let make_project = |name: &str, created_at: u64| ProjectView {
+            id: bella_core::ProjectId::generate(),
+            name: name.into(),
+            policy: ProjectPolicy::default(),
+            created_at: bella_core::UnixMillis(created_at),
+        };
+
+        // Even when legacy case-only duplicates exist on the controller, a
+        // recipe file declaring `name = "nessie"` canonicalizes `--project Nessie`.
+        let cache = PrepareCache {
+            workspace: PathBuf::from("/tmp/Nessie"),
+            found: Some((PathBuf::from("/tmp/Nessie/builderella.toml"), recipe_file)),
+            projects: vec![
+                make_project("Nessie", 2000),
+                make_project("nessie", 1000),
+                make_project("deeptest2", 500),
+            ],
+        };
+        let req = WorkRequest {
+            workspace: PathBuf::from("/tmp/Nessie"),
+            recipe: Some("lint".into()),
+            project: Some("Nessie".into()),
+            ..WorkRequest::default()
+        };
+        let prepared = prepare_cached(&cache, &req).unwrap();
+        assert_eq!(prepared.project, "nessie");
+
+        // An explicitly distinct project name is preserved (and matched
+        // case-insensitively against existing controller projects).
+        let req_other = WorkRequest {
+            workspace: PathBuf::from("/tmp/Nessie"),
+            recipe: Some("lint".into()),
+            project: Some("DeepTest2".into()),
+            ..WorkRequest::default()
+        };
+        let prepared_other = prepare_cached(&cache, &req_other).unwrap();
+        assert_eq!(prepared_other.project, "deeptest2");
+
+        // Without a recipe file, directory-derived project names reuse the
+        // existing controller project case-insensitively.
+        let adhoc_cache = PrepareCache {
+            workspace: PathBuf::from("/tmp/DeepTest2"),
+            found: None,
+            projects: vec![make_project("deeptest2", 500)],
+        };
+        let adhoc_req = WorkRequest {
+            workspace: PathBuf::from("/tmp/DeepTest2"),
+            command: Some(CommandSpec::Argv {
+                argv: vec!["echo".into(), "hi".into()],
+            }),
+            ..WorkRequest::default()
+        };
+        let prepared_adhoc = prepare_cached(&adhoc_cache, &adhoc_req).unwrap();
+        assert_eq!(prepared_adhoc.project, "deeptest2");
     }
 }
