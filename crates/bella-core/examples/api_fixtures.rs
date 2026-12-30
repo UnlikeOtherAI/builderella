@@ -773,6 +773,7 @@ fn job(key: &str, project: &Project, spec: JobSpec, phase: JobPhase, age_secs: u
             _ => None,
         },
         auto_size: spec.auto_size,
+        delegates_to_daemon: spec.compatibility.delegates_work_to_daemon(),
         queue_reason: None,
         envelope: spec.envelope.clone(),
         created_at: ago(age_secs),

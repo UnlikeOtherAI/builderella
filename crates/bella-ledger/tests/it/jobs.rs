@@ -1055,3 +1055,75 @@ fn queued_snapshots_excludes_unresolved_distributed_inputs_before_limit() {
     let ids_after: Vec<_> = snap_after.queued.iter().map(|j| j.job_id.clone()).collect();
     assert_eq!(ids_after, vec![independent]);
 }
+
+#[test]
+fn daemon_delegated_jobs_set_flag_on_views_and_skip_uncached_report() {
+    use crate::common::scope;
+    use bella_core::api::{FindingKind, ListJobsQuery};
+    use bella_core::platform::CapabilityRequirement;
+    use bella_core::protocol::AttemptEvent;
+    use std::collections::BTreeMap;
+
+    let f = fixture();
+    let machine = f.machine("builder-linux");
+
+    // 1. Docker-backed job running >= 15 min without workspace caches.
+    let mut docker_spec = spec();
+    docker_spec.recipe = "prod-image-web".into();
+    docker_spec
+        .compatibility
+        .requires
+        .push(CapabilityRequirement {
+            name: "docker".into(),
+            version: None,
+            attributes: BTreeMap::new(),
+        });
+    let docker_req = f.request("nessie", docker_spec);
+    let docker_view = f.ledger.submit_job(&f.dev, None, &docker_req).unwrap();
+    assert!(docker_view.delegates_to_daemon);
+
+    // Queue view and list view both preserve delegates_to_daemon without loading full specs.
+    let queued = f.ledger.queue_view().unwrap();
+    assert!(
+        queued
+            .entries
+            .iter()
+            .find(|e| e.job.id == docker_view.id)
+            .unwrap()
+            .job
+            .delegates_to_daemon
+    );
+    let listed = f.ledger.list_jobs(&ListJobsQuery::default()).unwrap();
+    assert!(
+        listed
+            .iter()
+            .find(|j| j.id == docker_view.id)
+            .unwrap()
+            .delegates_to_daemon
+    );
+
+    // 2. Plain uncached job running >= 15 min.
+    let mut plain_spec = spec();
+    plain_spec.recipe = "slow-uncached".into();
+    let plain_req = f.request("nessie", plain_spec);
+    let plain_view = f.ledger.submit_job(&f.dev, None, &plain_req).unwrap();
+    assert!(!plain_view.delegates_to_daemon);
+
+    // Start both jobs on the machine and advance 20 minutes.
+    for job_id in [&docker_view.id, &plain_view.id] {
+        let attempt = f.start(job_id, &machine);
+        f.events(&attempt, 1, vec![AttemptEvent::Started { scope: scope() }]);
+    }
+    f.advance_secs(20 * 60);
+
+    let uncached_findings: Vec<_> = f
+        .ledger
+        .reports()
+        .unwrap()
+        .findings
+        .into_iter()
+        .filter(|finding| finding.kind == FindingKind::UncachedBuild)
+        .collect();
+    assert_eq!(uncached_findings.len(), 1, "{uncached_findings:?}");
+    assert_eq!(uncached_findings[0].job_id, plain_view.id);
+}
