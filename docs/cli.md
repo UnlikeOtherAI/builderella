@@ -123,9 +123,10 @@ string on standard output, its expiry on standard error.
 
 ### `bella controller compact`
 
-Compacts `<data-dir>/ledger.sqlite` in place, switching legacy
-`auto_vacuum=NONE` databases to `INCREMENTAL`, running `VACUUM` to reclaim
-freelist pages, truncating the WAL and refreshing planner statistics. Run
+Compacts `<data-dir>/ledger.sqlite` in place: coalesces uncompacted log chunks
+for finished attempts into larger compressed blocks under `<data-dir>/logs`,
+switches legacy `auto_vacuum=NONE` databases to `INCREMENTAL`, runs `VACUUM` to
+reclaim freelist pages, truncates the WAL and refreshes planner statistics. Run
 while the controller service is stopped.
 
 | Flag | Meaning |

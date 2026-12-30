@@ -9,7 +9,7 @@
 
 use crate::db::{
     Ctx, all_rows, count, enum_text, enumeration, exec, flag, id, int, opt_row, opt_uint, text,
-    uint, uint32,
+    to_json, uint, uint32,
 };
 use crate::events::emit;
 use crate::evidence::Line;
@@ -18,11 +18,11 @@ use bella_core::api::{EntityKind, LogEntry, LogPage, LogQuery};
 use bella_core::ids::JobId;
 use bella_core::job::JobPhase;
 use bella_core::protocol::{LogChunk, LogStream};
-use rusqlite::params;
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::PoisonError;
 
@@ -34,6 +34,12 @@ const INDEX_BATCH: i64 = 256;
 const MAX_OPEN_LOG_FILES: usize = 64;
 /// Minimum uncompressed log chunk size before zstd compression is attempted.
 const COMPRESS_MIN_BYTES: usize = 128;
+/// Uncompressed ceiling per coalesced log chunk produced by compaction.
+const COMPACT_CHUNK_MAX_BYTES: usize = 256 * 1024;
+/// Maximum finished attempts compacted per live maintenance pass.
+pub(crate) const MAINTENANCE_COMPACT_BATCH: i64 = 200;
+/// Maximum finished attempts committed per transaction during offline compaction.
+const OFFLINE_COMPACT_BATCH: i64 = 500;
 
 struct OpenLogFile {
     file: File,
@@ -173,7 +179,50 @@ fn incomplete_utf8_suffix(bytes: &[u8]) -> usize {
 }
 
 fn log_file(dir: &Path, attempt: &str) -> std::path::PathBuf {
-    dir.join(format!("{attempt}.log"))
+    log_file_for(dir, attempt, 0)
+}
+
+fn log_file_for(dir: &Path, attempt: &str, file_gen: u32) -> std::path::PathBuf {
+    if file_gen == 0 {
+        dir.join(format!("{attempt}.log"))
+    } else {
+        dir.join(format!("{attempt}.c.log"))
+    }
+}
+
+pub(crate) fn remove_log_files(dir: &Path, attempt: &str) {
+    let _ = fs::remove_file(log_file_for(dir, attempt, 0));
+    let _ = fs::remove_file(log_file_for(dir, attempt, 1));
+    let _ = fs::remove_file(dir.join(format!("{attempt}.c.log.tmp")));
+}
+
+/// Move `tmp` into `dst`, replacing any pre-existing `dst` safely on both Unix
+/// and Windows (where `fs::rename` refuses to overwrite an existing file).
+fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(_) if dst.exists() => {
+            fs::remove_file(dst)?;
+            fs::rename(tmp, dst)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn open_log_file<'a>(
+    dir: &Path,
+    files: &'a mut BTreeMap<(String, u32), File>,
+    attempt_id: &str,
+    file_gen: u32,
+) -> std::io::Result<&'a mut File> {
+    let key = (attempt_id.to_string(), file_gen);
+    match files.entry(key) {
+        std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let file = File::open(log_file_for(dir, attempt_id, file_gen))?;
+            Ok(entry.insert(file))
+        }
+    }
 }
 
 /// Make a newly created entry of `dir` durable. On Apple systems, use plain
@@ -538,6 +587,7 @@ struct IndexRow {
     data: Option<Vec<u8>>,
     stored_len: Option<u64>,
     compressed: bool,
+    file_gen: u32,
 }
 
 fn map_index_row(row: &rusqlite::Row<'_>) -> Result<IndexRow> {
@@ -551,6 +601,7 @@ fn map_index_row(row: &rusqlite::Row<'_>) -> Result<IndexRow> {
         data: row.get::<_, Option<Vec<u8>>>(6)?,
         stored_len: opt_uint(row, 7)?,
         compressed: flag(row, 8)?,
+        file_gen: uint32(row, 9)?,
     })
 }
 
@@ -558,7 +609,7 @@ fn index_rows(c: &Ctx<'_>, job: &JobId, step: Option<&str>, from: u64) -> Result
     match step {
         Some(step) => all_rows(
             c.conn,
-            "SELECT id, attempt_id, step, stream, len, file_offset, data, stored_len, compressed
+            "SELECT id, attempt_id, step, stream, len, file_offset, data, stored_len, compressed, file_gen
              FROM log_chunks
              WHERE job_id = ?1 AND step = ?2 AND id >= ?3
              ORDER BY id LIMIT ?4",
@@ -567,7 +618,7 @@ fn index_rows(c: &Ctx<'_>, job: &JobId, step: Option<&str>, from: u64) -> Result
         ),
         None => all_rows(
             c.conn,
-            "SELECT id, attempt_id, step, stream, len, file_offset, data, stored_len, compressed
+            "SELECT id, attempt_id, step, stream, len, file_offset, data, stored_len, compressed, file_gen
              FROM log_chunks
              WHERE job_id = ?1 AND id >= ?2
              ORDER BY id LIMIT ?3",
@@ -626,7 +677,7 @@ fn tail_start(c: &Ctx<'_>, job: &JobId, step: Option<&str>, limit: u64) -> Resul
 
 fn read_slice(
     c: &Ctx<'_>,
-    files: &mut BTreeMap<String, File>,
+    files: &mut BTreeMap<(String, u32), File>,
     row: &IndexRow,
     skip: u64,
     take: u64,
@@ -643,11 +694,7 @@ fn read_slice(
             else {
                 return Err(corrupt());
             };
-            if !files.contains_key(&row.attempt_id) {
-                let file = File::open(log_file(dir, &row.attempt_id))?;
-                files.insert(row.attempt_id.clone(), file);
-            }
-            let file = files.get_mut(&row.attempt_id).ok_or_else(corrupt)?;
+            let file = open_log_file(dir, files, &row.attempt_id, row.file_gen)?;
             file.seek(SeekFrom::Start(offset))?;
             let stored_usize = usize::try_from(stored).map_err(|_| corrupt())?;
             let mut buf = vec![0u8; stored_usize];
@@ -673,11 +720,7 @@ fn read_slice(
     let (Some(dir), Some(offset)) = (c.log_dir, row.file_offset) else {
         return Err(corrupt());
     };
-    if !files.contains_key(&row.attempt_id) {
-        let file = File::open(log_file(dir, &row.attempt_id))?;
-        files.insert(row.attempt_id.clone(), file);
-    }
-    let file = files.get_mut(&row.attempt_id).ok_or_else(corrupt)?;
+    let file = open_log_file(dir, files, &row.attempt_id, row.file_gen)?;
     file.seek(SeekFrom::Start(offset + skip))?;
     let mut buffer = vec![0u8; take_usize];
     file.read_exact(&mut buffer)?;
@@ -1408,7 +1451,7 @@ pub(crate) fn step_lines(
 ) -> Result<(Vec<Line>, u64)> {
     let rows = all_rows(
         c.conn,
-        "SELECT id, attempt_id, step, stream, len, file_offset, data, stored_len, compressed
+        "SELECT id, attempt_id, step, stream, len, file_offset, data, stored_len, compressed, file_gen
          FROM log_chunks
          WHERE job_id = ?1 AND step = ?2 AND attempt_id = ?3 ORDER BY id",
         params![job.as_str(), step, attempt],
@@ -1478,6 +1521,562 @@ fn line(stream: LogStream, cursor: Cursor, bytes: &[u8]) -> Line {
         stream,
         text: crate::evidence::clean(&String::from_utf8_lossy(bytes)),
     }
+}
+
+// ---------------------------------------------------------------- compaction
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompactionStats {
+    pub attempts: u64,
+    pub chunks_removed: u64,
+}
+
+struct RawChunkRow {
+    id: u64,
+    step: String,
+    stream: String,
+    stream_offset: u64,
+    len: u64,
+    file_offset: Option<u64>,
+    data: Option<Vec<u8>>,
+    stored_len: Option<u64>,
+    compressed: bool,
+    file_gen: u32,
+}
+
+struct CompactedRun {
+    first_id: u64,
+    step: String,
+    stream: String,
+    stream_offset: u64,
+    total_len: u64,
+    next_stream_offset: Option<u64>,
+    indices: Vec<usize>,
+}
+
+struct CompactedChunk {
+    id: u64,
+    step: String,
+    stream: String,
+    stream_offset: u64,
+    len: u64,
+    file_offset: Option<u64>,
+    data: Option<Vec<u8>>,
+    stored_len: u64,
+    compressed: bool,
+    file_gen: u32,
+}
+
+enum AttemptCompactionPlan {
+    MarkOnly,
+    SkipMissingFile,
+    Ready {
+        expected_chunk_count: u64,
+        chunks: Vec<CompactedChunk>,
+        file_backed: bool,
+    },
+}
+
+fn load_attempt_chunks(
+    conn: &Connection,
+    job_id: &str,
+    attempt_id: &str,
+) -> Result<Vec<RawChunkRow>> {
+    all_rows(
+        conn,
+        "SELECT id, step, stream, stream_offset, len, file_offset, data, stored_len, compressed, file_gen
+         FROM log_chunks
+         WHERE job_id = ?1 AND attempt_id = ?2
+         ORDER BY id ASC",
+        params![job_id, attempt_id],
+        |row| {
+            Ok(RawChunkRow {
+                id: uint(row, 0)?,
+                step: text(row, 1)?,
+                stream: text(row, 2)?,
+                stream_offset: uint(row, 3)?,
+                len: uint(row, 4)?,
+                file_offset: opt_uint(row, 5)?,
+                data: row.get::<_, Option<Vec<u8>>>(6)?,
+                stored_len: opt_uint(row, 7)?,
+                compressed: flag(row, 8)?,
+                file_gen: uint32(row, 9)?,
+            })
+        },
+    )
+}
+
+fn read_raw_chunk(
+    log_dir: Option<&Path>,
+    files: &mut BTreeMap<(String, u32), File>,
+    attempt_id: &str,
+    row: &RawChunkRow,
+) -> Result<Vec<u8>> {
+    let corrupt = || LedgerError::Corrupt(format!("log chunk {} has no readable bytes", row.id));
+    let expected = usize::try_from(row.len).map_err(|_| corrupt())?;
+    if row.compressed {
+        let compressed = if let Some(data) = &row.data {
+            data.clone()
+        } else {
+            let (Some(dir), Some(offset), Some(stored)) =
+                (log_dir, row.file_offset, row.stored_len)
+            else {
+                return Err(corrupt());
+            };
+            let file = open_log_file(dir, files, attempt_id, row.file_gen)?;
+            file.seek(SeekFrom::Start(offset))?;
+            let stored_usize = usize::try_from(stored).map_err(|_| corrupt())?;
+            let mut buf = vec![0u8; stored_usize];
+            file.read_exact(&mut buf)?;
+            buf
+        };
+        let plain = crate::compress::decompress_log(&compressed, expected)?;
+        if plain.len() != expected {
+            return Err(corrupt());
+        }
+        return Ok(plain);
+    }
+    if let Some(data) = &row.data {
+        if data.len() != expected {
+            return Err(corrupt());
+        }
+        return Ok(data.clone());
+    }
+    let (Some(dir), Some(offset)) = (log_dir, row.file_offset) else {
+        return Err(corrupt());
+    };
+    let file = open_log_file(dir, files, attempt_id, row.file_gen)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; expected];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn compress_payload(plain: Vec<u8>) -> Result<(Vec<u8>, bool)> {
+    if plain.len() >= COMPRESS_MIN_BYTES {
+        let z = crate::compress::compress(&plain)?;
+        if z.len() < plain.len() {
+            return Ok((z, true));
+        }
+    }
+    Ok((plain, false))
+}
+
+fn decode_run_bytes(
+    log_dir: Option<&Path>,
+    files: &mut BTreeMap<(String, u32), File>,
+    attempt_id: &str,
+    rows: &[RawChunkRow],
+    run: &CompactedRun,
+) -> Result<Option<Vec<u8>>> {
+    let cap = usize::try_from(run.total_len).unwrap_or(0);
+    let mut plain = Vec::with_capacity(cap);
+    for &idx in &run.indices {
+        match read_raw_chunk(log_dir, files, attempt_id, &rows[idx]) {
+            Ok(bytes) => plain.extend_from_slice(&bytes),
+            Err(LedgerError::Io(ref err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Some(plain))
+}
+
+fn build_runs(rows: &[RawChunkRow]) -> Vec<CompactedRun> {
+    let mut runs: Vec<CompactedRun> = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let can_merge = runs.last().is_some_and(|run| {
+            run.step == row.step
+                && run.stream == row.stream
+                && run.next_stream_offset == Some(row.stream_offset)
+                && run
+                    .total_len
+                    .checked_add(row.len)
+                    .is_some_and(|sum| sum <= COMPACT_CHUNK_MAX_BYTES as u64)
+        });
+        if can_merge && let Some(run) = runs.last_mut() {
+            run.total_len += row.len;
+            run.next_stream_offset = row.stream_offset.checked_add(row.len);
+            run.indices.push(idx);
+        } else {
+            runs.push(CompactedRun {
+                first_id: row.id,
+                step: row.step.clone(),
+                stream: row.stream.clone(),
+                stream_offset: row.stream_offset,
+                total_len: row.len,
+                next_stream_offset: row.stream_offset.checked_add(row.len),
+                indices: vec![idx],
+            });
+        }
+    }
+    runs
+}
+
+/// Group consecutive contiguous same-`(step, stream)` chunks up to
+/// [`COMPACT_CHUNK_MAX_BYTES`] and, for file-backed attempts, write and sync
+/// the compacted payload file (`<attempt_id>.c.log`) before any SQLite change.
+fn build_compaction_plan(
+    log_dir: Option<&Path>,
+    job_id: &str,
+    attempt_id: &str,
+    rows: &[RawChunkRow],
+    sync_dir_each: bool,
+) -> Result<AttemptCompactionPlan> {
+    if rows.len() <= 1 {
+        return Ok(AttemptCompactionPlan::MarkOnly);
+    }
+    let runs = build_runs(rows);
+    if runs.len() == rows.len() {
+        return Ok(AttemptCompactionPlan::MarkOnly);
+    }
+
+    let file_backed = rows.iter().any(|r| r.file_offset.is_some());
+    if file_backed && let Some(dir) = log_dir {
+        if !dir.is_dir() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp_path = dir.join(format!("{attempt_id}.c.log.tmp"));
+        let dst_path = log_file_for(dir, attempt_id, 1);
+        let write_result = (|| -> Result<Option<Vec<CompactedChunk>>> {
+            let tmp_file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            let mut writer = BufWriter::new(tmp_file);
+            let mut files: BTreeMap<(String, u32), File> = BTreeMap::new();
+            let mut chunks = Vec::with_capacity(runs.len());
+            let mut offset = 0u64;
+            for run in runs {
+                let Some(plain) = decode_run_bytes(Some(dir), &mut files, attempt_id, rows, &run)?
+                else {
+                    tracing::warn!(
+                        attempt_id,
+                        job_id,
+                        "skipping log compaction because attempt log file is missing"
+                    );
+                    return Ok(None);
+                };
+                let (payload, compressed) = compress_payload(plain)?;
+                writer.write_all(&payload)?;
+                let stored_len = payload.len() as u64;
+                chunks.push(CompactedChunk {
+                    id: run.first_id,
+                    step: run.step,
+                    stream: run.stream,
+                    stream_offset: run.stream_offset,
+                    len: run.total_len,
+                    file_offset: Some(offset),
+                    data: None,
+                    stored_len,
+                    compressed,
+                    file_gen: 1,
+                });
+                offset += stored_len;
+            }
+            drop(files);
+            let file = writer.into_inner().map_err(|err| err.into_error())?;
+            flush(&file)?;
+            drop(file);
+            replace_file(&tmp_path, &dst_path)?;
+            if sync_dir_each {
+                sync_dir(dir)?;
+            }
+            Ok(Some(chunks))
+        })();
+        match write_result {
+            Ok(Some(chunks)) => Ok(AttemptCompactionPlan::Ready {
+                expected_chunk_count: rows.len() as u64,
+                chunks,
+                file_backed: true,
+            }),
+            Ok(None) => {
+                let _ = fs::remove_file(&tmp_path);
+                Ok(AttemptCompactionPlan::SkipMissingFile)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(err)
+            }
+        }
+    } else {
+        let mut files: BTreeMap<(String, u32), File> = BTreeMap::new();
+        let mut chunks = Vec::with_capacity(runs.len());
+        for run in runs {
+            let Some(plain) = decode_run_bytes(log_dir, &mut files, attempt_id, rows, &run)? else {
+                return Ok(AttemptCompactionPlan::SkipMissingFile);
+            };
+            let (payload, compressed) = compress_payload(plain)?;
+            let stored_len = payload.len() as u64;
+            chunks.push(CompactedChunk {
+                id: run.first_id,
+                step: run.step,
+                stream: run.stream,
+                stream_offset: run.stream_offset,
+                len: run.total_len,
+                file_offset: None,
+                data: Some(payload),
+                stored_len,
+                compressed,
+                file_gen: 0,
+            });
+        }
+        Ok(AttemptCompactionPlan::Ready {
+            expected_chunk_count: rows.len() as u64,
+            chunks,
+            file_backed: false,
+        })
+    }
+}
+
+fn commit_attempt_compaction(
+    conn: &Connection,
+    job_id: &str,
+    attempt_id: &str,
+    expected_chunk_count: u64,
+    chunks: &[CompactedChunk],
+) -> Result<u64> {
+    let still_uncompacted = opt_row(
+        conn,
+        "SELECT logs_compacted FROM attempts WHERE id = ?1 AND held = 0",
+        params![attempt_id],
+        |r| flag(r, 0),
+    )? == Some(false);
+    if !still_uncompacted {
+        return Ok(0);
+    }
+    let current_count = count(
+        conn,
+        "SELECT COUNT(*) FROM log_chunks WHERE job_id = ?1 AND attempt_id = ?2",
+        params![job_id, attempt_id],
+    )?;
+    if current_count != expected_chunk_count {
+        return Ok(0);
+    }
+    exec(
+        conn,
+        "DELETE FROM log_chunks WHERE job_id = ?1 AND attempt_id = ?2",
+        params![job_id, attempt_id],
+    )?;
+    for chunk in chunks {
+        exec(
+            conn,
+            "INSERT INTO log_chunks
+                 (id, job_id, attempt_id, step, stream, stream_offset, len,
+                  file_offset, data, stored_len, compressed, file_gen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                int(chunk.id)?,
+                job_id,
+                attempt_id,
+                chunk.step,
+                chunk.stream,
+                int(chunk.stream_offset)?,
+                int(chunk.len)?,
+                chunk.file_offset.map(int).transpose()?,
+                chunk.data.as_deref(),
+                int(chunk.stored_len)?,
+                chunk.compressed,
+                i64::from(chunk.file_gen),
+            ],
+        )?;
+    }
+    exec(
+        conn,
+        "UPDATE attempts SET logs_compacted = 1 WHERE id = ?1",
+        params![attempt_id],
+    )?;
+    Ok(expected_chunk_count.saturating_sub(chunks.len() as u64))
+}
+
+fn mark_attempts_compacted(conn: &Connection, attempt_ids: &[String]) -> Result<()> {
+    if attempt_ids.is_empty() {
+        return Ok(());
+    }
+    let ids_json = to_json(attempt_ids)?;
+    exec(
+        conn,
+        "UPDATE attempts SET logs_compacted = 1
+         WHERE id IN (SELECT value FROM json_each(?1))
+           AND held = 0
+           AND logs_compacted = 0",
+        params![&ids_json],
+    )?;
+    Ok(())
+}
+
+/// Incrementally compact finished attempts older than `compact_before`, keeping
+/// disk I/O and zstd compression outside the SQLite writer lock.
+pub(crate) fn compact_finished_logs(
+    ledger: &Ledger,
+    compact_before: i64,
+    max_attempts: i64,
+) -> Result<CompactionStats> {
+    let candidates = ledger.read(|c| {
+        all_rows(
+            c.conn,
+            "SELECT a.id, a.job_id FROM attempts a
+             JOIN jobs j ON j.id = a.job_id
+             WHERE a.held = 0
+               AND a.logs_compacted = 0
+               AND j.phase = 'finished'
+               AND j.updated_at < ?1
+             ORDER BY a.id ASC
+             LIMIT ?2",
+            params![compact_before, max_attempts],
+            |r| Ok((text(r, 0)?, text(r, 1)?)),
+        )
+    })?;
+    if candidates.is_empty() {
+        return Ok(CompactionStats::default());
+    }
+
+    let log_dir = ledger.log_dir.clone();
+    let mut stats = CompactionStats::default();
+    let mut mark_only: Vec<String> = Vec::new();
+
+    for (attempt_id, job_id) in candidates {
+        let rows = ledger.read(|c| load_attempt_chunks(c.conn, &job_id, &attempt_id))?;
+        match build_compaction_plan(log_dir.as_deref(), &job_id, &attempt_id, &rows, true)? {
+            AttemptCompactionPlan::MarkOnly => mark_only.push(attempt_id),
+            AttemptCompactionPlan::SkipMissingFile => {}
+            AttemptCompactionPlan::Ready {
+                expected_chunk_count,
+                chunks,
+                file_backed,
+            } => {
+                let removed = ledger.write_relaxed(|c| {
+                    commit_attempt_compaction(
+                        c.conn,
+                        &job_id,
+                        &attempt_id,
+                        expected_chunk_count,
+                        &chunks,
+                    )
+                })?;
+                if removed > 0 {
+                    stats.attempts += 1;
+                    stats.chunks_removed += removed;
+                    if file_backed && let Some(dir) = log_dir.as_deref() {
+                        {
+                            let mut pool = ledger
+                                .log_files
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            pool.evict(&attempt_id);
+                        }
+                        let _ = fs::remove_file(log_file_for(dir, &attempt_id, 0));
+                    }
+                }
+            }
+        }
+    }
+
+    if !mark_only.is_empty() {
+        ledger.write_relaxed(|c| mark_attempts_compacted(c.conn, &mark_only))?;
+    }
+    Ok(stats)
+}
+
+struct ReadyAttempt {
+    attempt_id: String,
+    job_id: String,
+    expected_chunk_count: u64,
+    chunks: Vec<CompactedChunk>,
+    file_backed: bool,
+}
+
+/// Exhaustively compact all finished attempts with `held = 0 AND logs_compacted = 0`
+/// during offline [`Ledger::compact_file`].
+pub(crate) fn compact_all_finished_logs_offline(
+    conn: &mut Connection,
+    log_dir: Option<&Path>,
+) -> Result<CompactionStats> {
+    let mut stats = CompactionStats::default();
+    let mut after_id = String::new();
+    loop {
+        let candidates = all_rows(
+            conn,
+            "SELECT a.id, a.job_id FROM attempts a
+             JOIN jobs j ON j.id = a.job_id
+             WHERE a.held = 0
+               AND a.logs_compacted = 0
+               AND a.id > ?1
+               AND j.phase = 'finished'
+             ORDER BY a.id ASC
+             LIMIT ?2",
+            params![&after_id, OFFLINE_COMPACT_BATCH],
+            |r| Ok((text(r, 0)?, text(r, 1)?)),
+        )?;
+        if candidates.is_empty() {
+            break;
+        }
+        if let Some((last_id, _)) = candidates.last() {
+            after_id = last_id.clone();
+        }
+
+        let mut mark_only: Vec<String> = Vec::new();
+        let mut ready: Vec<ReadyAttempt> = Vec::new();
+        let mut any_file_backed = false;
+
+        for (attempt_id, job_id) in candidates {
+            let rows = load_attempt_chunks(conn, &job_id, &attempt_id)?;
+            match build_compaction_plan(log_dir, &job_id, &attempt_id, &rows, false)? {
+                AttemptCompactionPlan::MarkOnly => mark_only.push(attempt_id),
+                AttemptCompactionPlan::SkipMissingFile => {}
+                AttemptCompactionPlan::Ready {
+                    expected_chunk_count,
+                    chunks,
+                    file_backed,
+                } => {
+                    any_file_backed |= file_backed;
+                    ready.push(ReadyAttempt {
+                        attempt_id,
+                        job_id,
+                        expected_chunk_count,
+                        chunks,
+                        file_backed,
+                    });
+                }
+            }
+        }
+
+        if any_file_backed && let Some(dir) = log_dir {
+            sync_dir(dir)?;
+        }
+
+        let mut old_files_to_remove: Vec<String> = Vec::new();
+        if !ready.is_empty() || !mark_only.is_empty() {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for item in &ready {
+                let removed = commit_attempt_compaction(
+                    &tx,
+                    &item.job_id,
+                    &item.attempt_id,
+                    item.expected_chunk_count,
+                    &item.chunks,
+                )?;
+                if removed > 0 {
+                    stats.attempts += 1;
+                    stats.chunks_removed += removed;
+                    if item.file_backed {
+                        old_files_to_remove.push(item.attempt_id.clone());
+                    }
+                }
+            }
+            mark_attempts_compacted(&tx, &mark_only)?;
+            tx.commit()?;
+        }
+
+        if let Some(dir) = log_dir {
+            for attempt_id in old_files_to_remove {
+                let _ = fs::remove_file(log_file_for(dir, &attempt_id, 0));
+            }
+        }
+    }
+    Ok(stats)
 }
 
 #[cfg(test)]

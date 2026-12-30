@@ -251,13 +251,13 @@ impl Ledger {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        // 8 MiB page cache for the writer; readers share clean pages through
-        // the OS page cache / mmap so each connection stays compact.
-        conn.pragma_update(None, "cache_size", -8192i64)?;
+        // 64 MiB page cache for the writer; readers share clean pages through
+        // the OS page cache / mmap.
+        conn.pragma_update(None, "cache_size", -65536i64)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         if file_backed {
             conn.pragma_update(None, "journal_size_limit", 67_108_864i64)?;
-            conn.pragma_update(None, "mmap_size", 134_217_728i64)?;
+            conn.pragma_update(None, "mmap_size", 536_870_912i64)?;
             // Raise the synchronous auto-checkpoint threshold from 1000 (4 MiB)
             // to 4096 (16 MiB) as a safety backstop; periodic `checkpoint_passive`
             // runs off the writer mutex so heartbeats never stall behind WAL flushes.
@@ -553,16 +553,18 @@ impl Ledger {
         f(&conn)
     }
 
-    /// Compact a ledger SQLite file in place, switching legacy `auto_vacuum=NONE`
-    /// databases to `INCREMENTAL`, running `VACUUM` to reclaim freelist pages,
-    /// truncating the WAL, and refreshing query planner statistics.
+    /// Compact a ledger SQLite file in place: coalesce uncompacted log chunks
+    /// for finished attempts, switch legacy `auto_vacuum=NONE` databases to
+    /// `INCREMENTAL`, run `VACUUM` to reclaim freelist pages, truncate the WAL,
+    /// and refresh query planner statistics.
     ///
     /// Intended for offline or maintenance windows; does not modify controller
     /// epoch or fleet data.
     pub fn compact_file(path: impl AsRef<Path>) -> Result<CompactReport> {
         let path = path.as_ref();
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(30))?;
+        conn.pragma_update(None, "cache_size", -65536i64)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         let read_stats = |conn: &Connection| -> Result<(u64, u64, i64)> {
             let pages: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
@@ -575,6 +577,35 @@ impl Ledger {
             Ok((bytes, u64::try_from(freelist.max(0)).unwrap_or(0), auto_vac))
         };
         let (before_bytes, before_freelist_pages, _) = read_stats(&conn)?;
+
+        let is_ledger_db = db::opt_row(
+            &conn,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_versions'",
+            rusqlite::params![],
+            |_| Ok(()),
+        )?
+        .is_some()
+            && db::opt_row(
+                &conn,
+                "SELECT 1 FROM schema_versions WHERE component = ?1",
+                rusqlite::params![schema::LEDGER],
+                |_| Ok(()),
+            )?
+            .is_some();
+
+        let log_stats = if is_ledger_db {
+            {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                schema::migrate(&tx, schema::LEDGER, schema::MIGRATIONS)?;
+                schema::backfill_storage(&tx)?;
+                tx.commit()?;
+            }
+            let log_dir = path.parent().unwrap_or(Path::new("")).join("logs");
+            logs::compact_all_finished_logs_offline(&mut conn, Some(log_dir.as_path()))?
+        } else {
+            logs::CompactionStats::default()
+        };
+
         conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         conn.execute_batch("VACUUM;")?;
         let _ = conn.pragma_query_value(None, "wal_checkpoint(TRUNCATE)", |r| r.get::<_, i64>(0));
@@ -586,6 +617,8 @@ impl Ledger {
             before_freelist_pages,
             after_freelist_pages,
             incremental_auto_vacuum: after_auto_vac == 2,
+            logs_compacted_attempts: log_stats.attempts,
+            log_chunks_removed: log_stats.chunks_removed,
         })
     }
 
@@ -608,8 +641,9 @@ impl Ledger {
     }
 
     /// Periodic database housekeeping: prune expired pairing codes, stale
-    /// failure history beyond retention, old events, old finished logs, and
-    /// reclaim freed pages via incremental vacuum + `PRAGMA optimize`.
+    /// failure history beyond retention, old events, old finished logs, old
+    /// artifacts, coalesce log chunks for finished attempts, and reclaim freed
+    /// pages via incremental vacuum + `PRAGMA optimize`.
     pub fn maintenance(&self, retention: RetentionPolicy) -> Result<MaintenanceReport> {
         let now = self.clock.now();
         let mut report = MaintenanceReport::default();
@@ -624,6 +658,7 @@ impl Ledger {
         let logs_before = cutoff(retention.finished_logs);
         let failures_before = cutoff(retention.failures);
         let artifacts_before = cutoff(retention.artifacts);
+        let compact_before = cutoff(LOG_COMPACTION_GRACE);
 
         // Pre-select candidate IDs on a pooled read-only connection so full
         // table/index scans (`events`, `attempts`) never hold the writer mutex.
@@ -802,6 +837,13 @@ impl Ledger {
                              WHERE attempt_id IN (SELECT value FROM json_each(?1))",
                             rusqlite::params![&attempts_json],
                         )?;
+                        db::exec(
+                            c.conn,
+                            "UPDATE attempts SET logs_compacted = 1
+                             WHERE id IN (SELECT value FROM json_each(?1))
+                               AND logs_compacted = 0",
+                            rusqlite::params![&attempts_json],
+                        )?;
                         removed_attempts = attempt_ids;
                     }
                 }
@@ -865,10 +907,17 @@ impl Ledger {
             }
             if let Some(dir) = log_dir {
                 for aid in &removed_attempts {
-                    let _ = std::fs::remove_file(dir.join(format!("{aid}.log")));
+                    logs::remove_log_files(&dir, aid);
                 }
             }
         }
+
+        // Incrementally compact finished attempts past the grace window so
+        // active tailing cursors are not disrupted.
+        let compacted =
+            logs::compact_finished_logs(self, compact_before, logs::MAINTENANCE_COMPACT_BATCH)?;
+        report.attempts_compacted = compacted.attempts;
+        report.log_chunks_compacted = compacted.chunks_removed;
 
         // Reclaim freed pages incrementally under relaxed sync.
         // `PRAGMA incremental_vacuum(N)` returns one row per freed page, so
@@ -924,6 +973,10 @@ impl Ledger {
     }
 }
 
+/// Grace window before live maintenance compacts a newly finished attempt's
+/// log chunks, avoiding disruption to active tailing cursors.
+const LOG_COMPACTION_GRACE: Duration = Duration::from_secs(15 * 60);
+
 /// Retention windows used by [`Ledger::maintenance`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetentionPolicy {
@@ -946,7 +999,7 @@ impl Default for RetentionPolicy {
     }
 }
 
-/// Summary of rows removed by [`Ledger::maintenance`].
+/// Summary of rows removed or compacted by [`Ledger::maintenance`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaintenanceReport {
     pub pairing_codes_pruned: u64,
@@ -955,6 +1008,10 @@ pub struct MaintenanceReport {
     pub log_chunks_pruned: u64,
     pub artifacts_pruned: u64,
     pub pages_reclaimed: u64,
+    /// Number of finished attempts whose `log_chunks` were coalesced.
+    pub attempts_compacted: u64,
+    /// Net number of `log_chunks` rows eliminated by coalescing finished attempts.
+    pub log_chunks_compacted: u64,
 }
 
 impl MaintenanceReport {
@@ -976,6 +1033,10 @@ pub struct CompactReport {
     pub before_freelist_pages: u64,
     pub after_freelist_pages: u64,
     pub incremental_auto_vacuum: bool,
+    /// Number of finished attempts whose `log_chunks` were coalesced.
+    pub logs_compacted_attempts: u64,
+    /// Net number of `log_chunks` rows eliminated by coalescing finished attempts.
+    pub log_chunks_removed: u64,
 }
 
 /// Read-only connections next to the writing one.
@@ -997,11 +1058,11 @@ fn open_reader(path: &Path) -> Result<Connection> {
     conn.set_prepared_statement_cache_capacity(256);
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    // 2 MiB private cache per reader (8 * 2 MiB = 16 MiB vs 128 MiB before);
-    // shared mmap + OS page cache serves clean pages across all connections.
-    conn.pragma_update(None, "cache_size", -2048i64)?;
+    // 16 MiB private cache per reader; shared mmap + OS page cache serves
+    // clean pages across all connections.
+    conn.pragma_update(None, "cache_size", -16384i64)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    conn.pragma_update(None, "mmap_size", 134_217_728i64)?;
+    conn.pragma_update(None, "mmap_size", 268_435_456i64)?;
     Ok(conn)
 }
 

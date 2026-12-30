@@ -168,6 +168,8 @@ async fn run_maintenance_catchup(app: &App) {
     let mut failures = 0u64;
     let mut log_chunks = 0u64;
     let mut artifacts = 0u64;
+    let mut attempts_compacted = 0u64;
+    let mut log_chunks_compacted = 0u64;
     let mut pages_reclaimed = 0u64;
     let mut passes = 0usize;
 
@@ -181,7 +183,11 @@ async fn run_maintenance_catchup(app: &App) {
         {
             Ok(report) => {
                 let pruned = report.total_pruned();
-                if pruned == 0 && report.pages_reclaimed == 0 {
+                if pruned == 0
+                    && report.attempts_compacted == 0
+                    && report.log_chunks_compacted == 0
+                    && report.pages_reclaimed == 0
+                {
                     break;
                 }
                 passes += 1;
@@ -190,6 +196,8 @@ async fn run_maintenance_catchup(app: &App) {
                 failures += report.failures_pruned;
                 log_chunks += report.log_chunks_pruned;
                 artifacts += report.artifacts_pruned;
+                attempts_compacted += report.attempts_compacted;
+                log_chunks_compacted += report.log_chunks_compacted;
                 pages_reclaimed += report.pages_reclaimed;
                 if passes.is_multiple_of(4) {
                     let _ = app.db(|ledger| ledger.checkpoint_passive()).await;
@@ -218,6 +226,8 @@ async fn run_maintenance_catchup(app: &App) {
             failures,
             log_chunks,
             artifacts,
+            attempts_compacted,
+            log_chunks_compacted,
             pages_reclaimed,
             "ledger maintenance finished"
         );
