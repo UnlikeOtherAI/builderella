@@ -22,6 +22,19 @@ pub struct ResourceVector {
     pub tokens: BTreeMap<String, u64>,
 }
 
+/// Whether `name` is a valid countable token name (for example `gpu`,
+/// `ios-simulator`, or `device:pixel-8`): starts with a lowercase ASCII letter
+/// or digit, followed by lowercase ASCII letters, digits, `-`, `_`, `.` or `:`.
+pub fn is_valid_token_name(name: &str) -> bool {
+    let allowed = |b: u8| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b':')
+    };
+    name.bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name.bytes().all(allowed)
+}
+
 /// The first dimension in which a request does not fit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shortfall {

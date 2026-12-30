@@ -94,6 +94,18 @@ fn validate_policy(policy: &MachinePolicy) -> ApiResult<()> {
             )));
         }
     }
+    for (name, &count) in &policy.tokens {
+        if !bella_core::resources::is_valid_token_name(name) {
+            return Err(Failure::bad_request(format!(
+                "invalid token name `{name}`: use lowercase letters, digits, `-`, `_`, `.` and `:`"
+            )));
+        }
+        if count == 0 {
+            return Err(Failure::bad_request(format!(
+                "token `{name}` must have a count of at least 1"
+            )));
+        }
+    }
     Ok(())
 }
 

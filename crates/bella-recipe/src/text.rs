@@ -229,7 +229,7 @@ pub(crate) fn check_capability_name(name: &str) -> Result<(), String> {
 
 /// Token names: `gpu`, `ios-simulator`, `device:pixel-8`.
 pub(crate) fn check_token_name(name: &str) -> Result<(), String> {
-    if is_identifier(name, b"-_.:") {
+    if bella_core::resources::is_valid_token_name(name) {
         return Ok(());
     }
     Err(format!(

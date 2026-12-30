@@ -453,6 +453,14 @@ fn machine_detail(machine: &MachineView) -> String {
     if !policy.pools.is_empty() {
         lines.push(format!("  pools: {}", policy.pools.join(", ")));
     }
+    if !policy.tokens.is_empty() {
+        let tokens: Vec<String> = policy
+            .tokens
+            .iter()
+            .map(|(name, count)| format!("{name}={count}"))
+            .collect();
+        lines.push(format!("  tokens: {}", tokens.join(", ")));
+    }
     if let Some(allowed) = &policy.allowed_projects {
         let ids: Vec<&str> = allowed.iter().map(|id| id.as_str()).collect();
         lines.push(format!("  allowed projects: {}", ids.join(", ")));
@@ -690,7 +698,44 @@ fn patched_policy(
     if let Some(allowed) = allowed_projects {
         policy.allowed_projects = allowed;
     }
+    if args.clear_tokens {
+        policy.tokens.clear();
+    } else if !args.tokens.is_empty() {
+        let mut tokens = std::collections::BTreeMap::new();
+        for raw in &args.tokens {
+            let (name, count) = parse_machine_token(raw)?;
+            if tokens.insert(name.clone(), count).is_some() {
+                return Err(CliError::local(format!(
+                    "--token `{name}` was given more than once"
+                )));
+            }
+        }
+        policy.tokens = tokens;
+    }
     Ok(policy)
+}
+
+fn parse_machine_token(raw: &str) -> CliResult<(String, u64)> {
+    let Some((name, count_str)) = raw.split_once('=') else {
+        return Err(CliError::local(format!(
+            "--token `{raw}`: expected NAME=COUNT (for example `gpu=1`)"
+        )));
+    };
+    let name = name.trim();
+    if !bella_core::resources::is_valid_token_name(name) {
+        return Err(CliError::local(format!(
+            "--token `{raw}`: `{name}` is not a token name: use lowercase letters, digits, `-`, `_`, `.` and `:`"
+        )));
+    }
+    let count: u64 = count_str.trim().parse().map_err(|_| {
+        CliError::local(format!("--token `{raw}`: count must be a positive integer"))
+    })?;
+    if count == 0 {
+        return Err(CliError::local(format!(
+            "--token `{raw}`: count must be at least 1 (omit the token or pass --clear-tokens to remove it)"
+        )));
+    }
+    Ok((name.to_string(), count))
 }
 
 fn reservation_line(r: &ExternalReservationView) -> String {

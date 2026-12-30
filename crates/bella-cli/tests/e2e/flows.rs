@@ -464,6 +464,80 @@ fn a19_a_service_and_its_test_run_together_under_their_combined_reservation() {
     assert_ne!(state("svc"), "failed", "{job}");
 }
 
+/// Administrators can declare countable tokens on a machine via
+/// `bella machine policy --token NAME=COUNT` (and clear them with
+/// `--clear-tokens`), enabling recipes with `tokens = { gpu = 1 }` to match
+/// and serialize cleanly on that machine.
+#[test]
+fn machine_policy_tokens_cli_sets_displays_schedules_and_clears() {
+    let fleet = Fleet::start(Options::default());
+    let body = format!(
+        "[recipes.render]\ncpu = 1\nmemory = \"128MiB\"\ntokens = {{ gpu = 1 }}\nrun = {}\n",
+        script("echo rendered-ok", "echo rendered-ok")
+    );
+    let repo = fleet.repo(
+        "gpu-project",
+        &[("builderella.toml", &recipe("gpu-project", &body))],
+    );
+
+    // Before declaring `gpu=1`, the recipe is not feasible on worker-0.
+    let before = fleet
+        .bella_in(&repo, &["--json", "plan", "render"], None)
+        .ok()
+        .json();
+    assert_eq!(before["plan"]["feasible"], false, "{before}");
+
+    // Bad inputs are rejected locally before contacting the controller.
+    for bad in ["gpu", "GPU=1", "gpu=0", "gpu=abc"] {
+        let res = fleet.bella(&["machine", "policy", "worker-0", "--token", bad]);
+        assert_ne!(res.code, 0, "--token {bad} must fail");
+    }
+    let dup = fleet.bella(&[
+        "machine", "policy", "worker-0", "--token", "gpu=1", "--token", "gpu=2",
+    ]);
+    assert_ne!(dup.code, 0, "duplicate --token must fail");
+
+    // Declare `gpu=1` and `device:cam-0=2` on worker-0.
+    let set = fleet
+        .bella(&[
+            "machine",
+            "policy",
+            "worker-0",
+            "--token",
+            "gpu=1",
+            "--token",
+            "device:cam-0=2",
+        ])
+        .ok();
+    assert!(
+        set.stdout.contains("tokens: device:cam-0=2, gpu=1"),
+        "{}",
+        set.stdout
+    );
+
+    // Now the recipe plans feasible and executes to success.
+    let after = fleet
+        .bella_in(&repo, &["--json", "plan", "render"], None)
+        .ok()
+        .json();
+    assert_eq!(after["plan"]["feasible"], true, "{after}");
+    let run = fleet
+        .bella_in(&repo, &["submit", "render", "--wait", "--follow"], None)
+        .ok();
+    assert!(run.stdout.contains("rendered-ok"), "{}", run.stdout);
+
+    // Clearing tokens removes them from policy and budget.
+    let cleared = fleet
+        .bella(&["machine", "policy", "worker-0", "--clear-tokens"])
+        .ok();
+    assert!(!cleared.stdout.contains("tokens:"), "{}", cleared.stdout);
+    let after_clear = fleet
+        .bella_in(&repo, &["--json", "plan", "render"], None)
+        .ok()
+        .json();
+    assert_eq!(after_clear["plan"]["feasible"], false, "{after_clear}");
+}
+
 /// The newest attempt of a job view; earlier ones may be offers the worker
 /// rejected before anything started.
 fn last_attempt(job: &Value) -> &Value {
