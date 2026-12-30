@@ -19,6 +19,16 @@ def launchctl(*args):
     )
 
 
+def read_probe_error(path):
+    try:
+        with path.open("rb") as output:
+            size = output.seek(0, os.SEEK_END)
+            output.seek(max(0, size - 4096))
+            return output.read(4096).decode("utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return ""
+
+
 def check(binary, machine_id, credentials):
     if sys.platform != "darwin":
         raise ValueError("run this on the Mac where the worker LaunchAgent is installed")
@@ -34,6 +44,7 @@ def check(binary, machine_id, credentials):
     args.extend(["machine", "show", machine_id])
     with tempfile.TemporaryDirectory() as directory:
         plist = Path(directory) / "probe.plist"
+        stderr = Path(directory) / "probe.stderr"
         with plist.open("wb") as dest:
             plistlib.dump(
                 {
@@ -41,7 +52,7 @@ def check(binary, machine_id, credentials):
                     "ProgramArguments": args,
                     "RunAtLoad": True,
                     "StandardOutPath": os.devnull,
-                    "StandardErrorPath": os.devnull,
+                    "StandardErrorPath": str(stderr),
                 },
                 dest,
             )
@@ -57,7 +68,11 @@ def check(binary, machine_id, credentials):
                 if exit_code:
                     code = int(exit_code[1])
                     if code:
-                        raise RuntimeError(f"fleet lookup from the LaunchAgent exited with {code}")
+                        message = f"fleet lookup from the LaunchAgent exited with {code}"
+                        detail = read_probe_error(stderr)
+                        if detail:
+                            message += f"\n{detail}"
+                        raise RuntimeError(message)
                     return
                 time.sleep(0.25)
             raise RuntimeError("fleet lookup from the LaunchAgent timed out")

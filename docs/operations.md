@@ -319,8 +319,9 @@ python3 scripts/dev/check-macos-worker-upgrade.py /absolute/path/to/staged/bella
 
 This starts a temporary LaunchAgent that asks the controller for that machine.
 Use `--credentials <file>` if the read credentials are outside the account's
-default location. If the check fails, keep the current service running and
-verify access to the controller from that login session.
+default location. If the fleet lookup exits with an error, the check prints
+the staged CLI's diagnostic. Keep the current service running and verify access
+to the controller from that login session before retrying the upgrade.
 
 1. **Live rolling worker upgrade (no drain required):** Workers run steps inside
    detached pure-stdlib step shims (`KillMode=process` + `DelegateSubgroup=supervisor`
