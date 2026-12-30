@@ -229,7 +229,16 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
     {
         let end = attempt.exited_at.unwrap_or(now);
         let wall_ms = end.0.saturating_sub(started_at.0);
-        let res_mem = attempt.reserved.memory_bytes;
+        // What the job itself asked for: Builderella may have reserved less
+        // (downward right-sizing) or more (historical growth) than that.
+        // Never blame the recipe for memory Builderella itself added above
+        // what the recipe declared.
+        let declared = job.envelope.peak.memory_bytes;
+        let res_mem = if declared > 0 {
+            attempt.reserved.memory_bytes.min(declared)
+        } else {
+            attempt.reserved.memory_bytes
+        };
         if auto_size
             && wall_ms >= MEM_EFFICIENCY_MIN_WALL_MS
             && res_mem >= OVERRESERVED_MEM_MIN_BYTES
@@ -261,9 +270,6 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
             });
         }
 
-        // What the job itself asked for: Builderella may have reserved less
-        // or more than that.
-        let declared = job.envelope.peak.memory_bytes;
         if declared > 0 && usage.memory_peak_bytes > declared.saturating_add(declared / 10) {
             let rec = usage
                 .memory_peak_bytes
@@ -311,7 +317,12 @@ pub(crate) fn annotate_job(job: &mut JobView, now: UnixMillis) {
             });
         }
 
-        let res_cpu = attempt.reserved.cpu_milli;
+        let declared_cpu = job.envelope.peak.cpu_milli;
+        let res_cpu = if declared_cpu > 0 {
+            attempt.reserved.cpu_milli.min(declared_cpu)
+        } else {
+            attempt.reserved.cpu_milli
+        };
         if auto_size
             && wall_ms >= CPU_EFFICIENCY_MIN_WALL_MS
             && res_cpu >= OVERRESERVED_CPU_MIN_MILLI
@@ -949,6 +960,70 @@ mod tests {
             !job.optimization_hints
                 .iter()
                 .any(|hint| hint.code == OptimizationCode::UnderreservedMemory)
+        );
+    }
+
+    #[test]
+    fn auto_grown_reservation_does_not_trigger_false_overreserved_hint() {
+        let mut job = make_job("grown", "nessie", "mobile-ios-app", "finished", 60_000);
+        job.envelope = ResourceEnvelope::fixed(ResourceVector::new(2000, 8 * GIB, 0));
+        job.outcome = Some(Outcome::Succeeded);
+        job.cleanup = CleanupState::Released;
+        job.attempts.push(AttemptView {
+            id: AttemptId::derive(b"att-grown"),
+            generation: 1,
+            machine_id: MachineId::derive(b"m"),
+            machine_name: "dictator".into(),
+            phase: JobPhase::Finished,
+            outcome: Some(Outcome::Succeeded),
+            cleanup: CleanupState::Released,
+            uncertain: false,
+            start_committed: true,
+            // Builderella historically grew memory from 8 GiB to 20.5 GiB
+            // (and suppose CPU from 2 to 8). Actual usage is healthy against
+            // what builderella.toml declared (5.3 GiB / 8 GiB = 66%, 1.0 / 2.0 = 50%).
+            reserved: ResourceVector::new(8000, 20 * GIB + 512 * MIB, 0),
+            usage: Some(UsageSummary {
+                cpu_time_ms: 40_000,
+                memory_current_bytes: 0,
+                memory_peak_bytes: 5 * GIB + 310 * MIB,
+                processes: 0,
+                disk_bytes: 0,
+                ..UsageSummary::default()
+            }),
+            offered_at: UnixMillis(NOW - 50_000),
+            started_at: Some(UnixMillis(NOW - 45_000)),
+            exited_at: Some(UnixMillis(NOW - 5_000)),
+            released_at: Some(UnixMillis(NOW - 4_000)),
+            release_reason: None,
+            rejection_detail: None,
+            quarantine_reason: None,
+            steps: vec![],
+        });
+
+        annotate_job(&mut job, UnixMillis(NOW));
+        assert!(
+            !job.optimization_hints.iter().any(|hint| matches!(
+                hint.code,
+                OptimizationCode::OverreservedMemory | OptimizationCode::OverreservedCpu
+            )),
+            "auto-grown attempt reservation should not trigger shrink advice when usage fits declared envelope: {:?}",
+            job.optimization_hints
+        );
+
+        // When peak usage is genuinely below 35% of the declared 8 GiB envelope,
+        // the hint still fires against the declared 8 GiB rather than the grown 20.5 GiB.
+        job.attempts[0].usage.as_mut().unwrap().memory_peak_bytes = GIB;
+        annotate_job(&mut job, UnixMillis(NOW));
+        let mem = job
+            .optimization_hints
+            .iter()
+            .find(|hint| hint.code == OptimizationCode::OverreservedMemory)
+            .expect("expected OverreservedMemory when peak is well below declared memory");
+        assert!(
+            mem.message.contains("1.0 GiB of 8.0 GiB reserved (12%)"),
+            "{}",
+            mem.message
         );
     }
 
