@@ -1256,6 +1256,7 @@ impl<'a> Run<'a> {
         }
         self.materialized = true;
         if !self.offer.spec.caches.is_empty() {
+            let cache_started = Instant::now();
             let acquired = self.core.workspace_caches.acquire(
                 self.id(),
                 &self.offer.project_id,
@@ -1263,6 +1264,7 @@ impl<'a> Run<'a> {
                 &self.src,
                 &self.offer.spec.caches,
             );
+            let cache_elapsed = cache_started.elapsed();
             for note in &acquired.notes {
                 self.note(SYSTEM_STEP, note);
             }
@@ -1270,9 +1272,10 @@ impl<'a> Run<'a> {
                 self.note(
                     SYSTEM_STEP,
                     &format!(
-                        "workspace caches: warm=[{}], cold=[{}]",
+                        "workspace caches: warm=[{}], cold=[{}] ({:.2}s)",
                         acquired.warm.join(", "),
-                        acquired.cold.join(", ")
+                        acquired.cold.join(", "),
+                        cache_elapsed.as_secs_f64()
                     ),
                 );
             }
@@ -1422,8 +1425,10 @@ impl<'a> Run<'a> {
                 self.note(
                     SYSTEM_STEP,
                     &format!(
-                        "materialized {} file(s), {} bytes",
-                        report.files, report.bytes
+                        "materialized {} file(s), {} bytes in {:.2}s",
+                        report.files,
+                        report.bytes,
+                        report.duration.as_secs_f64()
                     ),
                 );
                 Ok(())
@@ -2780,6 +2785,7 @@ impl<'a> Run<'a> {
         }
         self.materialized = true;
         if !self.offer.spec.caches.is_empty() {
+            let cache_started = Instant::now();
             let acquired = self.core.workspace_caches.acquire(
                 self.id(),
                 &self.offer.project_id,
@@ -2787,6 +2793,7 @@ impl<'a> Run<'a> {
                 &self.src,
                 &self.offer.spec.caches,
             );
+            let cache_elapsed = cache_started.elapsed();
             for note in &acquired.notes {
                 self.note(SYSTEM_STEP, note);
             }
@@ -2794,9 +2801,10 @@ impl<'a> Run<'a> {
                 self.note(
                     SYSTEM_STEP,
                     &format!(
-                        "workspace caches: warm=[{}], cold=[{}]",
+                        "workspace caches: warm=[{}], cold=[{}] ({:.2}s)",
                         acquired.warm.join(", "),
-                        acquired.cold.join(", ")
+                        acquired.cold.join(", "),
+                        cache_elapsed.as_secs_f64()
                     ),
                 );
             }

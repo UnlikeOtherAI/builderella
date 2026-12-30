@@ -81,7 +81,8 @@ pub use client::{Client, ClientOptions, USER_AGENT};
 pub use error::ClientError;
 pub use events::EventStream;
 pub use object_store::{
-    HttpObjectStore, OBJECT_CONTENT_TYPE, OBJECT_LENGTH_HEADER, ObjectStoreOptions,
+    HttpObjectStore, OBJECT_BATCH_CONTENT_TYPE, OBJECT_CONTENT_TYPE, OBJECT_LENGTH_HEADER,
+    ObjectStoreOptions,
 };
 pub use retry::RetryPolicy;
 #[cfg(feature = "worker-socket")]

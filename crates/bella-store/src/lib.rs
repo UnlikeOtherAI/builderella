@@ -65,6 +65,7 @@
 //! * Ages in `gc` come from file modification times, so they are only as
 //!   fine as the filesystem's timestamps (two seconds on FAT).
 
+pub mod batch;
 pub mod format;
 mod store;
 

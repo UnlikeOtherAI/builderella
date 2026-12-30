@@ -126,24 +126,77 @@ impl ObjectCache {
         }
     }
 
-    /// Fetch the `digests` the local store lacks, `threads` at a time, and
-    /// return how many were fetched. A snapshot holds thousands of small
-    /// objects, and one request at a time spends nearly all its time
-    /// waiting on the network. A failed fetch is left for the caller's own
-    /// read to report. Stops early once `stop` returns true.
+    /// Fetch the `digests` the local store lacks, trying batched small-object
+    /// transfers first and falling back to `threads` concurrent single-object
+    /// fetches for any remaining objects (such as large files or older
+    /// controllers). Returns how many objects were fetched. A failed fetch is
+    /// left for the caller's own read to report. Stops early once `stop`
+    /// returns true.
     pub(crate) fn prefetch(
         &self,
         digests: &[Digest],
         threads: usize,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> usize {
+        if digests.is_empty() || stop() {
+            return 0;
+        }
+        let missing = self.missing_local(digests);
+        if missing.is_empty() || stop() {
+            return 0;
+        }
+        let mut batch_fetched = 0usize;
+        let mut stored = HashSet::with_capacity(missing.len());
+        let batch_result =
+            self.remote
+                .fetch_compressed_batch_into(&missing, &mut |digest, bytes| {
+                    if stop() {
+                        return Err(StoreError::Unavailable("prefetch stopped".into()));
+                    }
+                    if self.has_local(digest) {
+                        stored.insert(digest.clone());
+                        return Ok(());
+                    }
+                    match self.local.put_compressed_bytes(bytes, digest) {
+                        Ok(_) => {
+                            if stored.insert(digest.clone()) {
+                                batch_fetched += 1;
+                            }
+                            Ok(())
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                %digest,
+                                %error,
+                                "could not store prefetched batch object; will retry individually"
+                            );
+                            Ok(())
+                        }
+                    }
+                });
+        if let Err(error) = batch_result
+            && !stop()
+        {
+            tracing::debug!(%error, "batched object prefetch did not complete; falling back");
+        }
+        if stop() {
+            return batch_fetched;
+        }
+        let remaining: Vec<Digest> = missing
+            .into_iter()
+            .filter(|digest| !stored.contains(digest))
+            .collect();
+        if remaining.is_empty() {
+            return batch_fetched;
+        }
         let next = AtomicUsize::new(0);
-        let fetched = AtomicUsize::new(0);
+        let fetched = AtomicUsize::new(batch_fetched);
         std::thread::scope(|scope| {
-            for _ in 0..threads.clamp(1, digests.len().max(1)) {
+            for _ in 0..threads.clamp(1, remaining.len().max(1)) {
                 scope.spawn(|| {
                     while !stop() {
-                        let Some(digest) = digests.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        let Some(digest) = remaining.get(next.fetch_add(1, Ordering::Relaxed))
+                        else {
                             break;
                         };
                         if !self.has_local(digest) && self.fetch(digest).is_ok() {
@@ -289,5 +342,104 @@ mod tests {
         cache.unpin(&attempt);
         cache.gc(Duration::ZERO).unwrap();
         assert!(!cache.has_local(&needed));
+    }
+
+    struct BatchRemoteStore {
+        inner: MemStore,
+        omitted: HashSet<Digest>,
+        batch_calls: AtomicUsize,
+        batch_served: AtomicUsize,
+        single_opens: AtomicUsize,
+    }
+
+    impl ObjectStore for BatchRemoteStore {
+        fn contains(&self, digest: &Digest) -> Result<bool, StoreError> {
+            self.inner.contains(digest)
+        }
+
+        fn put(
+            &self,
+            reader: &mut dyn Read,
+            expected: Option<&Digest>,
+        ) -> Result<(Digest, u64), StoreError> {
+            self.inner.put(reader, expected)
+        }
+
+        fn open(&self, digest: &Digest) -> Result<Box<dyn Read + Send>, StoreError> {
+            self.single_opens.fetch_add(1, Ordering::Relaxed);
+            self.inner.open(digest)
+        }
+
+        fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
+            self.inner.size(digest)
+        }
+
+        fn fetch_compressed_batch_into(
+            &self,
+            digests: &[Digest],
+            sink: &mut (dyn FnMut(&Digest, &[u8]) -> Result<(), StoreError> + Send),
+        ) -> Result<Option<usize>, StoreError> {
+            self.batch_calls.fetch_add(1, Ordering::Relaxed);
+            let mut served = 0usize;
+            for digest in digests {
+                if self.omitted.contains(digest) {
+                    continue;
+                }
+                let raw = get_bytes(&self.inner, digest)?;
+                let mut encoded = std::io::Cursor::new(Vec::new());
+                bella_store::format::encode(&mut raw.as_slice(), &mut encoded, u64::MAX)?;
+                sink(digest, &encoded.into_inner())?;
+                served += 1;
+            }
+            self.batch_served.fetch_add(served, Ordering::Relaxed);
+            Ok(Some(served))
+        }
+    }
+
+    #[test]
+    fn prefetch_uses_batch_fetch_and_falls_back_for_omitted_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = MemStore::new();
+        let mut digests = Vec::new();
+        let mut payloads = Vec::new();
+        for i in 0..10 {
+            let data = format!("object payload {i}").into_bytes();
+            let digest = put_bytes(&inner, &data).unwrap();
+            digests.push(digest);
+            payloads.push(data);
+        }
+        // Omit two digests from batch responses (simulating >256 KiB objects).
+        let omitted: HashSet<Digest> = [digests[2].clone(), digests[7].clone()]
+            .into_iter()
+            .collect();
+        let remote = Arc::new(BatchRemoteStore {
+            inner,
+            omitted,
+            batch_calls: AtomicUsize::new(0),
+            batch_served: AtomicUsize::new(0),
+            single_opens: AtomicUsize::new(0),
+        });
+        let cache = ObjectCache::open(&dir.path().join("cache"), remote.clone()).unwrap();
+
+        // Pre-populate one object locally so it is skipped completely.
+        get_bytes(&cache, &digests[0]).unwrap();
+        assert_eq!(remote.single_opens.load(Ordering::Relaxed), 1);
+
+        let fetched = cache.prefetch(&digests, 4, &|| false);
+        assert_eq!(fetched, 9);
+        assert_eq!(remote.batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(remote.batch_served.load(Ordering::Relaxed), 7);
+        // Only the 1 initial read + 2 omitted fallback objects opened singly.
+        assert_eq!(remote.single_opens.load(Ordering::Relaxed), 3);
+
+        for (digest, expected) in digests.iter().zip(payloads.iter()) {
+            assert!(cache.has_local(digest));
+            assert_eq!(get_bytes(&cache, digest).unwrap(), *expected);
+        }
+
+        // Everything is cached locally now; another prefetch makes zero remote calls.
+        assert_eq!(cache.prefetch(&digests, 4, &|| false), 0);
+        assert_eq!(remote.batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(remote.single_opens.load(Ordering::Relaxed), 3);
     }
 }

@@ -234,6 +234,21 @@ impl Digest {
         Self(Arc::new(buf))
     }
 
+    /// Construct a digest from its raw 32-byte SHA-256 value.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        let mut buf = [0u8; 64];
+        let _ = hex::encode_to_slice(bytes, &mut buf);
+        Self(Arc::new(buf))
+    }
+
+    /// Decode the digest to its raw 32-byte SHA-256 value.
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        // Every constructor guarantees 64 lowercase hex bytes.
+        let _ = hex::decode_to_slice(self.0.as_slice(), &mut out);
+        out
+    }
+
     #[inline]
     pub fn as_str(&self) -> &str {
         // Every constructor guarantees pure ASCII hex bytes.
@@ -401,7 +416,8 @@ mod tests {
         let mut w = DigestWriter::new();
         w.update(b"a");
         w.update(b"bc");
-        assert_eq!(w.finish(), (d, 3));
+        assert_eq!(w.finish(), (d.clone(), 3));
+        assert_eq!(Digest::from_bytes(&d.to_bytes()), d);
         assert!(Digest::parse("ABC").is_err());
     }
 }

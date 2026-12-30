@@ -9,7 +9,7 @@ use bella_core::api::{MissingObjectsRequest, MissingObjectsResponse};
 use bella_core::ids::DigestWriter;
 use bella_core::store::{ObjectStore, StoreError};
 use bella_core::{Digest, ErrorCode};
-use bella_store::format;
+use bella_store::{batch, format};
 use bytes::Bytes;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
 use reqwest::{Method, Response, Url};
@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -25,6 +26,9 @@ use tokio::time::Instant;
 /// Content type of an object in the `bella_store::format` encoding: the
 /// 16-byte header followed by one zstd frame.
 pub const OBJECT_CONTENT_TYPE: &str = "application/vnd.builderella.object";
+
+/// Content type of a `BBAT` v1 batched object transfer.
+pub use bella_store::batch::OBJECT_BATCH_CONTENT_TYPE;
 
 /// Response header of `HEAD /objects/{digest}` carrying the uncompressed
 /// length of the object in decimal.
@@ -36,6 +40,16 @@ pub const OBJECT_LENGTH_HEADER: &str = "x-bella-object-length";
 const MISSING_BATCH: usize = 10_000;
 /// Concurrent `POST /objects/missing` requests when a snapshot spans multiple batches.
 const MISSING_CONCURRENCY: usize = 4;
+/// Digests requested in one `POST /objects/batch-get` call.
+const BATCH_GET_CHUNK: usize = 128;
+/// Concurrent `POST /objects/batch-get` requests in flight.
+const BATCH_GET_CONCURRENCY: usize = 4;
+/// Maximum objects packed into one `POST /objects/batch-put` request.
+const BATCH_PUT_MAX_OBJECTS: usize = 128;
+/// Soft target body size per `POST /objects/batch-put` request.
+const BATCH_PUT_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Concurrent `POST /objects/batch-put` requests in flight.
+const BATCH_PUT_CONCURRENCY: usize = 4;
 /// Bytes per body chunk of an upload.
 const UPLOAD_CHUNK: usize = 256 * 1024;
 /// The slowest rate at which the controller is expected to verify an upload
@@ -126,6 +140,10 @@ pub struct HttpObjectStore {
     client: Client,
     runtime: RuntimeSource,
     options: ObjectStoreOptions,
+    batch_get_supported: Arc<AtomicBool>,
+    batch_get_probed: Arc<AtomicBool>,
+    batch_put_supported: Arc<AtomicBool>,
+    batch_put_probed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for HttpObjectStore {
@@ -150,6 +168,10 @@ impl HttpObjectStore {
             client,
             runtime: RuntimeSource::Handle(handle),
             options,
+            batch_get_supported: Arc::new(AtomicBool::new(true)),
+            batch_get_probed: Arc::new(AtomicBool::new(false)),
+            batch_put_supported: Arc::new(AtomicBool::new(true)),
+            batch_put_probed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -158,6 +180,10 @@ impl HttpObjectStore {
             client,
             runtime: RuntimeSource::Owned(runtime),
             options: ObjectStoreOptions::default(),
+            batch_get_supported: Arc::new(AtomicBool::new(true)),
+            batch_get_probed: Arc::new(AtomicBool::new(false)),
+            batch_put_supported: Arc::new(AtomicBool::new(true)),
+            batch_put_probed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -267,9 +293,10 @@ impl HttpObjectStore {
     }
 
     /// Uploads a batch of already-compressed `BOBJ` objects concurrently,
-    /// skipping redundant per-object `POST /objects/missing` checks and
-    /// avoiding decompress+recompress round-trips. Returns the total
-    /// uncompressed byte count of the uploaded objects.
+    /// packing small objects into `POST /objects/batch-put` frames and
+    /// streaming larger objects via `PUT /objects/{digest}`. Transparently
+    /// falls back to single-object uploads against older controllers. Returns
+    /// the total uncompressed byte count of the uploaded objects.
     pub fn put_compressed_batch<F>(
         &self,
         digests: &[Digest],
@@ -283,10 +310,196 @@ impl HttpObjectStore {
         if digests.is_empty() {
             return Ok(0);
         }
+        if !self.batch_put_supported.load(Ordering::Acquire) {
+            return self.put_compressed_singles(digests, concurrency, &open_compressed);
+        }
+
+        let mut total_bytes = 0u64;
+        let mut large_digests = Vec::new();
+        let mut fallback_digests = Vec::new();
+        let mut pending_batches: Vec<PendingBatch> = Vec::new();
+        let mut current = PendingBatch::new();
+        let mut scratch = Vec::new();
+        let batch_concurrency = concurrency.clamp(1, BATCH_PUT_CONCURRENCY);
+
+        for (idx, digest) in digests.iter().enumerate() {
+            if !self.batch_put_supported.load(Ordering::Acquire) {
+                fallback_digests.extend(digests[idx..].iter().cloned());
+                break;
+            }
+            let (mut file, stored_len) = open_compressed(digest)?;
+            if stored_len > batch::MAX_BATCH_OBJECT_BYTES {
+                drop(file);
+                large_digests.push(digest.clone());
+                continue;
+            }
+            let len_usize = usize::try_from(stored_len).map_err(|_| {
+                StoreError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stored object length overflows usize",
+                ))
+            })?;
+            scratch.resize(len_usize, 0);
+            file.read_exact(&mut scratch).map_err(StoreError::Io)?;
+            drop(file);
+            if scratch.len() < format::HEADER_LEN {
+                return Err(StoreError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stored object is shorter than its header",
+                )));
+            }
+            let mut hdr = [0u8; format::HEADER_LEN];
+            hdr.copy_from_slice(&scratch[..format::HEADER_LEN]);
+            let header = format::Header::parse(&hdr).map_err(StoreError::Io)?;
+
+            let entry_bytes = batch::BATCH_ENTRY_HEADER_LEN + len_usize;
+            let would_exceed_count = current.digests.len() >= BATCH_PUT_MAX_OBJECTS;
+            let would_exceed_bytes = !current.digests.is_empty()
+                && current.buf.len().saturating_add(entry_bytes) > BATCH_PUT_MAX_BYTES;
+            if would_exceed_count || would_exceed_bytes {
+                pending_batches.push(current.finish()?);
+                current = PendingBatch::new();
+                let flush_threshold = if self.batch_put_probed.load(Ordering::Acquire) {
+                    batch_concurrency
+                } else {
+                    1
+                };
+                if pending_batches.len() >= flush_threshold {
+                    let to_send = std::mem::take(&mut pending_batches);
+                    total_bytes = total_bytes.saturating_add(self.flush_put_batches(
+                        to_send,
+                        batch_concurrency,
+                        &mut fallback_digests,
+                    )?);
+                    if !self.batch_put_supported.load(Ordering::Acquire) {
+                        fallback_digests.push(digest.clone());
+                        fallback_digests.extend(digests[idx + 1..].iter().cloned());
+                        break;
+                    }
+                }
+            }
+            current.push(digest, &scratch, header.len)?;
+        }
+
+        if !current.digests.is_empty() {
+            if self.batch_put_supported.load(Ordering::Acquire) {
+                pending_batches.push(current.finish()?);
+            } else {
+                fallback_digests.extend(current.digests);
+            }
+        }
+        if !pending_batches.is_empty() {
+            if self.batch_put_supported.load(Ordering::Acquire) {
+                if !self.batch_put_probed.load(Ordering::Acquire) && pending_batches.len() > 1 {
+                    let first = pending_batches.remove(0);
+                    total_bytes = total_bytes.saturating_add(self.flush_put_batches(
+                        vec![first],
+                        1,
+                        &mut fallback_digests,
+                    )?);
+                }
+                if !pending_batches.is_empty() {
+                    if self.batch_put_supported.load(Ordering::Acquire) {
+                        total_bytes = total_bytes.saturating_add(self.flush_put_batches(
+                            pending_batches,
+                            batch_concurrency,
+                            &mut fallback_digests,
+                        )?);
+                    } else {
+                        for batch in pending_batches {
+                            fallback_digests.extend(batch.digests);
+                        }
+                    }
+                }
+            } else {
+                for batch in pending_batches {
+                    fallback_digests.extend(batch.digests);
+                }
+            }
+        }
+
+        fallback_digests.extend(large_digests);
+        if !fallback_digests.is_empty() {
+            total_bytes = total_bytes.saturating_add(self.put_compressed_singles(
+                &fallback_digests,
+                concurrency,
+                &open_compressed,
+            )?);
+        }
+        Ok(total_bytes)
+    }
+
+    fn flush_put_batches(
+        &self,
+        batches: Vec<PendingBatch>,
+        concurrency: usize,
+        fallback_digests: &mut Vec<Digest>,
+    ) -> Result<u64, StoreError> {
+        let client = self.client.clone();
+        let workers = concurrency
+            .clamp(1, BATCH_PUT_CONCURRENCY)
+            .min(batches.len());
+        let results: Vec<(Vec<Digest>, u64, Result<(), ClientError>)> =
+            self.runtime.handle()?.block_on(async move {
+                use futures_util::stream::{self, StreamExt};
+                stream::iter(batches)
+                    .map(|batch| {
+                        let client = client.clone();
+                        async move {
+                            let PendingBatch {
+                                buf,
+                                digests,
+                                uncompressed_bytes,
+                            } = batch;
+                            let res = client.batch_put_objects(Bytes::from(buf)).await;
+                            (digests, uncompressed_bytes, res)
+                        }
+                    })
+                    .buffer_unordered(workers)
+                    .collect()
+                    .await
+            });
+        let mut uploaded = 0u64;
+        let mut first_err: Option<StoreError> = None;
+        for (digests, uncompressed_bytes, res) in results {
+            match res {
+                Ok(()) => {
+                    self.batch_put_probed.store(true, Ordering::Release);
+                    uploaded = uploaded.saturating_add(uncompressed_bytes);
+                }
+                Err(error) if is_unsupported_batch_route(&error) => {
+                    self.batch_put_supported.store(false, Ordering::Release);
+                    fallback_digests.extend(digests);
+                }
+                Err(error) => {
+                    if first_err.is_none() {
+                        first_err = Some(store_error(error, None));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(uploaded)
+    }
+
+    fn put_compressed_singles<F>(
+        &self,
+        digests: &[Digest],
+        concurrency: usize,
+        open_compressed: &F,
+    ) -> Result<u64, StoreError>
+    where
+        F: Fn(&Digest) -> Result<(File, u64), StoreError> + Send + Sync,
+    {
+        if digests.is_empty() {
+            return Ok(0);
+        }
         let workers = concurrency.clamp(1, 32).min(digests.len());
         let mem_limit = self.options.memory_spool_bytes;
         let client = self.client.clone();
-        let open_ref = &open_compressed;
+        let open_ref = open_compressed;
 
         let upload_all = async {
             use tokio::sync::Semaphore;
@@ -684,6 +897,138 @@ impl ObjectStore for HttpObjectStore {
     ) -> Result<Option<u64>, StoreError> {
         HttpObjectStore::fetch_compressed_into(self, digest, |reader| sink(reader)).map(Some)
     }
+
+    fn fetch_compressed_batch_into(
+        &self,
+        digests: &[Digest],
+        sink: &mut (dyn FnMut(&Digest, &[u8]) -> Result<(), StoreError> + Send),
+    ) -> Result<Option<usize>, StoreError> {
+        self.guard()?;
+        if !self.batch_get_supported.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if digests.is_empty() {
+            return Ok(Some(0));
+        }
+        let handle = self.runtime.handle()?;
+        let chunks: Vec<Vec<Digest>> = digests
+            .chunks(BATCH_GET_CHUNK)
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        let mut chunk_iter = chunks.into_iter().peekable();
+        let mut fetched = 0usize;
+
+        if !self.batch_get_probed.load(Ordering::Acquire)
+            && let Some(first) = chunk_iter.next()
+        {
+            let req = MissingObjectsRequest { digests: first };
+            match handle.block_on(self.client.batch_get_objects(&req)) {
+                Ok(body) => {
+                    self.batch_get_probed.store(true, Ordering::Release);
+                    fetched += deliver_batch_response(&body, sink)?;
+                }
+                Err(error) if is_unsupported_batch_route(&error) => {
+                    self.batch_get_supported.store(false, Ordering::Release);
+                    return Ok(None);
+                }
+                Err(error) => return Err(store_error(error, None)),
+            }
+        }
+
+        while chunk_iter.peek().is_some() {
+            if !self.batch_get_supported.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let window: Vec<Vec<Digest>> =
+                chunk_iter.by_ref().take(BATCH_GET_CONCURRENCY).collect();
+            let client = self.client.clone();
+            let responses: Vec<Result<Bytes, ClientError>> = handle.block_on(async move {
+                use futures_util::stream::{self, StreamExt};
+                stream::iter(window)
+                    .map(|batch| {
+                        let client = client.clone();
+                        async move {
+                            let req = MissingObjectsRequest { digests: batch };
+                            client.batch_get_objects(&req).await
+                        }
+                    })
+                    .buffer_unordered(BATCH_GET_CONCURRENCY)
+                    .collect()
+                    .await
+            });
+            for response in responses {
+                match response {
+                    Ok(body) => {
+                        fetched += deliver_batch_response(&body, sink)?;
+                    }
+                    Err(error) if is_unsupported_batch_route(&error) => {
+                        self.batch_get_supported.store(false, Ordering::Release);
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(store_error(error, None)),
+                }
+            }
+        }
+        Ok(Some(fetched))
+    }
+}
+
+struct PendingBatch {
+    buf: Vec<u8>,
+    digests: Vec<Digest>,
+    uncompressed_bytes: u64,
+}
+
+impl PendingBatch {
+    fn new() -> Self {
+        let mut buf = Vec::with_capacity(4096);
+        batch::encode_batch_header(&mut buf, 0);
+        Self {
+            buf,
+            digests: Vec::new(),
+            uncompressed_bytes: 0,
+        }
+    }
+
+    fn push(
+        &mut self,
+        digest: &Digest,
+        payload: &[u8],
+        uncompressed_len: u64,
+    ) -> Result<(), StoreError> {
+        batch::write_batch_entry(&mut self.buf, digest, payload).map_err(StoreError::Io)?;
+        self.digests.push(digest.clone());
+        self.uncompressed_bytes = self.uncompressed_bytes.saturating_add(uncompressed_len);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Self, StoreError> {
+        let count = u32::try_from(self.digests.len()).map_err(|_| {
+            StoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "object batch count overflows u32",
+            ))
+        })?;
+        batch::patch_batch_count(&mut self.buf, count).map_err(StoreError::Io)?;
+        Ok(self)
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn deliver_batch_response(
+    body: &[u8],
+    sink: &mut (dyn FnMut(&Digest, &[u8]) -> Result<(), StoreError> + Send),
+) -> Result<usize, StoreError> {
+    let entries = batch::decode_batch(body, true).map_err(StoreError::Io)?;
+    let mut delivered = 0usize;
+    for (digest, payload) in entries {
+        if payload.is_empty() {
+            continue;
+        }
+        sink(&digest, payload)?;
+        delivered += 1;
+    }
+    Ok(delivered)
 }
 
 async fn upload_source_async(
@@ -984,6 +1329,14 @@ fn is_not_found(error: &ClientError) -> bool {
     match error {
         ClientError::Api(api) => api.code == ErrorCode::NotFound,
         ClientError::Http { status, .. } => *status == 404,
+        _ => false,
+    }
+}
+
+fn is_unsupported_batch_route(error: &ClientError) -> bool {
+    match error {
+        ClientError::Api(api) => api.code == ErrorCode::NotFound,
+        ClientError::Http { status, .. } => matches!(*status, 404 | 405),
         _ => false,
     }
 }

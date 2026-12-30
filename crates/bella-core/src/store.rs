@@ -78,6 +78,18 @@ pub trait ObjectStore: Send + Sync {
     ) -> Result<Option<u64>, StoreError> {
         Ok(None)
     }
+
+    /// Fetch the compressed wire representations (`BOBJ`) of multiple `digests`
+    /// in a batched transfer, invoking `sink(digest, bytes)` for each fetched object.
+    /// Returns `Ok(None)` when batch fetch is unsupported by this store.
+    #[allow(clippy::type_complexity)]
+    fn fetch_compressed_batch_into(
+        &self,
+        _digests: &[Digest],
+        _sink: &mut (dyn FnMut(&Digest, &[u8]) -> Result<(), StoreError> + Send),
+    ) -> Result<Option<usize>, StoreError> {
+        Ok(None)
+    }
 }
 
 pub fn put_bytes(store: &dyn ObjectStore, bytes: &[u8]) -> Result<Digest, StoreError> {

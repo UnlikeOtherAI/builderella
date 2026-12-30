@@ -4,11 +4,14 @@
 use crate::error::ClientError;
 use crate::retry::{Attempts, RetryPolicy};
 use crate::tls;
-use bella_core::api::{API_PREFIX, SESSION_HEADER};
+use bella_core::api::{API_PREFIX, MissingObjectsRequest, SESSION_HEADER};
 use bella_core::{ApiError, SessionId};
 use bella_net::{ClientCredentials, ControllerUrl, Fingerprint};
+use bella_store::batch::OBJECT_BATCH_CONTENT_TYPE;
 use bytes::Bytes;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue,
+};
 use reqwest::{Method, Response, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -278,6 +281,62 @@ impl Client {
         let timeout = call.timeout.unwrap_or(self.inner.options.request_timeout);
         self.with_retries(call.retry, || self.fetch_once(call, timeout))
             .await
+    }
+
+    /// `POST /objects/batch-get`: fetch the compressed `BOBJ` encodings of
+    /// multiple small objects in one `BBAT` v1 frame. Safe to repeat on
+    /// transient failures.
+    pub async fn batch_get_objects(
+        &self,
+        request: &MissingObjectsRequest,
+    ) -> Result<Bytes, ClientError> {
+        let timeout = self
+            .inner
+            .options
+            .stream_idle_timeout
+            .unwrap_or(self.inner.options.request_timeout)
+            .max(self.inner.options.request_timeout);
+        let call = Call::new(Method::POST, self.endpoint(&["objects", "batch-get"])?)
+            .accept(OBJECT_BATCH_CONTENT_TYPE)
+            .timeout(timeout)
+            .retry()
+            .json(request)?;
+        self.fetch(&call).await
+    }
+
+    /// `POST /objects/batch-put`: upload a `BBAT` v1 batch of compressed `BOBJ`
+    /// objects. Content-addressed and idempotent, so safe to repeat on
+    /// transient failures.
+    pub async fn batch_put_objects(&self, body: Bytes) -> Result<(), ClientError> {
+        let url = self.endpoint(&["objects", "batch-put"])?;
+        let len = body.len() as u64;
+        let timeout = self
+            .inner
+            .options
+            .stream_idle_timeout
+            .unwrap_or(self.inner.options.request_timeout)
+            .max(self.inner.options.request_timeout);
+        self.with_retries(true, || {
+            let call = Call::new(Method::POST, url.clone())
+                .header(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static(OBJECT_BATCH_CONTENT_TYPE),
+                )
+                .header(CONTENT_LENGTH, HeaderValue::from(len));
+            let body = body.clone();
+            async move {
+                let response = self
+                    .builder(&call)
+                    .timeout(timeout)
+                    .body(body)
+                    .send()
+                    .await
+                    .map_err(|e| Failure::from(ClientError::from_reqwest(e)))?;
+                check_status(response, self.inner.options.request_timeout).await?;
+                Ok(())
+            }
+        })
+        .await
     }
 
     /// Sends the request and decodes its JSON response.
