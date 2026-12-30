@@ -1152,6 +1152,57 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
         plan_docker.advice
     );
 
+    // An ad-hoc shell pipeline that invokes `docker run` without declaring
+    // `requires = ["docker"]` also runs inside dockerd, so it must not receive
+    // over-reservation warnings or shrink advice.
+    let mut ad_hoc_docker = oversized.clone();
+    ad_hoc_docker.recipe = bella_core::job::AD_HOC_RECIPE.into();
+    ad_hoc_docker.steps[0].command = bella_core::job::CommandSpec::Argv {
+        argv: vec![
+            "sh".into(),
+            "-ec".into(),
+            "tar -cf - . | docker run --rm -i --cpus=4 --memory=4g node:24-alpine npm test".into(),
+        ],
+    };
+    let ad_hoc_docker_job = harness
+        .submit(&developer, "app", ad_hoc_docker.clone())
+        .await;
+    assert!(
+        !ad_hoc_docker_job.auto_size,
+        "ad-hoc docker command should persist auto_size=false"
+    );
+    assert!(
+        !ad_hoc_docker_job
+            .optimization_hints
+            .iter()
+            .any(|h| matches!(
+                h.code,
+                OptimizationCode::OverreservedMemory | OptimizationCode::OverreservedCpu
+            )),
+        "ad-hoc docker submission should not warn: {:?}",
+        ad_hoc_docker_job.optimization_hints
+    );
+    let plan_ad_hoc_docker: PlanResponse = developer
+        .post(
+            "/plan",
+            &PlanRequest {
+                project: "app".into(),
+                spec: ad_hoc_docker,
+                origin_platform: Platform {
+                    os: Os::Macos,
+                    arch: Arch::Aarch64,
+                },
+            },
+        )
+        .await;
+    assert!(
+        !plan_ad_hoc_docker.advice.iter().any(|line| {
+            line.contains("Over-reserved memory") || line.contains("Under-utilized CPU")
+        }),
+        "ad-hoc docker plan should not emit shrink advice: {:?}",
+        plan_ad_hoc_docker.advice
+    );
+
     // Run 4: opting out with `auto_size = false` suppresses downward
     // over-reservation hints even when recent warm runs used much less memory/CPU.
     let mut fixed_headroom = oversized;
