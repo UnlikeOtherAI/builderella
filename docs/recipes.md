@@ -259,6 +259,10 @@ caches = [
 run = "powershell -File tools/build.ps1"
 ```
 
+A job shows a warm cache when it reuses at least one workspace cache. Its
+optimization advice names any workspace caches that started empty, including
+when the same attempt reused other caches.
+
 ### How it is scheduled
 
 | Key | Type | Default | Meaning |
