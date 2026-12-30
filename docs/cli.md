@@ -309,6 +309,8 @@ could not, without capturing or uploading anything.
 | `bella explain <id>` | Why a job is waiting, per machine, with suggestions. |
 | `bella env list`, `env show <id>`, `env renew <id>`, `env finish <id>` | Environments kept alive after a job. |
 
+`bella logs <id> --errors` can read the reported failure while cleanup is in progress or quarantined.
+
 When `bella submit`, `submit-build` or `mcp` runs in a T3 Code thread
 (`T3CODE_THREAD_ID` is set), the job records that thread as its session. Later
 results can then say whether another thread already hit the same errors, and the

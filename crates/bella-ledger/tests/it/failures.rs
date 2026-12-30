@@ -1,12 +1,12 @@
 //! What is kept about failed jobs, and how later failures are compared
 //! with them.
 
-use crate::common::{Fixture, base64, fixture, lost, spec, vector};
+use crate::common::{Fixture, base64, exited, fixture, lost, proof, spec, vector};
 use bella_core::api::{JobView, SubmitJobRequest, WarningCode};
 use bella_core::ids::{JobId, MachineId};
-use bella_core::job::{AD_HOC_RECIPE, CommandSpec, JobSpec, Outcome};
-use bella_core::protocol::{AttemptRef, LogChunk, LogStream};
-use bella_ledger::LedgerError;
+use bella_core::job::{AD_HOC_RECIPE, CommandSpec, JobPhase, JobSpec, Outcome};
+use bella_core::protocol::{AttemptEvent, AttemptRef, LogChunk, LogStream, ReleaseProof};
+use bella_ledger::{LedgerError, ReleaseOutcome};
 
 fn failed(step: &str) -> Outcome {
     Outcome::Failed {
@@ -200,6 +200,43 @@ fn only_failures_of_the_work_itself_are_searched() {
     );
     f.ledger.index_failure(&second).unwrap();
     assert_eq!(f.ledger.unindexed_failures(10).unwrap(), [first]);
+}
+
+#[test]
+fn a_failed_job_exposes_error_lines_before_cleanup_is_verified() {
+    let f = fixture();
+    let machine = f.machine("builder");
+    let job = run(&f, "s1").submit();
+    let attempt = f.start(&job, &machine);
+    print(
+        &f,
+        &attempt,
+        "test",
+        LogStream::Stderr,
+        "error: build failed\n",
+    );
+    f.events(
+        &attempt,
+        1,
+        vec![AttemptEvent::Preparing, exited(failed("test"))],
+    );
+    assert_eq!(view(&f, &job).phase, JobPhase::Cleaning);
+    let evidence = f.ledger.failure_evidence(&job).unwrap();
+    assert_eq!(evidence.step, "test");
+    assert_eq!(evidence.numbered(), ["1: error: build failed"]);
+
+    let unverified = ReleaseProof {
+        workspace_removed: false,
+        ..proof()
+    };
+    assert_eq!(
+        f.ledger.record_release(&attempt, &unverified).unwrap(),
+        ReleaseOutcome::Quarantined
+    );
+    assert_eq!(view(&f, &job).phase, JobPhase::Quarantined);
+    assert_eq!(f.ledger.failure_evidence(&job).unwrap(), evidence);
+    assert!(!f.ledger.index_failure(&job).unwrap());
+    assert_eq!(f.held(&machine), vector(1000, 1));
 }
 
 #[test]
