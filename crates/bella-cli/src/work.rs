@@ -462,10 +462,37 @@ fn maybe_gc_capture_cache(cache_root: &Path, store: &bella_store::FsStore) {
         return;
     }
     let _ = std::fs::write(&stamp, b"");
-    let _ = store.gc(
-        &|_| false,
-        std::time::Duration::from_secs(14 * 24 * 60 * 60),
-    );
+    let _ = store.gc(&|_| false, CAPTURE_CACHE_GRACE);
+    prune_stat_indexes(&cache_root.join("stat-indexes"));
+}
+
+const CAPTURE_CACHE_GRACE: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 60 * 60);
+
+fn capture_stat_index(cache_root: &Path, root: &RootSpec) -> PathBuf {
+    // Each index maps absolute source paths. Other checkouts can still share
+    // the captured objects without loading each other's file metadata.
+    let key = Digest::of_bytes(root.path.as_os_str().as_encoded_bytes());
+    cache_root.join("stat-indexes").join(key.as_str())
+}
+
+fn prune_stat_indexes(index_dir: &Path) {
+    let Ok(indexes) = std::fs::read_dir(index_dir) else {
+        return;
+    };
+    for index in indexes.flatten() {
+        if index.file_type().is_ok_and(|kind| kind.is_file())
+            && index
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| {
+                    modified
+                        .elapsed()
+                        .is_ok_and(|age| age >= CAPTURE_CACHE_GRACE)
+                })
+        {
+            let _ = std::fs::remove_file(index.path());
+        }
+    }
 }
 
 fn capture(prepared: &Prepared) -> Result<PinnedCapture, WorkError> {
@@ -479,13 +506,16 @@ fn capture(prepared: &Prepared) -> Result<PinnedCapture, WorkError> {
         && let Ok(local) =
             bella_store::FsStore::open_with(cache_root.join("objects"), options.clone())
     {
-        let stat_path = cache_root.join("stat-cache-v1.tsv");
+        let stat_path = prepared
+            .roots
+            .first()
+            .map(|root| capture_stat_index(&cache_root, root));
         let captured = bella_capture::capture_with_stat_cache(
             &prepared.roots,
             &prepared.capture_policy,
             &local,
             None,
-            Some(&stat_path),
+            stat_path.as_deref(),
         )
         .map_err(|error| WorkError::Local(format!("capture failed: {error}")))?;
         maybe_gc_capture_cache(&cache_root, &local);
@@ -1131,6 +1161,46 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 mod component_tests {
     use super::*;
     use bella_core::snapshot::{Consistency, Manifest, RootManifest, SnapshotMeta};
+
+    #[test]
+    fn capture_indexes_are_scoped_to_the_checkout() {
+        let cache = tempfile::tempdir().unwrap();
+        let project = cache.path().join("project");
+        let first = capture_stat_index(cache.path(), &RootSpec::single(&project));
+        let same = capture_stat_index(cache.path(), &RootSpec::single(&project));
+        let other = capture_stat_index(
+            cache.path(),
+            &RootSpec::single(cache.path().join("another-checkout")),
+        );
+        assert_eq!(first, same);
+        assert_ne!(first, other);
+        assert_eq!(
+            first.parent(),
+            Some(cache.path().join("stat-indexes").as_path())
+        );
+    }
+
+    #[test]
+    fn only_expired_stat_index_files_are_pruned() {
+        use std::time::{Duration, SystemTime};
+
+        let indexes = tempfile::tempdir().unwrap();
+        let old = indexes.path().join("old");
+        let recent = indexes.path().join("recent");
+        let directory = indexes.path().join("directory");
+        let file = std::fs::File::create(&old).unwrap();
+        file.set_modified(SystemTime::now() - CAPTURE_CACHE_GRACE - Duration::from_secs(1))
+            .unwrap();
+        drop(file);
+        std::fs::File::create(&recent).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+
+        prune_stat_indexes(indexes.path());
+
+        assert!(!old.exists());
+        assert!(recent.is_file());
+        assert!(directory.is_dir());
+    }
 
     #[test]
     fn a27_component_metadata_describes_only_the_materialized_tree() {

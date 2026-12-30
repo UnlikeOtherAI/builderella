@@ -53,6 +53,10 @@ bella submit test --wait --follow
 included, uploads what the controller does not have yet, and creates the
 job. With `--wait` it waits for the result and exits with its status.
 
+Local captures share stored file objects across checkouts. Each checkout
+has its own file metadata index, which rebuilds on its first capture after
+upgrading from versions with one shared index.
+
 ## Global flags
 
 | Flag | Meaning |
