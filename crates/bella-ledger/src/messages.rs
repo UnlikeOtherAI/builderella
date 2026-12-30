@@ -5,7 +5,8 @@ use crate::db::{
     Ctx, all_rows, count, enumeration, exec, id, json, ms, opt_text, opt_time, text, time, to_json,
     uint,
 };
-use crate::failures::{self, Work};
+use crate::failures;
+use crate::work::Work;
 use crate::{Ledger, Result, jobs};
 use bella_core::api::{Audience, JobView, MessageRule, Notice};
 use bella_core::ids::JobId;
@@ -96,7 +97,7 @@ fn machine_suspect(c: &Ctx<'_>, job: &JobView) -> Result<Option<Draft>> {
 }
 
 fn never_passed(c: &Ctx<'_>, job: &JobView, work: &Work) -> Result<Option<Draft>> {
-    if work.steps.is_some() {
+    if work.command_key().is_some() {
         return Ok(None);
     }
     let failures = count(

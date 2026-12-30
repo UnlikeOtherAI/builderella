@@ -53,6 +53,7 @@ automatic worker updates are out of scope and listed in §9.
 | Crate | Role |
 | --- | --- |
 | `bella-core` | Domain types, state machines, protocol and REST DTOs. No I/O. |
+| `bella-command` | Literal executable recognition for command specifications and resolved worker invocations. No I/O or dependencies. |
 | `bella-store` | Filesystem content-addressed store. |
 | `bella-capture` | Working tree → manifest + objects. |
 | `bella-materialize` | Manifest + objects → fresh directory. |
@@ -351,6 +352,33 @@ that lack one, `notes_to_compare` the later passes of the same work, and
 keeps the failed source's manifest, not its files, for that (three days). No
 job view contains a note.
 
+**Work identity.** A `WorkIdentity` pairs the project id with a recipe name
+or, for ad-hoc jobs, the digest of the complete frozen step list. The
+empty recipe and `(ad-hoc)` use the same encoding. Missing command keys
+cannot identify related runs. The ledger stores this key, daemon coverage
+and environment status at submission. Migration 18 derives the new fields
+once per distinct stored specification. Queue and report reads need no
+specification decompression.
+
+Profiles use that identity across submitters. Supersession also requires
+the same T3 thread, falling back to the session and then the principal.
+The reference is the newest eligible submission in ledger order. In a
+sequence of snapshots A, B, A, only B is older work to review. Repeated
+queued submissions of one named recipe can also form a backlog. A finding
+never changes a job or releases its reservation.
+
+**Attempt health.** A heartbeat for the held generation confirms contact
+with that attempt. The first contact has 30 seconds from start commitment.
+Preparation needs no process sample. A running step can precede a successful
+spawn. Only the worker's `Started` event opens the execution window and
+starts a separate 30-second grace period for the first sample.
+
+The ledger uses its clock for contact, observation start and silence. It
+translates sample age using the worker's send and sample timestamps.
+Repeating a sample can confirm contact but cannot refresh measurement age.
+Exit seals the final counters. Collection and cleanup require contact only,
+and quarantine independently reports unverified cleanup.
+
 `with_transaction` and component-scoped migrations
 (`apply_component_migrations`) let `bella-cloud` keep its tables in the
 same database.
@@ -430,6 +458,15 @@ input.
 * Work that used more memory than it declares in one of its last five runs is
   reserved that much and a tenth more, within what every machine that could
   take it has, so that no machine drops out.
+* **Observations.** Service forecasts use offer to release. Sizing uses
+  execution time, measured by the worker or, for older workers, from the
+  worker's start and exit timestamps. A reduction needs a released success
+  with at least ten seconds of execution, process-tree coverage and a
+  nonzero measurement for that resource. Individual advice uses the smaller
+  of the declared and granted amounts. Automatic reductions require four
+  comparable samples and apply only to first attempts. Histories with
+  widely separated peaks or only warm cache runs cannot justify a cut.
+  Memory exhaustion and CPU timeouts block the corresponding reductions.
 * History (`QueuedJob::history`, from the ledger's profile of the same
   recipe, or of the same command for an ad-hoc job): a machine where the
   last run of the work hit the time limit is the second choice. After two
@@ -623,6 +660,15 @@ One process per physical machine.
   reports; verdicts are applied before anything else.
 * Protection loop every second: sample, compute the budget, apply actions.
   It runs whether or not the controller is reachable.
+* The worker reports the caches it actually mounted, including mixed
+  warm and cold slots. A mount alone never certifies a CPU or memory
+  sample. The first successful spawn starts the execution interval, which
+  ends before artifact collection and cleanup. `UsageSummary.coverage` and
+  `execution_ms` are optional on the wire. A worker that reattaches without
+  complete counters reports `unavailable`. A known daemon client reports
+  `external_daemon` because the scope measures only the client. When a memory
+  limit ends a step, `exhausted_memory_limit_bytes` records the known limit
+  independently of the human-readable failure message.
 * Offer: check epoch and policy revision, `bella_protect::admit`, journal
   the hold, reply. Start: `journal.authorize_start`; only `Fresh` launches.
 * Runner per attempt: fresh workspace, scope created and journaled before
@@ -715,6 +761,17 @@ manager. `ShutdownSignal` is the stop request, and on Windows
 * A model that cannot be asked is left alone for a while and nothing is
   recorded. Only an answer that is refused twice, or two timeouts, counts as
   unanswered.
+
+### 6.21 bella-command
+
+This standalone library recognizes literal command positions in argv and
+inline scripts, including common launchers and shell command arguments.
+It never runs commands, expands variables or reads files. The domain
+contract in `bella-core` combines declared capabilities and literal clients
+with the worker's observation. A declared daemon or incomplete observation
+cannot be promoted to full coverage. Recipes that hide daemon calls in
+scripts or construct command names dynamically should declare the client
+capability explicitly.
 
 ## 7. Timing defaults
 

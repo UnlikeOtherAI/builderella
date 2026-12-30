@@ -201,9 +201,6 @@ fn live_digests_cover_unfinished_snapshots_and_retained_artifacts() {
 
 #[test]
 fn maintenance_prunes_expired_artifacts_and_clears_result_cache_key() {
-    use bella_ledger::RetentionPolicy;
-    use std::time::Duration;
-
     let f = fixture();
     let machine = f.machine("builder");
     let job = f.submit("app");
@@ -270,11 +267,6 @@ fn rejected_offer_exposes_release_reason_and_rejection_detail() {
 
 #[test]
 fn maintenance_prunes_old_finished_artifacts_while_preserving_active_and_consumed_ones() {
-    use bella_core::api::BuildClaim;
-    use bella_core::job::ArtifactInput;
-    use bella_ledger::RetentionPolicy;
-    use std::time::Duration;
-
     let f = fixture();
     let machine = f.machine("builder");
 

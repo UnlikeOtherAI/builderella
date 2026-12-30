@@ -943,3 +943,68 @@ fn output_resets_no_output_timeout() {
     );
     h.assert_no_workspaces();
 }
+
+#[test]
+fn a_mounted_cache_is_observed_in_heartbeats_and_final_usage() {
+    use bella_core::job::CacheMount;
+    use bella_core::measurement::MeasurementCoverage;
+    let mut h = Harness::with(Options {
+        manual_clock: true,
+        ..Options::default()
+    });
+    h.start_connected();
+    for warm in [false, true] {
+        let started = h.outside(if warm { "warm.started" } else { "cold.started" });
+        let finish = h.outside(if warm { "warm.finish" } else { "cold.finish" });
+        let mut spec = spec(vec![
+            helper("populate", "write|target/out|100|0"),
+            helper("wait", &format!("gate|{started}|{finish}|waiting|done")).needs(&["populate"]),
+        ]);
+        spec.caches.push(CacheMount {
+            name: "target".into(),
+            path: "target".into(),
+            scope: Default::default(),
+            mode: Default::default(),
+            env: None,
+        });
+        let offer = h.launch(spec);
+        let id = &offer.attempt.attempt_id;
+        let heartbeat = h.ctl.wait_heartbeat("execution sample and mount", |beat| {
+            beat.attempts.iter().any(|report| {
+                report.attempt == offer.attempt
+                    && report.usage_sampled_at.is_some()
+                    && std::path::Path::new(&started).exists()
+            })
+        });
+        let live = heartbeat
+            .attempts
+            .iter()
+            .find(|r| r.attempt == offer.attempt)
+            .unwrap()
+            .usage
+            .as_ref()
+            .unwrap();
+        assert_eq!(live.coverage, Some(MeasurementCoverage::ProcessTree));
+        assert_eq!(live.execution_ms, None);
+        assert_eq!(live.warm_caches == ["target"], warm);
+        assert_eq!(live.cold_caches == ["target"], !warm);
+        h.manual.as_ref().unwrap().advance(Duration::from_secs(12));
+        std::fs::write(finish, b"go").unwrap();
+        h.ctl.wait_released(id);
+        let events = h.ctl.events_of(id);
+        let final_usage = events
+            .iter()
+            .find_map(|event| match event {
+                AttemptEvent::Exited {
+                    outcome: Outcome::Succeeded,
+                    usage,
+                } => Some(usage),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(final_usage.coverage, Some(MeasurementCoverage::ProcessTree));
+        assert_eq!(final_usage.execution_ms, Some(12_000));
+        assert_eq!(final_usage.warm_caches, live.warm_caches);
+        assert_eq!(final_usage.cold_caches, live.cold_caches);
+    }
+}

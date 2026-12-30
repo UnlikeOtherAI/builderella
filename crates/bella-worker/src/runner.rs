@@ -18,9 +18,10 @@ use bella_contain::{Child, ExitInfo, LimitHits, Limits, Membership, ProcessSpec}
 use bella_core::ids::Digest;
 use bella_core::job::{CleanupState, CommandSpec, Outcome, ReadinessProbe, StepKind, StepSpec};
 use bella_core::machine::MachinePolicy;
+use bella_core::measurement::MeasurementCoverage;
 use bella_core::protocol::{
     ArtifactKind, AttemptEvent, AttemptRef, Endpoint, LocalAttemptState, LogStream, Offer,
-    ReleaseProof, StepState, UsageSummary,
+    ReleaseProof, ScopeIdentity, StepState, UsageSummary,
 };
 use bella_core::snapshot::Manifest;
 use bella_core::store::{ObjectStore, StoreError};
@@ -148,6 +149,7 @@ pub(crate) fn resume(core: &Arc<Core>, record: AttemptRecord, resume_state: Atte
     handle.resumable.store(true, Ordering::SeqCst);
     if resume_state.started {
         handle.mark_started(UnixMillis(resume_state.started_at_ms));
+        handle.observations().resumed();
     }
     *handle
         .scope
@@ -163,7 +165,7 @@ pub(crate) fn resume(core: &Arc<Core>, record: AttemptRecord, resume_state: Atte
     } else {
         resume_state.cache_env.clone()
     };
-    handle.set_cache_state(
+    handle.observations().mounted(
         restored_caches.warm,
         restored_caches.cold,
         restored_caches.mounted_paths,
@@ -1254,6 +1256,22 @@ impl<'a> Run<'a> {
                 outcome
             });
         }
+        self.mount_caches();
+        // Start workspace disk monitoring after materialization and cache
+        // mounting so it never competes with NTFS/AV during tree creation
+        // (materialization already enforces `max_total_bytes` upfront) and
+        // always observes mounted cache exclusions.
+        self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
+        self.save_resume_state();
+        if self.stopped() {
+            return Err(stop_outcome(self.handle));
+        }
+        Ok(())
+    }
+
+    /// Fresh and restarted preparation publish the same leases, cache
+    /// environment and scratch-disk exclusions before the first step.
+    fn mount_caches(&mut self) {
         self.materialized = true;
         if !self.offer.spec.caches.is_empty() {
             let cache_started = Instant::now();
@@ -1280,19 +1298,12 @@ impl<'a> Run<'a> {
                 );
             }
             self.cache_env = acquired.env_vars;
-            self.handle
-                .set_cache_state(acquired.warm, acquired.cold, acquired.mounted_paths);
+            self.handle.observations().mounted(
+                acquired.warm,
+                acquired.cold,
+                acquired.mounted_paths,
+            );
         }
-        // Start workspace disk monitoring after materialization and cache
-        // mounting so it never competes with NTFS/AV during tree creation
-        // (materialization already enforces `max_total_bytes` upfront) and
-        // always observes mounted cache exclusions.
-        self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
-        self.save_resume_state();
-        if self.stopped() {
-            return Err(stop_outcome(self.handle));
-        }
-        Ok(())
     }
 
     /// Reject specifications this runner cannot execute as written.
@@ -1516,18 +1527,7 @@ impl<'a> Run<'a> {
             let spawned = scope.spawn(&spec).map_err(|error| error.to_string())?;
             break (spawned, scope.identity());
         };
-        let id = self.id().clone();
-        let _ = self.journal(|tx| tx.set_scope(&id, &identity));
-        if !self.started {
-            self.started = true;
-            self.save_resume_state();
-            let _ = self.core.emit(
-                &self.attempt,
-                AttemptEvent::Started {
-                    scope: identity.clone(),
-                },
-            );
-        }
+        self.spawned(identity, &spec.argv);
         let logs = if capture { self.logs.clone() } else { None };
         let watcher = |found: &(&str, &Arc<AtomicBool>)| LogWatch::new(found.0, found.1.clone());
         self.pumps.push(Pump::spawn(
@@ -1545,6 +1545,30 @@ impl<'a> Run<'a> {
             watch.as_ref().map(watcher),
         ));
         Ok(StepProcess::Direct(spawned.child))
+    }
+
+    fn spawned(&mut self, identity: ScopeIdentity, argv: &[String]) {
+        let id = self.id().clone();
+        let _ = self.journal(|tx| tx.set_scope(&id, &identity));
+        if self.handle.state() != LocalAttemptState::Running {
+            return;
+        }
+        // Resolve each actual invocation once. Seed the first one with the
+        // declared policy, then keep the least complete coverage across steps.
+        let mut coverage = MeasurementCoverage::for_argv(argv);
+        if !self.started {
+            coverage = coverage.with_observation(Some(self.offer.spec.measurement_coverage()));
+        }
+        self.handle
+            .observations()
+            .spawned(self.core.clock.now(), coverage);
+        if !self.started {
+            self.started = true;
+            self.save_resume_state();
+            let _ = self
+                .core
+                .emit(&self.attempt, AttemptEvent::Started { scope: identity });
+        }
     }
 
     fn spawn_shimmed(
@@ -1629,18 +1653,7 @@ impl<'a> Run<'a> {
                 .map_err(|error| error.to_string())?;
             break (child, scope.identity());
         };
-        let id = self.id().clone();
-        let _ = self.journal(|tx| tx.set_scope(&id, &identity));
-        if !self.started {
-            self.started = true;
-            self.save_resume_state();
-            let _ = self.core.emit(
-                &self.attempt,
-                AttemptEvent::Started {
-                    scope: identity.clone(),
-                },
-            );
-        }
+        self.spawned(identity, &shim_spec.argv);
 
         let meta = StepShimMeta {
             step: step.name.clone(),
@@ -2783,34 +2796,7 @@ impl<'a> Run<'a> {
                 outcome
             });
         }
-        self.materialized = true;
-        if !self.offer.spec.caches.is_empty() {
-            let cache_started = Instant::now();
-            let acquired = self.core.workspace_caches.acquire(
-                self.id(),
-                &self.offer.project_id,
-                &self.offer.spec.recipe,
-                &self.src,
-                &self.offer.spec.caches,
-            );
-            let cache_elapsed = cache_started.elapsed();
-            for note in &acquired.notes {
-                self.note(SYSTEM_STEP, note);
-            }
-            if !acquired.warm.is_empty() || !acquired.cold.is_empty() {
-                self.note(
-                    SYSTEM_STEP,
-                    &format!(
-                        "workspace caches: warm=[{}], cold=[{}] ({:.2}s)",
-                        acquired.warm.join(", "),
-                        acquired.cold.join(", "),
-                        cache_elapsed.as_secs_f64()
-                    ),
-                );
-            }
-            self.handle
-                .set_cache_state(acquired.warm, acquired.cold, acquired.mounted_paths);
-        }
+        self.mount_caches();
         if self.monitor.is_none() {
             self.monitor = spawn_monitor(self.core, self.handle, &self.workspace);
         }
@@ -2822,6 +2808,7 @@ impl<'a> Run<'a> {
     }
 
     fn finish_after_steps(&mut self) -> Outcome {
+        self.handle.observations().end(self.core.clock.now());
         // The outcome is decided by what the steps did, or by what stopped
         // them. Nothing after this point changes it.
         let outcome = match self.handle.stop_reason() {
@@ -2842,22 +2829,28 @@ impl<'a> Run<'a> {
             .scope
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut hits = None;
-        if let Some(scope) = guard.as_ref() {
-            if let Ok(usage) = scope.usage() {
-                self.handle.record_usage(usage, self.core.clock.now());
-            }
-            hits = scope.limit_hits().ok().flatten();
+        let measured = guard.as_ref().and_then(|scope| scope.usage().ok());
+        let hits = guard
+            .as_ref()
+            .and_then(|scope| scope.limit_hits().ok().flatten());
+        let complete = measured.is_some();
+        if let Some(usage) = measured {
+            self.handle.record_usage(usage, self.core.clock.now());
         }
         drop(guard);
-        (self.handle.usage(), hits)
+        let mut usage = self.handle.usage();
+        if !complete {
+            usage.coverage =
+                Some(MeasurementCoverage::Unavailable.with_observation(usage.coverage));
+        }
+        (usage, hits)
     }
 
     /// Report the outcome, run the cleanup steps and release or quarantine
     /// the attempt.
     fn conclude(&mut self, mut outcome: Outcome) {
         self.handle.resumable.store(false, Ordering::SeqCst);
-        let (usage, hits) = self.measure();
+        let (mut usage, hits) = self.measure();
         if matches!(outcome, Outcome::Failed { .. })
             && let Some(hits) = hits
             && (hits.memory > 0 || hits.processes > 0)
@@ -2865,10 +2858,14 @@ impl<'a> Run<'a> {
             // A limit ended it, not the job's own logic.
             let detail = if hits.memory > 0 {
                 let reserved = self.offer.reservation.memory_bytes;
-                let limit = self.limits().memory_bytes.unwrap_or(reserved);
+                usage.exhausted_memory_limit_bytes = self.limits().memory_bytes;
+                let limit = usage.exhausted_memory_limit_bytes.map_or_else(
+                    || "with an unknown limit".to_string(),
+                    |bytes| format!("against a limit of {bytes} bytes"),
+                );
                 format!(
-                    "the attempt hit its memory limit {} time(s): peak {} bytes against a limit of {} bytes ({} bytes reserved)",
-                    hits.memory, usage.memory_peak_bytes, limit, reserved
+                    "the attempt hit its memory limit {} time(s): peak {} bytes {limit} ({reserved} bytes reserved)",
+                    hits.memory, usage.memory_peak_bytes
                 )
             } else {
                 format!(

@@ -312,6 +312,19 @@ could not, without capturing or uploading anything.
 
 `bella logs <id> --errors` can read the reported failure while cleanup is in progress or quarantined.
 
+`bella --json job <id>` shows an attempt's `observation_started_at` when the
+controller confirms a command started. New workers include `usage.coverage`
+and the final `usage.execution_ms`. Preparation, artifact collection and
+cleanup can take time without a running command. During those phases
+`bella reports` checks contact and cleanup without expecting live CPU or
+memory readings.
+
+When a newer snapshot of the same work is queued or running in your thread,
+`bella reports` identifies the older attempt and its machine. Check whether
+anyone still needs that result before cancelling it. `bella explain <id>`
+checks a pin against the same placement rules as `bella unpin` and leaves
+the queued job unchanged.
+
 When `bella submit`, `submit-build` or `mcp` runs in a T3 Code thread
 (`T3CODE_THREAD_ID` is set), the job records that thread as its session. Later
 results can then say whether another thread already hit the same errors, and the

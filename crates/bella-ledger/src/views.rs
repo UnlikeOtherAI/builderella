@@ -1,7 +1,7 @@
 //! Read models for the scheduler, the API and the dashboard.
 
 use crate::db::{Ctx, all_rows, count, id, json, text, uint32};
-use crate::{Ledger, QueuedWarningSummary, Result, environments, jobs, machines};
+use crate::{JobWarningSummary, Ledger, Result, environments, jobs, machines};
 use bella_core::UnixMillis;
 use bella_core::api::{FleetOverview, ProjectPolicy, ProjectShare, QueueEntry, QueueView};
 use bella_core::ids::ProjectId;
@@ -91,8 +91,8 @@ fn shares(c: &Ctx<'_>) -> Result<Vec<ProjectShare>> {
     Ok(shares)
 }
 
-fn queue(c: &Ctx<'_>) -> Result<QueueView> {
-    let waiting = jobs::queued_views(c)?;
+fn queue(c: &Ctx<'_>, summaries: Option<&mut Vec<JobWarningSummary>>) -> Result<QueueView> {
+    let waiting = jobs::queued_views(c, summaries)?;
     let mut entries = Vec::with_capacity(waiting.len());
     for (index, (queued_at, job)) in waiting.into_iter().enumerate() {
         entries.push(QueueEntry {
@@ -118,14 +118,16 @@ impl Ledger {
     /// that has queued or running work: its weight, job counts and the sum
     /// of its held reservations.
     pub fn queue_view(&self) -> Result<QueueView> {
-        self.read(queue)
+        self.read(|c| queue(c, None))
     }
 
     /// Read queue entries and their warning inputs from the same snapshot.
-    pub fn queue_view_with_warning_summaries(
-        &self,
-    ) -> Result<(QueueView, Vec<QueuedWarningSummary>)> {
-        self.read(|c| Ok((queue(c)?, jobs::queued_warning_summaries(c)?)))
+    pub fn queue_view_with_warning_summaries(&self) -> Result<(QueueView, Vec<JobWarningSummary>)> {
+        self.read(|c| {
+            let mut summaries = Vec::new();
+            let view = queue(c, Some(&mut summaries))?;
+            Ok((view, summaries))
+        })
     }
 
     /// Sum of the reservations a project's attempts currently hold.

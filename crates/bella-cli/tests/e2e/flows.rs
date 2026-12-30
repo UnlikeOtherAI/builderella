@@ -546,3 +546,84 @@ fn last_attempt(job: &Value) -> &Value {
         .and_then(|attempts| attempts.last())
         .expect("the job has an attempt")
 }
+
+/// Exercise the frozen recipe, real worker, wire protocol and CLI, including
+/// a queued daemon client that has no installed tool and will never execute.
+#[test]
+fn job_and_explain_distinguish_observed_mounts_from_a_delegated_command() {
+    let fleet = Fleet::start(Options::default());
+    let build = script("echo docker > derived/item", r"echo docker > derived\item");
+    let daemon = script("docker --version", "docker --version");
+    let repo = fleet.repo(
+        "observations",
+        &[(
+            "builderella.toml",
+            &recipe(
+                "observations",
+                &format!(
+                    r#"
+[recipes.cached]
+hosts = ["any"]
+cpu = 1
+memory = "256MiB"
+caches = [{{ name = "derived", path = "derived", scope = "project" }}]
+run = {build}
+
+[recipes.delegated]
+hosts = ["any"]
+requires = ["bella-test-uninstalled-tool"]
+run = {daemon}
+"#
+                ),
+            ),
+        )],
+    );
+
+    for (status, field) in [("cold_cache", "cold_caches"), ("warm_cache", "warm_caches")] {
+        let submitted = fleet
+            .bella_in(&repo, &["--json", "submit", "cached", "--wait"], None)
+            .ok()
+            .json();
+        let id = submitted["job"]["id"].as_str().unwrap();
+        let job = fleet.wait_for_phase(id, &["finished"]);
+        assert_eq!(job["cache_status"], status, "{job}");
+        let attempt = last_attempt(&job);
+        assert!(attempt["observation_started_at"].is_number(), "{attempt}");
+        assert_eq!(attempt["usage"]["coverage"], "process_tree", "{attempt}");
+        assert!(attempt["usage"]["execution_ms"].is_number(), "{attempt}");
+        assert_eq!(attempt["usage"][field][0], "derived", "{attempt}");
+        assert_ne!(job["delegates_to_daemon"], true);
+        assert!(
+            !job["optimization_hints"]
+                .to_string()
+                .contains("uncached_build")
+        );
+    }
+
+    let delegated = fleet
+        .bella_in(
+            &repo,
+            &["--json", "submit", "delegated", "--machine", "worker-0"],
+            None,
+        )
+        .ok()
+        .json();
+    let id = delegated["job"]["id"].as_str().unwrap();
+    let job = fleet.job(id);
+    assert_eq!(job["delegates_to_daemon"], true, "{job}");
+    assert_eq!(job["auto_size"], false);
+    let hints = job["optimization_hints"].to_string();
+    assert!(
+        hints.contains("single_host_pin") && !hints.contains("uncached_build"),
+        "{hints}"
+    );
+    let explanation = fleet.bella_json(&["explain", id]);
+    assert!(
+        explanation["suggestions"]
+            .to_string()
+            .contains("without another compatible worker"),
+        "{explanation}"
+    );
+    assert_eq!(fleet.job(id)["phase"], "queued");
+    fleet.bella(&["cancel", id]).ok();
+}

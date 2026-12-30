@@ -66,6 +66,7 @@ pub fn job_view(id: &JobId, phase: JobPhase) -> JobView {
         pinned_machine: None,
         auto_size: true,
         delegates_to_daemon: false,
+        is_environment: false,
         queue_reason: (phase == JobPhase::Queued).then(|| {
             QueueReason::new(
                 QueueReasonCode::WaitingForCapacity,
@@ -96,6 +97,7 @@ pub fn attempt_view(generation: u32, machine: &str, phase: JobPhase) -> AttemptV
         reserved: ResourceVector::new(2000, 4 * GIB, 0),
         usage: None,
         offered_at: UnixMillis(1_700_000_000_500),
+        observation_started_at: None,
         started_at: None,
         exited_at: None,
         released_at: None,

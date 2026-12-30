@@ -59,12 +59,14 @@ mod events;
 mod evidence;
 mod failures;
 mod handshake;
+mod health;
 mod identity;
 mod jobs;
 mod logs;
 mod machines;
 mod messages;
 pub mod notes;
+pub mod observation;
 mod phase;
 pub mod profile;
 mod projects;
@@ -74,8 +76,10 @@ mod records;
 mod reports;
 mod reservations;
 mod schema;
+mod telemetry;
 mod threads;
 mod views;
+pub mod work;
 
 pub use error::LedgerError;
 pub use jobs::JobEvaluationRow;
@@ -84,7 +88,7 @@ pub use records::*;
 pub use rusqlite;
 pub use threads::ThreadMail;
 
-use bella_core::ids::{FleetId, MachineId, ProjectId, SnapshotId};
+use bella_core::ids::{FleetId, MachineId, SnapshotId};
 use bella_core::job::JobSpec;
 use bella_core::machine::{Inventory, MachinePolicy};
 use bella_core::snapshot::SnapshotMeta;
@@ -181,7 +185,7 @@ pub struct Ledger {
     /// What earlier runs of the same work showed, until another one ends.
     profile_cache: Mutex<HashMap<profile::ProfileKey, profile::Remembered>>,
     /// Cached cross-origin utilization histories, invalidated by `finished_jobs_version`.
-    util_cache: Mutex<HashMap<(ProjectId, String), (u64, profile::UtilizationHistory)>>,
+    util_cache: Mutex<HashMap<work::WorkIdentity, (u64, profile::UtilizationHistory)>>,
     /// Bounded cache of immutable snapshot metadata by snapshot ID.
     snapshot_meta_cache: Mutex<HashMap<SnapshotId, Arc<SnapshotMeta>>>,
     clock: Arc<dyn Clock>,

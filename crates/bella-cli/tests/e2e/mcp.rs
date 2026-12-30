@@ -116,6 +116,15 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
         json!({"cacheable":false,"recipe":"needs-tool"}),
     );
     let next_id = next["job_id"].as_str().unwrap();
+    assert!(
+        next["optimization_hints"]
+            .as_array()
+            .is_some_and(|hints| hints
+                .iter()
+                .any(|hint| hint["code"] == "project_queue_backlog"
+                    && hint["related_jobs"][0] == blocked_id)),
+        "{next}"
+    );
     let premature = session.request(
         "tools/call",
         json!({"name":"cancel_job","arguments":{"job_id":blocked_id,"replacement_job_id":next_id}}),
@@ -168,6 +177,7 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
     );
     assert_eq!(reused["submission"], "reused_success", "{reused}");
     assert_eq!(reused["job_id"], id);
+    assert_eq!(reused["cache_status"], "result_hit", "{reused}");
     assert_eq!(reused["snapshot_id"], submitted["snapshot_id"]);
     assert_ne!(
         reused["source_snapshot_id"],

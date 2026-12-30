@@ -69,6 +69,7 @@ mod enroll;
 mod env;
 mod inventory;
 mod lock;
+mod observations;
 mod readiness;
 mod reclaim;
 mod runner;

@@ -293,6 +293,17 @@ fn is_zero(value: &u64) -> bool {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageSummary {
+    /// Scope of this observation. Older workers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<crate::measurement::MeasurementCoverage>,
+    /// Worker-observed time from the first spawn to the end of the steps,
+    /// excluding preparation, artifact collection and cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+    /// Effective memory limit when the worker confirmed an exhaustion.
+    /// Omitted if the platform cannot identify the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted_memory_limit_bytes: Option<u64>,
     pub cpu_time_ms: u64,
     pub memory_current_bytes: u64,
     pub memory_peak_bytes: u64,

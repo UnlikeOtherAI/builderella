@@ -228,6 +228,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bella-command"
+version = "0.1.0"
+
+[[package]]
 name = "bella-contain"
 version = "0.1.0"
 dependencies = [
@@ -274,6 +278,7 @@ dependencies = [
 name = "bella-core"
 version = "0.1.0"
 dependencies = [
+ "bella-command",
  "hex",
  "serde",
  "serde_json",

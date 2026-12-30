@@ -3,14 +3,16 @@
 //! memory right-sizing (with exhaustion/timeout floors so an OOM or timeout
 //! never shrinks a reservation), and the memory of work that is seen to use
 //! more than it reserves.
-use crate::db::{all_rows, id, ms, opt_json, text, to_json, uint};
-use crate::{Ledger, Result, jobs};
+pub mod sizing;
+
+use crate::db::{all_rows, id, ms, opt_json, to_json, uint};
+use crate::{Ledger, Result, observation::Observation, work::WorkIdentity};
 use bella_core::UnixMillis;
 use bella_core::defaults::MIB;
-use bella_core::job::{AD_HOC_RECIPE, JobSpec, Outcome};
+use bella_core::job::{JobSpec, Outcome};
 use bella_core::platform::Platform;
 use bella_core::protocol::UsageSummary;
-use bella_core::{Digest, MachineId, ProjectId};
+use bella_core::{MachineId, ProjectId};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
@@ -25,33 +27,8 @@ const RIGHTSIZE_MIN_SAMPLES: usize = 4;
 const GROWTH_SAMPLES: usize = 5;
 /// Use beyond the reservation that is not worth reserving.
 const GROWTH_TOLERANCE_BYTES: u64 = 128 * MIB;
-/// Minimum right-sized memory reservation (512 MiB).
-const RIGHTSIZE_MIN_BYTES: u64 = 512 * MIB;
-/// Rounding quantum for right-sized memory reservations (256 MiB).
-const RIGHTSIZE_QUANTUM_BYTES: u64 = 256 * MIB;
-/// Minimum right-sized CPU reservation (1.0 CPU).
-const RIGHTSIZE_MIN_CPU_MILLI: u64 = 1000;
-/// Rounding quantum for right-sized CPU reservations (0.5 CPU).
-const RIGHTSIZE_QUANTUM_CPU_MILLI: u64 = 500;
-/// Minimum run wall-clock duration (10 seconds) for CPU averaging to count
-/// toward CPU right-sizing (very short jobs can have noisy CPU samples).
-const CPU_RIGHTSIZE_MIN_WALL_MS: u64 = 10_000;
-
 /// A timeout older than this no longer counts against a machine.
 const TIMEOUT_MEMORY: Duration = Duration::from_secs(3 * 24 * 60 * 60);
-
-/// Stable signature of an ad-hoc job's commands (step names, kinds, commands,
-/// and working directories), ignoring volatile priority/placement/timeout/env
-/// tweaks so repeated ad-hoc runs share historical speed and sizing profiles.
-pub fn ad_hoc_command_signature(spec: &JobSpec) -> Digest {
-    let items: Vec<_> = spec
-        .steps
-        .iter()
-        .map(|s| (&s.name, s.kind, &s.command, &s.cwd))
-        .collect();
-    let bytes = serde_json::to_vec(&items).unwrap_or_default();
-    Digest::of_bytes(&bytes)
-}
 
 /// How long a profile is used while no further run ends. The age of a
 /// timeout and a machine's inventory count too, and change without a run.
@@ -59,18 +36,31 @@ const REMEMBERED_FOR: Duration = Duration::from_secs(5 * 60);
 /// Profiles that are kept at once.
 const REMEMBERED: usize = 512;
 
-/// Typed cache key for [`Ledger::execution_profile`] — avoids per-call JSON
-/// serialization and SHA-256 hashing.
+/// The dispatch pass and the ledger cache must agree on which inputs affect
+/// a decision. Only the work identity is used to find comparable runs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ProfileKey {
-    project: ProjectId,
-    recipe: String,
-    commands: Option<Digest>,
+pub struct ProfileKey {
+    work: WorkIdentity,
     origin: Platform,
     memory_bytes: u64,
     cpu_milli: u64,
     timeout_secs: u64,
     has_caches: bool,
+    allow_reduction: bool,
+}
+
+impl ProfileKey {
+    pub fn new(project: &ProjectId, spec: &JobSpec, origin: Platform) -> Result<Self> {
+        Ok(Self {
+            work: WorkIdentity::of(project, spec)?,
+            origin,
+            memory_bytes: spec.envelope.peak.memory_bytes,
+            cpu_milli: spec.envelope.peak.cpu_milli,
+            timeout_secs: spec.timeout_secs,
+            has_caches: !spec.caches.is_empty(),
+            allow_reduction: spec.environment.is_none() && spec.sizes_automatically(),
+        })
+    }
 }
 
 /// A [`Profile`] and the ledger version it was computed at.
@@ -107,8 +97,12 @@ pub struct Profile {
 /// runs used much less CPU or memory than requested.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UtilizationHistory {
-    /// Comparable released successful runs with nonzero duration.
+    /// Successful observations that meet the execution and coverage policy.
     pub completed_runs: usize,
+    /// Comparable runs observed without a result cache or workspace mount.
+    pub uncached_runs: usize,
+    /// Even a failed attempt can prove a reservation was too small.
+    pub recent_peak_bytes: u64,
     /// Number of clean runs with a measured nonzero memory peak.
     pub memory_samples: usize,
     /// Peak memory of the most recent measured run, in bytes.
@@ -119,7 +113,7 @@ pub struct UtilizationHistory {
     pub high_memory_peak_bytes: u64,
     /// Highest memory limit exhausted across recent runs (`0` if none).
     pub exhausted_memory_limit_bytes: u64,
-    /// Number of clean runs (>= 10 s wall time) with measured nonzero CPU time.
+    /// Number of eligible executions with measured nonzero CPU time.
     pub cpu_samples: usize,
     /// Average CPU use (milli-CPUs) of the most recent measured run.
     pub last_avg_cpu_milli: Option<u64>,
@@ -129,19 +123,50 @@ pub struct UtilizationHistory {
     pub high_avg_cpu_milli: u64,
     /// True when any recent comparable run timed out (suppresses CPU shrink advice).
     pub any_timed_out: bool,
+    /// A limit hit or eviction is evidence even without a parsable byte limit.
+    pub any_exhaustion: bool,
+    /// A warm cache on an earlier specification still matters if the
+    /// current recipe has since dropped its cache declaration.
+    pub observed_mount: bool,
+    pub cold_memory_sample: bool,
+    pub cold_cpu_sample: bool,
 }
 
-#[derive(Clone)]
-struct UtilizationSample {
-    exec_ms: u64,
-    outcome: Outcome,
-    usage: Option<UsageSummary>,
+fn representative(median: u64, high: u64) -> bool {
+    median > 0 && u128::from(high) < u128::from(median) * 2
 }
 
-fn memory_limit_hit(outcome: &Outcome) -> Option<u64> {
-    if let Outcome::ResourceExhausted { detail } = outcome
-        && detail.starts_with("the attempt hit its memory limit ")
+impl UtilizationHistory {
+    /// Both recommendations and automatic reductions must protect cold builds
+    /// and bimodal work. A declared mount without a report is not a cold build.
+    pub fn can_reduce_memory(&self, has_caches: bool) -> bool {
+        !self.any_exhaustion
+            && self.high_memory_peak_bytes >= self.recent_peak_bytes
+            && self.exhausted_memory_limit_bytes == 0
+            && (!(has_caches || self.observed_mount) || self.cold_memory_sample)
+            && representative(self.median_memory_peak_bytes, self.high_memory_peak_bytes)
+    }
+
+    pub fn can_reduce_cpu(&self, has_caches: bool) -> bool {
+        !self.any_timed_out
+            && (!(has_caches || self.observed_mount) || self.cold_cpu_sample)
+            && representative(self.median_avg_cpu_milli, self.high_avg_cpu_milli)
+    }
+}
+
+fn memory_limit_hit(sample: &Sample) -> Option<u64> {
+    let Outcome::ResourceExhausted { detail } = &sample.outcome else {
+        return None;
+    };
+    if let Some(limit) = sample
+        .usage
+        .as_ref()
+        .and_then(|u| u.exhausted_memory_limit_bytes)
     {
+        return Some(limit);
+    }
+    // Compatibility with releases before the typed limit was reported.
+    if detail.starts_with("the attempt hit its memory limit ") {
         return detail
             .split_once("against a limit of ")
             .and_then(|(_, s)| s.split_once(" bytes"))
@@ -151,48 +176,56 @@ fn memory_limit_hit(outcome: &Outcome) -> Option<u64> {
 }
 
 /// Summarize newest-first comparable runs into [`UtilizationHistory`].
-fn summarize_utilization(samples: Vec<UtilizationSample>) -> UtilizationHistory {
-    let mut history = UtilizationHistory::default();
+fn summarize_utilization(samples: &[Sample]) -> UtilizationHistory {
+    let mut history = UtilizationHistory {
+        recent_peak_bytes: samples
+            .iter()
+            .filter_map(|s| s.usage.as_ref())
+            .map(|usage| usage.memory_peak_bytes)
+            .filter(|peak| *peak > 0)
+            .take(GROWTH_SAMPLES)
+            .max()
+            .unwrap_or(0),
+        ..Default::default()
+    };
     let mut peaks = Vec::new();
     let mut avg_cpus = Vec::new();
     for s in samples {
-        if matches!(s.outcome, Outcome::TimedOut { .. }) {
-            history.any_timed_out = true;
-        }
-        if let Some(limit) = memory_limit_hit(&s.outcome) {
+        history.any_timed_out |= matches!(s.outcome, Outcome::TimedOut { .. });
+        history.any_exhaustion |= matches!(s.outcome, Outcome::ResourceExhausted { .. });
+        if let Some(limit) = memory_limit_hit(s) {
             history.exhausted_memory_limit_bytes = history.exhausted_memory_limit_bytes.max(limit);
         }
-        if !s.outcome.is_success() || s.exec_ms == 0 {
-            continue;
-        }
-        history.completed_runs += 1;
-        let Some(u) = s.usage else {
+        let Some(run) = s.observation() else { continue };
+        let Some(observed) = run.utilization() else {
             continue;
         };
-        if u.memory_peak_bytes > 0 {
-            if history.last_memory_peak_bytes.is_none() {
-                history.last_memory_peak_bytes = Some(u.memory_peak_bytes);
-            }
-            peaks.push(u.memory_peak_bytes);
+        history.completed_runs += 1;
+        history.observed_mount |= run.has_mount();
+        if !s.managed_cache && run.uncached() {
+            history.uncached_runs += 1;
         }
-        if u.cpu_time_ms > 0 && s.exec_ms >= CPU_RIGHTSIZE_MIN_WALL_MS {
-            let avg_milli = u.cpu_time_ms.saturating_mul(1000).div_ceil(s.exec_ms);
-            if history.last_avg_cpu_milli.is_none() {
-                history.last_avg_cpu_milli = Some(avg_milli);
-            }
-            avg_cpus.push(avg_milli);
+        if observed.memory_peak_bytes > 0 {
+            history
+                .last_memory_peak_bytes
+                .get_or_insert(observed.memory_peak_bytes);
+            history.cold_memory_sample |= observed.cold_mount;
+            peaks.push(observed.memory_peak_bytes);
+        }
+        if observed.avg_cpu_milli > 0 {
+            history
+                .last_avg_cpu_milli
+                .get_or_insert(observed.avg_cpu_milli);
+            history.cold_cpu_sample |= observed.cold_mount;
+            avg_cpus.push(observed.avg_cpu_milli);
         }
     }
-    if !peaks.is_empty() {
-        history.memory_samples = peaks.len();
-        history.median_memory_peak_bytes = percentile(&mut peaks, 50);
-        history.high_memory_peak_bytes = percentile(&mut peaks, 100);
-    }
-    if !avg_cpus.is_empty() {
-        history.cpu_samples = avg_cpus.len();
-        history.median_avg_cpu_milli = percentile(&mut avg_cpus, 50);
-        history.high_avg_cpu_milli = percentile(&mut avg_cpus, 100);
-    }
+    history.memory_samples = peaks.len();
+    history.median_memory_peak_bytes = percentile(&mut peaks, 50);
+    history.high_memory_peak_bytes = peaks.last().copied().unwrap_or(0);
+    history.cpu_samples = avg_cpus.len();
+    history.median_avg_cpu_milli = percentile(&mut avg_cpus, 50);
+    history.high_avg_cpu_milli = avg_cpus.last().copied().unwrap_or(0);
     history
 }
 
@@ -200,7 +233,12 @@ fn summarize_utilization(samples: Vec<UtilizationSample>) -> UtilizationHistory 
 struct Sample {
     worker: MachineId,
     queue: u64,
+    /// Service time includes preparation and cleanup. Only for placement.
     duration: u64,
+    started: Option<UnixMillis>,
+    exited: Option<UnixMillis>,
+    daemon: bool,
+    managed_cache: bool,
     outcome: Outcome,
     usage: Option<UsageSummary>,
     current_inventory: bool,
@@ -209,18 +247,23 @@ struct Sample {
     comparable_timeout: bool,
 }
 
+impl Sample {
+    fn observation(&self) -> Option<Observation<'_>> {
+        Observation::completed(
+            self.started,
+            self.exited,
+            self.outcome.is_success(),
+            self.daemon,
+            self.usage.as_ref(),
+        )
+    }
+}
+
 fn percentile(data: &mut [u64], percent: usize) -> u64 {
     data.sort_unstable();
     data.get((data.len() * percent).div_ceil(100).saturating_sub(1))
         .copied()
         .unwrap_or(0)
-}
-
-fn round_up(value: u64, quantum: u64) -> u64 {
-    if quantum == 0 {
-        return value;
-    }
-    value.div_ceil(quantum).saturating_mul(quantum)
 }
 
 /// Where the work completes and where it runs out of time. `samples` are
@@ -253,41 +296,12 @@ fn summarize(
     has_caches: bool,
 ) -> Profile {
     let (timed_out_on, passed_on) = reliability(&samples);
-    // Evidence that a run needed more than it was given, whichever way the
-    // worker found out. Such work is never right-sized downwards.
-    let ran_out_of_memory = samples
-        .iter()
-        .any(|s| matches!(s.outcome, Outcome::ResourceExhausted { .. }));
-    // However such a run ended, it did use that much.
-    let used = samples
-        .iter()
-        .filter_map(|s| s.usage.as_ref())
-        .map(|usage| usage.memory_peak_bytes)
-        .filter(|peak| *peak > 0)
-        .take(GROWTH_SAMPLES)
-        .max()
-        .unwrap_or(0);
+    let history = summarize_utilization(&samples);
+    let used = history.recent_peak_bytes;
     let mut workers = BTreeMap::<MachineId, Vec<u64>>::new();
     let mut workers_all = BTreeMap::<MachineId, Vec<u64>>::new();
-    let (mut peaks, mut queue, mut duration, mut cpu, mut avg_cpus, mut disk) =
-        (vec![], vec![], vec![], vec![], vec![], vec![]);
-    let mut exhausted = 0;
-    let mut any_timed_out = false;
-    let mut has_cold_mem_sample = false;
-    let mut has_cold_cpu_sample = false;
+    let (mut queue, mut duration, mut cpu, mut disk) = (vec![], vec![], vec![], vec![]);
     for s in samples {
-        if matches!(s.outcome, Outcome::TimedOut { .. }) {
-            any_timed_out = true;
-        }
-        if let Outcome::ResourceExhausted { detail } = &s.outcome
-            && detail.starts_with("the attempt hit its memory limit ")
-            && let Some(limit) = detail
-                .split_once("against a limit of ")
-                .and_then(|(_, s)| s.split_once(" bytes"))
-                .and_then(|(s, _)| s.parse::<u64>().ok())
-        {
-            exhausted = exhausted.max(limit);
-        }
         if !s.outcome.is_success() || s.duration == 0 {
             continue;
         }
@@ -297,33 +311,19 @@ fn summarize(
                 .or_default()
                 .push(s.duration);
         }
-        workers_all.entry(s.worker).or_default().push(s.duration);
-        queue.push(s.queue);
-        duration.push(s.duration);
-        if let Some(u) = s.usage {
-            // A run where every declared cache was warm cannot reveal cold-build
-            // resource headroom.
-            let warm_only = !u.warm_caches.is_empty() && u.cold_caches.is_empty();
-            if u.memory_peak_bytes > 0 {
-                peaks.push(u.memory_peak_bytes);
-                if !warm_only {
-                    has_cold_mem_sample = true;
-                }
-            }
+        if let Some(observed) = s.observation().filter(|o| o.eligible())
+            && let Some(u) = observed.usage
+        {
             if u.disk_bytes > 0 {
                 disk.push(u.disk_bytes);
             }
             if u.cpu_time_ms > 0 {
                 cpu.push(u.cpu_time_ms);
-                if s.duration >= CPU_RIGHTSIZE_MIN_WALL_MS {
-                    let avg_milli = u.cpu_time_ms.saturating_mul(1000).div_ceil(s.duration);
-                    avg_cpus.push(avg_milli);
-                    if !warm_only {
-                        has_cold_cpu_sample = true;
-                    }
-                }
             }
         }
+        workers_all.entry(s.worker).or_default().push(s.duration);
+        queue.push(s.queue);
+        duration.push(s.duration);
     }
     let mut report = Profile {
         timed_out_on,
@@ -331,73 +331,42 @@ fn summarize(
         ..Profile::default()
     };
     if !duration.is_empty() {
-        report.advice.push(format!("{} comparable released successes. Median queue {} ms, median offer to release {} ms, P95 {} ms. Median reported CPU time {} ms, maximum observed scratch {} bytes (zero means unavailable).",
-            duration.len(),percentile(&mut queue,50),percentile(&mut duration,50),percentile(&mut duration,95),percentile(&mut cpu,50),percentile(&mut disk,100)));
+        report.advice.push(format!(
+            "{} comparable released successes. Median queue {} ms, median offer to release {} ms, P95 {} ms. \
+             Median reported CPU time {} ms, maximum observed scratch {} bytes (zero means unavailable).",
+            duration.len(),
+            percentile(&mut queue, 50),
+            percentile(&mut duration, 50),
+            percentile(&mut duration, 95),
+            percentile(&mut cpu, 50),
+            percentile(&mut disk, 100)
+        ));
     }
-    if exhausted > 0 {
-        report.advice.push(format!("A run exhausted a memory limit of {exhausted} bytes. Treat that as a lower bound and review sizing before retrying."));
+    // Describe the evidence independently of any proposed reservation.
+    if history.memory_samples > 0 {
+        report.advice.push(format!(
+            "Peak memory reached {} MiB across {} eligible executions.",
+            history.high_memory_peak_bytes.div_ceil(MIB),
+            history.memory_samples
+        ));
     }
-    if peaks.len() >= 8 || exhausted > 0 {
-        let level = if peaks.len() < 40 { 100 } else { 95 };
-        let peak = percentile(&mut peaks, level).max(exhausted);
-        let suggested = peak.saturating_add(peak.div_ceil(4));
-        let suggested = if peaks.len() < 8 || exhausted > 0 {
-            suggested.max(reserved_mem)
-        } else {
-            suggested
-        };
-        report.advice.push(format!("Advisory memory {} MiB from {} nonzero peak samples (P{level} plus 25% margin, accounting for known limit hits). Reservation unchanged.",suggested.div_ceil(1<<20),peaks.len()));
-    } else {
-        report.advice.push(format!("Only {} measured peaks. Keep the declared memory reservation until at least 8 samples are available.",peaks.len()));
+    if history.exhausted_memory_limit_bytes > 0 {
+        report.advice.push(format!(
+            "A run exhausted a memory limit of {} MiB. Treat that as a lower bound before retrying.",
+            history.exhausted_memory_limit_bytes.div_ceil(MIB)
+        ));
     }
     if reserved_mem > 0 && used > reserved_mem.saturating_add(GROWTH_TOLERANCE_BYTES) {
-        report.suggested_memory_bytes = Some(round_up(
-            used.saturating_add(used / 10),
-            RIGHTSIZE_QUANTUM_BYTES,
-        ));
-    } else if peaks.len() >= RIGHTSIZE_MIN_SAMPLES
-        && !ran_out_of_memory
-        && reserved_mem > RIGHTSIZE_MIN_BYTES
-        && (!has_caches || has_cold_mem_sample)
+        report.suggested_memory_bytes = Some(sizing::grown_memory(used));
+    } else if history.memory_samples >= RIGHTSIZE_MIN_SAMPLES
+        && history.can_reduce_memory(has_caches)
     {
-        // Always bound downward right-sizing by the true maximum (P100), never
-        // P95, so rare cold builds are not dropped after a streak of warm runs.
-        // Also suppress downward shrinking for bimodal workloads (max >= 2x median),
-        // which indicate external or incremental caches whose cold peak jumps sharply.
-        let median = percentile(&mut peaks, 50);
-        let peak = percentile(&mut peaks, 100);
-        let bimodal = median > 0 && peak >= median.saturating_mul(2);
-        if !bimodal {
-            // Add 30% safety headroom on top of observed maximum peak, round to
-            // 256 MiB, and never shrink below 25% of declared or 512 MiB.
-            let with_margin = peak.saturating_add(peak.saturating_mul(30).div_ceil(100));
-            let floor = RIGHTSIZE_MIN_BYTES.max(reserved_mem / 4);
-            let sized = round_up(with_margin.max(floor), RIGHTSIZE_QUANTUM_BYTES);
-            if sized < reserved_mem {
-                report.suggested_memory_bytes = Some(sized);
-            }
-        }
+        report.suggested_memory_bytes =
+            sizing::reduced_memory(history.high_memory_peak_bytes, reserved_mem);
     }
-    if avg_cpus.len() >= RIGHTSIZE_MIN_SAMPLES
-        && !any_timed_out
-        && reserved_cpu_milli > RIGHTSIZE_MIN_CPU_MILLI
-        && (!has_caches || has_cold_cpu_sample)
-    {
-        let median = percentile(&mut avg_cpus, 50);
-        let peak = percentile(&mut avg_cpus, 100);
-        let bimodal = median > 0 && peak >= median.saturating_mul(2);
-        if !bimodal {
-            // Builds have bursty compile phases above run-average CPU: add 50%
-            // headroom on top of the observed maximum, round to 0.5 CPU, and
-            // never shrink below 1/3 of declared or 1.0 CPU. Retries always get
-            // the full declared reservation.
-            let with_margin = peak.saturating_add(peak.div_ceil(2));
-            let floor = RIGHTSIZE_MIN_CPU_MILLI.max(reserved_cpu_milli / 3);
-            let sized = round_up(with_margin.max(floor), RIGHTSIZE_QUANTUM_CPU_MILLI);
-            if sized < reserved_cpu_milli {
-                report.suggested_cpu_milli = Some(sized);
-            }
-        }
+    if history.cpu_samples >= RIGHTSIZE_MIN_SAMPLES && history.can_reduce_cpu(has_caches) {
+        report.suggested_cpu_milli =
+            sizing::reduced_cpu(history.high_avg_cpu_milli, reserved_cpu_milli);
     }
     // Prefer samples matching the exact current inventory when enough exist;
     // otherwise fall back to recent clean runs on the same machine so routine
@@ -418,6 +387,25 @@ fn summarize(
     report
 }
 
+// Keep the work predicate inside the bounded scan. Unrelated commands
+// must neither crowd the window nor require loading their specifications.
+const RECENT: &str = "WITH recent AS (
+    SELECT id, generation, outcome, queued_at, timeout_secs, origin_platform,
+           cleanup, cancel_requested, finished_seq, delegates_to_daemon, is_environment,
+           (has_caches OR result_cache_key IS NOT NULL) AS managed_cache
+    FROM jobs WHERE project_id=?1 AND work_key=?2 AND phase='finished'
+    ORDER BY finished_seq DESC LIMIT 128)
+    SELECT a.machine_id, max(0,a.offered_at-j.queued_at),max(0,a.released_at-a.offered_at),
+           j.outcome,a.usage,coalesce(a.cache_inventory_digest=m.inventory_digest,0),
+           (j.timeout_secs>=?4) AND a.released_at>=?5, a.started_at, a.exited_at,
+           j.delegates_to_daemon, j.managed_cache
+    FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
+    JOIN machines m ON m.id=a.machine_id
+    WHERE (?3 IS NULL OR j.origin_platform=?3) AND j.cleanup='released'
+      AND j.cancel_requested=0 AND j.is_environment=0
+      AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
+    ORDER BY j.finished_seq DESC";
+
 impl Ledger {
     /// Bound the search even for heterogeneous ad-hoc jobs. Named recipes match
     /// recent runs of the same `(project, recipe, origin)` so small input/env
@@ -432,18 +420,10 @@ impl Ledger {
         spec: &JobSpec,
         origin: Platform,
     ) -> Result<Profile> {
-        let commands = spec.is_ad_hoc().then(|| ad_hoc_command_signature(spec));
-        let peak = &spec.envelope.peak;
-        let key = ProfileKey {
-            project: project.clone(),
-            recipe: spec.recipe.clone(),
-            commands: commands.clone(),
-            origin,
-            memory_bytes: peak.memory_bytes,
-            cpu_milli: peak.cpu_milli,
-            timeout_secs: spec.timeout_secs,
-            has_caches: !spec.caches.is_empty(),
-        };
+        self.profile_for_key(&ProfileKey::new(project, spec, origin)?)
+    }
+
+    pub fn profile_for_key(&self, key: &ProfileKey) -> Result<Profile> {
         let version = self.finished_jobs_version.load(Ordering::Acquire);
         let now = self.clock.now();
         {
@@ -451,14 +431,23 @@ impl Ledger {
                 .profile_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(known) = cache.get(&key)
+            if let Some(known) = cache.get(key)
                 && known.finished_version == version
                 && now.since(known.at) < REMEMBERED_FOR
             {
                 return Ok(known.profile.clone());
             }
         }
-        let profile = self.read_profile(project, spec, origin, commands.as_ref())?;
+        let samples = self.read_samples(&key.work, Some(key.origin), key.timeout_secs)?;
+        let mut profile = summarize(samples, key.memory_bytes, key.cpu_milli, key.has_caches);
+        if !key.allow_reduction {
+            // A measured excess always protects the other reservations, even
+            // for work whose full footprint we cannot estimate.
+            profile.suggested_memory_bytes = profile
+                .suggested_memory_bytes
+                .filter(|&n| n > key.memory_bytes);
+            profile.suggested_cpu_milli = None;
+        }
         let mut cache = self
             .profile_cache
             .lock()
@@ -468,7 +457,7 @@ impl Ledger {
         }
         if cache.len() < REMEMBERED {
             cache.insert(
-                key,
+                key.clone(),
                 Remembered {
                     finished_version: version,
                     at: now,
@@ -479,132 +468,60 @@ impl Ledger {
         Ok(profile)
     }
 
-    fn read_profile(
+    /// One indexed, bounded history for planning, dispatch and submission.
+    /// Placement is origin-specific. Utilization advice spans origins. Never
+    /// decompress old job specifications on the scheduling path.
+    fn read_samples(
         &self,
-        project: &ProjectId,
-        spec: &JobSpec,
-        origin: Platform,
-        commands: Option<&Digest>,
-    ) -> Result<Profile> {
-        // `?4` asks for the specification, which only an ad-hoc job needs.
-        const RECENT: &str = "WITH recent AS (
-                SELECT id, generation, outcome, queued_at, spec, spec_digest, timeout_secs,
-                       origin_platform, cleanup, cancel_requested, finished_seq
-                FROM jobs WHERE project_id=?1 AND recipe=?2 AND phase='finished'
-                ORDER BY finished_seq DESC LIMIT 128)
-                SELECT a.machine_id, max(0,a.offered_at-j.queued_at),max(0,a.released_at-a.offered_at),
-                       j.outcome,a.usage,coalesce(a.cache_inventory_digest=m.inventory_digest,0),
-                       (j.timeout_secs>=?5) AND a.released_at>=?6,
-                       CASE WHEN ?4 THEN j.spec END,
-                       CASE WHEN ?4 THEN js.spec END
-                FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
-                JOIN machines m ON m.id=a.machine_id
-                LEFT JOIN job_specs js ON ?4 AND js.digest=j.spec_digest
-                WHERE j.origin_platform=?3 AND j.cleanup='released' AND j.cancel_requested=0
-                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
-                ORDER BY j.finished_seq DESC";
+        work: &WorkIdentity,
+        origin: Option<Platform>,
+        timeout_secs: u64,
+    ) -> Result<Vec<Sample>> {
         self.read_single(|c| {
             let since = UnixMillis(
                 c.now
                     .0
                     .saturating_sub(u64::try_from(TIMEOUT_MEMORY.as_millis()).unwrap_or(u64::MAX)),
             );
-            let samples = all_rows(
+            all_rows(
                 c.conn,
                 RECENT,
                 params![
-                    project.as_str(),
-                    &spec.recipe,
-                    to_json(&origin)?,
-                    commands.is_some(),
-                    crate::db::clamp_int(spec.timeout_secs),
+                    work.project.as_str(),
+                    &work.key,
+                    origin.as_ref().map(to_json).transpose()?,
+                    crate::db::clamp_int(timeout_secs),
                     ms(since),
                 ],
                 |r| {
-                    // Every bare command carries the same recipe name, so its
-                    // steps tell it apart.
-                    if let Some(commands) = commands {
-                        let raw = r.get_ref(7)?.as_str().ok();
-                        let blob = r.get_ref(8)?.as_blob().ok();
-                        let earlier = jobs::decode_spec_blob(raw, blob)?;
-                        if ad_hoc_command_signature(&earlier) != *commands {
-                            return Ok(None);
-                        }
-                    }
-                    Ok(Some(Sample {
+                    Ok(Sample {
                         worker: id(r, 0)?,
                         queue: uint(r, 1)?,
                         duration: uint(r, 2)?,
-                        outcome: crate::db::from_json(&text(r, 3)?)?,
+                        outcome: crate::db::json(r, 3)?,
                         usage: opt_json(r, 4)?,
                         current_inventory: crate::db::flag(r, 5)?,
                         comparable_timeout: crate::db::flag(r, 6)?,
-                    }))
+                        started: crate::db::opt_time(r, 7)?,
+                        exited: crate::db::opt_time(r, 8)?,
+                        daemon: crate::db::flag(r, 9)?,
+                        managed_cache: crate::db::flag(r, 10)?,
+                    })
                 },
-            )?;
-            Ok(summarize(
-                samples.into_iter().flatten().collect(),
-                spec.envelope.peak.memory_bytes,
-                spec.envelope.peak.cpu_milli,
-                !spec.caches.is_empty(),
-            ))
+            )
         })
     }
 
-    /// Cross-origin recent utilization statistics for `(project, recipe)` (or
-    /// matching ad-hoc command signature), ordered newest first. Used at job
-    /// submission and planning time to warn when requested resources exceed
-    /// observed usage from previous runs.
+    /// Previous utilization for the same work, across origin platforms.
     pub fn utilization_history(
         &self,
         project: &ProjectId,
         spec: &JobSpec,
     ) -> Result<UtilizationHistory> {
-        const RECENT_RECIPE: &str = "WITH recent AS (
-                SELECT id, generation, outcome, finished_seq, cleanup, cancel_requested
-                FROM jobs WHERE project_id=?1 AND recipe=?2 AND phase='finished'
-                ORDER BY finished_seq DESC LIMIT 32)
-                SELECT CASE WHEN a.started_at IS NOT NULL AND a.exited_at IS NOT NULL AND a.exited_at > a.started_at
-                            THEN a.exited_at - a.started_at
-                            ELSE max(0, a.released_at - a.offered_at) END,
-                       j.outcome, a.usage
-                FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
-                WHERE j.cleanup='released' AND j.cancel_requested=0
-                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
-                ORDER BY j.finished_seq DESC";
-        const RECENT_ADHOC: &str = "WITH recent AS (
-                SELECT id, generation, outcome, finished_seq, spec, spec_digest, cleanup, cancel_requested
-                FROM (
-                    SELECT id, generation, outcome, finished_seq, spec, spec_digest, cleanup, cancel_requested
-                    FROM jobs WHERE project_id=?1 AND recipe='' AND phase='finished'
-                    ORDER BY finished_seq DESC LIMIT 64
-                )
-                UNION ALL
-                SELECT id, generation, outcome, finished_seq, spec, spec_digest, cleanup, cancel_requested
-                FROM (
-                    SELECT id, generation, outcome, finished_seq, spec, spec_digest, cleanup, cancel_requested
-                    FROM jobs WHERE project_id=?1 AND recipe='(ad-hoc)' AND phase='finished'
-                    ORDER BY finished_seq DESC LIMIT 64
-                )
-                ORDER BY finished_seq DESC LIMIT 64)
-                SELECT CASE WHEN a.started_at IS NOT NULL AND a.exited_at IS NOT NULL AND a.exited_at > a.started_at
-                            THEN a.exited_at - a.started_at
-                            ELSE max(0, a.released_at - a.offered_at) END,
-                       j.outcome, a.usage, j.spec, js.spec
-                FROM recent j JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation
-                LEFT JOIN job_specs js ON js.digest=j.spec_digest
-                WHERE j.cleanup='released' AND j.cancel_requested=0
-                  AND a.held=0 AND a.uncertain=0 AND a.released_at IS NOT NULL AND a.start_committed_at IS NOT NULL
-                ORDER BY j.finished_seq DESC";
-
-        let target_sig = spec.is_ad_hoc().then(|| ad_hoc_command_signature(spec));
-        let cache_key = (
-            project.clone(),
-            match &target_sig {
-                Some(sig) => format!("{AD_HOC_RECIPE}:{sig}"),
-                None => spec.recipe.clone(),
-            },
-        );
+        if spec.environment.is_some() || spec.delegates_work_to_daemon() {
+            return Ok(UtilizationHistory::default());
+        }
+        let cache_key = WorkIdentity::of(project, spec)?;
         let version = self.finished_jobs_version.load(Ordering::Acquire);
         {
             let cache = self
@@ -618,36 +535,7 @@ impl Ledger {
             }
         }
 
-        let history = self.read_single(|c| {
-            let map_row = |r: &rusqlite::Row<'_>| -> Result<UtilizationSample> {
-                Ok(UtilizationSample {
-                    exec_ms: uint(r, 0)?,
-                    outcome: crate::db::from_json(&text(r, 1)?)?,
-                    usage: opt_json(r, 2)?,
-                })
-            };
-            let samples = if let Some(target_sig) = &target_sig {
-                let rows = all_rows(c.conn, RECENT_ADHOC, params![project.as_str()], |r| {
-                    let sample = map_row(r)?;
-                    let raw = r.get_ref(3)?.as_str().ok();
-                    let blob = r.get_ref(4)?.as_blob().ok();
-                    let row_spec = jobs::decode_spec_blob(raw, blob)?;
-                    Ok((sample, row_spec))
-                })?;
-                rows.into_iter()
-                    .filter(|(_, row_spec)| ad_hoc_command_signature(row_spec) == *target_sig)
-                    .map(|(sample, _)| sample)
-                    .collect()
-            } else {
-                all_rows(
-                    c.conn,
-                    RECENT_RECIPE,
-                    params![project.as_str(), &spec.recipe],
-                    map_row,
-                )?
-            };
-            Ok(summarize_utilization(samples))
-        })?;
+        let history = summarize_utilization(&self.read_samples(&cache_key, None, 0)?);
         let mut cache = self
             .util_cache
             .lock()
@@ -663,11 +551,39 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_uses_the_work_index_and_does_not_open_stored_specs() {
+        let ledger = Ledger::open_in_memory(std::sync::Arc::new(bella_core::ManualClock::at(
+            UnixMillis(1),
+        )))
+        .unwrap();
+        let plan = ledger
+            .read_single(|c| {
+                all_rows(
+                    c.conn,
+                    &format!("EXPLAIN QUERY PLAN {RECENT}"),
+                    params!["project", "build", Option::<String>::None, 60, 0],
+                    |row| crate::db::text(row, 3),
+                )
+            })
+            .unwrap()
+            .join(" | ");
+        assert!(plan.contains("jobs_finished_work"), "{plan}");
+        assert!(
+            !plan.contains("SCAN jobs") && !plan.contains("job_specs"),
+            "{plan}"
+        );
+    }
+
     fn sample(peak: u64) -> Sample {
         Sample {
             worker: MachineId::derive(b"box"),
             queue: 11,
-            duration: 100,
+            duration: 100_000,
+            started: Some(UnixMillis(0)),
+            exited: Some(UnixMillis(30_000)),
+            daemon: false,
+            managed_cache: false,
             outcome: Outcome::Succeeded,
             usage: Some(UsageSummary {
                 memory_peak_bytes: peak,
@@ -735,13 +651,28 @@ mod tests {
             4000,
             false,
         );
-        assert_eq!(profile.service_ms.values().next(), Some(&100));
-        assert!(profile.advice.iter().any(|s| s.contains("10 MiB")));
+        assert_eq!(profile.service_ms.values().next(), Some(&100_000));
+        assert!(
+            profile
+                .advice
+                .iter()
+                .any(|s| s.contains("8 MiB across 8 eligible executions"))
+        );
         let mut failed = sample(0);
         failed.outcome=Outcome::ResourceExhausted{detail:"the attempt hit its memory limit 1 time(s): peak 0 bytes against a limit of 16777216 bytes (1 bytes reserved)".into()};
-        let profile = summarize(vec![failed], 0, 0, false);
-        assert!(profile.advice.iter().any(|s| s.contains("20 MiB")));
+        let profile = summarize(vec![failed.clone()], 0, 0, false);
+        assert!(profile.advice.iter().any(|s| s.contains("limit of 16 MiB")));
         assert!(profile.service_ms.is_empty());
+        // New workers can change the diagnostic wording without losing the bound.
+        failed.outcome = Outcome::ResourceExhausted {
+            detail: "memory exhausted".into(),
+        };
+        failed.usage = Some(UsageSummary {
+            exhausted_memory_limit_bytes: Some(32 * MIB),
+            ..Default::default()
+        });
+        let profile = summarize(vec![failed], 0, 0, false);
+        assert!(profile.advice.iter().any(|s| s.contains("limit of 32 MiB")));
     }
 
     #[test]
@@ -830,14 +761,14 @@ mod tests {
         // would drop the cold peak and slash the reservation to 8 GiB / 5.5 CPU;
         // P100 + bimodal guard keep the declared envelope intact.
         let mut warm = sample(1600 * MIB);
-        warm.duration = 60_000;
+        warm.exited = Some(UnixMillis(60_000));
         warm.usage = Some(UsageSummary {
             memory_peak_bytes: 1600 * MIB,
             cpu_time_ms: 30_000,
             ..Default::default()
         });
         let mut cold = sample(23 * GIB + 614 * MIB);
-        cold.duration = 60_000;
+        cold.exited = Some(UnixMillis(60_000));
         cold.usage = Some(UsageSummary {
             memory_peak_bytes: 23 * GIB + 614 * MIB,
             cpu_time_ms: 840_000,
@@ -873,6 +804,9 @@ mod tests {
         let warm_only = summarize(vec![warm_cached.clone(); 6], 16 * GIB, 8000, true);
         assert_eq!(warm_only.suggested_memory_bytes, None);
         assert_eq!(warm_only.suggested_cpu_milli, None);
+        let removed = summarize(vec![warm_cached.clone(); 6], 16 * GIB, 8000, false);
+        assert_eq!(removed.suggested_memory_bytes, None);
+        assert_eq!(removed.suggested_cpu_milli, None);
 
         // Once a cold run is measured with a similar footprint (not bimodal),
         // safe downward right-sizing can proceed.
@@ -890,45 +824,30 @@ mod tests {
         assert_eq!(sized.suggested_cpu_milli, Some(3000));
 
         // UtilizationHistory also preserves the cold peak (max, not P95) even at >= 20 samples.
-        let mut hist_samples: Vec<UtilizationSample> = (0..25)
-            .map(|_| UtilizationSample {
-                exec_ms: 60_000,
-                outcome: Outcome::Succeeded,
-                usage: Some(UsageSummary {
-                    memory_peak_bytes: 1600 * MIB,
-                    cpu_time_ms: 30_000,
-                    ..Default::default()
-                }),
-            })
-            .collect();
-        hist_samples.push(UtilizationSample {
-            exec_ms: 60_000,
-            outcome: Outcome::Succeeded,
-            usage: Some(UsageSummary {
-                memory_peak_bytes: 24 * GIB,
-                cpu_time_ms: 840_000,
-                ..Default::default()
-            }),
-        });
-        let hist = summarize_utilization(hist_samples);
+        let mut hist_samples = vec![run(60_000, 1600 * MIB, 30_000); 25];
+        hist_samples.push(run(60_000, 24 * GIB, 840_000));
+        let hist = summarize_utilization(&hist_samples);
         assert_eq!(hist.high_memory_peak_bytes, 24 * GIB);
         assert_eq!(hist.high_avg_cpu_milli, 14_000);
     }
 
-    #[test]
-    fn utilization_history_tracks_last_median_high_and_safety_flags() {
-        const GIB: u64 = 1 << 30;
-        let run = |exec_ms, peak, cpu_ms| UtilizationSample {
-            exec_ms,
-            outcome: Outcome::Succeeded,
+    fn run(exec_ms: u64, peak: u64, cpu_ms: u64) -> Sample {
+        Sample {
+            exited: Some(UnixMillis(exec_ms)),
             usage: Some(UsageSummary {
                 memory_peak_bytes: peak,
                 cpu_time_ms: cpu_ms,
                 ..Default::default()
             }),
-        };
+            ..sample(0)
+        }
+    }
+
+    #[test]
+    fn utilization_history_tracks_last_median_high_and_safety_flags() {
+        const GIB: u64 = 1 << 30;
         // Ordered newest-first: last run used 1 GiB and 0.5 CPU over 30s.
-        let history = summarize_utilization(vec![
+        let history = summarize_utilization(&[
             run(30_000, GIB, 15_000),
             run(30_000, 2 * GIB, 30_000),
             run(30_000, 3 * GIB, 45_000),
@@ -945,25 +864,25 @@ mod tests {
         assert!(!history.any_timed_out);
         assert_eq!(history.exhausted_memory_limit_bytes, 0);
 
-        // Short runs (< 10s) count toward memory but not noisy CPU averages.
-        let short = summarize_utilization(vec![run(4_000, GIB, 2_000)]);
-        assert_eq!(short.memory_samples, 1);
+        // Short runs cannot justify a reduction in either dimension.
+        let short = summarize_utilization(&[run(4_000, GIB, 2_000)]);
+        assert_eq!(short.memory_samples, 0);
         assert_eq!(short.cpu_samples, 0);
         assert_eq!(short.last_avg_cpu_milli, None);
 
         // Timeouts and memory exhaustions set safety guard flags.
-        let guarded = summarize_utilization(vec![
-            UtilizationSample {
-                exec_ms: 30_000,
+        let guarded = summarize_utilization(&[
+            Sample {
                 outcome: Outcome::TimedOut { step: None },
                 usage: None,
+                ..sample(0)
             },
-            UtilizationSample {
-                exec_ms: 30_000,
+            Sample {
                 outcome: Outcome::ResourceExhausted {
                     detail: "the attempt hit its memory limit 1 time(s): peak 0 bytes against a limit of 4294967296 bytes (4294967296 bytes reserved)".into(),
                 },
                 usage: None,
+                ..sample(0)
             },
             run(30_000, GIB, 15_000),
         ]);

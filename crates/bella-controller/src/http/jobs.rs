@@ -24,7 +24,6 @@ use bella_core::ids::{JobId, SessionId};
 use bella_core::job::{
     CloudMode, JobPhase, JobSpec, Priority, QueueReason, QueueReasonCode, StepKind,
 };
-use bella_core::platform::PlacementChoice;
 use bella_core::protocol::ControllerCommand;
 use bella_core::store::ObjectStore;
 use bella_ledger::{CancelOutcome, LedgerError};
@@ -269,26 +268,13 @@ pub(crate) async fn submit(
             if view.submission == Some(SubmissionKind::Created) {
                 view.warnings.extend(app.ledger.repeated_failure(&view.id)?);
             }
-            let queued = app.ledger.queued_warning_summaries()?;
+            let queued = app.ledger.advisor_summaries()?;
             let machines = app.ledger.machine_views()?;
-            let (fleet_warnings, _) =
+            let (fleet_warnings, backlog_hints) =
                 warnings::for_fleet_summaries(&queued, &machines, Some(&view.id), now, &thresholds);
             view.warnings.extend(fleet_warnings);
             optimize::annotate_job(&mut view, now);
-            if spec.sizes_automatically()
-                && view.current_attempt().is_none()
-                && !matches!(
-                    view.submission,
-                    Some(
-                        bella_core::api::SubmissionKind::ReusedSuccess
-                            | bella_core::api::SubmissionKind::JoinedRunning
-                    )
-                )
-                && let Ok(history) = app.ledger.utilization_history(&view.project_id, &spec)
-            {
-                optimize::annotate_submit_history(&mut view, &history);
-            }
-            let backlog_hints = optimize::queue_backlog_for_job(&queued, &view, now);
+            optimize::annotate_submission(&app.ledger, &mut view, &spec);
             view.optimization_hints.extend(backlog_hints);
             Ok(view)
         })
@@ -640,13 +626,9 @@ fn suggestions(code: QueueReasonCode) -> Vec<String> {
         | Code::ReservedForOlderJob
         | Code::MachineConcurrencyLimit => &[
             "wait: compatible machines are busy and the job keeps its place",
-            "lower the job's resource request or parallelism so it fits beside other work",
             "finish an environment that is holding capacity",
         ],
-        Code::MachineTooSmall => &[
-            "lower the job's resource request or parallelism",
-            "ask an administrator to enroll or authorise a larger machine",
-        ],
+        Code::MachineTooSmall => &[warnings::CAPACITY_FIX],
         Code::NoCompatibleMachine
         | Code::WrongPlatform
         | Code::MissingCapability
@@ -743,7 +725,7 @@ pub(crate) async fn explain(
             let mut state = fleet_state(app, &app.ledger)?;
             crate::dispatch::apply_history(&app.ledger, &mut state);
             let position = bella_scheduler::queue_position(&state, &id);
-            let queued = app.ledger.queued_warning_summaries()?;
+            let queued = app.ledger.advisor_summaries()?;
             let backlog_hints = optimize::queue_backlog_for_job(&queued, &job, app.now());
             let reason = bella_scheduler::explain(&state, &id)
                 .or(job.queue_reason)
@@ -754,7 +736,7 @@ pub(crate) async fn explain(
                     )
                 });
             let mut sug = suggestions(reason.code);
-            sug.extend(unpin_suggestion(&app.ledger, &state, &id)?);
+            sug.extend(optimize::unpin_suggestion(&app.ledger, &state, &id)?);
             for hint in backlog_hints {
                 sug.push(hint.line());
             }
@@ -768,54 +750,6 @@ pub(crate) async fn explain(
         })
         .await?;
     Ok(Json(response))
-}
-
-fn unpin_suggestion(
-    ledger: &bella_ledger::Ledger,
-    state: &bella_scheduler::FleetState,
-    id: &JobId,
-) -> Result<Option<String>, LedgerError> {
-    let Some(queued) = state.queue.iter().find(|job| job.id == *id) else {
-        return Ok(None);
-    };
-    let PlacementChoice::Machine { machine } = &queued.spec.placement else {
-        return Ok(None);
-    };
-    let Some(placement) = ledger.default_unpinned_placement(&queued.spec)? else {
-        return Ok(None);
-    };
-    let mut unpinned = queued.clone();
-    Arc::make_mut(&mut unpinned.spec).placement = placement;
-    let pinned = state
-        .machines
-        .iter()
-        .find(|candidate| candidate.id.as_str() == machine)
-        .or_else(|| {
-            state
-                .machines
-                .iter()
-                .find(|candidate| candidate.name == *machine)
-        })
-        .map(|candidate| &candidate.id);
-    let mut temporarily_blocked = false;
-    for (machine_id, verdict) in bella_scheduler::evaluate(state, &unpinned) {
-        if pinned == Some(&machine_id) {
-            continue;
-        }
-        match verdict {
-            Ok(()) => {
-                return Ok(Some(
-                    "Another worker can fit this job. Consider removing the pin if the work can run on another host.".into(),
-                ));
-            }
-            Err(blocker) => temporarily_blocked |= !blocker.permanent,
-        }
-    }
-    Ok(Some(if temporarily_blocked {
-        "Removing the pin would add workers that are temporarily unavailable.".into()
-    } else {
-        "Removing the pin would leave this job without another compatible worker.".into()
-    }))
 }
 
 fn planned_project(
@@ -929,22 +863,21 @@ pub(crate) async fn plan(
             if let Some(reason) = bella_scheduler::job_blocker(&state, &job) {
                 issues.push(reason.message);
             }
-            let profile=app.ledger.execution_profile(&job.project,&job.spec,origin_platform).unwrap_or_default();
-            let mut advice=profile.advice;
-            if job.spec.sizes_automatically()
-                && let Ok(history) = app.ledger.utilization_history(&job.project, &job.spec)
-            {
-                for hint in optimize::submit_history_hints(
-                    &job.spec.recipe,
-                    &job.spec.envelope.peak,
-                    &history,
-                ) {
-                    advice.push(hint.line());
-                }
-            }
-            for option in placements.iter().filter(|p|p.eligible_now) {
-                if let Some(ms)=profile.service_ms.get(&option.machine_id){
-                    advice.push(format!("{} estimated {} ms from offer through cleanup, including setup and transfer.",option.machine_name,ms));
+            let profile = app.ledger
+                .execution_profile(&job.project, &job.spec, origin_platform)
+                .unwrap_or_default();
+            let mut advice = profile.advice;
+            advice.extend(
+                optimize::history_hints(&app.ledger, &job.project, &job.spec)
+                    .into_iter()
+                    .map(|hint| hint.line()),
+            );
+            for option in placements.iter().filter(|p| p.eligible_now) {
+                if let Some(ms) = profile.service_ms.get(&option.machine_id) {
+                    advice.push(format!(
+                        "{} estimated {ms} ms from offer through cleanup, including setup and transfer.",
+                        option.machine_name
+                    ));
                 }
             }
             Ok(PlanResponse {

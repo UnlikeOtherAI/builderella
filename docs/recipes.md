@@ -263,9 +263,20 @@ caches = [
 run = "powershell -File tools/build.ps1"
 ```
 
-A job shows a warm cache when it reuses at least one workspace cache. Its
-optimization advice names any workspace caches that started empty, including
-when the same attempt reused other caches.
+A queued job can show its cache configuration. A cache suggestion at
+submission cites completed runs of the same work. The worker confirms
+which slots it actually mounted. A job shows a warm cache when it reuses
+at least one slot. Its usage record also names each slot that started
+empty, including when the same attempt reused other caches.
+
+Cache and sizing advice skip executions shorter than ten seconds and
+work that the worker cannot measure. Time spent preparing the workspace
+or collecting artifacts does not count toward that threshold. When a
+script invokes a daemon indirectly, declare its capability (for example,
+`requires = ["docker"]`). Builderella recognizes literal client commands
+but cannot inspect external scripts or expand computed command names.
+For other work with incomplete counters, set `auto_size = false` to keep
+the declared reservation as a floor.
 
 ### How it is scheduled
 

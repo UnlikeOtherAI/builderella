@@ -441,6 +441,16 @@ fn the_queue_is_in_submission_order_with_project_shares() {
         .unwrap();
 
     let queue = f.ledger.queue_view().unwrap();
+    let (with_warnings, summaries) = f.ledger.queue_view_with_warning_summaries().unwrap();
+    assert_eq!(with_warnings, queue);
+    assert_eq!(summaries, f.ledger.advisor_summaries().unwrap());
+    assert_eq!(
+        summaries
+            .into_iter()
+            .filter(|job| job.queued())
+            .collect::<Vec<_>>(),
+        f.ledger.queued_warning_summaries().unwrap()
+    );
     let order: Vec<_> = queue
         .entries
         .iter()
@@ -1166,6 +1176,13 @@ fn reports_flag_older_executing_job_superseded_by_newer_snapshot_from_same_threa
         .attempt;
     f.accept(&att1);
     f.ledger.commit_start(&att1, f.ledger.epoch()).unwrap();
+    f.events(
+        &att1,
+        1,
+        vec![bella_core::protocol::AttemptEvent::Started {
+            scope: crate::common::scope(),
+        }],
+    );
     f.advance_secs(10);
 
     // Same thread submits a second run on the SAME snapshot (e.g. a variant) -> must NOT flag.
@@ -1222,6 +1239,13 @@ fn reports_flag_older_executing_job_superseded_by_newer_snapshot_from_same_threa
         .attempt;
     f.accept(&att2);
     f.ledger.commit_start(&att2, f.ledger.epoch()).unwrap();
+    f.events(
+        &att2,
+        1,
+        vec![bella_core::protocol::AttemptEvent::Started {
+            scope: crate::common::scope(),
+        }],
+    );
     let findings = backlog_findings();
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0].job_id, older.id);
@@ -1229,4 +1253,48 @@ fn reports_flag_older_executing_job_superseded_by_newer_snapshot_from_same_threa
     // Requesting cancellation on `older` clears the finding.
     f.ledger.request_cancel(&older.id).unwrap();
     assert!(backlog_findings().is_empty());
+}
+
+#[test]
+fn queue_and_reports_use_the_same_snapshot_after_the_newest_run_starts_first() {
+    use bella_core::api::FindingKind;
+    use bella_core::protocol::AttemptEvent;
+    use bella_ledger::work::group_runs;
+
+    let f = fixture();
+    let worker = f.machine("builder");
+    let submit = |snapshot| {
+        let mut request = f.request("project", spec());
+        request.snapshot_id = f.snapshot("project", snapshot);
+        f.ledger.submit_job(&f.dev, None, &request).unwrap().id
+    };
+    let first = submit("a");
+    let second = submit("b");
+    let latest = submit("a");
+    let active = f.start(&latest, &worker);
+    f.events(
+        &active,
+        1,
+        vec![AttemptEvent::Started {
+            scope: crate::common::scope(),
+        }],
+    );
+    let (queue, summaries) = f.ledger.queue_view_with_warning_summaries().unwrap();
+    assert_eq!(
+        queue.entries.iter().map(|e| &e.job.id).collect::<Vec<_>>(),
+        [&first, &second]
+    );
+    assert_eq!(summaries, f.ledger.advisor_summaries().unwrap());
+    assert_eq!(f.ledger.queued_warning_summaries().unwrap().len(), 2);
+    let groups = group_runs(&summaries);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].newest.id, latest);
+    let older = groups[0].queued_backlog();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].id, second);
+    let findings = f.ledger.reports().unwrap().findings;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].kind, FindingKind::ProjectQueueBacklog);
+    assert_eq!(findings[0].job_id, second);
+    assert!(findings[0].message.contains(latest.as_str()));
 }

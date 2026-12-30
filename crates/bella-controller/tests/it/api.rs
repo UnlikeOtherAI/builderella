@@ -1172,6 +1172,12 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
         "no historical hints before any run finishes: {:?}",
         first.optimization_hints
     );
+    assert!(
+        first
+            .optimization_hints
+            .iter()
+            .any(|hint| hint.code == OptimizationCode::UncachedBuild && hint.action.is_none())
+    );
     let offer = worker.start_next().await;
     worker
         .events(
@@ -1188,24 +1194,42 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
             ],
         )
         .await;
+    let live = harness.job(&first.id).await;
+    assert!(
+        live.current_attempt()
+            .unwrap()
+            .observation_started_at
+            .is_some()
+    );
+    assert!(!live.optimization_hints.iter().any(|hint| matches!(
+        hint.code,
+        OptimizationCode::UncachedBuild
+            | OptimizationCode::OverreservedMemory
+            | OptimizationCode::OverreservedCpu
+    )));
     harness.clock.advance(Duration::from_secs(30));
     worker
         .events(
             &offer.attempt,
-            vec![
-                AttemptEvent::Exited {
-                    outcome: Outcome::Succeeded,
-                    usage: UsageSummary {
-                        cpu_time_ms: 15_000,
-                        memory_current_bytes: 512 * (1 << 20),
-                        memory_peak_bytes: GIB,
-                        ..UsageSummary::default()
-                    },
+            vec![AttemptEvent::Exited {
+                outcome: Outcome::Succeeded,
+                usage: UsageSummary {
+                    cpu_time_ms: 15_000,
+                    memory_current_bytes: 512 * (1 << 20),
+                    memory_peak_bytes: GIB,
+                    ..UsageSummary::default()
                 },
-                released(),
-            ],
+            }],
         )
         .await;
+    let cleaning = harness.job(&first.id).await;
+    assert!(!cleaning.optimization_hints.iter().any(|hint| matches!(
+        hint.code,
+        OptimizationCode::UncachedBuild
+            | OptimizationCode::OverreservedMemory
+            | OptimizationCode::OverreservedCpu
+    )));
+    worker.event(&offer.attempt, released()).await;
     harness
         .job_until(&first.id, "first job finishes and releases", |j| {
             j.phase == JobPhase::Finished && j.cleanup == CleanupState::Released
@@ -1215,6 +1239,14 @@ async fn submit_and_plan_advise_when_past_runs_were_overreserved() {
     // Run 2: submitting the same over-reserved recipe immediately returns past
     // utilization statistics and next-run sizing advice.
     let second = harness.submit(&developer, "app", oversized.clone()).await;
+    assert!(
+        second
+            .optimization_hints
+            .iter()
+            .any(|hint| hint.code == OptimizationCode::UncachedBuild
+                && hint.action.is_some()
+                && hint.message.contains("Comparable completed runs"))
+    );
     let mem_hint = second
         .optimization_hints
         .iter()

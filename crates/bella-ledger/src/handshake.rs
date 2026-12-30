@@ -656,7 +656,7 @@ fn commit_start(c: &Ctx<'_>, reference: &AttemptRef, epoch: u64) -> Result<Start
     exec(
         c.conn,
         "UPDATE attempts SET start_committed_at = ?1, start_epoch = ?2, authority = ?3,
-                authority_valid_until = ?4
+                authority_valid_until = ?4, attempt_contact_at = NULL
          WHERE id = ?5 AND held = 1 AND start_committed_at IS NULL",
         params![
             ms(c.now),

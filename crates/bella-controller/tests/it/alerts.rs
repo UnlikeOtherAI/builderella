@@ -177,12 +177,14 @@ async fn a_job_no_machine_can_run_is_alerted_until_it_is_cancelled() {
     assert_eq!(body["condition"], condition);
     assert_eq!(body["warning"]["code"], "never_runnable");
     assert_eq!(body["warning"]["jobs"][0], job.id.to_string());
+    let fix = body["warning"]["fix"].as_str().unwrap();
     assert!(
-        body["warning"]["fix"]
-            .as_str()
-            .unwrap()
-            .contains("lower the job's cpu or memory"),
+        fix.contains("larger machine") && fix.contains("split the work"),
         "{body}"
+    );
+    assert!(
+        !fix.contains("lower"),
+        "a queue blocker is not usage evidence"
     );
     assert_eq!(body["job"]["id"], job.id.to_string());
     assert_eq!(body["job"]["project"], "app");

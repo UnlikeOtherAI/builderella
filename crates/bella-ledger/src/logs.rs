@@ -1077,11 +1077,7 @@ impl Ledger {
                 if kept_len == 0 {
                     continue;
                 }
-                let compressed_buf = compress_payload(&combined)?;
-                let (payload, compressed) = match compressed_buf {
-                    Some(z) => (z, true),
-                    None => (combined, false),
-                };
+                let (payload, compressed) = encode_payload(combined)?;
                 prepared.push(PreparedWrite {
                     key: (run[0], run.len()),
                     attempt: attempt_str.to_string(),
@@ -1652,14 +1648,11 @@ fn read_raw_chunk(
     Ok(buf)
 }
 
-fn compress_payload(plain: Vec<u8>) -> Result<(Vec<u8>, bool)> {
-    if plain.len() >= COMPRESS_MIN_BYTES {
-        let z = crate::compress::compress(&plain)?;
-        if z.len() < plain.len() {
-            return Ok((z, true));
-        }
-    }
-    Ok((plain, false))
+fn encode_payload(plain: Vec<u8>) -> Result<(Vec<u8>, bool)> {
+    Ok(match compress_payload(&plain)? {
+        Some(z) => (z, true),
+        None => (plain, false),
+    })
 }
 
 fn decode_run_bytes(
@@ -1759,7 +1752,7 @@ fn build_compaction_plan(
                     );
                     return Ok(None);
                 };
-                let (payload, compressed) = compress_payload(plain)?;
+                let (payload, compressed) = encode_payload(plain)?;
                 writer.write_all(&payload)?;
                 let stored_len = payload.len() as u64;
                 chunks.push(CompactedChunk {
@@ -1808,7 +1801,7 @@ fn build_compaction_plan(
             let Some(plain) = decode_run_bytes(log_dir, &mut files, attempt_id, rows, &run)? else {
                 return Ok(AttemptCompactionPlan::SkipMissingFile);
             };
-            let (payload, compressed) = compress_payload(plain)?;
+            let (payload, compressed) = encode_payload(plain)?;
             let stored_len = payload.len() as u64;
             chunks.push(CompactedChunk {
                 id: run.first_id,

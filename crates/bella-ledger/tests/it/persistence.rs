@@ -814,3 +814,49 @@ fn compact_file_compacts_uncompacted_finished_logs_and_shrinks_database() {
         .unwrap();
     assert_eq!(remaining_rows, 1);
 }
+
+#[test]
+fn upgrade_recovers_coverage_for_deduplicated_specs_without_changing_opt_outs() {
+    use bella_core::job::CommandSpec;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = ManualClock::at(START);
+    let f = with_principals(open(&path, &clock), clock.clone());
+    let mut spec = crate::common::spec();
+    spec.steps[0].command = CommandSpec::Shell {
+        script: "podman build .".into(),
+        shell: None,
+    };
+    let request = f.request("demo", spec);
+    for _ in 0..2 {
+        f.ledger.submit_job(&f.dev, None, &request).unwrap();
+    }
+    let mut fixed = crate::common::spec();
+    fixed.auto_size = false;
+    let fixed = f
+        .ledger
+        .submit_job(&f.dev, None, &f.request("demo", fixed))
+        .unwrap();
+    drop(f);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP INDEX jobs_finished_work;
+        DROP INDEX jobs_missing_observation_policy;
+        ALTER TABLE jobs DROP COLUMN delegates_to_daemon;
+        ALTER TABLE jobs DROP COLUMN is_environment;
+        UPDATE jobs SET auto_size=1;
+        UPDATE schema_versions SET version=version-1 WHERE component='ledger';",
+    )
+    .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let ledger = open(&path, &clock);
+        let jobs = ledger.list_jobs(&Default::default()).unwrap();
+        assert_eq!(jobs.len(), 3);
+        for job in jobs {
+            assert!(!job.auto_size);
+            assert_eq!(job.delegates_to_daemon, job.id != fixed.id);
+            assert!(job.spec.is_none());
+        }
+    }
+}
