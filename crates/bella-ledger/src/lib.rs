@@ -869,10 +869,12 @@ impl Ledger {
             }
         }
 
-        // Reclaim freed pages incrementally under relaxed sync and refresh
-        // planner statistics. `PRAGMA incremental_vacuum(N)` returns one row
-        // per freed page, so `pragma` (not `pragma_update`) must be used to
-        // drain all rows and actually truncate the file.
+        // Reclaim freed pages incrementally under relaxed sync.
+        // `PRAGMA incremental_vacuum(N)` returns one row per freed page, so
+        // `pragma` (not `pragma_update`) must be used to drain all rows and
+        // actually truncate the file. Capped at 512 pages per pass so each
+        // writer lock hold stays well below the slow-lock threshold; planner
+        // stats are refreshed once per GC cycle via `Ledger::optimize`.
         {
             let mut state = self.lock_writer();
             let _ = Self::ensure_sync(&mut state, false);
@@ -890,7 +892,7 @@ impl Ledger {
                     .pragma_query_value(None, "freelist_count", |r| r.get(0))
                     .unwrap_or(0);
                 if freelist > 0 {
-                    let pages = freelist.min(1024);
+                    let pages = freelist.min(512);
                     if let Err(error) = state
                         .conn
                         .pragma(None, "incremental_vacuum", pages, |_| Ok(()))
@@ -905,11 +907,19 @@ impl Ledger {
                         u64::try_from(before_pages.saturating_sub(after_pages)).unwrap_or(0);
                 }
             }
-            if let Err(error) = state.conn.pragma_update(None, "optimize", "0x10002") {
-                tracing::debug!(%error, "ledger pragma optimize failed");
-            }
         }
         Ok(report)
+    }
+
+    /// Refresh SQLite query planner statistics (`PRAGMA optimize=0x10002`)
+    /// under relaxed sync. Called once per maintenance cycle rather than on
+    /// every incremental catch-up pass.
+    pub fn optimize(&self) {
+        let mut state = self.lock_writer();
+        let _ = Self::ensure_sync(&mut state, false);
+        if let Err(error) = state.conn.pragma_update(None, "optimize", "0x10002") {
+            tracing::debug!(%error, "ledger pragma optimize failed");
+        }
     }
 }
 

@@ -18,7 +18,7 @@
 //!   What a tool writes to its own cache when asked for its version is
 //!   outside this crate's control.
 //! * **Bounded.** Every external command has a hard timeout
-//!   ([`ProbeOptions::timeout`], 5 s by default) after which it is killed
+//!   ([`ProbeOptions::timeout`], 15 s by default) after which it is killed
 //!   together with the processes it started. A probe that hangs or fails
 //!   affects only its own capability.
 //! * **Honest.** A tool that is present but cannot report a version, or

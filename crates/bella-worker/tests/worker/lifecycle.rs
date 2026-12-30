@@ -449,6 +449,12 @@ fn cancel_converges_on_cleanup_and_repeats_change_nothing() {
         h.ctl.step_states(&id, "wait"),
         [StepState::Running, StepState::Stopped]
     );
+    assert_eq!(
+        h.ctl.step_states(&id, "tidy"),
+        [StepState::Running, StepState::Succeeded],
+        "{}",
+        h.ctl.dump()
+    );
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "tidy\n");
     // Cancelling a released attempt is a no-op too.
     assert_eq!(h.ctl.cancel(&offer.attempt, 1), CommandResult::Applied);
@@ -460,6 +466,31 @@ fn cancel_converges_on_cleanup_and_repeats_change_nothing() {
         .filter(|event| matches!(event, AttemptEvent::Released { .. }))
         .count();
     assert_eq!(releases, 1);
+    h.assert_no_workspaces();
+}
+
+#[test]
+fn cancel_with_zero_grace_still_runs_cleanup_step() {
+    let mut h = Harness::new();
+    h.start_connected();
+    let marker = h.outside("cleanup-after-kill");
+    let offer = h.launch(spec(vec![
+        helper("wait", "sleep|60"),
+        helper("tidy", &format!("append|{marker}|tidy")).kind(StepKind::Cleanup),
+    ]));
+    let id = offer.attempt.attempt_id.clone();
+    h.ctl.wait_step(&id, "wait", StepState::Running);
+    // Zero grace forces an immediate hard kill before cleanup steps run.
+    assert_eq!(h.ctl.cancel(&offer.attempt, 0), CommandResult::Applied);
+    h.ctl.wait_released(&id);
+    assert_eq!(h.ctl.outcome(&id), Some(Outcome::Cancelled));
+    assert_eq!(
+        h.ctl.step_states(&id, "tidy"),
+        [StepState::Running, StepState::Succeeded],
+        "{}",
+        h.ctl.dump()
+    );
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "tidy\n");
     h.assert_no_workspaces();
 }
 

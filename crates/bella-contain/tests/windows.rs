@@ -930,6 +930,50 @@ fn stop_scope_terminates_then_kills_until_empty() {
     Box::new(scope.release()).destroy().unwrap();
 }
 
+/// Windows refuses `AssignProcessToJobObject` on a job object after
+/// `TerminateJobObject`, so `JobScope` must transparently recreate the empty
+/// job under the same name and limits when a later step (e.g. cleanup) spawns.
+#[test]
+fn spawn_succeeds_after_kill_and_preserves_limits_and_accounting() {
+    let adapter = adapter();
+    let limits = Limits {
+        memory_bytes: Some(256 << 20),
+        ..Limits::default()
+    };
+    let mut scope = Guard::new("spawn-after-kill", &limits);
+    let identity = scope.identity();
+    let mut sleeper = spawn_ready(&mut scope, "sleep", &["60"]);
+
+    scope.kill().unwrap();
+    assert_eq!(
+        wait_exit(sleeper.as_mut()).code,
+        Some(KILL_EXIT_CODE as i32)
+    );
+    assert!(becomes_empty(&scope));
+    let before = scope.usage().unwrap();
+
+    // A cleanup step spawned after `kill()` must succeed inside the same
+    // logical scope identity and remain subject to its memory limit.
+    let cleanup = run(&mut scope, &shell("echo cleanup-ok & exit 0"));
+    assert_eq!(cleanup.exit.code, Some(0), "{}", cleanup.stderr);
+    assert_eq!(cleanup.stdout.trim(), "cleanup-ok");
+    assert_eq!(scope.identity(), identity);
+
+    let limited = run(&mut scope, &helper("alloc", &["1024"]));
+    assert_eq!(limited.exit.code, Some(REFUSED), "{}", limited.stdout);
+    assert!(scope.limit_events().unwrap().memory_limit_hits >= 1);
+
+    let after = scope.usage().unwrap();
+    assert!(after.cpu_time_ms >= before.cpu_time_ms);
+    assert!(after.memory_peak_bytes >= before.memory_peak_bytes);
+
+    assert!(becomes_empty(&scope));
+    let evidence = Box::new(scope.release()).destroy().unwrap();
+    assert!(evidence.contains("ActiveProcesses=0"), "{evidence}");
+    assert!(evidence.contains("name released"), "{evidence}");
+    assert!(adapter.adopt(&identity).unwrap().is_none());
+}
+
 /// In whatever console situation the tests run, `send_ctrl_break` either
 /// delivers the event or says why it did not, and the process survives it.
 #[test]

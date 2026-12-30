@@ -132,7 +132,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle,
+    CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
     ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, GENERIC_READ,
     GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
     SetHandleInformation, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -379,6 +379,54 @@ fn cpu_rate_enabled(job: HANDLE) -> bool {
         )
     };
     info.is_ok_and(|info| info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE != 0)
+}
+
+/// Reconstructs the active [`Limits`] from an existing job object so an
+/// adopted scope preserves them if its job object is later replaced after
+/// termination.
+fn read_limits(job: HANDLE, logical_cpus: u32) -> Limits {
+    let mut limits = Limits::default();
+    if let Ok(ext) = extended_limits(job) {
+        let flags = ext.BasicLimitInformation.LimitFlags;
+        if flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 && ext.JobMemoryLimit > 0 {
+            limits.memory_bytes = Some(ext.JobMemoryLimit as u64);
+        }
+        if flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0
+            && ext.BasicLimitInformation.ActiveProcessLimit > 0
+        {
+            limits.max_processes = Some(ext.BasicLimitInformation.ActiveProcessLimit);
+        }
+        if flags & JOB_OBJECT_LIMIT_PRIORITY_CLASS != 0
+            && ext.BasicLimitInformation.PriorityClass == BELOW_NORMAL_PRIORITY_CLASS
+        {
+            limits.low_priority = true;
+        }
+    }
+    // SAFETY: the type is the plain-data structure of this class.
+    let cpu: Result<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, _> = unsafe {
+        query_job(
+            job,
+            JobObjectCpuRateControlInformation,
+            "QueryInformationJobObject(cpu rate)",
+        )
+    };
+    if let Ok(info) = cpu
+        && info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE != 0
+    {
+        // SAFETY: `info` was initialized by `QueryInformationJobObject` and
+        // `CpuRate` is a plain `u32` field of the active union arm.
+        let rate = unsafe { info.Anonymous.CpuRate };
+        if rate > 0 {
+            let machine_milli = u64::from(logical_cpus.max(1)) * 1000;
+            limits.cpu_milli = Some(
+                u64::from(rate)
+                    .saturating_mul(machine_milli)
+                    .div_ceil(10_000)
+                    .max(1),
+            );
+        }
+    }
+    limits
 }
 
 /// `CpuRate` for a hard cap of `cpu_milli`: hundredths of a percent of all
@@ -1430,7 +1478,9 @@ struct Root {
 pub struct JobScope {
     name: String,
     object_name: String,
-    job: OwnedHandle,
+    /// `Some` while open; only `None` if recreating a terminated job failed
+    /// midway after closing the old handle.
+    job: Option<OwnedHandle>,
     /// Job holding only the keeper process.
     keeper_job: OwnedHandle,
     /// Completion port receiving the job's notifications. `None` on an
@@ -1442,11 +1492,22 @@ pub struct JobScope {
     /// exactly once, and the open handle keeps the id from being reused.
     paused: Vec<(u32, OwnedHandle)>,
     logical_cpus: u32,
+    limits: Limits,
+    /// Set once `TerminateJobObject` has run on `job`. Windows refuses later
+    /// `AssignProcessToJobObject` calls on a terminated job object, so the
+    /// next spawn transparently replaces the empty job under the same name.
+    terminated: bool,
+    prior_cpu_100ns: u64,
+    prior_peak_memory: u64,
+    prior_total_processes: u32,
+    prior_terminated_processes: u32,
 }
 
 impl JobScope {
-    fn handle(&self) -> HANDLE {
-        raw(&self.job)
+    fn job_handle(&self) -> Result<HANDLE, ContainError> {
+        self.job.as_ref().map(raw).ok_or_else(|| {
+            ContainError::Other(format!("job object {} is no longer open", self.object_name))
+        })
     }
 
     /// Name of the job object in the kernel object namespace.
@@ -1457,9 +1518,69 @@ impl JobScope {
     /// Starts a keeper if there is none, for instance because another handle
     /// to this scope was dropped while the scope was empty.
     fn ensure_keeper(&self) -> Result<(), ContainError> {
+        let job = self.job_handle()?;
         if live_processes(raw(&self.keeper_job))? == 0 {
-            start_keeper(self.handle(), raw(&self.keeper_job))?;
+            start_keeper(job, raw(&self.keeper_job))?;
         }
+        Ok(())
+    }
+
+    /// Replaces a terminated, empty job object with a fresh one under the same
+    /// kernel object name so later steps (such as cleanup steps) can still
+    /// spawn inside the scope after [`Scope::kill`].
+    fn reset_terminated_job(&mut self) -> Result<(), ContainError> {
+        if self.members()? != Membership::Empty {
+            return Err(ContainError::NotEmpty(self.name.clone()));
+        }
+        let job = self.job_handle()?;
+        let _ = self.drain_notifications();
+        if let Ok(acc) = accounting(job) {
+            let cpu = acc.TotalUserTime.max(0) as u64 + acc.TotalKernelTime.max(0) as u64;
+            self.prior_cpu_100ns = self.prior_cpu_100ns.saturating_add(cpu);
+            self.prior_total_processes = self
+                .prior_total_processes
+                .saturating_add(acc.TotalProcesses);
+            self.prior_terminated_processes = self
+                .prior_terminated_processes
+                .saturating_add(acc.TotalTerminatedProcesses);
+        }
+        if let Ok(ext) = extended_limits(job) {
+            self.prior_peak_memory = self.prior_peak_memory.max(ext.PeakJobMemoryUsed as u64);
+        }
+
+        // Release every handle to the terminated job object (keeper query
+        // handle, completion port, and our own handle) so the kernel frees its
+        // name, then create a fresh job with the same name and limits.
+        self.port = None;
+        self.roots.clear();
+        self.paused.clear();
+        end_keepers(raw(&self.keeper_job));
+        self.job = None;
+
+        let started = Instant::now();
+        let new_job = loop {
+            let (job, existed) = create_job_object(Some(&self.object_name)).map_err(|error| {
+                ContainError::Other(format!("CreateJobObjectW({}): {error}", self.object_name))
+            })?;
+            if !existed {
+                break job;
+            }
+            drop(job);
+            if started.elapsed() >= Duration::from_secs(5) {
+                return Err(ContainError::Other(format!(
+                    "job object {} stayed alive after termination and could not be recreated",
+                    self.object_name
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        apply_limits(raw(&new_job), &self.limits, self.logical_cpus)?;
+        let port = associate_port(raw(&new_job))?;
+        start_keeper(raw(&new_job), raw(&self.keeper_job))?;
+        self.job = Some(new_job);
+        self.port = Some(port);
+        self.terminated = false;
         Ok(())
     }
 
@@ -1508,11 +1629,12 @@ impl JobScope {
     /// Live members with their image paths, for reporting what is still
     /// running. Only processes confirmed as members are given an image.
     pub fn processes(&self) -> Result<Vec<JobProcess>, ContainError> {
-        Ok(process_ids(self.handle())?
+        let job = self.job_handle()?;
+        Ok(process_ids(job)?
             .into_iter()
             .map(|pid| JobProcess {
                 pid,
-                image: open_member(self.handle(), pid).and_then(|member| image_path(raw(&member))),
+                image: open_member(job, pid).and_then(|member| image_path(raw(&member))),
             })
             .collect())
     }
@@ -1534,8 +1656,9 @@ impl JobScope {
     /// adopted scopes must handle `CTRL_BREAK_EVENT` itself (the `bella`
     /// worker does). See the module documentation for when nothing is sent.
     pub fn send_ctrl_break(&mut self) -> Result<CtrlBreakReport, ContainError> {
+        let job = self.job_handle()?;
         let mut report = CtrlBreakReport::default();
-        let members = process_ids(self.handle())?;
+        let members = process_ids(job)?;
         if members.is_empty() {
             return Ok(report);
         }
@@ -1570,7 +1693,7 @@ impl JobScope {
                 continue;
             }
             // Holding the handle pins the id until the console is released.
-            let Some(_member) = open_member(self.handle(), *pid) else {
+            let Some(_member) = open_member(job, *pid) else {
                 continue;
             };
             // SAFETY: no pointers are involved. Fails for a process without
@@ -1649,110 +1772,133 @@ impl JobScope {
         spec: &ProcessSpec,
         piped: bool,
     ) -> Result<WinSpawnInner, ContainError> {
-        let mut line = wide(&command_line(&spec.argv)?);
-        let program = spec.argv[0].clone();
-        self.ensure_keeper()?;
-        if !spec.cwd.is_absolute() {
-            return Err(ContainError::Other(format!(
-                "working directory `{}` is not absolute",
-                spec.cwd.display()
-            )));
+        if self.terminated {
+            self.reset_terminated_job()?;
         }
-        let application = wide_path(&resolve_program(&program, &spec.cwd, &spec.env)?)?;
-        let environment = environment_block(&spec.env)?;
-        let cwd = wide_path(&spec.cwd)?;
+        let mut retried_terminated = false;
+        loop {
+            let mut line = wide(&command_line(&spec.argv)?);
+            let program = spec.argv[0].clone();
+            self.ensure_keeper()?;
+            if !spec.cwd.is_absolute() {
+                return Err(ContainError::Other(format!(
+                    "working directory `{}` is not absolute",
+                    spec.cwd.display()
+                )));
+            }
+            let application = wide_path(&resolve_program(&program, &spec.cwd, &spec.env)?)?;
+            let environment = environment_block(&spec.env)?;
+            let cwd = wide_path(&spec.cwd)?;
 
-        let (stdin, stdout_write, stderr_write, read_ends) = if piped {
-            let stdin = open_nul()?;
-            let (stdout_read, stdout_write) = pipe()?;
-            let (stderr_read, stderr_write) = pipe()?;
-            (
-                stdin,
-                stdout_write,
-                stderr_write,
-                Some((stdout_read, stderr_read)),
-            )
-        } else {
-            let nul_in = open_nul()?;
-            let nul_out = open_nul_rw()?;
-            let nul_err = open_nul_rw()?;
-            (nul_in, nul_out, nul_err, None)
-        };
-        let mut attributes =
-            AttributeList::with_handles(&[raw(&stdin), raw(&stdout_write), raw(&stderr_write)])?;
-        let startup = STARTUPINFOEXW {
-            StartupInfo: STARTUPINFOW {
-                cb: size_of::<STARTUPINFOEXW>() as u32,
-                dwFlags: STARTF_USESTDHANDLES,
-                hStdInput: raw(&stdin),
-                hStdOutput: raw(&stdout_write),
-                hStdError: raw(&stderr_write),
-                ..Default::default()
-            },
-            lpAttributeList: attributes.as_mut_ptr(),
-        };
-        let mut info = PROCESS_INFORMATION::default();
-        // SAFETY: every pointer refers to a live, NUL-terminated or correctly
-        // sized buffer; `line` is mutable as CreateProcessW requires; the
-        // startup structure is the extended form announced by
-        // EXTENDED_STARTUPINFO_PRESENT and its attribute list is initialised.
-        let created = unsafe {
-            CreateProcessW(
-                application.as_ptr(),
-                line.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                SPAWN_FLAGS,
-                environment.as_ptr().cast(),
-                cwd.as_ptr(),
-                &startup.StartupInfo,
-                &mut info,
-            )
-        };
-        if created == 0 {
-            return Err(ContainError::Spawn {
-                program,
-                source: io::Error::last_os_error(),
-            });
-        }
-        // SAFETY: CreateProcessW succeeded, so both handles are ours to close.
-        let (process, thread) = unsafe { (Arc::new(owned(info.hProcess)), owned(info.hThread)) };
-        // The child has its own copies; ours must go so the pipes can reach
-        // end-of-file.
-        drop((attributes, stdin, stdout_write, stderr_write));
+            let (stdin, stdout_write, stderr_write, read_ends) = if piped {
+                let stdin = open_nul()?;
+                let (stdout_read, stdout_write) = pipe()?;
+                let (stderr_read, stderr_write) = pipe()?;
+                (
+                    stdin,
+                    stdout_write,
+                    stderr_write,
+                    Some((stdout_read, stderr_read)),
+                )
+            } else {
+                let nul_in = open_nul()?;
+                let nul_out = open_nul_rw()?;
+                let nul_err = open_nul_rw()?;
+                (nul_in, nul_out, nul_err, None)
+            };
+            let mut attributes = AttributeList::with_handles(&[
+                raw(&stdin),
+                raw(&stdout_write),
+                raw(&stderr_write),
+            ])?;
+            let startup = STARTUPINFOEXW {
+                StartupInfo: STARTUPINFOW {
+                    cb: size_of::<STARTUPINFOEXW>() as u32,
+                    dwFlags: STARTF_USESTDHANDLES,
+                    hStdInput: raw(&stdin),
+                    hStdOutput: raw(&stdout_write),
+                    hStdError: raw(&stderr_write),
+                    ..Default::default()
+                },
+                lpAttributeList: attributes.as_mut_ptr(),
+            };
+            let mut info = PROCESS_INFORMATION::default();
+            // SAFETY: every pointer refers to a live, NUL-terminated or correctly
+            // sized buffer; `line` is mutable as CreateProcessW requires; the
+            // startup structure is the extended form announced by
+            // EXTENDED_STARTUPINFO_PRESENT and its attribute list is initialised.
+            let created = unsafe {
+                CreateProcessW(
+                    application.as_ptr(),
+                    line.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    SPAWN_FLAGS,
+                    environment.as_ptr().cast(),
+                    cwd.as_ptr(),
+                    &startup.StartupInfo,
+                    &mut info,
+                )
+            };
+            if created == 0 {
+                return Err(ContainError::Spawn {
+                    program,
+                    source: io::Error::last_os_error(),
+                });
+            }
+            // SAFETY: CreateProcessW succeeded, so both handles are ours to close.
+            let (process, thread) =
+                unsafe { (Arc::new(owned(info.hProcess)), owned(info.hThread)) };
+            // The child has its own copies; ours must go so the pipes can reach
+            // end-of-file.
+            drop((attributes, stdin, stdout_write, stderr_write));
 
-        // The process is still suspended: it becomes a member before it runs.
-        // SAFETY: both handles are open.
-        let assigned = unsafe { AssignProcessToJobObject(self.handle(), raw(&process)) } != 0;
-        // SAFETY: the thread handle is open.
-        let failure = if !assigned {
-            Some(("AssignProcessToJobObject", io::Error::last_os_error()))
-        } else if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
-            Some(("ResumeThread", io::Error::last_os_error()))
-        } else {
-            None
-        };
-        if let Some((step, error)) = failure {
-            // SAFETY: the process handle is open. The process never ran.
-            unsafe { TerminateProcess(raw(&process), KILL_EXIT_CODE) };
-            return Err(ContainError::Other(format!(
-                "`{program}` was not started in job object {}: {step}: {error}",
-                self.object_name
-            )));
-        }
+            // The process is still suspended: it becomes a member before it runs.
+            let job = self.job_handle()?;
+            // SAFETY: both handles are open.
+            let assigned = unsafe { AssignProcessToJobObject(job, raw(&process)) } != 0;
+            // SAFETY: the thread handle is open.
+            let failure = if !assigned {
+                Some(("AssignProcessToJobObject", io::Error::last_os_error()))
+            } else if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
+                Some(("ResumeThread", io::Error::last_os_error()))
+            } else {
+                None
+            };
+            if let Some((step, error)) = failure {
+                // SAFETY: the process handle is open. The process never ran.
+                unsafe { TerminateProcess(raw(&process), KILL_EXIT_CODE) };
+                drop((thread, process, read_ends));
+                // An adopted job that an earlier handle terminated also
+                // refuses `AssignProcessToJobObject` with `ERROR_ACCESS_DENIED`.
+                if !retried_terminated
+                    && step == "AssignProcessToJobObject"
+                    && error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                    && self.members().is_ok_and(|m| m == Membership::Empty)
+                {
+                    retried_terminated = true;
+                    self.reset_terminated_job()?;
+                    continue;
+                }
+                return Err(ContainError::Other(format!(
+                    "`{program}` was not started in job object {}: {step}: {error}",
+                    self.object_name
+                )));
+            }
 
-        self.roots.push(Root {
-            pid: info.dwProcessId,
-            process: Arc::clone(&process),
-        });
-        Ok((
-            Box::new(JobChild {
+            self.roots.push(Root {
                 pid: info.dwProcessId,
-                process,
-            }),
-            read_ends,
-        ))
+                process: Arc::clone(&process),
+            });
+            return Ok((
+                Box::new(JobChild {
+                    pid: info.dwProcessId,
+                    process,
+                }),
+                read_ends,
+            ));
+        }
     }
 }
 
@@ -1920,56 +2066,82 @@ impl Scope for JobScope {
     /// commit of the members that could be opened, the same quantity the
     /// memory limit applies to. Disk use is not measured.
     fn usage(&self) -> Result<UsageSummary, ContainError> {
+        let job = self.job_handle()?;
         self.drain_notifications()?;
-        let accounting = accounting(self.handle())?;
-        let limits = extended_limits(self.handle())?;
-        let memory_current_bytes: u64 = process_ids(self.handle())?
+        let accounting = accounting(job)?;
+        let limits = extended_limits(job)?;
+        let memory_current_bytes: u64 = process_ids(job)?
             .into_iter()
-            .filter_map(|pid| open_member(self.handle(), pid))
+            .filter_map(|pid| open_member(job, pid))
             .filter_map(|member| private_commit(raw(&member)))
             .sum();
         // Job times are in 100 ns units.
-        let cpu_100ns =
-            accounting.TotalUserTime.max(0) as u64 + accounting.TotalKernelTime.max(0) as u64;
+        let cpu_100ns = self
+            .prior_cpu_100ns
+            .saturating_add(accounting.TotalUserTime.max(0) as u64)
+            .saturating_add(accounting.TotalKernelTime.max(0) as u64);
         Ok(UsageSummary {
             cpu_time_ms: cpu_100ns / 10_000,
             memory_current_bytes,
-            memory_peak_bytes: limits.PeakJobMemoryUsed as u64,
+            memory_peak_bytes: self.prior_peak_memory.max(limits.PeakJobMemoryUsed as u64),
             processes: accounting.ActiveProcesses,
             disk_bytes: 0,
             ..UsageSummary::default()
         })
     }
 
-    /// A process stops counting when its exit begins. Its handles, and with
-    /// them locks on files in the workspace, are released a moment later.
+    /// A process stops counting in `ActiveProcesses` when its exit begins;
+    /// also require every listed member and recorded root handle to be
+    /// signaled before reporting `Empty` so handle teardown completes before
+    /// workspace cleanup begins.
     fn members(&self) -> Result<Membership, ContainError> {
+        let job = self.job_handle()?;
         self.drain_notifications()?;
-        Ok(match accounting(self.handle())?.ActiveProcesses {
-            0 => Membership::Empty,
-            alive => Membership::Alive(alive),
-        })
+        let active = accounting(job)?.ActiveProcesses;
+        if active > 0 {
+            return Ok(Membership::Alive(active));
+        }
+        let live = live_processes(job)?;
+        if live > 0 {
+            return Ok(Membership::Alive(u32::try_from(live).unwrap_or(u32::MAX)));
+        }
+        let unsignaled_roots = self
+            .roots
+            .iter()
+            // SAFETY: each root owns an open process handle for the lifetime of `self`.
+            .filter(|root| unsafe { WaitForSingleObject(raw(&root.process), 0) } != WAIT_OBJECT_0)
+            .count();
+        if unsignaled_roots > 0 {
+            return Ok(Membership::Alive(
+                u32::try_from(unsignaled_roots).unwrap_or(u32::MAX),
+            ));
+        }
+        Ok(Membership::Empty)
     }
 
     fn contains_pid(&self, pid: u32) -> Result<bool, ContainError> {
-        Ok(process_ids(self.handle())?.contains(&pid))
+        let job = self.job_handle()?;
+        Ok(process_ids(job)?.contains(&pid))
     }
 
     fn set_limits(&mut self, limits: &Limits) -> Result<(), ContainError> {
-        apply_limits(self.handle(), limits, self.logical_cpus)
+        let job = self.job_handle()?;
+        apply_limits(job, limits, self.logical_cpus)?;
+        self.limits = limits.clone();
+        Ok(())
     }
 
     /// Suspends every member. One that a member started meanwhile is found
     /// by the next pass.
     fn pause(&mut self) -> Result<(), ContainError> {
+        let job = self.job_handle()?;
         for _ in 0..PAUSE_PASSES {
             let mut found = false;
-            for pid in process_ids(self.handle())? {
+            for pid in process_ids(job)? {
                 if self.paused.iter().any(|(held, _)| *held == pid) {
                     continue;
                 }
-                let Some(member) = open_member_with(self.handle(), pid, PROCESS_SUSPEND_RESUME)
-                else {
+                let Some(member) = open_member_with(job, pid, PROCESS_SUSPEND_RESUME) else {
                     continue;
                 };
                 // SAFETY: the handle is open with PROCESS_SUSPEND_RESUME.
@@ -2000,20 +2172,29 @@ impl Scope for JobScope {
     }
 
     fn kill(&mut self) -> Result<(), ContainError> {
+        let job = self.job_handle()?;
         // SAFETY: the job handle is open.
-        if unsafe { TerminateJobObject(self.handle(), KILL_EXIT_CODE) } == 0 {
+        if unsafe { TerminateJobObject(job, KILL_EXIT_CODE) } == 0 {
             return Err(win_err("TerminateJobObject"));
         }
+        self.terminated = true;
         Ok(())
     }
 
     /// On `NotEmpty` this handle is closed like on any drop; the job, its
     /// processes and its keeper remain and can be adopted again by identity.
     fn destroy(self: Box<Self>) -> Result<String, ContainError> {
-        let accounting = accounting(self.handle())?;
+        let job = self.job_handle()?;
+        let accounting = accounting(job)?;
         if accounting.ActiveProcesses > 0 {
             return Err(ContainError::NotEmpty(self.name.clone()));
         }
+        let total = self
+            .prior_total_processes
+            .saturating_add(accounting.TotalProcesses);
+        let terminated = self
+            .prior_terminated_processes
+            .saturating_add(accounting.TotalTerminatedProcesses);
         let object_name = self.object_name.clone();
         // Dropping an empty scope ends its keeper and closes this handle.
         drop(self);
@@ -2031,9 +2212,8 @@ impl Scope for JobScope {
             }
         };
         Ok(format!(
-            "job object {object_name}: ActiveProcesses=0 (TotalProcesses={}, \
-             TotalTerminatedProcesses={}); {name_state}",
-            accounting.TotalProcesses, accounting.TotalTerminatedProcesses
+            "job object {object_name}: ActiveProcesses=0 (TotalProcesses={total}, \
+             TotalTerminatedProcesses={terminated}); {name_state}"
         ))
     }
 }
@@ -2044,7 +2224,11 @@ impl Drop for JobScope {
     /// and nobody else could let them go on.
     fn drop(&mut self) {
         let _ = self.resume();
-        if accounting(self.handle()).is_ok_and(|accounting| accounting.ActiveProcesses == 0) {
+        let empty = self
+            .job
+            .as_ref()
+            .is_none_or(|job| accounting(raw(job)).is_ok_and(|a| a.ActiveProcesses == 0));
+        if empty {
             end_keepers(raw(&self.keeper_job));
         }
     }
@@ -2213,13 +2397,19 @@ impl JobObjects {
         Ok(JobScope {
             name: name.to_owned(),
             object_name,
-            job,
+            job: Some(job),
             keeper_job,
             port: Some(port),
             events: Mutex::new(LimitEvents::default()),
             roots: Vec::new(),
             paused: Vec::new(),
             logical_cpus: self.logical_cpus,
+            limits: limits.clone(),
+            terminated: false,
+            prior_cpu_100ns: 0,
+            prior_peak_memory: 0,
+            prior_total_processes: 0,
+            prior_terminated_processes: 0,
         })
     }
 
@@ -2260,16 +2450,23 @@ impl JobObjects {
                     ContainError::Other(format!("CreateJobObjectW({keeper_name}): {error}"))
                 })?,
         };
+        let limits = read_limits(raw(&job), self.logical_cpus);
         let scope = JobScope {
             name: identity.name.clone(),
             object_name,
-            job,
+            job: Some(job),
             keeper_job,
             port,
             events: Mutex::new(LimitEvents::default()),
             roots: Vec::new(),
             paused: Vec::new(),
             logical_cpus: self.logical_cpus,
+            limits,
+            terminated: false,
+            prior_cpu_100ns: 0,
+            prior_peak_memory: 0,
+            prior_total_processes: 0,
+            prior_terminated_processes: 0,
         };
         scope.ensure_keeper()?;
         Ok(Some(scope))
@@ -2446,7 +2643,8 @@ impl<'a> SelfTest<'a> {
                     .find(|process| is_image(process, "ping.exe")))
             })?
             .ok_or("a child started with `start /b` was not a member after its parent exited")?;
-            let pinned = open_member(scope.handle(), descendant.pid)
+            let job = scope.job_handle().map_err(|error| error.to_string())?;
+            let pinned = open_member(job, descendant.pid)
                 .ok_or("the descendant left the job before it could be checked")?;
             scope.kill().map_err(|error| error.to_string())?;
             // SAFETY: `pinned` is an open process handle.

@@ -25,6 +25,10 @@ const PROJECT_DIR: &str = "project";
 const SLOTS_DIR: &str = "slots";
 const FIXED_DIR: &str = "f";
 const LAST_USED_MARKER: &str = ".bella-last-used";
+/// Maximum cleanup passes a `Move` cache slot stays leased while waiting for a
+/// transient Windows lock (`os error 5/32/33`) to clear before falling back to
+/// workspace removal. Prevents a broken cache destination from wedging cleanup.
+const MAX_SLOT_RETURN_PASSES: u8 = 2;
 
 /// Serializable cache slot lease persisted across worker daemon restarts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,6 +52,9 @@ struct LeasedMount {
     workspace_path: Option<PathBuf>,
     /// Pool slot directory under `<work_root>/_caches/...`.
     slot_path: PathBuf,
+    /// Prior cleanup passes on which returning this `Move` slot hit a transient
+    /// OS busy error and was deferred so the warm cache would not be destroyed.
+    return_failures: u8,
 }
 
 /// Outcome of acquiring declared workspace caches for one attempt.
@@ -205,7 +212,7 @@ impl WorkspaceCachePool {
             let exposed_path = match mount.mode {
                 CacheMountMode::Move => {
                     let target = target.as_ref().expect("move cache requires workspace path");
-                    if let Err(error) = fs::rename(&slot_path, target) {
+                    if let Err(error) = retry_windows_busy_fs(|| fs::rename(&slot_path, target)) {
                         self.unlease_slot(&slot_path);
                         acquired.notes.push(format!(
                             "skipped cache `{}`: could not move slot into workspace: {error}",
@@ -250,6 +257,7 @@ impl WorkspaceCachePool {
                 mode: mount.mode,
                 workspace_path: target,
                 slot_path,
+                return_failures: 0,
             });
         }
 
@@ -336,6 +344,7 @@ impl WorkspaceCachePool {
                 mode: lease.mode,
                 workspace_path: lease.workspace_path.clone(),
                 slot_path: lease.slot_path.clone(),
+                return_failures: 0,
             });
         }
         state.by_attempt.insert(attempt_id.clone(), restored);
@@ -345,12 +354,35 @@ impl WorkspaceCachePool {
     /// Return mounted workspace caches to their pool slots (when `preserve` is true)
     /// and release all slot leases held by `attempt_id`.
     /// Must run after the attempt's scope is verified empty and before `remove_tree(&workspace)`.
-    pub(crate) fn release(&self, attempt_id: &AttemptId, preserve: bool) {
+    ///
+    /// On Windows, returns `Err` (keeping the slot leased for the next cleanup
+    /// retry) if a `Move` cache directory is still transiently locked after
+    /// inline retries, up to [`MAX_SLOT_RETURN_PASSES`] passes, so temporary AV
+    /// or post-termination handle teardown does not destroy a warm cache slot.
+    pub(crate) fn release(&self, attempt_id: &AttemptId, preserve: bool) -> Result<(), String> {
+        self.release_with(
+            attempt_id,
+            preserve,
+            |from, to| retry_windows_busy_fs(|| fs::rename(from, to)),
+            is_windows_transient_busy,
+        )
+    }
+
+    fn release_with(
+        &self,
+        attempt_id: &AttemptId,
+        preserve: bool,
+        mut rename_slot: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+        is_transient: impl Fn(&std::io::Error) -> bool,
+    ) -> Result<(), String> {
         let mounts = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.by_attempt.remove(attempt_id).unwrap_or_default()
         };
-        for mount in mounts {
+        let mut deferred = Vec::new();
+        let mut first_deferred_err: Option<String> = None;
+
+        for mut mount in mounts {
             match mount.mode {
                 CacheMountMode::Move => {
                     if let Some(workspace_path) = &mount.workspace_path
@@ -363,24 +395,54 @@ impl WorkspaceCachePool {
                         if mount.slot_path.exists() {
                             let _ = bella_materialize::remove_tree(&mount.slot_path);
                         }
-                        if let Err(error) = fs::rename(workspace_path, &mount.slot_path) {
-                            tracing::warn!(
-                                attempt = %attempt_id,
-                                from = %workspace_path.display(),
-                                to = %mount.slot_path.display(),
-                                %error,
-                                "could not return workspace cache slot; leaving it for workspace cleanup"
-                            );
-                        } else {
-                            let _ = fs::write(mount.slot_path.join(LAST_USED_MARKER), b"");
+                        match rename_slot(workspace_path, &mount.slot_path) {
+                            Ok(()) => {
+                                let _ = fs::write(mount.slot_path.join(LAST_USED_MARKER), b"");
+                                self.unlease_slot(&mount.slot_path);
+                            }
+                            Err(error)
+                                if is_transient(&error)
+                                    && mount.return_failures < MAX_SLOT_RETURN_PASSES =>
+                            {
+                                mount.return_failures = mount.return_failures.saturating_add(1);
+                                tracing::warn!(
+                                    attempt = %attempt_id,
+                                    cache = %mount.name,
+                                    from = %workspace_path.display(),
+                                    to = %mount.slot_path.display(),
+                                    pass = mount.return_failures,
+                                    max_passes = MAX_SLOT_RETURN_PASSES,
+                                    %error,
+                                    "workspace cache slot is transiently locked; deferring cleanup retry to preserve cache"
+                                );
+                                first_deferred_err.get_or_insert_with(|| {
+                                    format!(
+                                        "workspace cache `{}` could not be returned yet: {error}",
+                                        mount.name
+                                    )
+                                });
+                                deferred.push(mount);
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    attempt = %attempt_id,
+                                    from = %workspace_path.display(),
+                                    to = %mount.slot_path.display(),
+                                    %error,
+                                    "could not return workspace cache slot; leaving it for workspace cleanup"
+                                );
+                                self.unlease_slot(&mount.slot_path);
+                            }
                         }
+                    } else {
+                        self.unlease_slot(&mount.slot_path);
                     }
                 }
                 CacheMountMode::Fixed => {
                     // Remove only the workspace junction/symlink, never touching
                     // files inside the fixed canonical slot directory.
                     if let Some(link_path) = &mount.workspace_path
-                        && let Err(error) = remove_dir_link(link_path)
+                        && let Err(error) = retry_windows_busy_fs(|| remove_dir_link(link_path))
                     {
                         tracing::warn!(
                             attempt = %attempt_id,
@@ -392,10 +454,22 @@ impl WorkspaceCachePool {
                     if preserve && mount.slot_path.is_dir() {
                         let _ = fs::write(mount.slot_path.join(LAST_USED_MARKER), b"");
                     }
+                    self.unlease_slot(&mount.slot_path);
                 }
             }
-            self.unlease_slot(&mount.slot_path);
         }
+
+        if !deferred.is_empty() {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .by_attempt
+                .entry(attempt_id.clone())
+                .or_default()
+                .extend(deferred);
+            return Err(first_deferred_err
+                .unwrap_or_else(|| "workspace cache slot is transiently locked".to_string()));
+        }
+        Ok(())
     }
 
     /// Remove idle cache slots untouched for longer than `retention`.
@@ -549,6 +623,50 @@ fn cache_env_key(name: &str) -> String {
     format!("BELLA_CACHE_{suffix}")
 }
 
+/// Windows error codes caused by an open handle or AV scan inside a directory
+/// being renamed or unlinked right after process termination:
+/// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32), and
+/// `ERROR_LOCK_VIOLATION` (33).
+#[cfg(windows)]
+fn is_windows_transient_busy(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+fn is_windows_transient_busy(_error: &std::io::Error) -> bool {
+    false
+}
+
+fn retry_with<E>(
+    mut op: impl FnMut() -> Result<(), E>,
+    is_retryable: impl Fn(&E) -> bool,
+    max_retries: u32,
+    mut sleep: impl FnMut(u32),
+) -> Result<(), E> {
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(error) if is_retryable(&error) && attempt < max_retries => {
+                attempt += 1;
+                sleep(attempt);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Retry a directory move or junction removal briefly on Windows when a virus
+/// scanner or dying child process still holds a handle inside the cache tree
+/// (up to ~4.25 s across 12 bounded backoff steps).
+fn retry_windows_busy_fs(op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let max_retries = if cfg!(windows) { 12 } else { 0 };
+    retry_with(op, is_windows_transient_busy, max_retries, |attempt| {
+        let delay_ms = (50 * u64::from(attempt)).min(500);
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    })
+}
+
 #[cfg(unix)]
 fn create_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
@@ -557,6 +675,7 @@ fn create_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn create_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let link_str = link.to_str().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-UTF-8 link path")
     })?;
@@ -573,6 +692,7 @@ fn create_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
         ));
     }
     let output = std::process::Command::new("cmd.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .raw_arg(format!("/D /C mklink /J \"{link_str}\" \"{target_str}\""))
         .output()?;
     if output.status.success() {
@@ -655,7 +775,7 @@ mod tests {
         assert!(!src2.join("target/lib.rlib").exists());
 
         // Release attempt 1 preserving its cache; attempt 3 picks up the warm slot.
-        pool.release(&a1, true);
+        pool.release(&a1, true).unwrap();
         assert!(!src1.join("target").exists());
 
         let a3 = AttemptId::derive(b"att3");
@@ -666,8 +786,8 @@ mod tests {
         assert!(acq3.cold.is_empty());
         assert_eq!(fs::read(src3.join("target/lib.rlib")).unwrap(), b"compiled");
 
-        pool.release(&a2, false);
-        pool.release(&a3, true);
+        pool.release(&a2, false).unwrap();
+        pool.release(&a3, true).unwrap();
     }
 
     #[test]
@@ -752,7 +872,7 @@ mod tests {
 
         // Release attempt 1 and remove its workspace completely: the fixed slot
         // contents must survive untouched.
-        pool.release(&a1, true);
+        pool.release(&a1, true).unwrap();
         bella_materialize::remove_tree(&ws1).unwrap();
         assert_eq!(fs::read(slot1.join("pch.bin")).unwrap(), b"unreal-pch");
         assert_eq!(fs::read(int1.join("module.obj")).unwrap(), b"compiled-obj");
@@ -771,8 +891,8 @@ mod tests {
             b"compiled-obj"
         );
 
-        pool.release(&a2, false);
-        pool.release(&a3, true);
+        pool.release(&a2, false).unwrap();
+        pool.release(&a3, true).unwrap();
         // Zero-retention GC prunes released fixed slots.
         pool.gc(Duration::ZERO);
         assert!(!slot1.exists());
@@ -812,6 +932,111 @@ mod tests {
         let restored = pool2.restore(&a1, &decoded, &mounts);
         assert_eq!(restored.env_vars, acq.env_vars);
         assert_eq!(restored.mounted_paths, acq.mounted_paths);
-        pool2.release(&a1, true);
+        pool2.release(&a1, true).unwrap();
+    }
+
+    #[test]
+    fn transient_slot_return_failure_preserves_lease_then_recovers_and_bounds_fallback() {
+        let work = tempfile::tempdir().unwrap();
+        let pool = WorkspaceCachePool::new(work.path());
+        let project = ProjectId::derive(b"win-proj");
+        let mounts = vec![CacheMount {
+            name: "node-modules".into(),
+            path: "node_modules".into(),
+            scope: CacheScope::Project,
+            mode: CacheMountMode::Move,
+            env: None,
+        }];
+
+        // Inline retry helper succeeds once transient error clears.
+        let mut tries = 0u32;
+        let mut sleeps = Vec::new();
+        retry_with(
+            || {
+                tries += 1;
+                if tries < 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "locked",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            |err| err.kind() == std::io::ErrorKind::PermissionDenied,
+            5,
+            |n| sleeps.push(n),
+        )
+        .unwrap();
+        assert_eq!(tries, 3);
+        assert_eq!(sleeps, vec![1, 2]);
+
+        // Pass 1 hits a transient lock -> returns Err and keeps the slot leased.
+        let a1 = AttemptId::derive(b"att-lock-1");
+        let src1 = work.path().join("ws1/src");
+        fs::create_dir_all(&src1).unwrap();
+        pool.acquire(&a1, &project, "android", &src1, &mounts);
+        fs::write(src1.join("node_modules/pkg.js"), b"warm-data").unwrap();
+
+        let err = pool
+            .release_with(
+                &a1,
+                true,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "os error 5",
+                    ))
+                },
+                |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+            )
+            .unwrap_err();
+        assert!(err.contains("node-modules"));
+        assert!(src1.join("node_modules/pkg.js").exists());
+
+        // Pass 2 succeeds -> moves the intact warm cache back to its slot.
+        pool.release_with(&a1, true, |from, to| fs::rename(from, to), |_| false)
+            .unwrap();
+        assert!(!src1.join("node_modules").exists());
+
+        let a2 = AttemptId::derive(b"att-lock-2");
+        let src2 = work.path().join("ws2/src");
+        fs::create_dir_all(&src2).unwrap();
+        let acq2 = pool.acquire(&a2, &project, "android", &src2, &mounts);
+        assert_eq!(acq2.warm, vec!["node-modules"]);
+        assert_eq!(
+            fs::read(src2.join("node_modules/pkg.js")).unwrap(),
+            b"warm-data"
+        );
+
+        // Persistent failures defer only MAX_SLOT_RETURN_PASSES times, then
+        // unlease and fall back to workspace removal so cleanup never wedges.
+        for _ in 0..MAX_SLOT_RETURN_PASSES {
+            assert!(
+                pool.release_with(
+                    &a2,
+                    true,
+                    |_, _| Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "stuck",
+                    )),
+                    |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+                )
+                .is_err()
+            );
+        }
+        pool.release_with(
+            &a2,
+            true,
+            |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "stuck",
+                ))
+            },
+            |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+        )
+        .unwrap();
+        assert!(src2.join("node_modules/pkg.js").exists());
     }
 }

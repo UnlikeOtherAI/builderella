@@ -46,6 +46,10 @@ static BULK_ENCODER_POOL: Mutex<Vec<(zstd::bulk::Compressor<'static>, Vec<u8>)>>
     Mutex::new(Vec::new());
 static STREAM_ENCODER_POOL: Mutex<Vec<(RawEncoder<'static>, Vec<u8>)>> = Mutex::new(Vec::new());
 static DECODER_POOL: Mutex<Vec<(Decoder<'static>, Box<[u8]>)>> = Mutex::new(Vec::new());
+/// Coordinates `shrink_pools()` emptiness assertions in unit tests against
+/// sibling test threads checking buffers back into the global pools.
+#[cfg(test)]
+static POOL_TEST_BARRIER: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// Release pooled compression/decompression contexts and copy buffers back to
 /// the allocator. Call when a worker, controller, or MCP server finishes heavy
@@ -78,6 +82,10 @@ pub(crate) fn checkout_copy_buf() -> Vec<u8> {
 }
 
 pub(crate) fn checkin_copy_buf(mut buf: Vec<u8>) {
+    #[cfg(test)]
+    let _barrier = POOL_TEST_BARRIER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
     if buf.capacity() <= MAX_POOLED_BUF_CAP {
         buf.resize(CHUNK, 0);
         let mut pool = COPY_BUF_POOL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -102,6 +110,10 @@ fn checkout_bulk_encoder() -> io::Result<(zstd::bulk::Compressor<'static>, Vec<u
 }
 
 fn checkin_bulk_encoder(comp: zstd::bulk::Compressor<'static>, mut buf: Vec<u8>) {
+    #[cfg(test)]
+    let _barrier = POOL_TEST_BARRIER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
     if buf.capacity() > MAX_POOLED_BUF_CAP {
         buf = Vec::with_capacity(CHUNK + 4096);
     }
@@ -128,6 +140,10 @@ fn checkout_stream_encoder() -> io::Result<(RawEncoder<'static>, Vec<u8>)> {
 }
 
 fn checkin_stream_encoder(enc: RawEncoder<'static>, mut buf: Vec<u8>) {
+    #[cfg(test)]
+    let _barrier = POOL_TEST_BARRIER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
     if buf.capacity() > MAX_POOLED_BUF_CAP {
         buf = vec![0u8; CHUNK + 4096];
     }
@@ -159,6 +175,10 @@ fn checkout_decoder() -> io::Result<(Decoder<'static>, Box<[u8]>)> {
 }
 
 fn checkin_decoder(decoder: Decoder<'static>, input: Box<[u8]>) {
+    #[cfg(test)]
+    let _barrier = POOL_TEST_BARRIER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut pool = DECODER_POOL.lock().unwrap_or_else(PoisonError::into_inner);
     if pool.len() < MAX_POOLED {
         pool.push((decoder, input));
@@ -943,11 +963,16 @@ mod tests {
             let _ = encode_bytes(b"cross-thread pool check");
         });
         handle.join().unwrap();
-        shrink_pools();
-        assert!(COPY_BUF_POOL.lock().unwrap().is_empty());
-        assert!(BULK_ENCODER_POOL.lock().unwrap().is_empty());
-        assert!(STREAM_ENCODER_POOL.lock().unwrap().is_empty());
-        assert!(DECODER_POOL.lock().unwrap().is_empty());
+        {
+            let _exclusive = POOL_TEST_BARRIER
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            shrink_pools();
+            assert!(COPY_BUF_POOL.lock().unwrap().is_empty());
+            assert!(BULK_ENCODER_POOL.lock().unwrap().is_empty());
+            assert!(STREAM_ENCODER_POOL.lock().unwrap().is_empty());
+            assert!(DECODER_POOL.lock().unwrap().is_empty());
+        }
         let got = decode_small_into(&stored[..], &encoded.digest, encoded.len, &mut out)
             .unwrap()
             .unwrap();

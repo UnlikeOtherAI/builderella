@@ -26,10 +26,6 @@ const XCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Longest diagnostic kept in an `error` attribute.
 const MAX_ERROR_CHARS: usize = 200;
 
-/// Detectors run at most this many at a time, so a pass does not start
-/// dozens of tools at once on a machine that is busy building.
-const MAX_PARALLEL_PROBES: usize = 8;
-
 /// Shared state of one detection pass.
 pub(crate) struct Context {
     pub runner: Runner,
@@ -132,14 +128,18 @@ const DETECTORS: &[Detector] = &[
 /// Run every detector and return the capabilities in a stable order.
 pub(crate) fn detect(options: &ProbeOptions) -> Vec<Capability> {
     let context = Context::new(Runner::new(options));
-    let mut found = run_detectors(&context, DETECTORS);
+    let mut found = run_detectors(&context, DETECTORS, options.max_parallel);
     sort(&mut found);
     found
 }
 
 /// Run `detectors` on a small pool of threads. A detector that panics
 /// loses only its own entries.
-fn run_detectors(context: &Context, detectors: &[Detector]) -> Vec<Capability> {
+fn run_detectors(
+    context: &Context,
+    detectors: &[Detector],
+    max_parallel: usize,
+) -> Vec<Capability> {
     let next = AtomicUsize::new(0);
     let found = Mutex::new(Vec::new());
     let work = || {
@@ -164,7 +164,7 @@ fn run_detectors(context: &Context, detectors: &[Detector]) -> Vec<Capability> {
             }
         }
     };
-    let workers = detectors.len().min(MAX_PARALLEL_PROBES);
+    let workers = detectors.len().min(max_parallel.max(1));
     std::thread::scope(|scope| {
         for _ in 1..workers {
             // A helper that cannot be started is not needed: the calling
@@ -1493,7 +1493,11 @@ mod tests {
             panic!("detector failure under test")
         }
         let (_dir, context) = fake_tool("faketool", "exit 1");
-        let mut found = run_detectors(&context, &[good, broken, panics, good]);
+        let mut found = run_detectors(
+            &context,
+            &[good, broken, panics, good],
+            ProbeOptions::DEFAULT_MAX_PARALLEL,
+        );
         sort(&mut found);
         let names: Vec<(&str, CapabilityState)> =
             found.iter().map(|c| (c.name.as_str(), c.state)).collect();
@@ -1505,6 +1509,10 @@ mod tests {
                 ("good", CapabilityState::Installed),
             ]
         );
+        // Bounded low parallelism (including 0 clamped to 1) produces identical entries.
+        let mut serial = run_detectors(&context, &[good, broken, good], 0);
+        sort(&mut serial);
+        assert_eq!(serial, found);
     }
 
     #[test]

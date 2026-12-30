@@ -204,6 +204,12 @@ async fn run_maintenance_catchup(app: &App) {
     }
 
     if passes > 0 {
+        let _ = app
+            .db(|ledger| {
+                ledger.optimize();
+                Ok::<_, LedgerError>(())
+            })
+            .await;
         let _ = app.db(|ledger| ledger.checkpoint_passive()).await;
         info!(
             passes,

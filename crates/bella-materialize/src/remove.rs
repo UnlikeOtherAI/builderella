@@ -125,16 +125,8 @@ impl Work {
 /// Remove everything in `dir` but the directories, and return those.
 fn empty(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut inside = Vec::new();
-    let entries = match fs::read_dir(dir) {
+    let entries = match read_dir_retrying(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            make_accessible(dir);
-            match fs::read_dir(dir) {
-                Ok(entries) => entries,
-                Err(error) if gone(&error, dir) => return Ok(inside),
-                Err(error) => return Err(error),
-            }
-        }
         Err(error) if gone(&error, dir) => return Ok(inside),
         Err(error) => return Err(error),
     };
@@ -186,13 +178,41 @@ fn tolerate_missing(result: io::Result<()>, path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn read_dir_retrying(dir: &Path) -> io::Result<fs::ReadDir> {
+    let mut out = None;
+    retry_windows_busy(
+        || {
+            out = Some(fs::read_dir(dir)?);
+            Ok(())
+        },
+        || {
+            make_accessible(dir);
+            clear_read_only(dir);
+        },
+    )?;
+    out.ok_or_else(|| io::Error::other("read_dir succeeded without iterator"))
+}
+
+#[cfg(not(windows))]
+fn read_dir_retrying(dir: &Path) -> io::Result<fs::ReadDir> {
+    match fs::read_dir(dir) {
+        Ok(entries) => Ok(entries),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_accessible(dir);
+            fs::read_dir(dir)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Retry a remove operation briefly on Windows when a virus scanner or
 /// recently-exited child handle transiently holds the file or directory open
 /// (`ERROR_ACCESS_DENIED` = 5 for `STATUS_DELETE_PENDING` / image-section
 /// teardown right after process termination, `ERROR_SHARING_VIOLATION` = 32,
-/// `ERROR_LOCK_VIOLATION` = 33, `ERROR_DIR_NOT_EMPTY` = 145). Long-held locks
-/// and real ACL denials still fail cleanly so the worker quarantines the
-/// attempt rather than claiming cleanup succeeded.
+/// `ERROR_LOCK_VIOLATION` = 33, `ERROR_DIR_NOT_EMPTY` = 145). Bounded to ~4.25 s
+/// total so long-held locks and real ACL denials still fail cleanly and the
+/// worker quarantines the attempt rather than claiming cleanup succeeded.
 #[cfg(windows)]
 fn retry_windows_busy(
     mut op: impl FnMut() -> io::Result<()>,
@@ -204,7 +224,7 @@ fn retry_windows_busy(
         match op() {
             Ok(()) => return Ok(()),
             Err(error)
-                if matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)) && attempt < 6 =>
+                if matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)) && attempt < 12 =>
             {
                 if error.raw_os_error() == Some(5) && !cleared {
                     on_permission_denied();
@@ -220,7 +240,8 @@ fn retry_windows_busy(
                     }
                 }
                 attempt += 1;
-                std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
+                let delay_ms = (50 * u64::from(attempt)).min(500);
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
             Err(error) => return Err(error),
         }

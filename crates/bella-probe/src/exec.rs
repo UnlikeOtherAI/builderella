@@ -24,6 +24,10 @@ pub struct ProbeOptions {
     /// appended to the `PATH` the probed tools see. `PATH` of this process
     /// is left untouched.
     pub extra_path: Vec<PathBuf>,
+    /// Maximum number of capability detectors to run concurrently. Values
+    /// below 1 are treated as 1. Lower concurrency keeps periodic background
+    /// refreshes from starving slow probes or competing with live builds.
+    pub max_parallel: usize,
 }
 
 impl ProbeOptions {
@@ -31,6 +35,8 @@ impl ProbeOptions {
     /// (`rustc -vV`, `xcodebuild -showsdks`, `docker info`) from flapping
     /// `Unhealthy` while the machine is busy compiling.
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+    /// Default maximum number of detectors run in parallel during startup probing.
+    pub const DEFAULT_MAX_PARALLEL: usize = 8;
 }
 
 impl Default for ProbeOptions {
@@ -38,6 +44,7 @@ impl Default for ProbeOptions {
         Self {
             timeout: Self::DEFAULT_TIMEOUT,
             extra_path: Vec::new(),
+            max_parallel: Self::DEFAULT_MAX_PARALLEL,
         }
     }
 }
@@ -58,6 +65,9 @@ const CHILD_ENV: &[(&str, &str)] = &[
     // corepack shims for pnpm/yarn must not download a package manager.
     ("COREPACK_ENABLE_NETWORK", "0"),
     ("NO_UPDATE_NOTIFIER", "1"),
+    // npm reads NPM_CONFIG_* rather than NO_UPDATE_NOTIFIER.
+    ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+    ("NPM_CONFIG_FUND", "false"),
     ("DOTNET_NOLOGO", "1"),
     ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
     ("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"),
@@ -468,7 +478,7 @@ mod tests {
     fn system_runner(timeout: Duration) -> Runner {
         Runner::new(&ProbeOptions {
             timeout,
-            extra_path: Vec::new(),
+            ..ProbeOptions::default()
         })
     }
 
@@ -497,6 +507,7 @@ mod tests {
         let runner = Runner::new(&ProbeOptions {
             timeout: Duration::from_secs(5),
             extra_path: vec![dir.path().to_path_buf()],
+            ..ProbeOptions::default()
         });
         assert_eq!(runner.find("extratool"), Some(path));
         assert_eq!(std::env::var_os("PATH"), before);

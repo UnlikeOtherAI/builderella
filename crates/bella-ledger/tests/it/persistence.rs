@@ -631,6 +631,7 @@ fn maintenance_reclaims_freelist_pages_via_incremental_vacuum_and_passive_checkp
         "expected maintenance to reclaim >200 pages, got {}",
         report.pages_reclaimed
     );
+    ledger.optimize();
     let (wal_pages, ckpt_pages) = ledger.checkpoint_passive().unwrap();
     assert!(wal_pages >= ckpt_pages);
 

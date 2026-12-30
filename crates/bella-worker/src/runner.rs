@@ -522,7 +522,7 @@ fn cleanup_pass(
 
     // Return mounted persistent workspace caches to their slot pool after the
     // scope is proven empty and before the attempt workspace is removed.
-    core.workspace_caches.release(handle.id(), true);
+    core.workspace_caches.release(handle.id(), true)?;
 
     if let Some(workspace) = &record.workspace {
         let path = Path::new(workspace);

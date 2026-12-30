@@ -57,9 +57,18 @@ pub(crate) async fn run(
 async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
     let mut hysteresis = crate::inventory::CapabilityHysteresis::default();
     let mut next_interval = Duration::from_secs(10 * 60);
+    // Run periodic background probes with lower concurrency and a wider
+    // deadline so multi-process shims (such as Windows `npm.cmd`) and Rust
+    // toolchains do not starve each other or time out under heavy build load.
+    let refresh_options = bella_probe::ProbeOptions {
+        timeout: Duration::from_secs(30),
+        max_parallel: 2,
+        ..bella_probe::ProbeOptions::default()
+    };
     loop {
         tokio::time::sleep(next_interval).await;
-        match blocking(|| bella_probe::detect_capabilities(&Default::default())).await {
+        let opts = refresh_options.clone();
+        match blocking(move || bella_probe::detect_capabilities(&opts)).await {
             Ok(observed) => {
                 let previous = core.inventory.borrow().capabilities.clone();
                 let (capabilities, any_suspect) = hysteresis.reconcile(&previous, observed);

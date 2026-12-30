@@ -54,10 +54,22 @@ impl CapabilityHysteresis {
                 let streak = self.failure_streaks.entry(prev.name.clone()).or_insert(0);
                 *streak = streak.saturating_add(1);
                 if *streak < CAPABILITY_DEMOTE_THRESHOLD {
+                    let (observed_state, reason) = match by_name.get(&prev.name) {
+                        Some(cap) => (
+                            format!("{:?}", cap.state),
+                            cap.attributes
+                                .get("error")
+                                .map(String::as_str)
+                                .unwrap_or("unspecified"),
+                        ),
+                        None => ("Missing".to_string(), "not found on PATH"),
+                    };
                     tracing::warn!(
                         capability = %prev.name,
                         streak = *streak,
                         threshold = CAPABILITY_DEMOTE_THRESHOLD,
+                        observed_state = %observed_state,
+                        reason,
                         "transient capability probe failure; preserving Installed state pending confirmation"
                     );
                     by_name.insert(prev.name.clone(), prev.clone());
