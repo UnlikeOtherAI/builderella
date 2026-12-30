@@ -29,6 +29,15 @@ const LAST_USED_MARKER: &str = ".bella-last-used";
 /// transient Windows lock (`os error 5/32/33`) to clear before falling back to
 /// workspace removal. Prevents a broken cache destination from wedging cleanup.
 const MAX_SLOT_RETURN_PASSES: u8 = 2;
+/// Retention cap for CocoaPods `Pods/External` cache entries.
+///
+/// CocoaPods hashes local/path podspecs using the attempt's unique workspace
+/// path (`<work_root>/<short_attempt_id>/...`), so every iOS build writes a
+/// fresh copy under `CP_HOME_DIR/cache/Pods/External/<Pod>/<hash>` that no
+/// subsequent attempt can ever hit again. Pruning entries older than two hours
+/// keeps any in-flight `pod install` untouched while preventing unbounded disk
+/// growth, and leaves versioned `Pods/Release` and `repos` intact.
+const COCOAPODS_EXTERNAL_RETENTION: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Serializable cache slot lease persisted across worker daemon restarts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -472,10 +481,75 @@ impl WorkspaceCachePool {
         Ok(())
     }
 
-    /// Remove idle cache slots untouched for longer than `retention`.
+    /// Remove idle cache slots untouched for longer than `retention`, and
+    /// prune attempt-path-keyed CocoaPods `External` pod cache entries that
+    /// cannot be reused across attempts.
     pub(crate) fn gc(&self, retention: Duration) {
         self.gc_tree(&self.root.join(SLOTS_DIR), "slot-", retention);
         self.gc_tree(&self.root.join(FIXED_DIR), "s", retention);
+        self.gc_cocoapods_external(retention.min(COCOAPODS_EXTERNAL_RETENTION));
+    }
+
+    fn gc_cocoapods_external(&self, retention: Duration) {
+        let external = self
+            .root
+            .join(TOOL_DIR)
+            .join("cocoapods")
+            .join("cache")
+            .join("Pods")
+            .join("External");
+        if !external.is_dir() {
+            return;
+        }
+        let now = SystemTime::now();
+        let Ok(pods) = fs::read_dir(&external) else {
+            return;
+        };
+        let mut removed = 0usize;
+        for pod in pods.flatten() {
+            let pod_path = pod.path();
+            if !pod_path.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&pod_path) else {
+                continue;
+            };
+            let mut remaining = 0usize;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let expired = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .is_some_and(|at| {
+                        now.duration_since(at).unwrap_or(Duration::ZERO) >= retention
+                    });
+                if expired {
+                    if path.is_dir() {
+                        if bella_materialize::remove_tree(&path).is_ok() {
+                            removed += 1;
+                        } else {
+                            remaining += 1;
+                        }
+                    } else if fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    } else {
+                        remaining += 1;
+                    }
+                } else {
+                    remaining += 1;
+                }
+            }
+            if remaining == 0 {
+                let _ = fs::remove_dir(&pod_path);
+            }
+        }
+        if removed > 0 {
+            tracing::info!(
+                removed,
+                path = %external.display(),
+                "pruned stale CocoaPods External cache entries"
+            );
+        }
     }
 
     fn gc_tree(&self, root: &Path, slot_prefix: &str, retention: Duration) {
@@ -1038,5 +1112,29 @@ mod tests {
         )
         .unwrap();
         assert!(src2.join("node_modules/pkg.js").exists());
+    }
+
+    #[test]
+    fn gc_prunes_expired_cocoapods_external_entries_and_preserves_release_cache() {
+        let work = tempfile::tempdir().unwrap();
+        let pool = WorkspaceCachePool::new(work.path());
+        let cocoapods = work.path().join("_caches/tool/cocoapods/cache/Pods");
+        let ext_entry = cocoapods.join("External/React-Core-prebuilt/abc123-dead");
+        let rel_entry = cocoapods.join("Release/WebRTC-SDK/def456");
+        fs::create_dir_all(&ext_entry).unwrap();
+        fs::create_dir_all(&rel_entry).unwrap();
+        fs::write(ext_entry.join("React.xcframework"), b"big").unwrap();
+        fs::write(rel_entry.join("WebRTC.xcframework"), b"keep").unwrap();
+
+        // A fresh External entry is kept while inside the active retention window.
+        pool.gc(Duration::from_secs(7 * 24 * 60 * 60));
+        assert!(ext_entry.exists());
+        assert!(rel_entry.exists());
+
+        // Once expired, External entries and empty pod dirs are removed while Release stays.
+        pool.gc(Duration::ZERO);
+        assert!(!ext_entry.exists());
+        assert!(!cocoapods.join("External/React-Core-prebuilt").exists());
+        assert!(rel_entry.join("WebRTC.xcframework").exists());
     }
 }
