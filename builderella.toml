@@ -6,8 +6,8 @@ name = "builderella"
 [recipes.check]
 description = "CI's Rust gate on Windows: rustfmt, clippy with warnings as errors, the whole test suite"
 hosts = ["windows"]
-cpu = 6
-memory = "12GiB"
+cpu = 4
+memory = "10GiB"
 disk = "30GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -37,7 +37,7 @@ description = "Verify worker placement and component submission through the agen
 hosts = ["any"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 4
-memory = "6GiB"
+memory = "3GiB"
 disk = "15GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -52,7 +52,7 @@ description = "Lint the scheduler and both agent submission entry points"
 hosts = ["any"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 4
-memory = "6GiB"
+memory = "3GiB"
 disk = "15GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -63,7 +63,7 @@ description = "Check the native controller and its ledger on workers with Rust a
 hosts = ["any"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 2
-memory = "4GiB"
+memory = "3GiB"
 disk = "10GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -78,7 +78,7 @@ description = "Release build of the bella binary for Linux"
 hosts = ["linux"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 1
-memory = "1GiB"
+memory = "2GiB"
 disk = "10GiB"
 timeout = "90m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -101,7 +101,7 @@ description = "CI's dashboard gate: install, typecheck, unit tests and productio
 hosts = ["any"]
 requires = ["node>=22.12", "npm"]
 cpu = 2
-memory = "3GiB"
+memory = "1536MiB"
 disk = "5GiB"
 timeout = "20m"
 cwd = "dashboard"
@@ -119,7 +119,7 @@ steps = [
 description = "Release bella for Apple-silicon macOS (dictator's CLI and worker; no dashboard)"
 hosts = ["macos-aarch64"]
 cpu = 2
-memory = "4GiB"
+memory = "2GiB"
 disk = "10GiB"
 timeout = "90m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
