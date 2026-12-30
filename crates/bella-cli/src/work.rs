@@ -246,16 +246,9 @@ pub(crate) fn prepare_cached(
     let project = match (&request.project, found) {
         (Some(project), _) => project.clone(),
         (None, Some((_, file))) => file.project.name.clone(),
-        (None, None) => workspace
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_string)
-            .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| {
-                WorkError::Local(
-                    "cannot name the project after this directory; pass --project".into(),
-                )
-            })?,
+        (None, None) => infer_project_name(workspace).ok_or_else(|| {
+            WorkError::Local("cannot name the project after this directory; pass --project".into())
+        })?,
     };
 
     let policy = cache.policy(&project);
@@ -1056,6 +1049,84 @@ fn store_error(error: bella_core::store::StoreError) -> WorkError {
     }
 }
 
+fn infer_project_name(workspace: &Path) -> Option<String> {
+    linked_worktree_project_name(workspace).or_else(|| {
+        workspace
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// When `workspace` sits inside a linked Git worktree (where `.git` is a file
+/// pointing at `<common-git-dir>/worktrees/<name>`), return the canonical
+/// repository name from the common Git directory instead of the worktree slug.
+fn linked_worktree_project_name(workspace: &Path) -> Option<String> {
+    let mut current = Some(workspace);
+    while let Some(dir) = current {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return None;
+        }
+        if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir_raw = content.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("gitdir:")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })?;
+            let gitdir = resolve_git_path(dir, Path::new(gitdir_raw));
+            let commondir_raw = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+            let commondir_rel = commondir_raw.trim();
+            if commondir_rel.is_empty() {
+                return None;
+            }
+            let commondir = resolve_git_path(&gitdir, Path::new(commondir_rel));
+            let common_name = commondir.file_name()?.to_str()?;
+            let repo_name = if common_name == ".git" {
+                commondir.parent()?.file_name()?.to_str()?
+            } else {
+                common_name.strip_suffix(".git").unwrap_or(common_name)
+            };
+            let trimmed = repo_name.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn resolve_git_path(base: &Path, target: &Path) -> PathBuf {
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base.join(target)
+    };
+    std::fs::canonicalize(&joined).unwrap_or_else(|_| normalize_lexically(&joined))
+}
+
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(component.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod component_tests {
     use super::*;
@@ -1109,5 +1180,66 @@ mod component_tests {
             (1, 1, 0)
         );
         assert_eq!(capture.excluded_secrets, ["web/.env"]);
+    }
+
+    #[test]
+    fn infer_project_name_resolves_linked_git_worktree_to_repo_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let common_git = dir.path().join("ledger").join(".git");
+        let wt_gitdir = common_git.join("worktrees").join("fix-security-audit-abc");
+        let wt_root = dir.path().join("worktrees").join("fix-security-audit-abc");
+        let wt_subdir = wt_root.join("api");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_subdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        assert_eq!(infer_project_name(&wt_root).as_deref(), Some("ledger"));
+        assert_eq!(infer_project_name(&wt_subdir).as_deref(), Some("ledger"));
+    }
+
+    #[test]
+    fn infer_project_name_strips_dot_git_for_bare_repo_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare_git = dir.path().join("eliskarafajova-com.git");
+        let wt_gitdir = bare_git.join("worktrees").join("feature-photo-123");
+        let wt_root = dir.path().join("wt").join("feature-photo-123");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            infer_project_name(&wt_root).as_deref(),
+            Some("eliskarafajova-com")
+        );
+    }
+
+    #[test]
+    fn infer_project_name_keeps_directory_name_for_normal_repo_and_submodules() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("my-service");
+        let subpkg = repo.join("packages").join("web");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&subpkg).unwrap();
+
+        assert_eq!(infer_project_name(&repo).as_deref(), Some("my-service"));
+        assert_eq!(infer_project_name(&subpkg).as_deref(), Some("web"));
+
+        // Submodule `.git` file has no `commondir` and keeps its own directory name.
+        let submod_gitdir = repo.join(".git").join("modules").join("executor");
+        let submod = repo.join("executor");
+        std::fs::create_dir_all(&submod_gitdir).unwrap();
+        std::fs::create_dir_all(&submod).unwrap();
+        std::fs::write(submod.join(".git"), "gitdir: ../.git/modules/executor\n").unwrap();
+        assert_eq!(infer_project_name(&submod).as_deref(), Some("executor"));
     }
 }
