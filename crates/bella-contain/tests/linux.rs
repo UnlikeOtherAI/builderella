@@ -1501,3 +1501,119 @@ fn terminate_reaches_children_forked_while_the_signal_was_pending() {
         destroy(scope).unwrap();
     }
 }
+
+/// Systemd clears `cgroup.subtree_control` on a delegated unit when restarting
+/// the worker with `KillMode=process` while surviving job scopes keep running.
+/// Re-adopting a scope from a fresh (or already-prepared) adapter must restore
+/// `subtree_control` so `set_limits` and `usage` work again.
+#[test]
+fn adopt_scope_restores_subtree_control_after_service_restart() {
+    let _serial = serial();
+    let Some(adapter) = adapter() else { return };
+    let limits = Limits {
+        cpu_milli: Some(500),
+        memory_bytes: Some(256 * 1024 * 1024),
+        max_processes: Some(64),
+        ..Limits::default()
+    };
+    let (mut scope, _janitor) = new_scope(&adapter, "adopt-subtree", &limits);
+    let identity = scope.identity();
+    let _child = scope.spawn(&sh("exec sleep 300")).expect("spawn");
+
+    let subtree_control = adapter.base().join("cgroup.subtree_control");
+    let initial: Vec<String> = fs::read_to_string(&subtree_control)
+        .expect("read subtree_control")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if initial.is_empty() {
+        scope.kill().unwrap();
+        expect_empty(&scope);
+        destroy(scope).unwrap();
+        return;
+    }
+
+    let clear_controllers = |controllers: &[String]| {
+        for controller in controllers {
+            let _ = fs::write(&subtree_control, format!("-{controller}"));
+        }
+    };
+
+    // Simulate systemd clearing subtree_control during a live-restart upgrade.
+    clear_controllers(&initial);
+    let cleared = fs::read_to_string(&subtree_control).expect("read cleared subtree_control");
+    assert!(
+        cleared.trim().is_empty(),
+        "expected cleared subtree_control, got {cleared:?}"
+    );
+    if initial.iter().any(|c| c == "memory") {
+        assert!(!scope.path().join("memory.current").exists());
+    }
+
+    // 1. Freshly restarted worker (uninitialized `OnceLock`) adopts the scope.
+    let fresh = CgroupV2::detect().expect("redetect after restart");
+    let mut adopted = fresh
+        .adopt_scope(&identity)
+        .expect("adopt_scope")
+        .expect("live scope");
+    let restored = fs::read_to_string(&subtree_control).expect("read restored subtree_control");
+    for controller in &initial {
+        assert!(
+            restored.split_whitespace().any(|name| name == controller),
+            "controller `{controller}` was not restored in subtree_control ({restored:?})"
+        );
+    }
+
+    adopted.set_limits(&limits).expect("reapply limits");
+    if initial.iter().any(|c| c == "memory") {
+        assert!(
+            adopted.path().join("memory.current").exists(),
+            "memory.current should exist after subtree_control restore"
+        );
+        assert_eq!(
+            control(&adopted, "memory.max"),
+            (256 * 1024 * 1024u64).to_string()
+        );
+        // Existing sleeping pages were reparented when `-memory` ran; a new
+        // process inside the adopted scope charges memory again immediately.
+        let _post_restart = adopted.spawn(&sh("exec sleep 300")).expect("spawn");
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                let usage = adopted.usage().expect("usage");
+                usage.memory_current_bytes > 0 || usage.memory_peak_bytes > 0
+            }),
+            "memory usage should report non-zero for work after subtree_control restore"
+        );
+    }
+    if initial.iter().any(|c| c == "cpu") {
+        assert!(
+            control(&adopted, "cpu.max").starts_with("50000 "),
+            "unexpected cpu.max: {}",
+            control(&adopted, "cpu.max")
+        );
+    }
+    if initial.iter().any(|c| c == "pids") {
+        assert_eq!(control(&adopted, "pids.max"), "64");
+    }
+
+    // 2. Already-prepared adapter recovers too if subtree_control is cleared later.
+    clear_controllers(&initial);
+    let mut adopted_again = fresh
+        .adopt_scope(&identity)
+        .expect("adopt_scope again")
+        .expect("live scope");
+    let restored_again =
+        fs::read_to_string(&subtree_control).expect("read restored subtree_control again");
+    for controller in &initial {
+        assert!(
+            restored_again
+                .split_whitespace()
+                .any(|name| name == controller),
+            "controller `{controller}` was not restored on second adopt ({restored_again:?})"
+        );
+    }
+
+    adopted_again.kill().unwrap();
+    expect_empty(&adopted_again);
+    destroy(adopted_again).unwrap();
+}

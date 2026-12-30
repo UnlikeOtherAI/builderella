@@ -189,7 +189,7 @@ impl CgroupV2 {
     /// Like [`Containment::create`], returning the concrete scope type.
     pub fn create_scope(&self, name: &str, limits: &Limits) -> Result<CgroupScope, ContainError> {
         validate_name(name)?;
-        self.prepared();
+        self.ensure_controllers();
         let path = self.scope_path(name);
         fs::create_dir(&path).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
@@ -245,6 +245,11 @@ impl CgroupV2 {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         }
+        // Systemd clears `cgroup.subtree_control` on the delegated unit when
+        // restarting a worker with `KillMode=process` while job scopes survive.
+        // Re-enable controllers before returning so `set_limits` and `usage`
+        // see `cpu.max`, `memory.*`, and `pids.*` on the adopted scope.
+        self.ensure_controllers();
         let scope = CgroupScope::bind(&identity.name, path)?;
         // A worker that died in the middle of a kill may have left the scope
         // frozen, which would hold back SIGTERM delivery forever.
@@ -258,6 +263,31 @@ impl CgroupV2 {
 
     fn prepared(&self) -> &Prepared {
         self.prepared.get_or_init(|| prepare(&self.base))
+    }
+
+    /// Ensure `cgroup.subtree_control` on `self.base` still has every
+    /// controller enabled during initial preparation.
+    fn ensure_controllers(&self) {
+        let prepared = self.prepared();
+        let control = self.base.join("cgroup.subtree_control");
+        let enabled = read_words(&control);
+        let has = |controller: &str| enabled.iter().any(|name| name == controller);
+        let missing_cpu = prepared.cpu && !has("cpu");
+        let missing_memory = prepared.memory && !has("memory");
+        let missing_pids = prepared.pids && !has("pids");
+        if !(missing_cpu || missing_memory || missing_pids) {
+            return;
+        }
+        let _ = vacate(&self.base);
+        for (missing, controller) in [
+            (missing_cpu, "cpu"),
+            (missing_memory, "memory"),
+            (missing_pids, "pids"),
+        ] {
+            if missing {
+                let _ = write_ctl(&control, &format!("+{controller}"));
+            }
+        }
     }
 
     /// Run `body` against a fresh scope and always kill and remove it.
