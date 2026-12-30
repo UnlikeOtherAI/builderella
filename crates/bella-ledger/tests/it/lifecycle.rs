@@ -873,6 +873,47 @@ fn a14_an_uncertain_attempt_keeps_its_reservation() {
 }
 
 #[test]
+fn uncached_build_findings_end_when_execution_exits() {
+    use bella_core::api::FindingKind::{CleanupUnverified, UncachedBuild};
+
+    let f = fixture();
+    let machine = f.machine("builder");
+    let job = f.submit("app");
+    let attempt = f.start(&job, &machine);
+    f.events(&attempt, 1, vec![AttemptEvent::Started { scope: scope() }]);
+
+    let has_finding = |kind| {
+        f.ledger
+            .reports()
+            .unwrap()
+            .findings
+            .iter()
+            .any(|finding| finding.job_id == job && finding.kind == kind)
+    };
+
+    f.advance_secs(899);
+    assert!(!has_finding(UncachedBuild));
+    f.advance_secs(1);
+    assert!(has_finding(UncachedBuild));
+
+    f.events(&attempt, 2, vec![exited(failed())]);
+    assert_eq!(f.ledger.job(&job).unwrap().phase, JobPhase::Cleaning);
+    assert_eq!(f.held(&machine), vector(1000, 1));
+    assert!(!has_finding(UncachedBuild));
+
+    f.events(
+        &attempt,
+        3,
+        vec![AttemptEvent::Quarantined {
+            reason: "workspace removal could not be verified".into(),
+        }],
+    );
+    assert!(has_finding(CleanupUnverified));
+    assert!(!has_finding(UncachedBuild));
+    assert_eq!(f.held(&machine), vector(1000, 1));
+}
+
+#[test]
 fn job_reports_distinguish_child_output_contact_and_scope_usage() {
     use bella_core::api::FindingKind::*;
     use bella_core::protocol::{AttemptReport, LocalAttemptState, LogChunk, LogStream};
