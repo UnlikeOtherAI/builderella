@@ -388,7 +388,11 @@ impl Journal {
         let removed = self.with_transaction(|tx| tx.garbage_collect(now, keep))?;
         if !removed.is_empty() && self.path.is_some() {
             let inner = self.lock();
-            let _ = inner.conn.pragma_update(None, "incremental_vacuum", 32i64);
+            // `PRAGMA incremental_vacuum(N)` returns one row per freed page, so
+            // `pragma` (not `pragma_update`) must be used to drain all rows.
+            let _ = inner
+                .conn
+                .pragma(None, "incremental_vacuum", 32i64, |_| Ok(()));
         }
         Ok(removed)
     }

@@ -1237,16 +1237,30 @@ impl Core {
                 }
                 Err(error) => tracing::warn!(%error, "could not collect finished attempts"),
             }
+            // Also forget released attempts whose `Released` event the controller
+            // has already acknowledged (`acked_event_seq >= last_event_seq`) once
+            // `released_retention` has elapsed, even if a trailing log stream was
+            // never acknowledged past the controller's sealed offset (for example
+            // from an older worker or late system log line). Once `Released` is
+            // confirmed, the controller's log is permanently sealed.
+            let journal_attempts = self.journal.attempts().unwrap_or_default();
+            let mut known_spools: BTreeSet<String> = BTreeSet::new();
+            for record in journal_attempts {
+                let id = &record.attempt.attempt_id;
+                let sealed_and_expired = record.state == LocalAttemptState::Released
+                    && record.acked_event_seq >= record.last_event_seq
+                    && record
+                        .released_at
+                        .is_some_and(|at| now.since(at) >= self.tuning.released_retention);
+                if sealed_and_expired && self.journal.forget_attempt(id).is_ok() {
+                    self.logs.remove(id);
+                    continue;
+                }
+                known_spools.insert(id.as_str().to_string());
+            }
             // Sweep any spool directories whose attempts are no longer in the
             // journal or active handles (for example after an interrupted
             // release or upgrade).
-            let mut known_spools: BTreeSet<String> = self
-                .journal
-                .attempts()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|record| record.attempt.attempt_id.as_str().to_string())
-                .collect();
             for id in self.state().attempts.keys() {
                 known_spools.insert(id.as_str().to_string());
             }

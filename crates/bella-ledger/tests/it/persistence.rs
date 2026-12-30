@@ -586,3 +586,162 @@ fn compact_file_enables_incremental_auto_vacuum_and_reclaims_freelist() {
     assert_eq!(report.after_freelist_pages, 0);
     assert!(report.after_bytes < report.before_bytes);
 }
+
+#[test]
+fn maintenance_reclaims_freelist_pages_via_incremental_vacuum_and_passive_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = ManualClock::at(START);
+    let ledger = open(&path, &clock);
+
+    // Generate enough rows + deletions to create a substantial freelist.
+    ledger
+        .with_transaction(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS _vac_test (id INTEGER PRIMARY KEY, blob BLOB);
+                 INSERT INTO _vac_test (blob)
+                 WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 300)
+                 SELECT zeroblob(4096) FROM cnt;
+                 DELETE FROM _vac_test;
+                 DROP TABLE _vac_test;",
+            )?;
+            Ok::<_, LedgerError>(())
+        })
+        .unwrap();
+
+    let (pages_before, free_before): (i64, i64) = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        (
+            conn.pragma_query_value(None, "page_count", |r| r.get(0))
+                .unwrap(),
+            conn.pragma_query_value(None, "freelist_count", |r| r.get(0))
+                .unwrap(),
+        )
+    };
+    assert!(
+        free_before > 200,
+        "expected freelist before maintenance, got {free_before}"
+    );
+
+    let report = ledger
+        .maintenance(bella_ledger::RetentionPolicy::default())
+        .unwrap();
+    assert!(
+        report.pages_reclaimed > 200,
+        "expected maintenance to reclaim >200 pages, got {}",
+        report.pages_reclaimed
+    );
+    let (wal_pages, ckpt_pages) = ledger.checkpoint_passive().unwrap();
+    assert!(wal_pages >= ckpt_pages);
+
+    let (pages_after, free_after): (i64, i64) = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        (
+            conn.pragma_query_value(None, "page_count", |r| r.get(0))
+                .unwrap(),
+            conn.pragma_query_value(None, "freelist_count", |r| r.get(0))
+                .unwrap(),
+        )
+    };
+    assert!(
+        pages_after < pages_before,
+        "expected page_count to shrink ({pages_before} -> {pages_after})"
+    );
+    assert!(
+        free_after < free_before,
+        "expected freelist_count to shrink ({free_before} -> {free_after})"
+    );
+}
+
+#[test]
+fn file_backed_log_appends_and_batches_persist_off_writer_lock() {
+    use bella_core::api::LogQuery;
+    use bella_core::protocol::{LogChunk, LogStream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = ManualClock::at(START);
+    let f = with_principals(open(&path, &clock), clock.clone());
+    let machine = f.machine("builder");
+    let job = f.submit("app");
+    let attempt = f.start(&job, &machine);
+
+    // Exercise both single `append_log` and coalesced `append_logs_batch`
+    // (including payloads above COMPRESS_MIN_BYTES so zstd pre-compression runs).
+    let chunk0 = b"hello single chunk\n".repeat(16);
+    let b64 = |bytes: &[u8]| {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for group in bytes.chunks(3) {
+            let b0 = group[0];
+            let b1 = group.get(1).copied().unwrap_or(0);
+            let b2 = group.get(2).copied().unwrap_or(0);
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if group.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if group.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    };
+    let r0 = f
+        .ledger
+        .append_log(&LogChunk {
+            attempt: attempt.clone(),
+            step: "build".into(),
+            stream: LogStream::Stdout,
+            offset: 0,
+            data_b64: b64(&chunk0),
+            truncated: false,
+        })
+        .unwrap();
+    assert_eq!(r0.through_offset, chunk0.len() as u64);
+
+    let chunk1 = b"batch part one\n".repeat(12);
+    let chunk2 = b"batch part two\n".repeat(12);
+    let batch_res = f
+        .ledger
+        .append_logs_batch(&[
+            LogChunk {
+                attempt: attempt.clone(),
+                step: "build".into(),
+                stream: LogStream::Stdout,
+                offset: chunk0.len() as u64,
+                data_b64: b64(&chunk1),
+                truncated: false,
+            },
+            LogChunk {
+                attempt: attempt.clone(),
+                step: "build".into(),
+                stream: LogStream::Stdout,
+                offset: (chunk0.len() + chunk1.len()) as u64,
+                data_b64: b64(&chunk2),
+                truncated: false,
+            },
+        ])
+        .unwrap();
+    assert_eq!(batch_res.len(), 2);
+    assert_eq!(
+        batch_res[1].as_ref().unwrap().through_offset,
+        (chunk0.len() + chunk1.len() + chunk2.len()) as u64
+    );
+
+    let page = f.ledger.read_logs(&job, &LogQuery::default()).unwrap();
+    let combined: String = page.entries.iter().map(|e| e.text.as_str()).collect();
+    let expected = format!(
+        "{}{}{}",
+        String::from_utf8_lossy(&chunk0),
+        String::from_utf8_lossy(&chunk1),
+        String::from_utf8_lossy(&chunk2),
+    );
+    assert_eq!(combined, expected);
+}

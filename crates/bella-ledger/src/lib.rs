@@ -153,6 +153,10 @@ pub struct Ledger {
     /// committed state and never waits for a writer, so queries do not queue
     /// behind commits. `None` for an in-memory ledger, which reads on `writer`.
     readers: Option<ReaderPool>,
+    /// Dedicated connection for non-blocking `PRAGMA wal_checkpoint(PASSIVE)`
+    /// runs off the writer mutex (`None` for in-memory ledgers). Never executes
+    /// SQL writes.
+    checkpointer: Option<Mutex<Connection>>,
     /// Open append handles for attempt log files, avoiding open/stat/close on
     /// every chunk.
     log_files: Mutex<logs::LogFilePool>,
@@ -214,7 +218,9 @@ impl Ledger {
         let readers = (0..READERS)
             .map(|_| open_reader(path))
             .collect::<Result<Vec<_>>>()?;
+        let checkpointer = open_checkpointer(path)?;
         ledger.readers = Some(ReaderPool::new(readers));
+        ledger.checkpointer = Some(Mutex::new(checkpointer));
         Ok(ledger)
     }
 
@@ -251,6 +257,10 @@ impl Ledger {
         if file_backed {
             conn.pragma_update(None, "journal_size_limit", 67_108_864i64)?;
             conn.pragma_update(None, "mmap_size", 134_217_728i64)?;
+            // Raise the synchronous auto-checkpoint threshold from 1000 (4 MiB)
+            // to 4096 (16 MiB) as a safety backstop; periodic `checkpoint_passive`
+            // runs off the writer mutex so heartbeats never stall behind WAL flushes.
+            conn.pragma_update(None, "wal_autocheckpoint", 4096i64)?;
         }
         let now = clock.now();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -275,6 +285,7 @@ impl Ledger {
                 last_data_version: data_version,
             }),
             readers: None,
+            checkpointer: None,
             log_files: Mutex::new(logs::LogFilePool::default()),
             auth_generation: AtomicU64::new(0),
             finished_jobs_version: AtomicU64::new(0),
@@ -577,6 +588,24 @@ impl Ledger {
         })
     }
 
+    /// Run a non-blocking `PASSIVE` WAL checkpoint on the dedicated checkpointer
+    /// connection without taking the SQLite writer mutex. Returns
+    /// `(wal_pages, checkpointed_pages)`.
+    pub fn checkpoint_passive(&self) -> Result<(u64, u64)> {
+        let Some(checkpointer) = &self.checkpointer else {
+            return Ok((0, 0));
+        };
+        let conn = checkpointer.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_busy, log, checkpointed): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        Ok((
+            u64::try_from(log.max(0)).unwrap_or(0),
+            u64::try_from(checkpointed.max(0)).unwrap_or(0),
+        ))
+    }
+
     /// Periodic database housekeeping: prune expired pairing codes, stale
     /// failure history beyond retention, old events, old finished logs, and
     /// reclaim freed pages via incremental vacuum + `PRAGMA optimize`.
@@ -595,139 +624,233 @@ impl Ledger {
         let failures_before = cutoff(retention.failures);
         let artifacts_before = cutoff(retention.artifacts);
 
+        // Pre-select candidate IDs on a pooled read-only connection so full
+        // table/index scans (`events`, `attempts`) never hold the writer mutex.
+        let (has_expired_pairing, old_events, old_failures, old_attempts, old_artifact_jobs) = self
+            .read(|c| {
+                let has_pairing = db::opt_row(
+                    c.conn,
+                    "SELECT 1 FROM pairing_codes
+                     WHERE (consumed_at IS NOT NULL AND consumed_at < ?1)
+                        OR expires_at < ?1
+                     LIMIT 1",
+                    rusqlite::params![pairing_before],
+                    |_| Ok(()),
+                )?
+                .is_some();
+
+                let old_events = db::all_rows(
+                    c.conn,
+                    "SELECT seq FROM events
+                     WHERE at < ?1 AND seq < COALESCE((SELECT MAX(seq) FROM events), 0)
+                     LIMIT 10000",
+                    rusqlite::params![events_before],
+                    |r| Ok(r.get::<_, i64>(0)?),
+                )?;
+
+                let old_failures = db::all_rows(
+                    c.conn,
+                    "SELECT f.job_id FROM job_failures f
+                     WHERE f.finished_at < ?1
+                       AND NOT EXISTS (SELECT 1 FROM failure_notes n WHERE n.job_id = f.job_id)
+                     LIMIT 500",
+                    rusqlite::params![failures_before],
+                    |r| db::text(r, 0),
+                )?;
+
+                // Cap at 50 attempts per pass so deleting millions of historical
+                // `log_chunks` stays well under the slow-lock threshold.
+                let old_attempts = db::all_rows(
+                    c.conn,
+                    "SELECT a.id, a.job_id FROM attempts a
+                     JOIN jobs j ON j.id = a.job_id
+                     WHERE j.phase = 'finished' AND j.updated_at < ?1
+                       AND a.held = 0
+                       AND EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = a.id)
+                     LIMIT 50",
+                    rusqlite::params![logs_before],
+                    |r| Ok((db::text(r, 0)?, db::text(r, 1)?)),
+                )?;
+
+                let old_artifact_jobs = db::all_rows(
+                    c.conn,
+                    "SELECT DISTINCT a.job_id FROM artifacts a
+                     JOIN jobs j ON j.id = a.job_id
+                     WHERE a.created_at < ?1
+                       AND j.phase = 'finished'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM attempts att
+                           WHERE att.job_id = j.id AND att.held = 1
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM build_inputs bi
+                           WHERE bi.producer = j.id AND bi.resolved = 0
+                       )
+                     LIMIT 250",
+                    rusqlite::params![artifacts_before],
+                    |r| db::text(r, 0),
+                )?;
+
+                Ok((
+                    has_pairing,
+                    old_events,
+                    old_failures,
+                    old_attempts,
+                    old_artifact_jobs,
+                ))
+            })?;
+
         let log_dir = self.log_dir.clone();
         let mut removed_attempts: Vec<String> = Vec::new();
+        let has_deletes = has_expired_pairing
+            || !old_events.is_empty()
+            || !old_failures.is_empty()
+            || !old_attempts.is_empty()
+            || !old_artifact_jobs.is_empty();
 
-        self.write_relaxed(|c| {
-            report.pairing_codes_pruned = db::exec(
-                c.conn,
-                "DELETE FROM pairing_codes
-                 WHERE (consumed_at IS NOT NULL AND consumed_at < ?1)
-                    OR expires_at < ?1",
-                rusqlite::params![pairing_before],
-            )? as u64;
+        if has_deletes {
+            self.write_relaxed(|c| {
+                if has_expired_pairing {
+                    report.pairing_codes_pruned = db::exec(
+                        c.conn,
+                        "DELETE FROM pairing_codes
+                         WHERE (consumed_at IS NOT NULL AND consumed_at < ?1)
+                            OR expires_at < ?1",
+                        rusqlite::params![pairing_before],
+                    )? as u64;
+                }
 
-            // Keep the newest event row so `MAX(seq)` never regresses, and cap
-            // each maintenance pass so retention catch-up cannot spike the WAL
-            // or stall heartbeats.
-            report.events_pruned = db::exec(
-                c.conn,
-                "DELETE FROM events
-                 WHERE seq IN (
-                     SELECT seq FROM events
-                     WHERE at < ?1 AND seq < COALESCE((SELECT MAX(seq) FROM events), 0)
-                     LIMIT 10000
-                 )",
-                rusqlite::params![events_before],
-            )? as u64;
+                // Keep the newest event row so `MAX(seq)` never regresses.
+                if !old_events.is_empty() {
+                    let seqs_json = db::to_json(&old_events)?;
+                    report.events_pruned = db::exec(
+                        c.conn,
+                        "DELETE FROM events
+                         WHERE seq IN (SELECT value FROM json_each(?1))
+                           AND at < ?2
+                           AND seq < COALESCE((SELECT MAX(seq) FROM events), 0)",
+                        rusqlite::params![&seqs_json, events_before],
+                    )? as u64;
+                }
 
-            // Prune failure history older than retention unless still referenced by a failure_note.
-            let old_failures = db::all_rows(
-                c.conn,
-                "SELECT f.job_id FROM job_failures f
-                 WHERE f.finished_at < ?1
-                   AND NOT EXISTS (SELECT 1 FROM failure_notes n WHERE n.job_id = f.job_id)
-                 LIMIT 500",
-                rusqlite::params![failures_before],
-                |r| db::text(r, 0),
-            )?;
-            if !old_failures.is_empty() {
-                let ids_json = db::to_json(&old_failures)?;
-                db::exec(
-                    c.conn,
-                    "DELETE FROM job_error_signatures
-                     WHERE job_id IN (SELECT value FROM json_each(?1))",
-                    rusqlite::params![&ids_json],
-                )?;
-                report.failures_pruned = db::exec(
-                    c.conn,
-                    "DELETE FROM job_failures
-                     WHERE job_id IN (SELECT value FROM json_each(?1))",
-                    rusqlite::params![&ids_json],
-                )? as u64;
-            }
+                // Prune failure history older than retention unless a failure_note was added meanwhile.
+                if !old_failures.is_empty() {
+                    let candidates_json = db::to_json(&old_failures)?;
+                    let confirmed = db::all_rows(
+                        c.conn,
+                        "SELECT f.job_id FROM job_failures f
+                         WHERE f.job_id IN (SELECT value FROM json_each(?1))
+                           AND f.finished_at < ?2
+                           AND NOT EXISTS (SELECT 1 FROM failure_notes n WHERE n.job_id = f.job_id)",
+                        rusqlite::params![&candidates_json, failures_before],
+                        |r| db::text(r, 0),
+                    )?;
+                    if !confirmed.is_empty() {
+                        let ids_json = db::to_json(&confirmed)?;
+                        db::exec(
+                            c.conn,
+                            "DELETE FROM job_error_signatures
+                             WHERE job_id IN (SELECT value FROM json_each(?1))",
+                            rusqlite::params![&ids_json],
+                        )?;
+                        report.failures_pruned = db::exec(
+                            c.conn,
+                            "DELETE FROM job_failures
+                             WHERE job_id IN (SELECT value FROM json_each(?1))",
+                            rusqlite::params![&ids_json],
+                        )? as u64;
+                    }
+                }
 
-            // Prune log chunks and streams for old finished attempts in small
-            // bounded batches so write transactions stay short. Include
-            // `job_id` in the `log_chunks` DELETE predicate so SQLite seeks
-            // `log_chunks_by_job_len(job_id, ...)` instead of full-scanning
-            // millions of rows under the writer lock.
-            let old_attempts = db::all_rows(
-                c.conn,
-                "SELECT a.id, a.job_id FROM attempts a
-                 JOIN jobs j ON j.id = a.job_id
-                 WHERE j.phase = 'finished' AND j.updated_at < ?1
-                   AND a.held = 0
-                   AND EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = a.id)
-                 LIMIT 100",
-                rusqlite::params![logs_before],
-                |r| Ok((db::text(r, 0)?, db::text(r, 1)?)),
-            )?;
-            if !old_attempts.is_empty() {
-                let attempt_ids: Vec<String> =
-                    old_attempts.iter().map(|(aid, _)| aid.clone()).collect();
-                let mut job_ids: Vec<String> =
-                    old_attempts.iter().map(|(_, jid)| jid.clone()).collect();
-                job_ids.sort();
-                job_ids.dedup();
-                let attempts_json = db::to_json(&attempt_ids)?;
-                let jobs_json = db::to_json(&job_ids)?;
-                report.log_chunks_pruned = db::exec(
-                    c.conn,
-                    "DELETE FROM log_chunks
-                     WHERE job_id IN (SELECT value FROM json_each(?1))
-                       AND attempt_id IN (SELECT value FROM json_each(?2))",
-                    rusqlite::params![&jobs_json, &attempts_json],
-                )? as u64;
-                db::exec(
-                    c.conn,
-                    "DELETE FROM log_streams
-                     WHERE attempt_id IN (SELECT value FROM json_each(?1))",
-                    rusqlite::params![&attempts_json],
-                )?;
-                removed_attempts = attempt_ids;
-            }
+                // Prune log chunks and streams for old finished attempts using
+                // `job_id` + `attempt_id` so SQLite seeks `log_chunks_by_job_len`.
+                if !old_attempts.is_empty() {
+                    let candidate_ids: Vec<String> =
+                        old_attempts.iter().map(|(aid, _)| aid.clone()).collect();
+                    let cand_json = db::to_json(&candidate_ids)?;
+                    let confirmed = db::all_rows(
+                        c.conn,
+                        "SELECT a.id, a.job_id FROM attempts a
+                         JOIN jobs j ON j.id = a.job_id
+                         WHERE a.id IN (SELECT value FROM json_each(?1))
+                           AND j.phase = 'finished' AND j.updated_at < ?2
+                           AND a.held = 0
+                           AND EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = a.id)",
+                        rusqlite::params![&cand_json, logs_before],
+                        |r| Ok((db::text(r, 0)?, db::text(r, 1)?)),
+                    )?;
+                    if !confirmed.is_empty() {
+                        let attempt_ids: Vec<String> =
+                            confirmed.iter().map(|(aid, _)| aid.clone()).collect();
+                        let mut job_ids: Vec<String> =
+                            confirmed.iter().map(|(_, jid)| jid.clone()).collect();
+                        job_ids.sort();
+                        job_ids.dedup();
+                        let attempts_json = db::to_json(&attempt_ids)?;
+                        let jobs_json = db::to_json(&job_ids)?;
+                        report.log_chunks_pruned = db::exec(
+                            c.conn,
+                            "DELETE FROM log_chunks
+                             WHERE job_id IN (SELECT value FROM json_each(?1))
+                               AND attempt_id IN (SELECT value FROM json_each(?2))",
+                            rusqlite::params![&jobs_json, &attempts_json],
+                        )? as u64;
+                        db::exec(
+                            c.conn,
+                            "DELETE FROM log_streams
+                             WHERE attempt_id IN (SELECT value FROM json_each(?1))",
+                            rusqlite::params![&attempts_json],
+                        )?;
+                        removed_attempts = attempt_ids;
+                    }
+                }
 
-            // Prune expired artifacts of finished, released jobs that no
-            // unresolved distributed build consumer still depends on, and clear
-            // `result_cache_key` on those jobs so cached result reuse never
-            // points at an expired artifact.
-            let old_artifact_jobs = db::all_rows(
-                c.conn,
-                "SELECT DISTINCT a.job_id FROM artifacts a
-                 JOIN jobs j ON j.id = a.job_id
-                 WHERE a.created_at < ?1
-                   AND j.phase = 'finished'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM attempts att
-                       WHERE att.job_id = j.id AND att.held = 1
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM build_inputs bi
-                       WHERE bi.producer = j.id AND bi.resolved = 0
-                   )
-                 LIMIT 250",
-                rusqlite::params![artifacts_before],
-                |r| db::text(r, 0),
-            )?;
-            if !old_artifact_jobs.is_empty() {
-                let jobs_json = db::to_json(&old_artifact_jobs)?;
-                db::exec(
-                    c.conn,
-                    "UPDATE jobs SET result_cache_key = NULL
-                     WHERE id IN (SELECT value FROM json_each(?1))
-                       AND result_cache_key IS NOT NULL",
-                    rusqlite::params![&jobs_json],
-                )?;
-                report.artifacts_pruned = db::exec(
-                    c.conn,
-                    "DELETE FROM artifacts
-                     WHERE job_id IN (SELECT value FROM json_each(?1))",
-                    rusqlite::params![&jobs_json],
-                )? as u64;
-            }
-            Ok(())
-        })?;
+                // Prune expired artifacts of finished, released jobs that no
+                // unresolved distributed build consumer still depends on, and clear
+                // `result_cache_key` so cached result reuse never points at an
+                // expired artifact.
+                if !old_artifact_jobs.is_empty() {
+                    let cand_json = db::to_json(&old_artifact_jobs)?;
+                    let confirmed = db::all_rows(
+                        c.conn,
+                        "SELECT j.id FROM jobs j
+                         WHERE j.id IN (SELECT value FROM json_each(?1))
+                           AND j.phase = 'finished'
+                           AND EXISTS (
+                               SELECT 1 FROM artifacts a
+                               WHERE a.job_id = j.id AND a.created_at < ?2
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM attempts att
+                               WHERE att.job_id = j.id AND att.held = 1
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM build_inputs bi
+                               WHERE bi.producer = j.id AND bi.resolved = 0
+                           )",
+                        rusqlite::params![&cand_json, artifacts_before],
+                        |r| db::text(r, 0),
+                    )?;
+                    if !confirmed.is_empty() {
+                        let jobs_json = db::to_json(&confirmed)?;
+                        db::exec(
+                            c.conn,
+                            "UPDATE jobs SET result_cache_key = NULL
+                             WHERE id IN (SELECT value FROM json_each(?1))
+                               AND result_cache_key IS NOT NULL",
+                            rusqlite::params![&jobs_json],
+                        )?;
+                        report.artifacts_pruned = db::exec(
+                            c.conn,
+                            "DELETE FROM artifacts
+                             WHERE job_id IN (SELECT value FROM json_each(?1))",
+                            rusqlite::params![&jobs_json],
+                        )? as u64;
+                    }
+                }
+                Ok(())
+            })?;
+        }
 
         if !removed_attempts.is_empty() {
             {
@@ -746,16 +869,45 @@ impl Ledger {
             }
         }
 
-        // Reclaim freed pages incrementally and refresh planner statistics.
+        // Reclaim freed pages incrementally under relaxed sync and refresh
+        // planner statistics. `PRAGMA incremental_vacuum(N)` returns one row
+        // per freed page, so `pragma` (not `pragma_update`) must be used to
+        // drain all rows and actually truncate the file.
         {
-            let state = self.lock_writer();
-            let pages = if report.total_pruned() > 0 {
-                2048i64
-            } else {
-                512i64
-            };
-            let _ = state.conn.pragma_update(None, "incremental_vacuum", pages);
-            let _ = state.conn.pragma_update(None, "optimize", "0x10002");
+            let mut state = self.lock_writer();
+            let _ = Self::ensure_sync(&mut state, false);
+            let auto_vacuum: i64 = state
+                .conn
+                .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .unwrap_or(0);
+            if auto_vacuum == 2 {
+                let before_pages: i64 = state
+                    .conn
+                    .pragma_query_value(None, "page_count", |r| r.get(0))
+                    .unwrap_or(0);
+                let freelist: i64 = state
+                    .conn
+                    .pragma_query_value(None, "freelist_count", |r| r.get(0))
+                    .unwrap_or(0);
+                if freelist > 0 {
+                    let pages = freelist.min(1024);
+                    if let Err(error) = state
+                        .conn
+                        .pragma(None, "incremental_vacuum", pages, |_| Ok(()))
+                    {
+                        tracing::warn!(%error, pages, "ledger incremental vacuum failed");
+                    }
+                    let after_pages: i64 = state
+                        .conn
+                        .pragma_query_value(None, "page_count", |r| r.get(0))
+                        .unwrap_or(before_pages);
+                    report.pages_reclaimed =
+                        u64::try_from(before_pages.saturating_sub(after_pages)).unwrap_or(0);
+                }
+            }
+            if let Err(error) = state.conn.pragma_update(None, "optimize", "0x10002") {
+                tracing::debug!(%error, "ledger pragma optimize failed");
+            }
         }
         Ok(report)
     }
@@ -791,6 +943,7 @@ pub struct MaintenanceReport {
     pub failures_pruned: u64,
     pub log_chunks_pruned: u64,
     pub artifacts_pruned: u64,
+    pub pages_reclaimed: u64,
 }
 
 impl MaintenanceReport {
@@ -816,6 +969,15 @@ pub struct CompactReport {
 
 /// Read-only connections next to the writing one.
 const READERS: usize = 8;
+
+/// Open a dedicated connection used only for non-blocking `PRAGMA wal_checkpoint(PASSIVE)`.
+fn open_checkpointer(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "cache_size", -512i64)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(conn)
+}
 
 /// Open a read-only connection to the ledger at `path`.
 fn open_reader(path: &Path) -> Result<Connection> {

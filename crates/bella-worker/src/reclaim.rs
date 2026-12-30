@@ -72,6 +72,7 @@ pub(crate) fn reclaim_workspace(workspace: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub(crate) fn reclaim_workspace(_workspace: &Path) -> Result<(), String> {
     Err("files owned by another user can only be taken back on Linux".into())
 }

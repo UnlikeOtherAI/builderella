@@ -188,18 +188,39 @@ fn tolerate_missing(result: io::Result<()>, path: &Path) -> io::Result<()> {
 
 /// Retry a remove operation briefly on Windows when a virus scanner or
 /// recently-exited child handle transiently holds the file or directory open
-/// (`ERROR_SHARING_VIOLATION` = 32, `ERROR_LOCK_VIOLATION` = 33,
-/// `ERROR_DIR_NOT_EMPTY` = 145). Long-held locks still fail cleanly so the
-/// worker quarantines the attempt rather than claiming cleanup succeeded.
+/// (`ERROR_ACCESS_DENIED` = 5 for `STATUS_DELETE_PENDING` / image-section
+/// teardown right after process termination, `ERROR_SHARING_VIOLATION` = 32,
+/// `ERROR_LOCK_VIOLATION` = 33, `ERROR_DIR_NOT_EMPTY` = 145). Long-held locks
+/// and real ACL denials still fail cleanly so the worker quarantines the
+/// attempt rather than claiming cleanup succeeded.
 #[cfg(windows)]
-fn retry_windows_busy(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+fn retry_windows_busy(
+    mut op: impl FnMut() -> io::Result<()>,
+    mut on_permission_denied: impl FnMut(),
+) -> io::Result<()> {
     let mut attempt = 0u32;
+    let mut cleared = false;
     loop {
         match op() {
             Ok(()) => return Ok(()),
-            Err(error) if matches!(error.raw_os_error(), Some(32 | 33 | 145)) && attempt < 5 => {
+            Err(error)
+                if matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)) && attempt < 6 =>
+            {
+                if error.raw_os_error() == Some(5) && !cleared {
+                    on_permission_denied();
+                    cleared = true;
+                    match op() {
+                        Ok(()) => return Ok(()),
+                        Err(retry_err)
+                            if !matches!(retry_err.raw_os_error(), Some(5 | 32 | 33 | 145)) =>
+                        {
+                            return Err(retry_err);
+                        }
+                        Err(_) => {}
+                    }
+                }
                 attempt += 1;
-                std::thread::sleep(Duration::from_millis(20 * u64::from(attempt)));
+                std::thread::sleep(Duration::from_millis(50 * u64::from(attempt)));
             }
             Err(error) => return Err(error),
         }
@@ -207,19 +228,26 @@ fn retry_windows_busy(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> 
 }
 
 #[cfg(not(windows))]
-fn retry_windows_busy(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+fn retry_windows_busy(
+    mut op: impl FnMut() -> io::Result<()>,
+    _on_permission_denied: impl FnMut(),
+) -> io::Result<()> {
     op()
 }
 
 /// Remove an empty directory.
 fn remove_dir(dir: &Path) -> io::Result<()> {
-    match retry_windows_busy(|| fs::remove_dir(dir)) {
+    let unlock = || {
+        if let Some(parent) = dir.parent() {
+            make_accessible(parent);
+        }
+        clear_read_only(dir);
+    };
+    match retry_windows_busy(|| fs::remove_dir(dir), unlock) {
+        #[cfg(not(windows))]
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            if let Some(parent) = dir.parent() {
-                make_accessible(parent);
-            }
-            clear_read_only(dir);
-            tolerate_missing(retry_windows_busy(|| fs::remove_dir(dir)), dir)
+            unlock();
+            tolerate_missing(fs::remove_dir(dir), dir)
         }
         other => tolerate_missing(other, dir),
     }
@@ -231,12 +259,16 @@ fn remove_leaf(path: &Path, file_type: &FileType) -> io::Result<()> {
     if is_directory_link(file_type) {
         return remove_dir(path);
     }
-    match retry_windows_busy(|| fs::remove_file(path)) {
+    let unlock = || {
+        if !file_type.is_symlink() {
+            clear_read_only(path);
+        }
+    };
+    match retry_windows_busy(|| fs::remove_file(path), unlock) {
+        #[cfg(not(windows))]
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            if !file_type.is_symlink() {
-                clear_read_only(path);
-            }
-            tolerate_missing(retry_windows_busy(|| fs::remove_file(path)), path)
+            unlock();
+            tolerate_missing(fs::remove_file(path), path)
         }
         other => tolerate_missing(other, path),
     }

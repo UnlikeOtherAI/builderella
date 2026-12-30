@@ -319,3 +319,50 @@ fn sequence_gap_event_ack_rewinds_and_delivers_released() {
         "recovered on the same connection without reconnecting"
     );
 }
+
+#[test]
+fn expired_legacy_sealed_tail_is_cleaned_up_after_released_retention() {
+    let mut options = Options {
+        manual_clock: true,
+        ..Options::default()
+    };
+    options.tuning.released_retention = Duration::from_secs(60);
+    options.tuning.quarantine_retry_interval = Duration::from_millis(50);
+    let mut h = Harness::with(options);
+    h.start_connected();
+    let old = h
+        .launch(spec(vec![helper("build", "lines|1|0")]))
+        .attempt
+        .attempt_id;
+    h.ctl.wait_released(&old);
+    wait_until("the controller's release acknowledgement", || {
+        let record = h.journal().attempt(&old).unwrap().unwrap();
+        record.acked_event_seq == record.last_event_seq
+    });
+    h.stop().unwrap();
+
+    // Simulate a legacy unacknowledged log tail past the controller's sealed
+    // offset (as left behind by older workers).
+    let spool = h
+        .data_dir()
+        .join(bella_worker::SPOOL_DIR)
+        .join(old.as_str());
+    std::fs::create_dir_all(&spool).unwrap();
+    let tail = spool.join("_bella.system.00000000000000000000.log");
+    std::fs::write(&tail, [b'z'; 128]).unwrap();
+    h.journal()
+        .record_log_produced(&old, "_bella", LogStream::System, 128)
+        .unwrap();
+
+    h.start_connected();
+    // Advance past `released_retention` (and the 5-minute journal GC cadence)
+    // so the worker forgets the sealed attempt and removes its spool directory.
+    h.manual
+        .as_ref()
+        .expect("manual clock")
+        .advance(Duration::from_secs(600));
+    wait_until(
+        "expired sealed attempt forgotten from journal and spool",
+        || h.journal().attempt(&old).unwrap().is_none() && !spool.exists(),
+    );
+}

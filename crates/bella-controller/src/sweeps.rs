@@ -31,7 +31,27 @@ fn interval(period: Duration) -> tokio::time::Interval {
 
 /// The frequent sweeps. Each runs on its own interval.
 pub(crate) async fn run(app: App) {
-    tokio::join!(run_sweeps(&app), run_renewals(&app));
+    tokio::join!(run_sweeps(&app), run_renewals(&app), run_checkpoints(&app));
+}
+
+/// Periodically run a non-blocking `PASSIVE` WAL checkpoint on the ledger's
+/// dedicated checkpointer connection (off the SQLite writer mutex) so normal
+/// heartbeats and attempt events never stall behind a synchronous auto-checkpoint.
+async fn run_checkpoints(app: &App) {
+    const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+    let mut tick = interval(CHECKPOINT_INTERVAL);
+    // Skip the immediate startup tick.
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            () = app.shutdown.cancelled() => return,
+            _ = tick.tick() => {
+                if let Err(error) = app.db(|ledger| ledger.checkpoint_passive()).await {
+                    warn!(%error, "passive ledger WAL checkpoint failed");
+                }
+            }
+        }
+    }
 }
 
 async fn run_renewals(app: &App) {
@@ -148,6 +168,7 @@ async fn run_maintenance_catchup(app: &App) {
     let mut failures = 0u64;
     let mut log_chunks = 0u64;
     let mut artifacts = 0u64;
+    let mut pages_reclaimed = 0u64;
     let mut passes = 0usize;
 
     for _ in 0..MAX_MAINTENANCE_PASSES {
@@ -160,7 +181,7 @@ async fn run_maintenance_catchup(app: &App) {
         {
             Ok(report) => {
                 let pruned = report.total_pruned();
-                if pruned == 0 {
+                if pruned == 0 && report.pages_reclaimed == 0 {
                     break;
                 }
                 passes += 1;
@@ -169,6 +190,10 @@ async fn run_maintenance_catchup(app: &App) {
                 failures += report.failures_pruned;
                 log_chunks += report.log_chunks_pruned;
                 artifacts += report.artifacts_pruned;
+                pages_reclaimed += report.pages_reclaimed;
+                if passes.is_multiple_of(4) {
+                    let _ = app.db(|ledger| ledger.checkpoint_passive()).await;
+                }
                 tokio::time::sleep(MAINTENANCE_YIELD).await;
             }
             Err(error) => {
@@ -179,9 +204,16 @@ async fn run_maintenance_catchup(app: &App) {
     }
 
     if passes > 0 {
+        let _ = app.db(|ledger| ledger.checkpoint_passive()).await;
         info!(
             passes,
-            pairing_codes, events, failures, log_chunks, artifacts, "ledger maintenance finished"
+            pairing_codes,
+            events,
+            failures,
+            log_chunks,
+            artifacts,
+            pages_reclaimed,
+            "ledger maintenance finished"
         );
     }
 }

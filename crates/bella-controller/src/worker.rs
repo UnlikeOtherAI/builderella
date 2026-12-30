@@ -1175,7 +1175,15 @@ impl Session {
                     if append.status == LogAppendStatus::Truncated {
                         any_truncated = true;
                     }
-                    Some(append.through_offset)
+                    // Once the attempt is released its log is permanently sealed
+                    // and no later bytes will ever be accepted; acknowledge `end`
+                    // so the worker advances its local offset and can GC the spool.
+                    let offset = if append.status == LogAppendStatus::Sealed {
+                        end.max(append.through_offset)
+                    } else {
+                        append.through_offset
+                    };
+                    Some(offset)
                 }
                 Err(LedgerError::LogGap { expected, .. }) => Some(expected),
                 Err(LedgerError::StaleGeneration { .. }) => Some(end),
@@ -1236,7 +1244,12 @@ impl Session {
                 if append.status == LogAppendStatus::Truncated {
                     self.app.events.touch();
                 }
-                self.ack_log(&reference, append.through_offset).await;
+                let offset = if append.status == LogAppendStatus::Sealed {
+                    end.max(append.through_offset)
+                } else {
+                    append.through_offset
+                };
+                self.ack_log(&reference, offset).await;
             }
             Err(LedgerError::LogGap { expected, .. }) => {
                 self.ack_log(&reference, expected).await;

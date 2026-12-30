@@ -666,3 +666,47 @@ fn garbage_collection_removes_only_finished_acknowledged_attempts() {
     ));
     assert_eq!(journal.held_resources().unwrap(), reservation());
 }
+
+#[test]
+fn garbage_collection_reclaims_freelist_pages_on_file_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite");
+    let clock = clock();
+    let journal = open(&path, &clock);
+    journal.recover(&boot(1)).unwrap();
+    let keep = Duration::from_secs(60);
+
+    // Populate enough released attempts + events to allocate many database pages.
+    for i in 1..=60u32 {
+        let attempt = run(&journal, &offer(i), authority(T0));
+        journal
+            .set_state(&attempt.attempt_id, LocalAttemptState::Cleaning)
+            .unwrap();
+        journal.release(&attempt, proof()).unwrap();
+        journal.ack_events(&attempt.attempt_id, 1).unwrap();
+    }
+    let pages_before: i64 = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_query_value(None, "page_count", |r| r.get(0))
+            .unwrap()
+    };
+
+    clock.advance(keep);
+    let removed = journal.garbage_collect(clock_now(&clock), keep).unwrap();
+    assert_eq!(removed.len(), 60);
+
+    let (pages_after, auto_vac): (i64, i64) = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        (
+            conn.pragma_query_value(None, "page_count", |r| r.get(0))
+                .unwrap(),
+            conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+                .unwrap(),
+        )
+    };
+    assert_eq!(auto_vac, 2, "new file journals must use incremental vacuum");
+    assert!(
+        pages_after < pages_before,
+        "expected incremental_vacuum to shrink page_count ({pages_before} -> {pages_after})"
+    );
+}

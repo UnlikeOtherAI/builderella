@@ -528,7 +528,8 @@ fn cleanup_pass(
         let path = Path::new(workspace);
         match bella_materialize::remove_tree(path) {
             Ok(()) => {}
-            // Files a job's containers left owned by another user (root).
+            // Files a job's containers left owned by another user (root) on Linux.
+            #[cfg(target_os = "linux")]
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                 crate::reclaim::reclaim_workspace(path).map_err(|reason| {
                     format!("the workspace could not be removed: {error}; {reason}")
