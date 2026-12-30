@@ -1127,3 +1127,106 @@ fn daemon_delegated_jobs_set_flag_on_views_and_skip_uncached_report() {
     assert_eq!(uncached_findings.len(), 1, "{uncached_findings:?}");
     assert_eq!(uncached_findings[0].job_id, plain_view.id);
 }
+
+#[test]
+fn reports_flag_older_executing_job_superseded_by_newer_snapshot_from_same_thread() {
+    use bella_core::api::FindingKind;
+
+    let f = fixture();
+    let worker = f.machine("minis");
+    let make_session = |sid: &str, thread: &str| SessionInfo {
+        id: SessionId::derive(sid.as_bytes()),
+        label: None,
+        agent: Some("mcp".into()),
+        origin_machine: Some("Maxis".into()),
+        thread_ref: Some(thread.to_string()),
+    };
+
+    let backlog_findings = || {
+        f.ledger
+            .reports()
+            .unwrap()
+            .findings
+            .into_iter()
+            .filter(|finding| finding.kind == FindingKind::ProjectQueueBacklog)
+            .collect::<Vec<_>>()
+    };
+
+    // Start an executing job for thread-A on snap-1.
+    let snap1 = f.snapshot("nessie", "android-snap-1");
+    let mut s1 = spec();
+    s1.recipe = "mobile-android-emulator-app".into();
+    let mut req1 = f.request("nessie", s1);
+    req1.snapshot_id = snap1.clone();
+    req1.session = Some(make_session("ses-a", "t3:thread-a"));
+    let older = f.ledger.submit_job(&f.dev, None, &req1).unwrap();
+    let att1 = f
+        .try_offer(&older.id, &worker, &vector(1000, 1))
+        .unwrap()
+        .attempt;
+    f.accept(&att1);
+    f.ledger.commit_start(&att1, f.ledger.epoch()).unwrap();
+    f.advance_secs(10);
+
+    // Same thread submits a second run on the SAME snapshot (e.g. a variant) -> must NOT flag.
+    let mut s_same = spec();
+    s_same.recipe = "mobile-android-emulator-app".into();
+    let mut req_same = f.request("nessie", s_same);
+    req_same.snapshot_id = snap1;
+    req_same.session = Some(make_session("ses-a", "t3:thread-a"));
+    let same_snap_job = f.ledger.submit_job(&f.dev, None, &req_same).unwrap();
+    assert!(
+        backlog_findings().is_empty(),
+        "same-snapshot concurrent runs must not trigger supersession"
+    );
+
+    // Different thread submits on a newer snapshot -> must NOT flag thread-A.
+    let mut s_other = spec();
+    s_other.recipe = "mobile-android-emulator-app".into();
+    let mut req_other = f.request("nessie", s_other);
+    req_other.snapshot_id = f.snapshot("nessie", "android-snap-other");
+    req_other.session = Some(make_session("ses-b", "t3:thread-b"));
+    f.ledger.submit_job(&f.dev, None, &req_other).unwrap();
+    assert!(
+        backlog_findings().is_empty(),
+        "independent threads must not trigger supersession"
+    );
+
+    // Clean up same-snap queued job so only `older` (executing) and `newer` remain for thread-A.
+    f.ledger.request_cancel(&same_snap_job.id).unwrap();
+    f.advance_secs(10);
+
+    // Same thread submits a newer snapshot (queued, then executing) -> MUST flag `older`.
+    let mut s2 = spec();
+    s2.recipe = "mobile-android-emulator-app".into();
+    let mut req2 = f.request("nessie", s2);
+    req2.snapshot_id = f.snapshot("nessie", "android-snap-2");
+    req2.session = Some(make_session("ses-a", "t3:thread-a"));
+    let newer = f.ledger.submit_job(&f.dev, None, &req2).unwrap();
+
+    let findings = backlog_findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].job_id, older.id);
+    assert_eq!(findings[0].attempt_id.as_ref(), Some(&att1.attempt_id));
+    assert_eq!(findings[0].machine, "minis");
+    assert!(
+        findings[0].message.contains(newer.id.as_str()),
+        "finding should name the newer job: {}",
+        findings[0].message
+    );
+
+    // Even when the newer job also starts executing concurrently, `older` stays flagged.
+    let att2 = f
+        .try_offer(&newer.id, &worker, &vector(1000, 1))
+        .unwrap()
+        .attempt;
+    f.accept(&att2);
+    f.ledger.commit_start(&att2, f.ledger.epoch()).unwrap();
+    let findings = backlog_findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].job_id, older.id);
+
+    // Requesting cancellation on `older` clears the finding.
+    f.ledger.request_cancel(&older.id).unwrap();
+    assert!(backlog_findings().is_empty());
+}
