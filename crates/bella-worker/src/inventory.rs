@@ -181,6 +181,7 @@ impl CapabilityHysteresis {
                     };
                     tracing::warn!(
                         capability = %prev.name,
+                        key = %key,
                         streak = *streak,
                         threshold = CAPABILITY_DEMOTE_THRESHOLD,
                         observed_state = %observed_state,

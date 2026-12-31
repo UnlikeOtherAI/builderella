@@ -14,7 +14,7 @@ use crate::shim::{
     self, AttemptResumeState, RESUME_STATE_VERSION, ShimExit, ShimSpec, StepShimMeta,
 };
 use crate::spool::{AttemptLogs, LogWatch, Pump};
-use bella_contain::{Child, ExitInfo, LimitHits, Limits, Membership, ProcessSpec};
+use bella_contain::{Child, ExitInfo, LimitHits, Limits, Membership, ProcessSpec, Scope};
 use bella_core::ids::Digest;
 use bella_core::job::{CleanupState, CommandSpec, Outcome, ReadinessProbe, StepKind, StepSpec};
 use bella_core::machine::MachinePolicy;
@@ -30,8 +30,8 @@ use bella_journal::{AttemptRecord, JournalError, JournalTx};
 use bella_materialize::MaterializeError;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -733,6 +733,13 @@ enum StepProcess {
 
 impl StepProcess {
     fn try_poll(&mut self, handle: &AttemptHandle) -> Result<ProcessPoll, String> {
+        self.try_poll_with_scope(&handle.scope)
+    }
+
+    fn try_poll_with_scope(
+        &mut self,
+        scope: &Mutex<Option<Box<dyn Scope>>>,
+    ) -> Result<ProcessPoll, String> {
         match self {
             StepProcess::Direct(child) => match child.try_wait() {
                 Ok(Some(exit)) => Ok(ProcessPoll::Exited {
@@ -751,11 +758,16 @@ impl StepProcess {
                         vanished: false,
                     });
                 }
-                if let Some(child) = shimmed.direct_child.as_mut()
-                    && !matches!(child.try_wait(), Ok(None))
-                {
-                    shimmed.direct_child = None;
-                }
+                let direct_alive = match shimmed.direct_child.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(None) => true,
+                        Ok(Some(_)) | Err(_) => {
+                            shimmed.direct_child = None;
+                            false
+                        }
+                    },
+                    None => false,
+                };
                 if let Some(exit) = shim::read_step_exit(&shimmed.meta.exit_path) {
                     shimmed.exited = Some(exit.clone());
                     reap_exited_child(&mut shimmed.direct_child);
@@ -765,9 +777,12 @@ impl StepProcess {
                         vanished: false,
                     });
                 }
+                if direct_alive {
+                    shimmed.missing_since = None;
+                    return Ok(ProcessPoll::Running);
+                }
                 let alive = {
-                    let guard = handle
-                        .scope
+                    let guard = scope
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     match guard.as_ref() {
@@ -3172,5 +3187,110 @@ mod tests {
             exited_reaped.load(Ordering::SeqCst),
             "exited shim must be reaped to prevent Linux zombies"
         );
+    }
+
+    struct CountingContainsScope {
+        contains_calls: Arc<AtomicUsize>,
+        contains_result: bool,
+    }
+
+    impl Scope for CountingContainsScope {
+        fn identity(&self) -> bella_core::protocol::ScopeIdentity {
+            bella_core::protocol::ScopeIdentity {
+                kind: bella_core::protocol::ScopeKind::UnixProcessGroup,
+                name: "test".into(),
+                detail: String::new(),
+            }
+        }
+
+        fn spawn(
+            &mut self,
+            _spec: &bella_contain::ProcessSpec,
+        ) -> Result<bella_contain::Spawned, bella_contain::ContainError> {
+            Err(bella_contain::ContainError::Unsupported("mock"))
+        }
+
+        fn usage(&self) -> Result<bella_core::protocol::UsageSummary, bella_contain::ContainError> {
+            Ok(bella_core::protocol::UsageSummary::default())
+        }
+
+        fn members(&self) -> Result<bella_contain::Membership, bella_contain::ContainError> {
+            Ok(bella_contain::Membership::Empty)
+        }
+
+        fn contains_pid(&self, _pid: u32) -> Result<bool, bella_contain::ContainError> {
+            self.contains_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.contains_result)
+        }
+
+        fn set_limits(&mut self, _limits: &Limits) -> Result<(), bella_contain::ContainError> {
+            Ok(())
+        }
+
+        fn pause(&mut self) -> Result<(), bella_contain::ContainError> {
+            Ok(())
+        }
+
+        fn resume(&mut self) -> Result<(), bella_contain::ContainError> {
+            Ok(())
+        }
+
+        fn terminate(&mut self) -> Result<(), bella_contain::ContainError> {
+            Ok(())
+        }
+
+        fn kill(&mut self) -> Result<(), bella_contain::ContainError> {
+            Ok(())
+        }
+
+        fn destroy(self: Box<Self>) -> Result<String, bella_contain::ContainError> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn shimmed_poll_skips_scope_contains_pid_while_direct_child_is_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = dummy_meta();
+        meta.exit_path = dir.path().join("exit.json");
+
+        let contains_calls = Arc::new(AtomicUsize::new(0));
+        let scope: Mutex<Option<Box<dyn Scope>>> =
+            Mutex::new(Some(Box::new(CountingContainsScope {
+                contains_calls: contains_calls.clone(),
+                contains_result: true,
+            })));
+
+        let polls_left = Arc::new(AtomicUsize::new(2));
+        let reaped = Arc::new(AtomicBool::new(false));
+        let mut proc = StepProcess::Shimmed(Box::new(ShimmedProcess {
+            meta,
+            direct_child: Some(Box::new(DelayedExitChild {
+                polls_until_exit: polls_left,
+                reaped,
+            })),
+            stdout_pump: 0,
+            stderr_pump: 0,
+            exited: None,
+            missing_since: None,
+        }));
+
+        // First two polls: direct child is still alive, so scope.contains_pid is never called.
+        assert!(matches!(
+            proc.try_poll_with_scope(&scope).unwrap(),
+            ProcessPoll::Running
+        ));
+        assert!(matches!(
+            proc.try_poll_with_scope(&scope).unwrap(),
+            ProcessPoll::Running
+        ));
+        assert_eq!(contains_calls.load(Ordering::SeqCst), 0);
+
+        // Third poll: direct child exits without exit.json, so poll falls back to scope.contains_pid.
+        assert!(matches!(
+            proc.try_poll_with_scope(&scope).unwrap(),
+            ProcessPoll::Running
+        ));
+        assert_eq!(contains_calls.load(Ordering::SeqCst), 1);
     }
 }

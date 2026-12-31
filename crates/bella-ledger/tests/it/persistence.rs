@@ -552,6 +552,52 @@ fn migration_0014_drops_redundant_log_chunks_index_and_queries_stay_indexed() {
 }
 
 #[test]
+fn migration_0019_indexes_unread_threaded_jobs_without_table_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = ManualClock::at(START);
+    let ledger = open(&path, &clock);
+    drop(ledger);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let stale_index_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'jobs_unread_results'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stale_index_exists, 0,
+        "unused jobs_unread_results index should be dropped"
+    );
+
+    let sql = "SELECT id, result_seen_at IS NULL AS unread, seq FROM jobs
+               WHERE phase != 'finished' AND has_thread = 1
+               UNION ALL
+               SELECT id, 1, seq FROM jobs
+               WHERE phase = 'finished' AND has_thread = 1 AND result_seen_at IS NULL
+                 AND updated_at >= 100 AND updated_at <= 200 AND outcome NOT IN ('\"succeeded\"', '\"cancelled\"')
+                 AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.dedupe_key = 'failed:' || jobs.id
+                                 AND n.state IN ('sent', 'dropped'))
+               ORDER BY seq";
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let steps: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let plan = steps.join(" | ");
+    assert!(
+        plan.contains("USING INDEX jobs_active_threaded")
+            && plan.contains("USING INDEX jobs_unread_threaded")
+            && !plan.contains("jobs_by_phase")
+            && !steps.iter().any(|step| step == "SCAN jobs"),
+        "expected threads::load to use partial indexes without scanning jobs, got: {plan}"
+    );
+}
+
+#[test]
 fn compact_file_enables_incremental_auto_vacuum_and_reclaims_freelist() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("legacy.sqlite");
@@ -840,12 +886,13 @@ fn upgrade_recovers_coverage_for_deduplicated_specs_without_changing_opt_outs() 
     drop(f);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP INDEX jobs_finished_work;
+        "DROP INDEX IF EXISTS jobs_unread_threaded;
+        DROP INDEX jobs_finished_work;
         DROP INDEX jobs_missing_observation_policy;
         ALTER TABLE jobs DROP COLUMN delegates_to_daemon;
         ALTER TABLE jobs DROP COLUMN is_environment;
         UPDATE jobs SET auto_size=1;
-        UPDATE schema_versions SET version=version-1 WHERE component='ledger';",
+        UPDATE schema_versions SET version=17 WHERE component='ledger';",
     )
     .unwrap();
     drop(db);

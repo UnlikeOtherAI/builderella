@@ -8,6 +8,13 @@
 //! macOS containment is advisory (process groups). Worker LaunchAgents set
 //! `AbandonProcessGroup=true` so restarting or upgrading the worker leaves
 //! running attempt step shims alive for the restarted daemon to re-adopt.
+//!
+//! Both controller and worker plists set `ProcessType=Interactive`. Omitting
+//! `ProcessType` defaults to `Standard`, under which macOS applies CPU and
+//! disk I/O throttling (`PRI 20T`) that starves controller SQLite commits,
+//! worker heartbeats, and capability probes under load. Managed build trees
+//! still lower their own priority and disk I/O tier via `bella-contain` when
+//! `low_priority` is enabled.
 
 use crate::render::Rendered;
 use crate::spec::invalid;
@@ -88,6 +95,7 @@ pub(crate) fn render(spec: &ServiceSpec) -> Result<Rendered, ServiceError> {
             "\t</dict>\n",
             "\t<key>ThrottleInterval</key>\n\t<integer>{}</integer>\n",
             "\t<key>ExitTimeOut</key>\n\t<integer>{}</integer>\n",
+            "\t<key>ProcessType</key>\n\t<string>Interactive</string>\n",
         ),
         THROTTLE_SEC,
         STOP_TIMEOUT.as_secs()

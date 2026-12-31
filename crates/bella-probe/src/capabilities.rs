@@ -28,11 +28,34 @@ const XCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Longest diagnostic kept in an `error` attribute.
 const MAX_ERROR_CHARS: usize = 200;
 
+/// Result of checking the active macOS developer directory via `xcode-select -p`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeveloperDir {
+    /// `xcode-select -p` succeeded and pointed to an existing directory.
+    Present(String),
+    /// No usable developer directory is configured (or not macOS).
+    Absent,
+    /// `xcode-select -p` itself failed to run (for example timed out).
+    ProbeError(String),
+}
+
+/// Whether a `/usr/bin` binary is a macOS developer-tool stub that would
+/// trigger a GUI prompt or failed to validate because `xcode-select -p` hung.
+enum MacosStub<'a> {
+    /// Not a macOS stub, or a usable developer directory is installed.
+    Usable,
+    /// Stub with no developer directory installed: treat as absent.
+    Absent,
+    /// Stub whose developer directory check failed (for example timed out):
+    /// do not invoke the stub, and report `Unhealthy` with this reason.
+    ProbeError(&'a str),
+}
+
 /// Shared state of one detection pass.
 pub(crate) struct Context {
     pub runner: Runner,
     /// macOS: the active developer directory, looked up once.
-    developer_dir: OnceLock<Option<String>>,
+    developer_dir: OnceLock<DeveloperDir>,
 }
 
 impl Context {
@@ -43,36 +66,56 @@ impl Context {
         }
     }
 
-    /// macOS: the directory printed by `xcode-select -p`, when one is
-    /// selected and exists. `None` on other systems.
-    fn developer_dir(&self) -> Option<&str> {
-        self.developer_dir
-            .get_or_init(|| {
-                if !cfg!(target_os = "macos") {
-                    return None;
-                }
-                let output = self
-                    .runner
-                    .run(Path::new("/usr/bin/xcode-select"), &["-p"])
-                    .ok()?;
-                let dir = output.stdout.trim();
-                (output.success && Path::new(dir).is_dir()).then(|| dir.to_string())
-            })
-            .as_deref()
+    #[cfg(test)]
+    fn with_developer_dir(runner: Runner, developer_dir: DeveloperDir) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(developer_dir);
+        Self {
+            runner,
+            developer_dir: cell,
+        }
     }
 
-    /// Whether `program` is one of the macOS `/usr/bin` developer-tool
-    /// stubs while no developer directory is installed. Running such a
-    /// stub would open the "install the command line developer tools"
-    /// dialog, so it counts as an absent tool instead.
-    fn is_unusable_macos_stub(&self, program: &Path) -> bool {
-        cfg!(target_os = "macos")
+    /// macOS: result of `xcode-select -p`, cached for this detection pass.
+    fn developer_dir(&self) -> &DeveloperDir {
+        self.developer_dir.get_or_init(|| {
+            if !cfg!(target_os = "macos") {
+                return DeveloperDir::Absent;
+            }
+            match self.runner.run(Path::new("/usr/bin/xcode-select"), &["-p"]) {
+                Ok(output) => {
+                    let dir = output.stdout.trim();
+                    if output.success && Path::new(dir).is_dir() {
+                        DeveloperDir::Present(dir.to_string())
+                    } else {
+                        DeveloperDir::Absent
+                    }
+                }
+                Err(failure) => DeveloperDir::ProbeError(failure.to_string()),
+            }
+        })
+    }
+
+    /// Check whether `program` is a macOS `/usr/bin` developer-tool stub.
+    /// Running a stub without an installed developer directory opens the
+    /// "install the command line developer tools" GUI dialog, so an absent
+    /// developer directory counts as an absent tool while a failed
+    /// `xcode-select` probe surfaces as `Unhealthy` instead of missing.
+    fn macos_stub_status(&self, program: &Path) -> MacosStub<'_> {
+        let is_stub = cfg!(target_os = "macos")
             && program.parent() == Some(Path::new("/usr/bin"))
             && program
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| MACOS_DEVELOPER_STUBS.contains(&name))
-            && self.developer_dir().is_none()
+                .is_some_and(|name| MACOS_DEVELOPER_STUBS.contains(&name));
+        if !is_stub {
+            return MacosStub::Usable;
+        }
+        match self.developer_dir() {
+            DeveloperDir::Present(_) => MacosStub::Usable,
+            DeveloperDir::Absent => MacosStub::Absent,
+            DeveloperDir::ProbeError(reason) => MacosStub::ProbeError(reason),
+        }
     }
 }
 
@@ -294,8 +337,14 @@ fn tool(
         let Some(path) = context.runner.find(program) else {
             continue;
         };
-        if context.is_unusable_macos_stub(&path) {
-            continue;
+        match context.macos_stub_status(&path) {
+            MacosStub::Usable => {}
+            MacosStub::Absent => continue,
+            MacosStub::ProbeError(reason) => {
+                let mut entry = unhealthy(name, None, reason);
+                set_path(&mut entry, &path);
+                return vec![entry];
+            }
         }
         let mut entry = match context.runner.run(&path, args) {
             Ok(output) => match parse(&output) {
@@ -331,10 +380,21 @@ fn detect_git_lfs(context: &Context) -> Vec<Capability> {
     let Some(git) = context.runner.find("git") else {
         return Vec::new();
     };
-    if context.is_unusable_macos_stub(&git) {
-        return Vec::new();
-    }
     let standalone = context.runner.find("git-lfs");
+    match context.macos_stub_status(&git) {
+        MacosStub::Usable => {}
+        MacosStub::Absent => return Vec::new(),
+        MacosStub::ProbeError(reason) => {
+            return match standalone {
+                Some(path) => {
+                    let mut entry = unhealthy("git-lfs", None, reason);
+                    set_path(&mut entry, &path);
+                    vec![entry]
+                }
+                None => Vec::new(),
+            };
+        }
+    }
     match context.runner.run(&git, &["lfs", "version"]) {
         Ok(output) => match parse::git_lfs(&output.stdout) {
             Some(version) => {
@@ -684,16 +744,22 @@ fn detect_jdk(context: &Context) -> Vec<Capability> {
             found.push(entry);
         }
     }
+    let mut java_home_error: Option<String> = None;
     if cfg!(target_os = "macos") {
         // `java_home -V` prints its list on standard error and never asks
         // to install anything.
-        if let Ok(output) = context
-            .runner
-            .run(Path::new("/usr/libexec/java_home"), &["-V"])
-        {
-            for home in parse::java_home_list(&output.combined()) {
-                let home = PathBuf::from(home);
-                candidates.push((home.join("bin").join(java_name), Some(home)));
+        let java_home_bin = Path::new("/usr/libexec/java_home");
+        if java_home_bin.is_file() {
+            match context.runner.run(java_home_bin, &["-V"]) {
+                Ok(output) => {
+                    for home in parse::java_home_list(&output.combined()) {
+                        let home = PathBuf::from(home);
+                        candidates.push((home.join("bin").join(java_name), Some(home)));
+                    }
+                }
+                Err(failure) => {
+                    java_home_error = Some(failure.to_string());
+                }
             }
         }
     }
@@ -733,6 +799,11 @@ fn detect_jdk(context: &Context) -> Vec<Capability> {
             set_path(&mut entry, &binary);
         }
         found.push(entry);
+    }
+    if found.is_empty()
+        && let Some(reason) = java_home_error
+    {
+        found.push(unhealthy("jdk", None, &reason));
     }
     found
 }
@@ -804,8 +875,14 @@ fn detect_swift(context: &Context) -> Vec<Capability> {
     let Some(swift) = context.runner.find("swift") else {
         return Vec::new();
     };
-    if context.is_unusable_macos_stub(&swift) {
-        return Vec::new();
+    match context.macos_stub_status(&swift) {
+        MacosStub::Usable => {}
+        MacosStub::Absent => return Vec::new(),
+        MacosStub::ProbeError(reason) => {
+            let mut entry = unhealthy("swift", None, reason);
+            set_path(&mut entry, &swift);
+            return vec![entry];
+        }
     }
     let mut entry = match context.runner.run(&swift, &["--version"]) {
         Ok(output) => {
@@ -838,8 +915,35 @@ fn detect_xcode(context: &Context) -> Vec<Capability> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }
-    let Some(developer_dir) = context.developer_dir() else {
-        return Vec::new();
+    detect_xcode_with_runner(context)
+}
+
+fn xcode_failure_entries(
+    context: &Context,
+    developer_dir: Option<&str>,
+    reason: &str,
+) -> Vec<Capability> {
+    let mut entry = unhealthy("xcode", None, reason);
+    if let Some(dir) = developer_dir {
+        set(&mut entry, "path", dir);
+    }
+    let mut found = vec![entry];
+    if context.runner.find("xcrun").is_some() {
+        found.push(unhealthy("ios-simulator", None, reason));
+    }
+    found
+}
+
+fn detect_xcode_with_runner(context: &Context) -> Vec<Capability> {
+    let developer_dir = match context.developer_dir() {
+        DeveloperDir::Present(dir) => dir.as_str(),
+        DeveloperDir::Absent => return Vec::new(),
+        DeveloperDir::ProbeError(reason) => {
+            if context.runner.find("xcodebuild").is_none() {
+                return Vec::new();
+            }
+            return xcode_failure_entries(context, None, reason);
+        }
     };
     let Some(xcodebuild) = context.runner.find("xcodebuild") else {
         return Vec::new();
@@ -851,9 +955,7 @@ fn detect_xcode(context: &Context) -> Vec<Capability> {
     {
         Ok(output) => output,
         Err(failure) => {
-            let mut entry = unhealthy("xcode", None, &failure.to_string());
-            set(&mut entry, "path", developer_dir);
-            return vec![entry];
+            return xcode_failure_entries(context, Some(developer_dir), &failure.to_string());
         }
     };
     let Some(xcode) = parse::xcodebuild_version(&output.stdout) else {
@@ -861,9 +963,7 @@ fn detect_xcode(context: &Context) -> Vec<Capability> {
         if output.combined().contains("requires Xcode") {
             return Vec::new();
         }
-        let mut entry = unhealthy("xcode", None, &failure_reason(&output));
-        set(&mut entry, "path", developer_dir);
-        return vec![entry];
+        return xcode_failure_entries(context, Some(developer_dir), &failure_reason(&output));
     };
     let mut entry = if output.success {
         installed("xcode", xcode.version)
@@ -874,6 +974,7 @@ fn detect_xcode(context: &Context) -> Vec<Capability> {
     if let Some(build) = &xcode.build {
         set(&mut entry, "build", build);
     }
+    let mut sdks_failure: Option<String> = None;
     match context
         .runner
         .run_with_timeout(&xcodebuild, &["-showsdks"], xcode_timeout)
@@ -888,18 +989,26 @@ fn detect_xcode(context: &Context) -> Vec<Capability> {
         Ok(sdks) => {
             // A version without SDKs usually means the licence was not
             // accepted or first-launch setup has not run.
+            let reason = failure_reason(&sdks);
             entry.state = CapabilityState::Unhealthy;
-            set(&mut entry, "error", &failure_reason(&sdks));
+            set(&mut entry, "error", &reason);
+            sdks_failure = Some(reason);
         }
         Err(failure) => {
+            let reason = failure.to_string();
             entry.state = CapabilityState::Unhealthy;
-            set(&mut entry, "error", &failure.to_string());
+            set(&mut entry, "error", &reason);
+            sdks_failure = Some(reason);
         }
     }
     let usable = entry.state == CapabilityState::Installed;
     let mut found = vec![entry];
     if usable {
         found.extend(detect_ios_simulators(context));
+    } else if let Some(reason) = sdks_failure
+        && context.runner.find("xcrun").is_some()
+    {
+        found.push(unhealthy("ios-simulator", None, &reason));
     }
     found
 }
@@ -1062,8 +1171,14 @@ fn detect_clang(context: &Context) -> Vec<Capability> {
     let Some(clang) = context.runner.find("clang") else {
         return Vec::new();
     };
-    if context.is_unusable_macos_stub(&clang) {
-        return Vec::new();
+    match context.macos_stub_status(&clang) {
+        MacosStub::Usable => {}
+        MacosStub::Absent => return Vec::new(),
+        MacosStub::ProbeError(reason) => {
+            let mut entry = unhealthy("clang", None, reason);
+            set_path(&mut entry, &clang);
+            return vec![entry];
+        }
     }
     let mut entry = match context.runner.run(&clang, &["--version"]) {
         Ok(output) => match parse::clang(&output.stdout) {
@@ -1095,7 +1210,7 @@ fn detect_gcc(context: &Context) -> Vec<Capability> {
     let Some(gcc) = context.runner.find("gcc") else {
         return Vec::new();
     };
-    if context.is_unusable_macos_stub(&gcc) {
+    if !matches!(context.macos_stub_status(&gcc), MacosStub::Usable) {
         return Vec::new();
     }
     let mut entry = match context.runner.run(&gcc, &["--version"]) {
@@ -1607,5 +1722,65 @@ mod tests {
             ["aarch64-apple-darwin", "wasm32-unknown-unknown"]
         );
         assert!(sysroot_targets(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn xcode_probe_failure_also_marks_ios_simulator_unhealthy_when_xcrun_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            if cfg!(windows) {
+                let script = format!("@echo off\r\n{body}\r\n");
+                std::fs::write(dir.path().join(format!("{name}.cmd")), script).unwrap();
+            } else {
+                let path = dir.path().join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+        };
+        make_script("xcrun", "echo ok");
+
+        // Developer-dir lookup error (e.g. xcode-select timed out) emits both xcode and ios-simulator Unhealthy.
+        make_script("xcodebuild", "echo Xcode 16.4");
+        let runner = Runner::with_dirs(Duration::from_secs(20), vec![dir.path().to_path_buf()]);
+        let ctx = Context::with_developer_dir(
+            runner,
+            DeveloperDir::ProbeError("timed out after 15000 ms".into()),
+        );
+        let found = detect_xcode_with_runner(&ctx);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "xcode");
+        assert_eq!(found[0].state, CapabilityState::Unhealthy);
+        assert!(found[0].attributes["error"].contains("timed out"));
+        assert_eq!(found[1].name, "ios-simulator");
+        assert_eq!(found[1].state, CapabilityState::Unhealthy);
+        assert!(found[1].attributes["error"].contains("timed out"));
+
+        // `xcodebuild -showsdks` failure also surfaces a bare Unhealthy ios-simulator entry
+        // so capability hysteresis preserves installed simulator runtimes instead of reporting Missing.
+        make_script(
+            "xcodebuild",
+            if cfg!(windows) {
+                "if \"%~1\"==\"-version\" (\r\n  echo Xcode 16.4\r\n  exit /b 0\r\n)\r\necho license not accepted 1>&2\r\nexit /b 69"
+            } else {
+                "if [ \"$1\" = \"-version\" ]; then echo Xcode 16.4; else echo license not accepted >&2; exit 69; fi"
+            },
+        );
+        let runner = Runner::with_dirs(Duration::from_secs(20), vec![dir.path().to_path_buf()]);
+        let ctx = Context::with_developer_dir(
+            runner,
+            DeveloperDir::Present("/Applications/Xcode.app/Contents/Developer".into()),
+        );
+        let found = detect_xcode_with_runner(&ctx);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "xcode");
+        assert_eq!(found[0].state, CapabilityState::Unhealthy);
+        assert_eq!(found[1].name, "ios-simulator");
+        assert_eq!(found[1].state, CapabilityState::Unhealthy);
+        assert_eq!(found[1].attributes["error"], "license not accepted");
     }
 }

@@ -1126,7 +1126,30 @@ impl Scope for PgScope {
         let Ok(target) = i32::try_from(pid) else {
             return Ok(false);
         };
+        let own_pid = i32::try_from(std::process::id()).unwrap_or(0);
+        if target <= 1 || target == own_pid {
+            return Ok(false);
+        }
+        // Fast O(1) check outside the scope mutex: if the PID is gone or a
+        // zombie, a full process-table refresh cannot report it alive.
+        let Some(now) = sys::info(target).filter(|info| !info.zombie) else {
+            return Ok(false);
+        };
         let mut state = self.lock();
+        if state.known.get(&target).is_some_and(|known| {
+            known.rec.start_time != 0 && known.rec.start_time == now.start_time
+        }) {
+            return Ok(true);
+        }
+        if state
+            .leaders
+            .iter()
+            .any(|leader| leader.running() && leader.rec.pid == target)
+        {
+            return Ok(true);
+        }
+        // Unknown PID (for example a newly forked descendant or a reused PID):
+        // fall back to a full process-table walk for exact membership.
         let census = state.refresh()?;
         Ok(census.alive.iter().any(|rec| rec.pid == target))
     }

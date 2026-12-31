@@ -193,6 +193,8 @@ fn macos_worker_agent() {
 	<integer>10</integer>
 	<key>ExitTimeOut</key>
 	<integer>160</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>AbandonProcessGroup</key>
 	<true/>
 	<key>StandardOutPath</key>
@@ -218,6 +220,11 @@ fn macos_controller_daemon_runs_as_the_named_user() {
         plist
             .contents
             .contains("<key>UserName</key>\n\t<string>builder</string>")
+    );
+    assert!(
+        plist
+            .contents
+            .contains("<key>ProcessType</key>\n\t<string>Interactive</string>")
     );
 }
 
@@ -254,6 +261,7 @@ fn macos_plutil_reads_back_every_value() {
     }
     assert_eq!(extract("EnvironmentVariables.NOTE"), spec.env["NOTE"]);
     assert_eq!(extract("ExitTimeOut"), "160");
+    assert_eq!(extract("ProcessType"), "Interactive");
     assert_eq!(extract("KeepAlive.SuccessfulExit"), "false");
 }
 

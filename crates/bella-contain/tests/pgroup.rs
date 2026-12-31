@@ -1174,3 +1174,40 @@ fn low_priority_lowers_new_and_running_processes() {
     held.set_limits(&low).unwrap();
     assert_eq!(nice_of(spawned.child.pid()), expected);
 }
+
+#[test]
+fn contains_pid_tracks_leaders_descendants_adopted_scopes_and_exit() {
+    let mut held = Held::new("contains-pid");
+    let mut spawned = held.spawn(&sh("sleep 120 & echo $!; wait")).unwrap();
+    let leader_pid = spawned.child.pid();
+    let mut child_line = String::new();
+    BufReader::new(&mut spawned.stdout)
+        .read_line(&mut child_line)
+        .unwrap();
+    let child_pid: u32 = child_line.trim().parse().unwrap();
+
+    // Leader is immediately tracked via the O(1) known-process fast path.
+    assert!(held.contains_pid(leader_pid).unwrap());
+    // Newly forked descendant is found via fallback refresh, then cached in known.
+    assert!(held.contains_pid(child_pid).unwrap());
+    assert!(held.contains_pid(child_pid).unwrap());
+    // PID 0, PID 1, and our own PID are never scope members.
+    assert!(!held.contains_pid(0).unwrap());
+    assert!(!held.contains_pid(1).unwrap());
+    assert!(!held.contains_pid(std::process::id()).unwrap());
+
+    // An adopted scope (without direct Child handles) also tracks both PIDs.
+    let identity = held.identity();
+    let adopted = ProcessGroups::new().adopt(&identity).unwrap().unwrap();
+    assert!(adopted.contains_pid(leader_pid).unwrap());
+    assert!(adopted.contains_pid(child_pid).unwrap());
+
+    // After killing and reaping, contains_pid returns false immediately.
+    held.kill().unwrap();
+    let _ = wait_exit(spawned.child.as_mut(), WAIT);
+    wait_until("child exit", WAIT, || {
+        !adopted.contains_pid(child_pid).unwrap()
+    });
+    assert!(!held.contains_pid(leader_pid).unwrap());
+    assert!(!adopted.contains_pid(leader_pid).unwrap());
+}

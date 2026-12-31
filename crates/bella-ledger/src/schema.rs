@@ -32,6 +32,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0016_retention_and_rejections.sql"),
     include_str!("../migrations/0017_log_compaction.sql"),
     include_str!("../migrations/0018_observation_policy.sql"),
+    include_str!("../migrations/0019_threads_unread_index.sql"),
 ];
 
 /// Bring `component` up to `migrations.len()`. Must run inside a
