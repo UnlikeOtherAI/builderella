@@ -617,7 +617,7 @@ pub(crate) fn finish_cleanup(
             });
             match released {
                 Ok(()) => {
-                    handle.set_quarantine(None);
+                    handle.clear_quarantine();
                     core.released(handle);
                     return;
                 }
@@ -627,8 +627,24 @@ pub(crate) fn finish_cleanup(
         Err(reason) => reason,
     };
 
-    tracing::warn!(attempt = %id, reason = %failure, "cleanup could not be verified; the attempt stays quarantined");
-    if handle.quarantine_reason().as_deref() != Some(failure.as_str()) {
+    const QUARANTINE_WARN_EVERY: u32 = 30;
+    let (reason_changed, retries) = handle.record_quarantine_failure(failure.clone());
+    if reason_changed || retries % QUARANTINE_WARN_EVERY == 0 {
+        tracing::warn!(
+            attempt = %id,
+            reason = %failure,
+            retries,
+            "cleanup could not be verified; the attempt stays quarantined"
+        );
+    } else {
+        tracing::debug!(
+            attempt = %id,
+            reason = %failure,
+            retries,
+            "cleanup still could not be verified; the attempt stays quarantined"
+        );
+    }
+    if reason_changed {
         let journaled = core.tx(|tx| {
             let record = tx
                 .attempt(id)?
@@ -649,7 +665,6 @@ pub(crate) fn finish_cleanup(
         }
         core.events_pending(id);
     }
-    handle.set_quarantine(Some(failure));
     handle.set_state(LocalAttemptState::Quarantined);
     core.heartbeat_wake.notify_one();
 }

@@ -1016,6 +1016,7 @@ impl Scope for CgroupScope {
         let start = Instant::now();
         let mut signalled: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut quiet = 0;
+        let mut permission_err: Option<ContainError> = None;
         loop {
             let pids = match self.pids() {
                 Ok(pids) => pids,
@@ -1028,12 +1029,35 @@ impl Scope for CgroupScope {
             let mut found_new = false;
             for pid in pids {
                 if signalled.insert(pid) {
-                    self.signal_member(pid, libc::SIGTERM)?;
+                    match self.signal_member(pid, libc::SIGTERM) {
+                        Ok(()) => {}
+                        // A single privileged/setuid helper (for example an Electron
+                        // `chrome-sandbox` or AppArmor-confined helper) can return
+                        // `EPERM` on `SIGTERM`; keep signalling the rest of the scope
+                        // so normal members shut down cleanly and `cgroup.kill` handles
+                        // any survivor.
+                        Err(ContainError::Io(io_err))
+                            if io_err.kind() == io::ErrorKind::PermissionDenied =>
+                        {
+                            permission_err.get_or_insert(ContainError::Io(io_err));
+                        }
+                        Err(error) => return Err(error),
+                    }
                     found_new = true;
                 }
             }
             quiet = if found_new { 0 } else { quiet + 1 };
             if quiet >= 3 || start.elapsed() >= TERMINATE_WINDOW {
+                if let Some(error) = permission_err {
+                    let still_alive = match self.pids() {
+                        Ok(remaining) => !remaining.is_empty(),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                        Err(_) => true,
+                    };
+                    if still_alive {
+                        return Err(error);
+                    }
+                }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(2));

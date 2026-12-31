@@ -316,7 +316,10 @@ pub fn stop_scope(
     if scope.members()? == Membership::Empty {
         return Ok(Membership::Empty);
     }
-    scope.terminate()?;
+    // A polite SIGTERM failure (for example `EPERM` on a single setuid or
+    // sandbox helper inside a Linux cgroup) must never prevent escalation to
+    // `scope.kill()`, which uses `cgroup.kill` / Job Object termination.
+    let _ = scope.terminate();
     if wait_empty(scope, grace)? == Membership::Empty {
         return Ok(Membership::Empty);
     }
@@ -335,5 +338,129 @@ fn wait_empty(scope: &dyn Scope, limit: Duration) -> Result<Membership, ContainE
         }
         std::thread::sleep(pause.min(limit - elapsed));
         pause = (pause * 2).min(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    struct MockScope {
+        alive: bool,
+        terminate_err: bool,
+        empty_on_terminate: bool,
+        kill_err: bool,
+        kill_calls: u32,
+    }
+
+    impl Scope for MockScope {
+        fn identity(&self) -> ScopeIdentity {
+            ScopeIdentity {
+                kind: ScopeKind::LinuxCgroup,
+                name: "mock".to_string(),
+                detail: String::new(),
+            }
+        }
+
+        fn spawn(&mut self, _spec: &ProcessSpec) -> Result<Spawned, ContainError> {
+            Err(ContainError::Unsupported("mock spawn"))
+        }
+
+        fn usage(&self) -> Result<UsageSummary, ContainError> {
+            Ok(UsageSummary::default())
+        }
+
+        fn members(&self) -> Result<Membership, ContainError> {
+            Ok(if self.alive {
+                Membership::Alive(1)
+            } else {
+                Membership::Empty
+            })
+        }
+
+        fn set_limits(&mut self, _limits: &Limits) -> Result<(), ContainError> {
+            Ok(())
+        }
+
+        fn terminate(&mut self) -> Result<(), ContainError> {
+            if self.empty_on_terminate {
+                self.alive = false;
+            }
+            if self.terminate_err {
+                return Err(ContainError::Io(io::Error::from_raw_os_error(1)));
+            }
+            Ok(())
+        }
+
+        fn kill(&mut self) -> Result<(), ContainError> {
+            self.kill_calls += 1;
+            if self.kill_err {
+                return Err(ContainError::Io(io::Error::from_raw_os_error(1)));
+            }
+            self.alive = false;
+            Ok(())
+        }
+
+        fn destroy(self: Box<Self>) -> Result<String, ContainError> {
+            Ok("mock".to_string())
+        }
+    }
+
+    #[test]
+    fn stop_scope_escalates_to_kill_when_terminate_returns_eperm() {
+        let mut scope = MockScope {
+            alive: true,
+            terminate_err: true,
+            empty_on_terminate: false,
+            kill_err: false,
+            kill_calls: 0,
+        };
+        let result = stop_scope(
+            &mut scope,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(result, Membership::Empty);
+        assert_eq!(scope.kill_calls, 1);
+    }
+
+    #[test]
+    fn stop_scope_succeeds_without_kill_if_scope_empties_after_partial_terminate_error() {
+        let mut scope = MockScope {
+            alive: true,
+            terminate_err: true,
+            empty_on_terminate: true,
+            kill_err: false,
+            kill_calls: 0,
+        };
+        let result = stop_scope(
+            &mut scope,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        assert_eq!(result, Membership::Empty);
+        assert_eq!(scope.kill_calls, 0);
+    }
+
+    #[test]
+    fn stop_scope_propagates_kill_error_after_terminate_error() {
+        let mut scope = MockScope {
+            alive: true,
+            terminate_err: true,
+            empty_on_terminate: false,
+            kill_err: true,
+            kill_calls: 0,
+        };
+        let err = stop_scope(
+            &mut scope,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContainError::Io(_)));
+        assert_eq!(scope.kill_calls, 1);
     }
 }

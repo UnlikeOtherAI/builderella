@@ -57,7 +57,9 @@ pub(crate) async fn run(
 /// uses bounded exponential backoff (`60s -> 120s -> 240s -> 600s`) while any
 /// capability is `Unhealthy` so transient failures recover quickly.
 async fn refresh_capabilities(core: &Arc<Core>, data_dir: &std::path::Path) {
-    let mut hysteresis = crate::inventory::CapabilityHysteresis::default();
+    let mut hysteresis = crate::inventory::CapabilityHysteresis::with_startup_suspects(
+        core.startup_suspect_capabilities.clone(),
+    );
     let mut next_interval = hysteresis.initial_interval(&core.inventory.borrow().capabilities);
     // Run periodic background probes with lower concurrency and a wider
     // deadline so multi-process shims (such as Windows `npm.cmd`) and Rust

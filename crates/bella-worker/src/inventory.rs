@@ -5,6 +5,7 @@ use bella_contain::Containment;
 use bella_core::machine::{ExecutorInfo, Inventory, OsInfo};
 use bella_core::platform::{Capability, CapabilityState, IsolationLevel};
 use bella_core::resources::EnforcementReport;
+use bella_core::version;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -31,6 +32,74 @@ const UNHEALTHY_RECOVERY_INTERVALS: &[Duration] = &[
     NORMAL_REFRESH_INTERVAL,
 ];
 
+/// Stable identity key for one capability installation across probe refreshes.
+///
+/// Single-install capabilities (such as `cargo`, `pnpm`, `git-lfs`, `docker`)
+/// are keyed solely by `cap.name` so an `Unhealthy` observation that omits
+/// `path` or `version` still matches the previous `Installed` entry.
+/// Multi-install capabilities carry one entry per installation, runtime, or
+/// command and are keyed by their distinguishing attribute so periodic
+/// refreshes never collapse sibling installations.
+fn capability_key(cap: &Capability) -> String {
+    let discriminator = match cap.name.as_str() {
+        "python" => cap.attributes.get("command").map(String::as_str),
+        "ios-simulator" => cap
+            .attributes
+            .get("runtime")
+            .map(String::as_str)
+            .or(cap.version.as_deref()),
+        "playwright-chromium" => cap.version.as_deref(),
+        "jdk" | "msvc" | "unreal-engine" => cap
+            .attributes
+            .get("path")
+            .map(String::as_str)
+            .or(cap.version.as_deref()),
+        _ => None,
+    };
+    match discriminator {
+        Some(disc) if !disc.is_empty() => format!("{}:{disc}", cap.name),
+        _ => cap.name.clone(),
+    }
+}
+
+/// Match `bella-probe`'s stable capability ordering: name, version (newest
+/// last), then distinguishing attributes (`path`, `command`, `runtime`).
+fn sort_capabilities(capabilities: &mut [Capability]) {
+    capabilities.sort_by(|a, b| {
+        let ver_a = a.version.as_deref().unwrap_or("");
+        let ver_b = b.version.as_deref().unwrap_or("");
+        let path_a = a.attributes.get("path").map(String::as_str).unwrap_or("");
+        let path_b = b.attributes.get("path").map(String::as_str).unwrap_or("");
+        let cmd_a = a
+            .attributes
+            .get("command")
+            .map(String::as_str)
+            .unwrap_or("");
+        let cmd_b = b
+            .attributes
+            .get("command")
+            .map(String::as_str)
+            .unwrap_or("");
+        let rt_a = a
+            .attributes
+            .get("runtime")
+            .map(String::as_str)
+            .unwrap_or("");
+        let rt_b = b
+            .attributes
+            .get("runtime")
+            .map(String::as_str)
+            .unwrap_or("");
+        a.name
+            .cmp(&b.name)
+            .then_with(|| version::compare(ver_a, ver_b))
+            .then_with(|| ver_a.cmp(ver_b))
+            .then_with(|| path_a.cmp(path_b))
+            .then_with(|| cmd_a.cmp(cmd_b))
+            .then_with(|| rt_a.cmp(rt_b))
+    });
+}
+
 /// Hysteresis filter for periodic capability refreshes: recovery to `Installed`
 /// publishes immediately, demotion from `Installed` requires
 /// [`CAPABILITY_DEMOTE_THRESHOLD`] consecutive non-installed observations, and
@@ -43,11 +112,27 @@ pub(crate) struct CapabilityHysteresis {
 }
 
 impl CapabilityHysteresis {
+    /// Seed hysteresis with capability keys that were previously `Installed` on
+    /// disk and timed out during startup probing, giving them an initial
+    /// failure streak of 1 so the first refresh runs on the 60 s confirmation
+    /// cadence rather than waiting 10 min.
+    pub(crate) fn with_startup_suspects(suspects: BTreeSet<String>) -> Self {
+        let failure_streaks = suspects.into_iter().map(|key| (key, 1)).collect();
+        Self {
+            failure_streaks,
+            unhealthy_set: BTreeSet::new(),
+            unhealthy_probes: 0,
+        }
+    }
+
     /// Initial sleep duration before the first periodic refresh. Starts on the
-    /// fast recovery cadence when startup already observed an `Unhealthy`
-    /// capability (for example a service still booting).
+    /// fast recovery/confirmation cadence when startup already observed an
+    /// `Unhealthy` capability (for example a service still booting) or
+    /// preserved a previously-`Installed` capability that timed out under boot
+    /// load.
     pub(crate) fn initial_interval(&mut self, capabilities: &[Capability]) -> Duration {
-        self.recovery_interval(capabilities, false)
+        let any_suspect = !self.failure_streaks.is_empty();
+        self.recovery_interval(capabilities, any_suspect)
     }
 
     /// Reconcile freshly probed `observed` capabilities against `previous`.
@@ -60,26 +145,31 @@ impl CapabilityHysteresis {
         previous: &[Capability],
         observed: Vec<Capability>,
     ) -> (Vec<Capability>, Duration) {
-        let mut by_name: BTreeMap<String, Capability> = observed
+        let mut by_key: BTreeMap<String, Capability> = observed
             .into_iter()
-            .map(|cap| (cap.name.clone(), cap))
+            .map(|cap| (capability_key(&cap), cap))
             .collect();
         let mut any_suspect = false;
+        let mut preserved_bare_names: BTreeSet<String> = BTreeSet::new();
 
         for prev in previous {
             if prev.state != CapabilityState::Installed {
                 continue;
             }
-            let healthy_now = by_name
-                .get(&prev.name)
+            let key = capability_key(prev);
+            let healthy_now = by_key
+                .get(&key)
                 .is_some_and(|cap| cap.state == CapabilityState::Installed);
             if healthy_now {
-                self.failure_streaks.remove(&prev.name);
+                self.failure_streaks.remove(&key);
             } else {
-                let streak = self.failure_streaks.entry(prev.name.clone()).or_insert(0);
+                let streak = self.failure_streaks.entry(key.clone()).or_insert(0);
                 *streak = streak.saturating_add(1);
                 if *streak < CAPABILITY_DEMOTE_THRESHOLD {
-                    let (observed_state, reason) = match by_name.get(&prev.name) {
+                    let observed_match = by_key
+                        .get(&key)
+                        .or_else(|| (key != prev.name).then(|| by_key.get(&prev.name)).flatten());
+                    let (observed_state, reason) = match observed_match {
                         Some(cap) => (
                             format!("{:?}", cap.state),
                             cap.attributes
@@ -97,24 +187,41 @@ impl CapabilityHysteresis {
                         reason,
                         "transient capability probe failure; preserving Installed state pending confirmation"
                     );
-                    by_name.insert(prev.name.clone(), prev.clone());
+                    if key != prev.name {
+                        preserved_bare_names.insert(prev.name.clone());
+                    }
+                    by_key.insert(key, prev.clone());
                     any_suspect = true;
                 } else {
-                    self.failure_streaks.remove(&prev.name);
+                    self.failure_streaks.remove(&key);
                 }
             }
         }
-        // Any newly healthy capability clears any prior failure counter.
-        for (name, cap) in &by_name {
-            if cap.state == CapabilityState::Installed
-                && !previous
-                    .iter()
-                    .any(|p| p.name == *name && p.state == CapabilityState::Installed)
+        // If a multi-install detector emitted a bare Unhealthy entry (for
+        // example a timed-out `simctl` call without a runtime attribute) while
+        // we preserved its previously Installed siblings, drop that bare entry
+        // until confirmation demotes the siblings.
+        for name in preserved_bare_names {
+            if by_key
+                .get(&name)
+                .is_some_and(|cap| cap.state != CapabilityState::Installed)
             {
-                self.failure_streaks.remove(name);
+                by_key.remove(&name);
             }
         }
-        let effective: Vec<Capability> = by_name.into_values().collect();
+        // Any newly healthy capability clears any prior failure counter.
+        let prev_installed_keys: BTreeSet<String> = previous
+            .iter()
+            .filter(|p| p.state == CapabilityState::Installed)
+            .map(capability_key)
+            .collect();
+        for (key, cap) in &by_key {
+            if cap.state == CapabilityState::Installed && !prev_installed_keys.contains(key) {
+                self.failure_streaks.remove(key);
+            }
+        }
+        let mut effective: Vec<Capability> = by_key.into_values().collect();
+        sort_capabilities(&mut effective);
         let next_interval = self.recovery_interval(&effective, any_suspect);
         (effective, next_interval)
     }
@@ -123,7 +230,7 @@ impl CapabilityHysteresis {
         let current_unhealthy: BTreeSet<String> = effective
             .iter()
             .filter(|cap| cap.state == CapabilityState::Unhealthy)
-            .map(|cap| cap.name.clone())
+            .map(capability_key)
             .collect();
         if current_unhealthy.is_empty() {
             self.unhealthy_set.clear();
@@ -234,26 +341,126 @@ pub fn executor_info(data_dir: &Path, containment: &dyn Containment, os: &OsInfo
     }
 }
 
+/// Startup inventory together with any previously-`Installed` capabilities
+/// that hit a transient probe timeout during startup and should be confirmed
+/// on the fast 60 s cadence.
+pub(crate) struct BuiltInventory {
+    pub inventory: Inventory,
+    pub startup_suspects: BTreeSet<String>,
+}
+
+fn is_timeout_error(cap: &Capability) -> bool {
+    cap.state == CapabilityState::Unhealthy
+        && cap
+            .attributes
+            .get("error")
+            .is_some_and(|reason| reason.contains("timed out"))
+}
+
+/// Dampen single-shot boot-storm probe timeouts on startup: when a capability
+/// was `Installed` in the persisted previous inventory and the startup probe
+/// only failed with a timeout, preserve the previous `Installed` entry for
+/// strike 1 of [`CAPABILITY_DEMOTE_THRESHOLD`] and mark it for fast 60 s
+/// confirmation. Non-timeout errors (such as a stopped service or missing
+/// binary) are always reported immediately.
+fn reconcile_startup_timeouts(
+    previous: Option<&[Capability]>,
+    observed: Vec<Capability>,
+) -> (Vec<Capability>, BTreeSet<String>) {
+    let Some(previous) = previous else {
+        return (observed, BTreeSet::new());
+    };
+    let prev_by_key: BTreeMap<String, &Capability> = previous
+        .iter()
+        .filter(|cap| cap.state == CapabilityState::Installed)
+        .map(|cap| (capability_key(cap), cap))
+        .collect();
+    let mut prev_by_name: BTreeMap<&str, Vec<&Capability>> = BTreeMap::new();
+    for cap in previous
+        .iter()
+        .filter(|cap| cap.state == CapabilityState::Installed)
+    {
+        prev_by_name.entry(cap.name.as_str()).or_default().push(cap);
+    }
+    let mut suspects = BTreeSet::new();
+    let mut effective = Vec::with_capacity(observed.len());
+    for cap in observed {
+        if is_timeout_error(&cap) {
+            let key = capability_key(&cap);
+            let reason = cap
+                .attributes
+                .get("error")
+                .map(String::as_str)
+                .unwrap_or("timed out");
+            if let Some(&prev) = prev_by_key.get(&key) {
+                tracing::warn!(
+                    capability = %cap.name,
+                    streak = 1u32,
+                    threshold = CAPABILITY_DEMOTE_THRESHOLD,
+                    reason,
+                    "startup capability probe timed out; preserving previously Installed state pending confirmation"
+                );
+                suspects.insert(key);
+                effective.push(prev.clone());
+                continue;
+            }
+            // A multi-install detector that timed out as a whole (for example
+            // `simctl` without a runtime attribute) has key == cap.name.
+            if key == cap.name
+                && let Some(siblings) = prev_by_name.get(cap.name.as_str())
+            {
+                tracing::warn!(
+                    capability = %cap.name,
+                    streak = 1u32,
+                    threshold = CAPABILITY_DEMOTE_THRESHOLD,
+                    reason,
+                    "startup capability probe timed out; preserving previously Installed state pending confirmation"
+                );
+                for &prev in siblings {
+                    suspects.insert(capability_key(prev));
+                    effective.push(prev.clone());
+                }
+                continue;
+            }
+        }
+        effective.push(cap);
+    }
+    sort_capabilities(&mut effective);
+    (effective, suspects)
+}
+
 /// Probe the machine and number the result against the inventory stored by
 /// the previous start, so the revision grows only when something changed.
 pub(crate) fn build(
     data_dir: &Path,
     containment: &dyn Containment,
     worker_version: &str,
-) -> Inventory {
+) -> BuiltInventory {
     let os = bella_probe::os_info();
     let path = data_dir.join(INVENTORY_FILE);
     let previous: Option<Inventory> = read_json(&path);
-    let (executor, hardware, capabilities) = std::thread::scope(|scope| {
+    // Use gentler startup probe pacing (30 s timeout, max 4 parallel) so
+    // booting workstations do not starve tool probes and falsely advertise
+    // healthy toolchains as Unhealthy.
+    let startup_options = bella_probe::ProbeOptions {
+        timeout: Duration::from_secs(30),
+        max_parallel: 4,
+        ..bella_probe::ProbeOptions::default()
+    };
+    let (executor, hardware, observed_caps) = std::thread::scope(|scope| {
         let exec_handle = scope.spawn(|| executor_info(data_dir, containment, &os));
         let hw_handle = scope.spawn(bella_probe::hardware);
-        let caps = bella_probe::detect_capabilities(&bella_probe::ProbeOptions::default());
+        let caps = bella_probe::detect_capabilities(&startup_options);
         let executor = exec_handle
             .join()
             .unwrap_or_else(|_| executor_info(data_dir, containment, &os));
         let hardware = hw_handle.join().unwrap_or_else(|_| bella_probe::hardware());
         (executor, hardware, caps)
     });
+    let (capabilities, startup_suspects) = reconcile_startup_timeouts(
+        previous.as_ref().map(|inv| inv.capabilities.as_slice()),
+        observed_caps,
+    );
     let inventory = bella_probe::assemble_inventory(
         hardware,
         os,
@@ -265,7 +472,10 @@ pub(crate) fn build(
     if previous.as_ref() != Some(&inventory) {
         write_json(&path, &inventory);
     }
-    inventory
+    BuiltInventory {
+        inventory,
+        startup_suspects,
+    }
 }
 
 /// Publish only observed changes. The last revision is also used by the next
@@ -467,6 +677,126 @@ mod tests {
             h_boot.initial_interval(std::slice::from_ref(&xcode_bad)),
             Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn startup_timeout_dampens_only_previously_installed_timeouts_and_confirms_fast() {
+        let pnpm_ok = Capability {
+            name: "pnpm".into(),
+            version: Some("11.8.0".into()),
+            state: CapabilityState::Installed,
+            attributes: Default::default(),
+        };
+        let docker_ok = Capability {
+            name: "docker".into(),
+            version: Some("29.0.0".into()),
+            state: CapabilityState::Installed,
+            attributes: Default::default(),
+        };
+        let pnpm_timeout = Capability {
+            name: "pnpm".into(),
+            version: None,
+            state: CapabilityState::Unhealthy,
+            attributes: BTreeMap::from([("error".into(), "timed out after 30000 ms".into())]),
+        };
+        let docker_stopped = Capability {
+            name: "docker".into(),
+            version: None,
+            state: CapabilityState::Unhealthy,
+            attributes: BTreeMap::from([("error".into(), "daemon not running".into())]),
+        };
+
+        // First boot (no previous inventory) reports timeouts honestly.
+        let (first_eff, first_suspects) =
+            reconcile_startup_timeouts(None, vec![pnpm_timeout.clone()]);
+        assert_eq!(first_eff, vec![pnpm_timeout.clone()]);
+        assert!(first_suspects.is_empty());
+
+        // Subsequent boot preserves previously Installed timeout, not non-timeout failure.
+        let previous = [pnpm_ok.clone(), docker_ok];
+        let (eff, suspects) = reconcile_startup_timeouts(
+            Some(&previous),
+            vec![pnpm_timeout.clone(), docker_stopped.clone()],
+        );
+        assert_eq!(eff, vec![docker_stopped, pnpm_ok.clone()]);
+        assert_eq!(suspects, BTreeSet::from(["pnpm".to_string()]));
+
+        // Seeded hysteresis starts at streak 1/3 with 60s confirmation cadence,
+        // and demotes after 2 more consecutive failures (total 3).
+        let mut h = CapabilityHysteresis::with_startup_suspects(suspects);
+        assert_eq!(
+            h.initial_interval(std::slice::from_ref(&pnpm_ok)),
+            SUSPECT_REFRESH_INTERVAL
+        );
+        let (after_2, next_2) =
+            h.reconcile(std::slice::from_ref(&pnpm_ok), vec![pnpm_timeout.clone()]);
+        assert_eq!(after_2, vec![pnpm_ok]);
+        assert_eq!(next_2, SUSPECT_REFRESH_INTERVAL);
+        let (after_3, next_3) = h.reconcile(&after_2, vec![pnpm_timeout.clone()]);
+        assert_eq!(after_3, vec![pnpm_timeout]);
+        assert_eq!(next_3, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn capability_hysteresis_preserves_multi_install_capabilities() {
+        let ue_58 = Capability {
+            name: "unreal-engine".into(),
+            version: Some("5.8.0".into()),
+            state: CapabilityState::Installed,
+            attributes: BTreeMap::from([("path".into(), r"C:\Epic Games\UE_5.8".into())]),
+        };
+        let ue_59 = Capability {
+            name: "unreal-engine".into(),
+            version: Some("5.9.0".into()),
+            state: CapabilityState::Installed,
+            attributes: BTreeMap::from([("path".into(), r"C:\Epic Games\UE_5.9".into())]),
+        };
+        let sim_1 = Capability {
+            name: "ios-simulator".into(),
+            version: Some("27.1".into()),
+            state: CapabilityState::Installed,
+            attributes: BTreeMap::from([(
+                "runtime".into(),
+                "com.apple.CoreSimulator.SimRuntime.iOS-27-1".into(),
+            )]),
+        };
+        let sim_2 = Capability {
+            name: "ios-simulator".into(),
+            version: Some("27.3".into()),
+            state: CapabilityState::Installed,
+            attributes: BTreeMap::from([(
+                "runtime".into(),
+                "com.apple.CoreSimulator.SimRuntime.iOS-27-3".into(),
+            )]),
+        };
+        let initial = vec![sim_1.clone(), sim_2.clone(), ue_58.clone(), ue_59.clone()];
+        let mut h = CapabilityHysteresis::default();
+        // Normal refresh keeps every sibling installation intact.
+        let (after, next) = h.reconcile(&initial, initial.clone());
+        assert_eq!(after, initial);
+        assert_eq!(next, NORMAL_REFRESH_INTERVAL);
+
+        // Bare detector timeout for `ios-simulator` preserves both runtimes on strikes 1-2.
+        let sim_timeout = Capability {
+            name: "ios-simulator".into(),
+            version: None,
+            state: CapabilityState::Unhealthy,
+            attributes: BTreeMap::from([("error".into(), "timed out after 45000 ms".into())]),
+        };
+        let (s1, n1) = h.reconcile(
+            &initial,
+            vec![sim_timeout.clone(), ue_58.clone(), ue_59.clone()],
+        );
+        assert_eq!(s1, initial);
+        assert_eq!(n1, SUSPECT_REFRESH_INTERVAL);
+
+        // Startup bare timeout also preserves both sibling runtimes and seeds both keys.
+        let (boot_eff, boot_suspects) = reconcile_startup_timeouts(
+            Some(&initial),
+            vec![sim_timeout, ue_58.clone(), ue_59.clone()],
+        );
+        assert_eq!(boot_eff, initial);
+        assert_eq!(boot_suspects.len(), 2);
     }
 
     #[test]

@@ -4,7 +4,6 @@ use std::fs::{self, FileType};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-#[cfg(windows)]
 use std::time::Duration;
 
 /// Delete `path` and everything below it.
@@ -19,7 +18,7 @@ use std::time::Duration;
 ///
 /// Any other failure is returned, and the tree may then be partly removed.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    let file_type = match fs::symlink_metadata(path) {
+    let file_type = match retry_interrupted(|| fs::symlink_metadata(path)) {
         Ok(metadata) => metadata.file_type(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -131,15 +130,29 @@ fn empty(dir: &Path) -> io::Result<Vec<PathBuf>> {
         Err(error) => return Err(error),
     };
     let mut dir_unlocked = false;
+    let mut interrupted = 0u32;
     for entry in entries {
         let entry = match entry {
-            Ok(entry) => entry,
+            Ok(entry) => {
+                interrupted = 0;
+                entry
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && interrupted < MAX_INTERRUPTED_RETRIES =>
+            {
+                interrupted += 1;
+                if interrupted > 1 {
+                    std::thread::sleep(Duration::from_millis(u64::from(interrupted) * 10));
+                }
+                continue;
+            }
             // The directory itself went away mid-listing; there is nothing
             // left to list.
             Err(error) if gone(&error, dir) => break,
             Err(error) => return Err(error),
         };
-        let file_type = match entry.file_type() {
+        let file_type = match retry_interrupted(|| entry.file_type()) {
             Ok(file_type) => file_type,
             Err(error) if gone(&error, &entry.path()) => continue,
             Err(error) => return Err(error),
@@ -166,7 +179,7 @@ fn empty(dir: &Path) -> io::Result<Vec<PathBuf>> {
 fn gone(error: &io::Error, path: &Path) -> bool {
     error.kind() == io::ErrorKind::NotFound
         || matches!(
-            fs::symlink_metadata(path),
+            retry_interrupted(|| fs::symlink_metadata(path)),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         )
 }
@@ -196,13 +209,37 @@ fn read_dir_retrying(dir: &Path) -> io::Result<fs::ReadDir> {
 
 #[cfg(not(windows))]
 fn read_dir_retrying(dir: &Path) -> io::Result<fs::ReadDir> {
-    match fs::read_dir(dir) {
+    match retry_interrupted(|| fs::read_dir(dir)) {
         Ok(entries) => Ok(entries),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             make_accessible(dir);
-            fs::read_dir(dir)
+            retry_interrupted(|| fs::read_dir(dir))
         }
         Err(error) => Err(error),
+    }
+}
+
+const MAX_INTERRUPTED_RETRIES: u32 = 8;
+
+/// Retry a filesystem call briefly on `ErrorKind::Interrupted` (`EINTR`).
+/// Bounded so a permanently wedged or disconnected mount still surfaces
+/// `Interrupted` cleanly instead of spinning forever.
+fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && attempt < MAX_INTERRUPTED_RETRIES =>
+            {
+                attempt += 1;
+                if attempt > 1 {
+                    std::thread::sleep(Duration::from_millis(u64::from(attempt) * 10));
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -253,7 +290,7 @@ fn retry_windows_busy(
     mut op: impl FnMut() -> io::Result<()>,
     _on_permission_denied: impl FnMut(),
 ) -> io::Result<()> {
-    op()
+    retry_interrupted(&mut op)
 }
 
 /// Remove an empty directory.
@@ -268,7 +305,7 @@ fn remove_dir(dir: &Path) -> io::Result<()> {
         #[cfg(not(windows))]
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             unlock();
-            tolerate_missing(fs::remove_dir(dir), dir)
+            tolerate_missing(retry_interrupted(|| fs::remove_dir(dir)), dir)
         }
         other => tolerate_missing(other, dir),
     }
@@ -289,7 +326,7 @@ fn remove_leaf(path: &Path, file_type: &FileType) -> io::Result<()> {
         #[cfg(not(windows))]
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             unlock();
-            tolerate_missing(fs::remove_file(path), path)
+            tolerate_missing(retry_interrupted(|| fs::remove_file(path)), path)
         }
         other => tolerate_missing(other, path),
     }
@@ -345,3 +382,45 @@ fn clear_read_only(path: &Path) {
 /// irrelevant.
 #[cfg(not(windows))]
 fn clear_read_only(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_interrupted_recovers_from_transient_eintr() {
+        let mut calls = 0u32;
+        let value = retry_interrupted(|| {
+            calls += 1;
+            if calls <= 3 {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "transient"))
+            } else {
+                Ok(42)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn retry_interrupted_bounds_persistent_eintr_and_skips_other_errors() {
+        let mut calls = 0u32;
+        let err = retry_interrupted::<()>(|| {
+            calls += 1;
+            Err(io::Error::new(io::ErrorKind::Interrupted, "persistent"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls, MAX_INTERRUPTED_RETRIES + 1);
+
+        let mut other_calls = 0u32;
+        let err = retry_interrupted::<()>(|| {
+            other_calls += 1;
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(other_calls, 1);
+    }
+}

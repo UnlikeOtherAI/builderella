@@ -32,7 +32,7 @@ use bella_probe::{ManagedUsage, Sampler};
 use bella_protect::{Action, Budget, Grant, History, Input};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -165,6 +165,8 @@ pub(crate) struct AttemptHandle {
     pub resumable: AtomicBool,
     /// Why the last cleanup pass could not release the attempt.
     quarantine: Mutex<Option<String>>,
+    /// Consecutive cleanup retries that failed with the same quarantine reason.
+    quarantine_retries: AtomicU32,
     last_cleanup_try: Mutex<Option<Instant>>,
 }
 
@@ -186,6 +188,7 @@ impl AttemptHandle {
             busy: AtomicBool::new(false),
             resumable: AtomicBool::new(false),
             quarantine: Mutex::new(None),
+            quarantine_retries: AtomicU32::new(0),
             last_cleanup_try: Mutex::new(None),
         })
     }
@@ -368,22 +371,40 @@ impl AttemptHandle {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn quarantine_reason(&self) -> Option<String> {
-        self.quarantine
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    pub(crate) fn set_quarantine(&self, reason: Option<String>) {
+    pub(crate) fn clear_quarantine(&self) {
         *self
             .quarantine
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = reason;
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.quarantine_retries.store(0, Ordering::SeqCst);
         *self
             .last_cleanup_try
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// Record a failed cleanup pass. Returns `(reason_changed, consecutive_count)`.
+    pub(crate) fn record_quarantine_failure(&self, reason: String) -> (bool, u32) {
+        let mut guard = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let changed = guard.as_deref() != Some(reason.as_str());
+        *guard = Some(reason);
+        let count = if changed {
+            self.quarantine_retries.store(1, Ordering::SeqCst);
+            1
+        } else {
+            self.quarantine_retries
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1)
+        };
+        drop(guard);
+        *self
+            .last_cleanup_try
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        (changed, count)
     }
 
     fn cleanup_retry_due(&self, interval: Duration) -> bool {
@@ -474,6 +495,9 @@ pub(crate) struct Core {
     pub fleet_id: FleetId,
     pub boot_id: BootId,
     pub inventory: tokio::sync::watch::Sender<Inventory>,
+    /// Capabilities that were previously `Installed` and timed out during
+    /// startup probing, seeded into periodic refresh hysteresis at strike 1.
+    pub startup_suspect_capabilities: BTreeSet<String>,
     pub system_env: BTreeMap<String, String>,
     /// Command prefix for detached step shims (`[exe, "__step-shim"]`), if enabled.
     pub shim_command: Option<Vec<String>>,
@@ -543,9 +567,13 @@ impl Core {
         };
         let cache = Arc::new(ObjectCache::open(&data_dir.join(CACHE_DIR), remote)?);
         let workspace_caches = Arc::new(WorkspaceCachePool::new(&work_root));
-        let inventory = match hooks.inventory {
-            Some(inventory) => inventory,
-            None => crate::inventory::build(&data_dir, containment.as_ref(), &worker_version),
+        let (inventory, startup_suspect_capabilities) = match hooks.inventory {
+            Some(inventory) => (inventory, BTreeSet::new()),
+            None => {
+                let built =
+                    crate::inventory::build(&data_dir, containment.as_ref(), &worker_version);
+                (built.inventory, built.startup_suspects)
+            }
         };
         let sampler: Box<dyn TelemetrySource> = match hooks.telemetry {
             Some(source) => source,
@@ -577,6 +605,7 @@ impl Core {
             fleet_id: enrollment.fleet_id,
             boot_id,
             inventory: tokio::sync::watch::Sender::new(inventory),
+            startup_suspect_capabilities,
             system_env: crate::env::system_env(),
             shim_command,
             shutting_down: AtomicBool::new(false),
@@ -2459,7 +2488,7 @@ fn is_attempt_workspace_dir_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod orphan_workspace_tests {
-    use super::is_attempt_workspace_dir_name;
+    use super::{AttemptHandle, LocalAttemptState, is_attempt_workspace_dir_name, tests_support};
 
     #[test]
     fn matches_only_attempt_workspace_names() {
@@ -2472,6 +2501,32 @@ mod orphan_workspace_tests {
         assert!(!is_attempt_workspace_dir_name("0123456789AB"));
         assert!(!is_attempt_workspace_dir_name("0123456789a"));
         assert!(!is_attempt_workspace_dir_name("att_short"));
+    }
+
+    #[test]
+    fn quarantine_failure_tracks_reason_changes_and_resets_on_clear() {
+        let handle = AttemptHandle::new(tests_support::offer("q1"), LocalAttemptState::Cleaning);
+        assert_eq!(
+            handle.record_quarantine_failure("os error 4".into()),
+            (true, 1)
+        );
+        assert_eq!(
+            handle.record_quarantine_failure("os error 4".into()),
+            (false, 2)
+        );
+        assert_eq!(
+            handle.record_quarantine_failure("os error 4".into()),
+            (false, 3)
+        );
+        assert_eq!(
+            handle.record_quarantine_failure("os error 32".into()),
+            (true, 1)
+        );
+        handle.clear_quarantine();
+        assert_eq!(
+            handle.record_quarantine_failure("os error 32".into()),
+            (true, 1)
+        );
     }
 }
 

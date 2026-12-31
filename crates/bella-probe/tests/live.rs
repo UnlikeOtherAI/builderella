@@ -122,7 +122,8 @@ fn detected_capabilities_are_well_formed() {
                     "ios-simulator",
                     "msvc",
                     "playwright-chromium",
-                    "python"
+                    "python",
+                    "unreal-engine",
                 ]
                 .contains(&pair[0].name.as_str()),
                 "duplicate {}",
