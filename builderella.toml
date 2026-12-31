@@ -259,21 +259,21 @@ run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nice -n 
 [recipes.release-client-windows]
 description = "Ultra-minimal client & MCP bella binary for Windows (no controller, worker, advisor, or SQLite)"
 hosts = ["windows"]
-cpu = 4
-memory = "4GiB"
+cpu = 2
+memory = "3GiB"
 disk = "12GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/release-slim/bella.exe"]
-run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 4 --profile release-slim --locked -p bella-cli --no-default-features; exit $LASTEXITCODE"
+run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 2 --profile release-slim --locked -p bella-cli --no-default-features; exit $LASTEXITCODE"
 
 [recipes.release-worker-windows]
 description = "Compact worker & client bella binary for Windows (no controller or advisor)"
 hosts = ["windows"]
-cpu = 4
-memory = "4GiB"
+cpu = 2
+memory = "3GiB"
 disk = "12GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
 artifacts = ["target/release-slim/bella.exe"]
-run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 4 --profile release-slim --locked -p bella-cli --no-default-features --features worker; exit $LASTEXITCODE"
+run = "$env:PATH = \"$env:USERPROFILE\\.cargo\\bin;$env:PATH\"; cargo build -j 2 --profile release-slim --locked -p bella-cli --no-default-features --features worker; exit $LASTEXITCODE"
