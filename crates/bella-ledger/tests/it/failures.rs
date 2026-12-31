@@ -402,6 +402,22 @@ fn a_submission_hears_about_repeated_failures_of_the_same_work() {
     // A source that also passed somewhere needs no warning.
     run(&f, "s5").end(&two, "", Outcome::Succeeded);
     assert_eq!(warned("s5"), None);
+
+    // Editing the recipe definition (new recipe_digest) on the same component
+    // source snapshot is not a duplicate of the failed recipe run.
+    let mut updated_spec = spec();
+    updated_spec.recipe_digest = bella_core::Digest::of_bytes(b"recipe-v2");
+    let updated_job = Run {
+        f: &f,
+        spec: updated_spec,
+        source: "s1",
+    }
+    .submit();
+    assert_eq!(
+        f.ledger.repeated_failure(&updated_job).unwrap(),
+        None,
+        "changing the recipe definition on the same component snapshot should not warn as unchanged source"
+    );
 }
 
 #[test]
