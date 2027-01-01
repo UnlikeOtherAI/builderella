@@ -10,7 +10,6 @@ use crate::db::{
 use crate::evidence::{self, Evidence, Line};
 use crate::work::Work;
 use crate::{Ledger, LedgerError, Result, jobs, logs};
-use bella_core::UnixMillis;
 use bella_core::api::{
     ErrorSummary, EvidenceLine, FailureEvidence, FailureHelp, FailureHistory, JobView,
     PassedElsewhere, SessionInfo, Warning, WarningCode, WarningScope,
@@ -18,6 +17,7 @@ use bella_core::api::{
 use bella_core::ids::{JobId, SnapshotId};
 use bella_core::job::{CommandSpec, JobPhase, Outcome};
 use bella_core::protocol::LogStream;
+use bella_core::{Digest, UnixMillis};
 use rusqlite::params;
 use std::time::Duration;
 
@@ -307,16 +307,18 @@ pub(crate) fn passed_elsewhere(
     work: &Work,
 ) -> Result<Option<PassedElsewhere>> {
     let adhoc_key = work.command_key();
-    opt_row(
+    let recipe_digest = job.spec.as_ref().map(|spec| &spec.recipe_digest);
+    let rows = all_rows(
         c.conn,
-        "SELECT j.id, m.name FROM jobs j
+        "SELECT j.id, m.name, j.spec, js.spec FROM jobs j
          JOIN attempts a ON a.job_id = j.id AND a.generation = j.generation
          JOIN machines m ON m.id = a.machine_id
+         LEFT JOIN job_specs js ON js.digest = j.spec_digest
          WHERE j.project_id = ?1 AND j.recipe = ?2 AND j.phase = 'finished'
            AND j.snapshot_id = ?3 AND j.outcome = ?4
            AND (?5 IS NULL OR a.machine_id <> ?5)
            AND (?6 IS NULL OR j.work_key = ?6)
-         ORDER BY j.finished_seq DESC LIMIT 1",
+         ORDER BY j.finished_seq DESC LIMIT 32",
         params![
             job.project_id.as_str(),
             work.recipe,
@@ -326,12 +328,19 @@ pub(crate) fn passed_elsewhere(
             adhoc_key
         ],
         |row| {
-            Ok(PassedElsewhere {
-                job_id: id(row, 0)?,
-                machine: text(row, 1)?,
-            })
+            let raw = row.get_ref(2)?.as_str().ok();
+            let blob = row.get_ref(3)?.as_blob().ok();
+            Ok((
+                id::<JobId, _>(row, 0)?,
+                text(row, 1)?,
+                jobs::decode_spec_blob(raw, blob)?,
+            ))
         },
-    )
+    )?;
+    Ok(rows
+        .into_iter()
+        .find(|(_, _, spec)| recipe_digest.is_none_or(|d| &spec.recipe_digest == d))
+        .map(|(job_id, machine, _)| PassedElsewhere { job_id, machine }))
 }
 
 pub(crate) fn finished_seq(c: &Ctx<'_>, job: &JobId) -> Result<Option<u64>> {
@@ -661,7 +670,13 @@ impl Ledger {
             let Some((newest, newest_seq)) = newest else {
                 return Ok(None);
             };
-            let unchanged = same_source_failed(c, project, &work, &view.snapshot_id)?;
+            let unchanged = same_source_failed(
+                c,
+                project,
+                &work,
+                &view.snapshot_id,
+                &spec.recipe_digest,
+            )?;
             if let Some((failed, machine)) = unchanged
                 && passed_elsewhere(c, &view, &work)?.is_none()
             {
@@ -737,29 +752,46 @@ fn warning(message: String, fix: String, jobs: Vec<JobId>) -> Warning {
     }
 }
 
-/// The newest failure of the same work on exactly this source. A run that
-/// was stopped at a limit may well do better on another machine.
+/// The newest failure of the same work and recipe definition on exactly this
+/// source. A run that was stopped at a limit, or whose recipe definition
+/// changed (e.g. edited commands, env, cwd, or reservations in builderella.toml),
+/// may well do better on retry.
 fn same_source_failed(
     c: &Ctx<'_>,
     project: &str,
     work: &Work,
     snapshot: &SnapshotId,
+    recipe_digest: &Digest,
 ) -> Result<Option<(JobId, String)>> {
-    opt_row(
+    let rows = all_rows(
         c.conn,
-        "SELECT f.job_id, m.name FROM job_failures f JOIN machines m ON m.id = f.machine_id
+        "SELECT f.job_id, m.name, j.spec, js.spec FROM job_failures f
+         JOIN machines m ON m.id = f.machine_id
          JOIN jobs j ON j.id = f.job_id
+         LEFT JOIN job_specs js ON js.digest = j.spec_digest
          WHERE f.project_id = ?1 AND f.work_key = ?2 AND f.snapshot_id = ?3
            AND f.finished_at >= ?4 AND j.outcome_type = 'failed'
-         ORDER BY f.finished_seq DESC LIMIT 1",
+         ORDER BY f.finished_seq DESC LIMIT 32",
         params![
             project,
             work.key,
             snapshot.digest().as_str(),
             oldest_compared(c)
         ],
-        |row| Ok((id(row, 0)?, text(row, 1)?)),
-    )
+        |row| {
+            let raw = row.get_ref(2)?.as_str().ok();
+            let blob = row.get_ref(3)?.as_blob().ok();
+            Ok((
+                id::<JobId, _>(row, 0)?,
+                text(row, 1)?,
+                jobs::decode_spec_blob(raw, blob)?,
+            ))
+        },
+    )?;
+    Ok(rows
+        .into_iter()
+        .find(|(_, _, spec)| &spec.recipe_digest == recipe_digest)
+        .map(|(job_id, machine, _)| (job_id, machine)))
 }
 
 #[cfg(test)]
