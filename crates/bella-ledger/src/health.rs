@@ -5,7 +5,7 @@ use crate::db::{Ctx, flag, opt_row, opt_time, opt_uint};
 use crate::telemetry::Freshness;
 use bella_core::UnixMillis;
 use bella_core::api::{FindingKind, JobView};
-use bella_core::job::JobPhase;
+use bella_core::job::{JobPhase, JobSpec};
 use bella_core::protocol::UsageSummary;
 use bella_core::resources::ResourceVector;
 use rusqlite::params;
@@ -20,14 +20,41 @@ pub(crate) const COLUMNS: &str = "m.connected, a.uncertain, a.outcome IS NOT NUL
 const FIRST_OUTPUT_MS: u64 = 120_000;
 const QUIET_MS: u64 = 600_000;
 
+/// Effective `no_output_timeout_secs` for an executing attempt, matching the
+/// worker's `step.no_output_timeout_secs.or(spec.no_output_timeout_secs)` rule.
+/// When no running step has been recorded yet and the job has a single step,
+/// that step's override still applies.
+pub(crate) fn effective_no_output_timeout_secs(
+    spec: &JobSpec,
+    running_step: Option<&str>,
+) -> Option<u64> {
+    let step_override = match running_step {
+        Some(name) => spec
+            .steps
+            .iter()
+            .find(|step| step.name == name)
+            .and_then(|step| step.no_output_timeout_secs),
+        None if spec.steps.len() == 1 => spec.steps[0].no_output_timeout_secs,
+        None => None,
+    };
+    step_override.or(spec.no_output_timeout_secs)
+}
+
 fn quiet(
     now: u64,
     start: u64,
     output: Option<u64>,
     step: Option<u64>,
+    no_output_timeout_secs: Option<u64>,
 ) -> Option<(FindingKind, String)> {
+    if no_output_timeout_secs == Some(0) {
+        return None;
+    }
+    let override_ms = no_output_timeout_secs.map(|secs| secs.saturating_mul(1000));
+    let first_output_ms = override_ms.map_or(FIRST_OUTPUT_MS, |ms| FIRST_OUTPUT_MS.max(ms));
+    let quiet_ms = override_ms.map_or(QUIET_MS, |ms| QUIET_MS.max(ms));
     match output {
-        None if now.saturating_sub(start) >= FIRST_OUTPUT_MS => Some((
+        None if now.saturating_sub(start) >= first_output_ms => Some((
             FindingKind::NoFirstOutput,
             format!(
                 "No child output received for {}s of observation after confirmed command start.",
@@ -36,7 +63,7 @@ fn quiet(
         )),
         Some(last) => {
             let age = now.saturating_sub(last.max(step.unwrap_or(start)).max(start));
-            (age >= QUIET_MS).then(|| {
+            (age >= quiet_ms).then(|| {
                 (
                     FindingKind::QuietAttempt,
                     format!(
@@ -180,6 +207,7 @@ impl Health {
         &self,
         now: UnixMillis,
         check_silence: bool,
+        no_output_timeout_secs: Option<u64>,
         reservation: &ResourceVector,
         usage: Option<&UsageSummary>,
         mut add: impl FnMut(FindingKind, String),
@@ -204,7 +232,7 @@ impl Health {
         let Scope::Executing { since, sample } = self.scope else {
             return;
         };
-        if check_silence {
+        if check_silence && no_output_timeout_secs != Some(0) {
             if self.log_truncated {
                 add(
                     FindingKind::TelemetryUnavailable,
@@ -215,6 +243,7 @@ impl Health {
                 since.max(self.resumed.unwrap_or(since)).0,
                 self.child_output,
                 self.step_progress,
+                no_output_timeout_secs,
             ) {
                 add(kind, message);
             }
@@ -260,17 +289,42 @@ mod tests {
     use super::*;
     #[test]
     fn quiet_requires_child_start_and_observed_inactivity() {
-        assert!(quiet(120_000, 1, None, None).is_none());
+        assert!(quiet(120_000, 1, None, None, None).is_none());
         assert!(matches!(
-            quiet(120_001, 1, None, None),
+            quiet(120_001, 1, None, None, None),
             Some((FindingKind::NoFirstOutput, _))
         ));
-        assert!(quiet(700_000, 1, Some(40), Some(650_000)).is_none());
+        assert!(quiet(700_000, 1, Some(40), Some(650_000), None).is_none());
         assert!(matches!(
-            quiet(700_000, 1, Some(100_000), None),
+            quiet(700_000, 1, Some(100_000), None, None),
             Some((FindingKind::QuietAttempt, _))
         ));
         assert!(!near_reservation(0, 0));
         assert!(near_reservation(90, 100));
+    }
+
+    #[test]
+    fn quiet_respects_no_output_timeout_budget() {
+        // Explicit 0 disables output-silence findings.
+        assert!(quiet(10_000_000, 1, None, None, Some(0)).is_none());
+        assert!(quiet(10_000_000, 1, Some(100), None, Some(0)).is_none());
+        // Longer timeout (90m = 5400s) raises both first-output and quiet thresholds.
+        assert!(quiet(5_400_000, 1, None, None, Some(5400)).is_none());
+        assert!(matches!(
+            quiet(5_400_001, 1, None, None, Some(5400)),
+            Some((FindingKind::NoFirstOutput, _))
+        ));
+        assert!(quiet(5_499_999, 1, Some(100_000), None, Some(5400)).is_none());
+        assert!(matches!(
+            quiet(5_500_000, 1, Some(100_000), None, Some(5400)),
+            Some((FindingKind::QuietAttempt, _))
+        ));
+        // Shorter timeout keeps the default floor so findings are not noisier than default.
+        assert!(quiet(120_000, 1, None, None, Some(60)).is_none());
+        assert!(quiet(699_999, 1, Some(100_000), None, Some(60)).is_none());
+        assert!(matches!(
+            quiet(700_000, 1, Some(100_000), None, Some(60)),
+            Some((FindingKind::QuietAttempt, _))
+        ));
     }
 }

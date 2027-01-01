@@ -614,3 +614,53 @@ fn a_replayed_idle_counter_cannot_trigger_an_idle_notice() {
     beat(3, f.now());
     assert!(told(&f).contains("has done nothing on one for 11 min"));
 }
+
+#[test]
+fn silent_thread_notice_respects_no_output_timeout() {
+    let f = fixture();
+    let machine = f.machine("one");
+    let mut task = spec();
+    task.timeout_secs = 4 * 60 * 60;
+    task.no_output_timeout_secs = Some(90 * 60);
+    let job = submit(&f, "render", "1", task);
+    let attempt = started(&f, &job, &machine);
+    f.events(&attempt, 1, vec![AttemptEvent::Started { scope: scope() }]);
+    let mut seq = 0u64;
+    let mut beat = |job: &JobId, attempt: &AttemptRef| {
+        seq += 1;
+        let mut hb = heartbeat(&machine, &boot(1), 1, seq);
+        hb.sent_at = f.now();
+        hb.attempts.push(AttemptReport {
+            attempt: attempt.clone(),
+            job_id: job.clone(),
+            state: LocalAttemptState::Running,
+            last_event_seq: 1,
+            reserved: vector(1000, 1),
+            usage_sampled_at: Some(f.now()),
+            usage: Some(UsageSummary {
+                cpu_time_ms: seq * 60_000,
+                ..Default::default()
+            }),
+        });
+        f.ledger.record_heartbeat(&hb).unwrap();
+    };
+
+    let mut advance_with_beats = |total_secs: u64| {
+        let step = 25u64;
+        let mut remaining = total_secs;
+        while remaining > 0 {
+            let delta = remaining.min(step);
+            f.advance_secs(delta);
+            beat(&job, &attempt);
+            remaining -= delta;
+        }
+    };
+
+    // 45 min without output is past default SILENT (30m) but within 90m budget.
+    advance_with_beats(45 * 60);
+    assert!(mail(&f).is_empty());
+
+    // Once silence reaches 90m, the thread is notified.
+    advance_with_beats(45 * 60);
+    assert!(told(&f).contains("has printed nothing on one for 90 min"));
+}
