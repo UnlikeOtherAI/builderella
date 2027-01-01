@@ -38,6 +38,38 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+/// Extra free space above the machine policy's disk floor aimed for when
+/// evicting idle caches under disk pressure, so the worker does not immediately
+/// flap back into `disk_low` on the next job.
+const DISK_PRESSURE_RECOVERY_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Minimum delay between consecutive disk-pressure cache eviction passes when
+/// an eviction pass reclaimed space. If nothing was evictable, the worker backs
+/// off to `tuning.cache_gc_interval` so non-worker disk usage does not cause
+/// repeated scans.
+const DISK_PRESSURE_GC_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Compute the target free-space threshold for disk-pressure cache eviction,
+/// or `None` when the work volume is safely above the policy floor.
+fn disk_pressure_target_free(
+    policy: &MachinePolicy,
+    telemetry: Option<&Telemetry>,
+    disk_full: bool,
+) -> Option<u64> {
+    let sample = telemetry?;
+    if sample.disk_total_bytes == 0 {
+        return None;
+    }
+    let floor = policy.disk_floor_bytes(sample.disk_total_bytes);
+    if !disk_full && (floor == 0 || sample.disk_free_bytes >= floor) {
+        return None;
+    }
+    Some(
+        floor
+            .saturating_add(DISK_PRESSURE_RECOVERY_HEADROOM_BYTES)
+            .min(sample.disk_total_bytes),
+    )
+}
+
 /// The daemon could not start or had to stop.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -458,6 +490,7 @@ struct State {
     disk_full: bool,
     last_applied_command: Option<CommandId>,
     last_cache_gc: Instant,
+    next_disk_pressure_gc: Option<Instant>,
     last_journal_gc: Instant,
 }
 
@@ -623,6 +656,7 @@ impl Core {
                 disk_full: false,
                 last_applied_command: None,
                 last_cache_gc: Instant::now(),
+                next_disk_pressure_gc: None,
                 last_journal_gc: Instant::now(),
             }),
             conn: Mutex::new(ConnState::default()),
@@ -1187,19 +1221,28 @@ impl Core {
             }
         }
 
-        let (cache_due, journal_due, disk_full, idle) = {
+        let (cache_due, disk_pressure_target, pressure_gc_due, journal_due, disk_full, idle) = {
             let mut state = self.state();
+            let now_inst = Instant::now();
             let cache_due = state.last_cache_gc.elapsed() >= self.tuning.cache_gc_interval;
-            if cache_due {
-                state.last_cache_gc = Instant::now();
+            let disk_pressure_target =
+                disk_pressure_target_free(&state.policy, state.telemetry.as_ref(), state.disk_full);
+            if disk_pressure_target.is_none() {
+                state.next_disk_pressure_gc = None;
             }
+            let pressure_gc_due = disk_pressure_target.is_some()
+                && state
+                    .next_disk_pressure_gc
+                    .is_none_or(|due| now_inst >= due);
             let journal_due =
                 state.last_journal_gc.elapsed() >= self.tuning.quarantine_retry_interval;
             if journal_due {
-                state.last_journal_gc = Instant::now();
+                state.last_journal_gc = now_inst;
             }
             (
                 cache_due,
+                disk_pressure_target,
+                pressure_gc_due,
                 journal_due,
                 state.disk_full,
                 state.attempts.is_empty(),
@@ -1261,36 +1304,77 @@ impl Core {
             self.journal.shrink_memory();
             bella_store::shrink_pools();
         }
-        if cache_due
+        if (cache_due || pressure_gc_due)
             && self
                 .cache_gc_running
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
+            if cache_due {
+                self.state().last_cache_gc = Instant::now();
+            }
             let core_for_sweep = self.clone();
-            let cache = self.cache.clone();
-            let workspace_caches = self.workspace_caches.clone();
-            let retention = self.tuning.cache_retention;
             let running = self.cache_gc_running.clone();
             let spawned = std::thread::Builder::new()
                 .name("bella-cache-gc".into())
                 .spawn(move || {
-                    if let Err(error) = cache.gc(retention) {
-                        tracing::warn!(%error, "object cache collection failed");
-                    }
-                    workspace_caches.gc(retention);
-                    core_for_sweep.sweep_orphan_workspaces(Duration::from_secs(120));
+                    core_for_sweep.run_cache_gc(disk_pressure_target);
                     running.store(false, Ordering::Release);
                 });
             if spawned.is_err() {
                 self.cache_gc_running.store(false, Ordering::Release);
-                if let Err(error) = self.cache.gc(self.tuning.cache_retention) {
-                    tracing::warn!(%error, "object cache collection failed");
-                }
-                self.workspace_caches.gc(self.tuning.cache_retention);
-                self.sweep_orphan_workspaces(Duration::from_secs(120));
+                self.run_cache_gc(disk_pressure_target);
             }
         }
+    }
+
+    fn run_cache_gc(&self, disk_pressure_target: Option<u64>) {
+        if let Err(error) = self.cache.gc(self.tuning.cache_retention) {
+            tracing::warn!(%error, "object cache collection failed");
+        }
+        self.workspace_caches.gc(self.tuning.cache_retention);
+        self.sweep_orphan_workspaces(Duration::from_secs(120));
+
+        let Some(target_free) = disk_pressure_target else {
+            return;
+        };
+        let work_root = &self.work_root;
+        let ws_report = self
+            .workspace_caches
+            .evict_for_disk_pressure(target_free, || {
+                bella_probe::disk_usage(work_root).map(|(_, free)| free)
+            });
+
+        let mut obj_removed = 0u64;
+        let mut obj_bytes_freed = 0u64;
+        if bella_probe::disk_usage(work_root).is_some_and(|(_, free)| free < target_free) {
+            match self.cache.gc(Duration::ZERO) {
+                Ok(report) => {
+                    obj_removed = report.objects_removed;
+                    obj_bytes_freed = report.bytes_freed;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "disk-pressure object cache collection failed");
+                }
+            }
+        }
+
+        let reclaimed = ws_report.any_removed() || obj_removed > 0 || obj_bytes_freed > 0;
+        let backoff = if reclaimed {
+            tracing::info!(
+                slots_removed = ws_report.slots_removed,
+                cocoapods_removed = ws_report.cocoapods_removed,
+                objects_removed = obj_removed,
+                object_bytes_freed = obj_bytes_freed,
+                target_free_bytes = target_free,
+                "evicted idle worker caches under disk pressure"
+            );
+            self.heartbeat_wake.notify_one();
+            DISK_PRESSURE_GC_COOLDOWN.min(self.tuning.cache_gc_interval)
+        } else {
+            self.tuning.cache_gc_interval
+        };
+        self.state().next_disk_pressure_gc = Some(Instant::now() + backoff);
     }
 
     fn spawn_orphan_workspace_sweep(self: &Arc<Self>, min_age: Duration) {
@@ -2488,7 +2572,10 @@ fn is_attempt_workspace_dir_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod orphan_workspace_tests {
-    use super::{AttemptHandle, LocalAttemptState, is_attempt_workspace_dir_name, tests_support};
+    use super::{
+        AttemptHandle, LocalAttemptState, MachinePolicy, Telemetry, disk_pressure_target_free,
+        is_attempt_workspace_dir_name, tests_support,
+    };
 
     #[test]
     fn matches_only_attempt_workspace_names() {
@@ -2526,6 +2613,49 @@ mod orphan_workspace_tests {
         assert_eq!(
             handle.record_quarantine_failure("os error 32".into()),
             (true, 1)
+        );
+    }
+
+    #[test]
+    fn disk_pressure_target_free_respects_floor_headroom_and_disk_full() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let mut policy =
+            MachinePolicy::defaults_for(bella_core::machine::MachineProfile::ProtectedWorkstation);
+        policy.disk_free_floor_min_bytes = 50 * GIB;
+        policy.disk_free_floor_percent = 0;
+
+        let mut sample = Telemetry {
+            disk_total_bytes: 465 * GIB,
+            disk_free_bytes: 60 * GIB,
+            ..Default::default()
+        };
+
+        assert_eq!(disk_pressure_target_free(&policy, None, false), None);
+        assert_eq!(
+            disk_pressure_target_free(&policy, Some(&sample), false),
+            None
+        );
+
+        // Below floor -> aims for floor + 2 GiB recovery headroom.
+        sample.disk_free_bytes = 48 * GIB;
+        assert_eq!(
+            disk_pressure_target_free(&policy, Some(&sample), false),
+            Some(52 * GIB)
+        );
+
+        // Explicit disk_full flag triggers eviction even when free space is above floor.
+        sample.disk_free_bytes = 60 * GIB;
+        assert_eq!(
+            disk_pressure_target_free(&policy, Some(&sample), true),
+            Some(52 * GIB)
+        );
+
+        // Target is capped at total volume size.
+        sample.disk_total_bytes = 51 * GIB;
+        sample.disk_free_bytes = 40 * GIB;
+        assert_eq!(
+            disk_pressure_target_free(&policy, Some(&sample), false),
+            Some(51 * GIB)
         );
     }
 }

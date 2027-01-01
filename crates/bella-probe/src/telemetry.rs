@@ -289,7 +289,7 @@ impl Sampler {
     /// Total and free bytes of the volume holding the work directory, or
     /// its nearest ancestor that exists.
     fn disk_usage(&self) -> Option<(u64, u64)> {
-        self.work_dir.ancestors().find_map(sys::os::disk_usage)
+        crate::disk_usage(&self.work_dir)
     }
 
     fn slow_readings(&mut self, now: Instant, has_fast_thermal: bool) -> SlowReadings {

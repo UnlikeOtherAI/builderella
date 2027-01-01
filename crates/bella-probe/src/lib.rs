@@ -140,6 +140,12 @@ pub fn hostname() -> String {
     sys::os::hostname()
 }
 
+/// Total and available bytes on the filesystem containing `path`,
+/// walking up to its nearest existing ancestor.
+pub fn disk_usage(path: &std::path::Path) -> Option<(u64, u64)> {
+    path.ancestors().find_map(sys::os::disk_usage)
+}
+
 /// An identifier of the current boot: the same on every call until the
 /// machine restarts, different afterwards.
 ///
