@@ -34,11 +34,15 @@ pub(crate) async fn run(app: App) {
     tokio::join!(run_sweeps(&app), run_renewals(&app), run_checkpoints(&app));
 }
 
-/// Periodically run a non-blocking `PASSIVE` WAL checkpoint on the ledger's
-/// dedicated checkpointer connection (off the SQLite writer mutex) so normal
-/// heartbeats and attempt events never stall behind a synchronous auto-checkpoint.
+/// Periodically flush the ledger WAL off the writer mutex with `PASSIVE`
+/// checkpoints, escalating to a brief writer-locked `TRUNCATE` once the WAL
+/// exceeds [`TRUNCATE_WAL_PAGES`] so continuous heartbeats cannot push the WAL
+/// head ahead indefinitely without resetting to frame 1.
 async fn run_checkpoints(app: &App) {
     const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
+    const TRUNCATE_WAL_PAGES: u64 = 4096;
+    const TRUNCATE_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+    const SHUTDOWN_TRUNCATE_TIMEOUT: Duration = Duration::from_secs(2);
     const WARN_WAL_PAGES: u64 = 4096;
     const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -56,27 +60,50 @@ async fn run_checkpoints(app: &App) {
     loop {
         tokio::select! {
             () = app.shutdown.cancelled() => {
-                let _ = app.db(|ledger| ledger.checkpoint_passive()).await;
+                let _ = app
+                    .db(|ledger| ledger.checkpoint_truncate_bounded(SHUTDOWN_TRUNCATE_TIMEOUT))
+                    .await;
                 return;
             }
             _ = tick.tick() => {
                 match app.db(|ledger| ledger.checkpoint_passive()).await {
-                    Ok((wal_pages, checkpointed_pages)) => {
-                        if wal_pages >= WARN_WAL_PAGES && checkpointed_pages < wal_pages {
-                            let now = tokio::time::Instant::now();
-                            if last_blocked_warn
-                                .is_none_or(|at| now.saturating_duration_since(at) >= WARN_INTERVAL)
-                            {
-                                warn!(
-                                    wal_pages,
-                                    checkpointed_pages,
-                                    "passive ledger WAL checkpoint could not catch up to WAL head"
-                                );
-                                last_blocked_warn = Some(now);
+                    Ok((wal_pages, _checkpointed_pages)) if wal_pages >= TRUNCATE_WAL_PAGES => {
+                        match app
+                            .db(|ledger| ledger.checkpoint_truncate_bounded(TRUNCATE_BUSY_TIMEOUT))
+                            .await
+                        {
+                            Ok((busy, after_wal_pages, after_checkpointed_pages)) => {
+                                if after_wal_pages >= WARN_WAL_PAGES
+                                    && (busy || after_checkpointed_pages < after_wal_pages)
+                                {
+                                    let now = tokio::time::Instant::now();
+                                    if last_blocked_warn.is_none_or(|at| {
+                                        now.saturating_duration_since(at) >= WARN_INTERVAL
+                                    }) {
+                                        warn!(
+                                            wal_pages = after_wal_pages,
+                                            checkpointed_pages = after_checkpointed_pages,
+                                            busy,
+                                            "ledger WAL truncate checkpoint could not reset WAL head"
+                                        );
+                                        last_blocked_warn = Some(now);
+                                    }
+                                } else {
+                                    debug!(
+                                        before_wal_pages = wal_pages,
+                                        after_wal_pages,
+                                        "truncated ledger WAL"
+                                    );
+                                    last_blocked_warn = None;
+                                }
                             }
-                        } else {
-                            last_blocked_warn = None;
+                            Err(error) => {
+                                warn!(%error, "ledger WAL truncate checkpoint failed");
+                            }
                         }
+                    }
+                    Ok(_) => {
+                        last_blocked_warn = None;
                     }
                     Err(error) => {
                         warn!(%error, "passive ledger WAL checkpoint failed");
@@ -249,7 +276,9 @@ async fn run_maintenance_catchup(app: &App) {
                 Ok::<_, LedgerError>(())
             })
             .await;
-        let _ = app.db(|ledger| ledger.checkpoint_passive()).await;
+        let _ = app
+            .db(|ledger| ledger.checkpoint_truncate_bounded(Duration::from_millis(100)))
+            .await;
         info!(
             passes,
             pairing_codes,

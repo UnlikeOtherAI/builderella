@@ -241,7 +241,7 @@ impl Ledger {
         log_dir: Option<PathBuf>,
         file_backed: bool,
     ) -> Result<Self> {
-        conn.busy_timeout(Duration::from_secs(10))?;
+        conn.busy_timeout(WRITER_BUSY_TIMEOUT)?;
         // The ledger uses more distinct statements than the default cache holds.
         conn.set_prepared_statement_cache_capacity(256);
         if file_backed {
@@ -656,6 +656,38 @@ impl Ledger {
         ))
     }
 
+    /// Flush trailing WAL frames and truncate the WAL file back to zero bytes
+    /// under a bounded `busy_timeout`.
+    ///
+    /// First runs a non-blocking `PASSIVE` checkpoint on the dedicated
+    /// checkpointer connection (off the writer mutex) so bulk dirty-page I/O
+    /// never blocks concurrent writes, then briefly locks the writer connection
+    /// with `busy_timeout` to copy any frames written during the passive pass
+    /// and truncate the WAL. Returns `(busy, wal_pages, checkpointed_pages)`.
+    pub fn checkpoint_truncate_bounded(&self, busy_timeout: Duration) -> Result<(bool, u64, u64)> {
+        if self.checkpointer.is_none() {
+            return Ok((false, 0, 0));
+        }
+        // Drain as much of the WAL as possible off the writer mutex first so
+        // the writer-locked TRUNCATE only touches the handful of frames
+        // committed during this pass.
+        let _ = self.checkpoint_passive();
+
+        let state = self.lock_writer();
+        let _restore = BusyTimeoutGuard::set(&state.conn, busy_timeout, WRITER_BUSY_TIMEOUT)?;
+        let (busy, log, checkpointed): (i64, i64, i64) =
+            state
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+        Ok((
+            busy != 0,
+            u64::try_from(log.max(0)).unwrap_or(0),
+            u64::try_from(checkpointed.max(0)).unwrap_or(0),
+        ))
+    }
+
     /// Periodic database housekeeping: prune expired pairing codes, stale
     /// failure history beyond retention, old events, old finished logs, old
     /// artifacts, coalesce log chunks for finished attempts, and reclaim freed
@@ -1059,6 +1091,29 @@ pub struct CompactReport {
     pub log_chunks_removed: u64,
 }
 
+/// Default busy timeout for the writer connection.
+const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Restores a connection's `busy_timeout` on drop, even if a pragma returns an
+/// error or unwinds.
+struct BusyTimeoutGuard<'a> {
+    conn: &'a Connection,
+    restore: Duration,
+}
+
+impl<'a> BusyTimeoutGuard<'a> {
+    fn set(conn: &'a Connection, temporary: Duration, restore: Duration) -> Result<Self> {
+        conn.busy_timeout(temporary)?;
+        Ok(Self { conn, restore })
+    }
+}
+
+impl Drop for BusyTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.busy_timeout(self.restore);
+    }
+}
+
 /// Read-only connections next to the writing one.
 const READERS: usize = 8;
 
@@ -1068,6 +1123,7 @@ fn open_checkpointer(path: &Path) -> Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "cache_size", -512i64)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "journal_size_limit", 67_108_864i64)?;
     Ok(conn)
 }
 

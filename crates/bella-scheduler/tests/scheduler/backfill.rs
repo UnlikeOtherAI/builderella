@@ -593,3 +593,127 @@ fn a09_predictions_only_rank_eligible_workers_with_comparable_history() {
     state.machines[0].admitting = false;
     assert_eq!(offered_machine(&schedule(&state), &work), big.id);
 }
+
+#[test]
+fn newer_lower_band_hold_does_not_block_older_higher_band_starving_job() {
+    let p = project("horselife");
+    let other = project("nessie");
+    let mut maxis = machine("maxis", 32, 75);
+    maxis.reserved = vector(3, 54);
+    maxis.held_attempts = 1;
+
+    // Interactive band already holds fleet share elsewhere, so WFQ considers
+    // the Normal band first even though the Interactive job has waited twice
+    // as long and fits right now.
+    let older_interactive = {
+        let mut s = spec(4, 20);
+        s.priority = Priority::Interactive;
+        job("homes-tests", &p, 47 * 60_000, s)
+    };
+    let newer_normal_large = {
+        let mut s = spec(4, 48);
+        s.priority = Priority::Normal;
+        job("hud-review", &p, 24 * 60_000, s)
+    };
+    let fresh_interactive = {
+        let mut s = spec(3, 20);
+        s.priority = Priority::Interactive;
+        job("grain-tests", &p, 3 * 60_000, s)
+    };
+
+    let mut state = fleet(
+        vec![maxis.clone()],
+        vec![p.clone(), other.clone()],
+        vec![
+            older_interactive.clone(),
+            newer_normal_large.clone(),
+            fresh_interactive.clone(),
+        ],
+    );
+    state.held = vec![HeldAttempt {
+        project: other.id.clone(),
+        session: None,
+        priority: Priority::Interactive,
+        reserved: vector(12, 48),
+    }];
+    state.config = starving_after(10 * 60_000);
+
+    let plan = schedule(&state);
+    assert_eq!(
+        offered_machine(&plan, &older_interactive),
+        maxis.id,
+        "older starving interactive job that fits must not be blocked by a newer normal hold"
+    );
+    assert_eq!(
+        reason_for(&plan, &newer_normal_large).code,
+        Code::WaitingForCapacity
+    );
+    // Fresh interactive work arriving after the hold is still blocked once
+    // room would otherwise fit.
+    let mut only_fresh = fleet(
+        vec![maxis.clone()],
+        vec![p.clone(), other.clone()],
+        vec![newer_normal_large.clone(), fresh_interactive.clone()],
+    );
+    only_fresh.held = state.held.clone();
+    only_fresh.config = state.config.clone();
+    let fresh_plan = schedule(&only_fresh);
+    assert!(fresh_plan.offers.is_empty());
+    assert_eq!(
+        reason_for(&fresh_plan, &fresh_interactive).code,
+        Code::ReservedForOlderJob
+    );
+
+    // If the starving interactive job is NEWER than the normal hold, the older
+    // normal hold still protects the machine.
+    let newer_interactive = {
+        let mut s = spec(4, 20);
+        s.priority = Priority::Interactive;
+        job("newer-interactive", &p, 12 * 60_000, s)
+    };
+    let mut newer_state = fleet(
+        vec![maxis.clone()],
+        vec![p.clone(), other.clone()],
+        vec![newer_normal_large.clone(), newer_interactive.clone()],
+    );
+    newer_state.held = state.held.clone();
+    newer_state.config = state.config.clone();
+    let newer_plan = schedule(&newer_state);
+    assert!(newer_plan.offers.is_empty());
+    assert_eq!(
+        reason_for(&newer_plan, &newer_interactive).code,
+        Code::ReservedForOlderJob
+    );
+
+    // When neither starving job fits yet, the older higher-band job supersedes
+    // the newer lower-band job's hold so only one job claims the machine.
+    let mut tight_maxis = maxis;
+    tight_maxis.reserved = vector(3, 56);
+    let mut tight_state = fleet(
+        vec![tight_maxis],
+        vec![p, other],
+        vec![
+            older_interactive.clone(),
+            newer_normal_large.clone(),
+            fresh_interactive.clone(),
+        ],
+    );
+    tight_state.held = state.held;
+    tight_state.config = state.config;
+    let tight_plan = schedule(&tight_state);
+    assert!(tight_plan.offers.is_empty());
+    assert!(
+        reason_for(&tight_plan, &older_interactive)
+            .message
+            .contains("takes no other work"),
+        "{}",
+        reason_for(&tight_plan, &older_interactive).message
+    );
+    assert!(
+        !reason_for(&tight_plan, &newer_normal_large)
+            .message
+            .contains("takes no other work"),
+        "superseded lower-band hold should not keep a stale claim: {}",
+        reason_for(&tight_plan, &newer_normal_large).message
+    );
+}

@@ -1617,3 +1617,55 @@ fn adopt_scope_restores_subtree_control_after_service_restart() {
     expect_empty(&adopted_again);
     destroy(adopted_again).unwrap();
 }
+
+/// Protecting `<base>/supervisor` from `systemd-oomd` and raising child
+/// `oom_score_adj` ensures build attempts are killed before the worker daemon.
+#[test]
+fn supervisor_is_protected_from_oomd_and_attempts_have_elevated_oom_score_adj() {
+    let _serial = serial();
+    let Some(adapter) = adapter() else { return };
+    let _ = adapter.enforcement();
+
+    let supervisor = adapter.base().join("supervisor");
+    if supervisor.exists() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let path = CString::new(supervisor.as_os_str().as_bytes()).unwrap();
+        let has_xattr = [c"user.oomd_omit", c"user.oomd_avoid"].iter().any(|name| {
+            let mut val = [0u8; 8];
+            // SAFETY: `path` and `name` are valid NUL-terminated C strings and
+            // `val` is writable for `val.len()` bytes.
+            let n = unsafe {
+                libc::getxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    val.as_mut_ptr().cast(),
+                    val.len(),
+                )
+            };
+            n == 1 && val[0] == b'1'
+        });
+        assert!(
+            has_xattr,
+            "expected user.oomd_omit=1 or user.oomd_avoid=1 on {}",
+            supervisor.display()
+        );
+    }
+
+    let (mut scope, _janitor) = new_scope(&adapter, "oom-adj", &Limits::default());
+    let mut spawned = scope.spawn(&sh("cat /proc/self/oom_score_adj")).unwrap();
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut spawned.stdout, &mut out).unwrap();
+    let exit = wait_exit(&mut spawned, Duration::from_secs(5));
+    assert_eq!(exit.code, Some(0));
+    let adj: i32 = out
+        .trim()
+        .parse()
+        .expect("child /proc/self/oom_score_adj should be an integer");
+    assert!(
+        adj >= 500,
+        "expected attempt oom_score_adj >= 500, got {adj}"
+    );
+    expect_empty(&scope);
+    destroy(scope).unwrap();
+}

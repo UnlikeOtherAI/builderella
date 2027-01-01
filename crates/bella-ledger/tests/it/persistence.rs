@@ -681,6 +681,62 @@ fn set_wal_autocheckpoint_configures_writer_without_breaking_passive_checkpoints
 }
 
 #[test]
+fn checkpoint_truncate_bounded_truncates_wal_and_handles_active_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let wal_path = dir.path().join("ledger.sqlite-wal");
+    let clock = ManualClock::at(START);
+    let f = with_principals(open(&path, &clock), clock.clone());
+    f.ledger.set_wal_autocheckpoint(0).unwrap();
+
+    // Generate WAL traffic with auto-checkpointing disabled.
+    for i in 0..20 {
+        let _ = f.submit(&format!("proj-{i}"));
+    }
+    assert!(
+        std::fs::metadata(&wal_path).map_or(0, |m| m.len()) > 0,
+        "WAL should be non-empty before bounded truncate"
+    );
+
+    // Hold a read snapshot open on a separate connection so TRUNCATE must time out cleanly.
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM jobs;")
+        .unwrap();
+    let (busy, wal_pages, _ckpt) = f
+        .ledger
+        .checkpoint_truncate_bounded(std::time::Duration::from_millis(50))
+        .unwrap();
+    assert!(
+        busy,
+        "active reader should make bounded truncate report busy"
+    );
+    assert!(wal_pages > 0);
+    reader.execute_batch("ROLLBACK;").unwrap();
+    drop(reader);
+
+    // Once the reader ends, bounded truncate resets and truncates the WAL to 0 bytes.
+    let (busy, wal_pages, ckpt) = f
+        .ledger
+        .checkpoint_truncate_bounded(std::time::Duration::from_millis(200))
+        .unwrap();
+    assert!(!busy);
+    assert_eq!(wal_pages, 0);
+    assert_eq!(ckpt, 0);
+    assert_eq!(std::fs::metadata(&wal_path).map_or(0, |m| m.len()), 0);
+
+    // Writer's normal 10 s busy_timeout is restored after the bounded truncate.
+    let timeout_ms: i64 = f
+        .ledger
+        .with_transaction(|tx| {
+            let ms: i64 = tx.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+            Ok::<_, LedgerError>(ms)
+        })
+        .unwrap();
+    assert_eq!(timeout_ms, 10_000);
+}
+
+#[test]
 fn logs_pruned_tracks_empty_releases_and_expired_log_pruning() {
     use bella_core::protocol::{LogChunk, LogStream};
 

@@ -94,6 +94,10 @@ const CPU_PERIOD_USEC: u64 = 100_000;
 const CPU_MIN_QUOTA_USEC: u64 = 1_000;
 const CPU_WEIGHT_DEFAULT: &str = "100";
 const CPU_WEIGHT_LOW: &str = "10";
+/// Minimum `oom_score_adj` applied to spawned attempt processes so the Linux
+/// kernel OOM killer terminates build attempts before the worker daemon or
+/// peer user services (which inherit Ubuntu's default `oom_score_adj = 200`).
+const ATTEMPT_MIN_OOM_SCORE_ADJ: i32 = 500;
 const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 const MAX_NAME_LEN: usize = 128;
@@ -857,6 +861,7 @@ impl CgroupScope {
                 }
                 result => result?,
             }
+            raise_oom_score_adj(ATTEMPT_MIN_OOM_SCORE_ADJ);
             // SAFETY: setsid takes no arguments and is async-signal-safe.
             if unsafe { libc::setsid() } < 0 {
                 return Err(io::Error::last_os_error());
@@ -864,9 +869,9 @@ impl CgroupScope {
             Ok(())
         };
         // SAFETY: the hook runs in the forked child before exec. It only
-        // calls open, write, close and setsid, all async-signal-safe, on a
-        // path that was allocated before the fork; it neither allocates nor
-        // takes a lock.
+        // calls open, read, write, close and setsid, all async-signal-safe, on
+        // stack buffers and paths allocated before the fork; it neither
+        // allocates nor takes a lock.
         unsafe {
             command.pre_exec(enter);
         }
@@ -1150,6 +1155,135 @@ fn join_cgroup(procs: &CStr) -> io::Result<()> {
     result
 }
 
+/// Raise `/proc/self/oom_score_adj` to at least `min_adj` without ever
+/// lowering an existing higher score. Async-signal-safe and best-effort:
+/// errors are ignored so restricted containers still spawn normally.
+fn raise_oom_score_adj(min_adj: i32) {
+    const PATH: &CStr = c"/proc/self/oom_score_adj";
+    // SAFETY: `PATH` is a static NUL-terminated C string.
+    let read_fd = unsafe { libc::open(PATH.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if read_fd < 0 {
+        return;
+    }
+    let mut buf = [0u8; 32];
+    // SAFETY: `read_fd` is valid and `buf` is writable for `buf.len()` bytes.
+    let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+    // SAFETY: `read_fd` was opened above and is not used afterwards.
+    unsafe { libc::close(read_fd) };
+    if n <= 0 {
+        return;
+    }
+    let Some(current) = parse_signed_ascii(&buf[..n as usize]) else {
+        return;
+    };
+    if current >= min_adj {
+        return;
+    }
+    let mut out = [0u8; 16];
+    let text = format_i32_ascii(min_adj, &mut out);
+    // SAFETY: `PATH` is a static NUL-terminated C string.
+    let write_fd = unsafe { libc::open(PATH.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if write_fd < 0 {
+        return;
+    }
+    // SAFETY: `write_fd` is open for writing and `text` is a valid slice.
+    let _ = unsafe { libc::write(write_fd, text.as_ptr().cast(), text.len()) };
+    // SAFETY: `write_fd` was opened above and is not used afterwards.
+    unsafe { libc::close(write_fd) };
+}
+
+/// Parse an ASCII signed decimal integer (ignoring surrounding whitespace)
+/// without allocating.
+fn parse_signed_ascii(bytes: &[u8]) -> Option<i32> {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let negative = if bytes[i] == b'-' {
+        i += 1;
+        true
+    } else if bytes[i] == b'+' {
+        i += 1;
+        false
+    } else {
+        false
+    };
+    let start = i;
+    let mut acc: i32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let digit = i32::from(bytes[i] - b'0');
+        acc = acc.checked_mul(10)?.checked_add(digit)?;
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    if negative {
+        acc.checked_neg()
+    } else {
+        Some(acc)
+    }
+}
+
+/// Format an `i32` into a caller-provided stack buffer without allocating.
+fn format_i32_ascii(value: i32, buf: &mut [u8; 16]) -> &[u8] {
+    let mut pos = buf.len();
+    let mut rem = value.unsigned_abs();
+    if rem == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while rem > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (rem % 10) as u8;
+            rem /= 10;
+        }
+    }
+    if value < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
+/// Mark `<base>/supervisor` with `user.oomd_omit=1` (falling back to
+/// `user.oomd_avoid=1`) so `systemd-oomd` terminates sibling `bella-*` build
+/// scopes instead of SIGKILLing the worker supervisor daemon under user-slice
+/// memory pressure. Best-effort: kernels or filesystems without cgroup xattr
+/// support simply ignore it.
+fn protect_supervisor_from_oomd(supervisor: &Path) {
+    let Ok(path) = cstring(supervisor) else {
+        return;
+    };
+    let val = b"1";
+    // SAFETY: `path` and the xattr name are NUL-terminated C strings and `val`
+    // is readable for `val.len()` bytes.
+    let rc = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"user.oomd_omit".as_ptr(),
+            val.as_ptr().cast(),
+            val.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        // SAFETY: same preconditions as above with fallback xattr name.
+        let _ = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                c"user.oomd_avoid".as_ptr(),
+                val.as_ptr().cast(),
+                val.len(),
+                0,
+            )
+        };
+    }
+}
+
 /// Make the base cgroup able to hold limited children and record which
 /// controllers ended up enabled for them. Never fails: what could not be
 /// done is reported in the notes and by the missing controllers.
@@ -1161,6 +1295,7 @@ fn prepare(base: &Path) -> Prepared {
             base.display()
         ));
     }
+    protect_supervisor_from_oomd(&base.join(SUPERVISOR));
     let control = base.join("cgroup.subtree_control");
     let available = read_words(&base.join("cgroup.controllers"));
     for controller in ["cpu", "memory", "pids"] {
@@ -1207,7 +1342,7 @@ fn vacate(base: &Path) -> io::Result<()> {
             return Ok(());
         }
         match fs::create_dir(&leaf) {
-            Ok(()) => {}
+            Ok(()) => protect_supervisor_from_oomd(&leaf),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
@@ -1583,6 +1718,20 @@ mod tests {
         assert_eq!(memory_high(100 << 20), 95 << 20);
         assert_eq!(memory_high(0), 0);
         assert!(memory_high(u64::MAX) < u64::MAX);
+    }
+
+    #[test]
+    fn oom_score_adj_ascii_roundtrip_without_allocation() {
+        assert_eq!(parse_signed_ascii(b"200\n"), Some(200));
+        assert_eq!(parse_signed_ascii(b"-1000\n"), Some(-1000));
+        assert_eq!(parse_signed_ascii(b" 0 "), Some(0));
+        assert_eq!(parse_signed_ascii(b""), None);
+        assert_eq!(parse_signed_ascii(b"abc"), None);
+
+        let mut buf = [0u8; 16];
+        assert_eq!(format_i32_ascii(500, &mut buf), b"500");
+        assert_eq!(format_i32_ascii(0, &mut buf), b"0");
+        assert_eq!(format_i32_ascii(-200, &mut buf), b"-200");
     }
 
     #[test]

@@ -308,10 +308,14 @@ const HOLD_SHARE: usize = 3;
 struct Hold {
     job: JobId,
     waited_ms: u64,
+    band: usize,
     urgent: bool,
     /// Whether the holding job matches this machine's `prefer_workloads`.
     /// Preferred workloads override a non-preferred overflow job's hold.
     preferred: bool,
+    /// The holding job's base queue reason before the "takes no other work"
+    /// note was appended, so superseding the hold does not leave stale claims.
+    base_reason: Arc<QueueReason>,
 }
 
 /// Per-shape precomputed eligibility and cached immutable standing blockers.
@@ -982,9 +986,19 @@ impl<'a> Pass<'a> {
     }
 
     /// What keeps a job off a machine. Urgent work passes a non-urgent hold,
-    /// and a job preferred on this machine overrides a non-preferred overflow
-    /// job's hold.
-    fn hold_against(&self, mi: usize, job: &QueuedJob, urgent: bool) -> Option<&Hold> {
+    /// a job preferred on this machine overrides a non-preferred overflow job's
+    /// hold, and a starving job in a strictly higher priority band that has
+    /// waited strictly longer than the holder is never blocked by a newer,
+    /// lower-priority hold (`ReservedForOlderJob`).
+    fn hold_against(
+        &self,
+        mi: usize,
+        job: &QueuedJob,
+        band: usize,
+        waited_ms: u64,
+        starving: bool,
+    ) -> Option<&Hold> {
+        let urgent = band == URGENT;
         let preferred = self.fleet.machines[mi].policy.prefers_workload(&job.spec);
         self.holds.get(&mi).filter(|hold| {
             if urgent && !hold.urgent {
@@ -993,8 +1007,75 @@ impl<'a> Pass<'a> {
             if preferred && !hold.preferred {
                 return false;
             }
+            if starving
+                && !hold.urgent
+                && !(hold.preferred && !preferred)
+                && band > hold.band
+                && waited_ms > hold.waited_ms
+            {
+                return false;
+            }
             true
         })
+    }
+
+    /// Install a hold on machine `mi` (or its shared host group), restoring
+    /// any superseded holder's explanation if it no longer holds any machine.
+    fn place_hold(
+        &mut self,
+        mi: usize,
+        job: &QueuedJob,
+        band: usize,
+        waited_ms: u64,
+        base_reason: Arc<QueueReason>,
+    ) {
+        let urgent = band == URGENT;
+        let host_group = &self.fleet.machine_idx[mi].host_group;
+        let mut replaced: Vec<(JobId, Arc<QueueReason>)> = Vec::new();
+        if host_group.is_empty() {
+            let preferred = self.fleet.machines[mi].policy.prefers_workload(&job.spec);
+            if let Some(prev) = self.holds.insert(
+                mi,
+                Hold {
+                    job: job.id.clone(),
+                    waited_ms,
+                    band,
+                    urgent,
+                    preferred,
+                    base_reason,
+                },
+            ) && prev.job != job.id
+            {
+                replaced.push((prev.job, prev.base_reason));
+            }
+            self.bump_machine_version(mi);
+        } else {
+            for &index in host_group {
+                let preferred = self.fleet.machines[index]
+                    .policy
+                    .prefers_workload(&job.spec);
+                if let Some(prev) = self.holds.insert(
+                    index,
+                    Hold {
+                        job: job.id.clone(),
+                        waited_ms,
+                        band,
+                        urgent,
+                        preferred,
+                        base_reason: Arc::clone(&base_reason),
+                    },
+                ) && prev.job != job.id
+                {
+                    replaced.push((prev.job, prev.base_reason));
+                }
+                self.bump_machine_version(index);
+            }
+        }
+        for (prev_job, prev_base) in replaced {
+            if !self.holds.values().any(|h| h.job == prev_job) {
+                self.out.reasons.insert(prev_job, prev_base);
+            }
+        }
     }
 
     /// Returns `true` if the job was offered (mutating project/session/band loads).
@@ -1008,6 +1089,7 @@ impl<'a> Pass<'a> {
         let fleet = self.fleet;
         let machine_count = fleet.machines.len();
         let urgent = band == URGENT;
+        let waited_ms = self.waited_ms(idx);
         let shape_id = self.job_shapes[idx];
 
         let cacheable_shape = (!starving
@@ -1034,7 +1116,9 @@ impl<'a> Pass<'a> {
             self.open_scratch.clear();
             let mut any_open_measured = false;
             for &mi in &self.shapes[shape_id].standing_ok {
-                if self.hold_against(mi, job, urgent).is_none()
+                if self
+                    .hold_against(mi, job, band, waited_ms, starving)
+                    .is_none()
                     && fleet.can_accept_now_dynamic(job, mi, &self.loads[mi])
                 {
                     if self.is_withheld_for_preferred(job, mi) {
@@ -1074,7 +1158,10 @@ impl<'a> Pass<'a> {
             }
         } else {
             for &mi in &self.shapes[shape_id].standing_ok {
-                if self.hold_against(mi, job, urgent).is_some() {
+                if self
+                    .hold_against(mi, job, band, waited_ms, starving)
+                    .is_some()
+                {
                     continue;
                 }
                 if fleet.can_accept_now_dynamic(job, mi, &self.loads[mi]) {
@@ -1150,7 +1237,10 @@ impl<'a> Pass<'a> {
             {
                 if self.will_have_room(job, mi) {
                     possible.insert(machine.host());
-                    if self.hold_against(mi, job, urgent).is_some() {
+                    if self
+                        .hold_against(mi, job, band, waited_ms, starving)
+                        .is_some()
+                    {
                         kept_free.insert(machine.host());
                     } else if self.is_withheld_for_preferred(job, mi) {
                         saw_holdable_withheld = true;
@@ -1159,7 +1249,7 @@ impl<'a> Pass<'a> {
                     }
                 }
                 blockers.push(found);
-            } else if let Some(hold) = self.hold_against(mi, job, urgent) {
+            } else if let Some(hold) = self.hold_against(mi, job, band, waited_ms, starving) {
                 possible.insert(machine.host());
                 kept_free.insert(machine.host());
                 blockers.push(held_back_blocker_labeled(
@@ -1193,40 +1283,13 @@ impl<'a> Pass<'a> {
             && (self.longest_waiting == Some(idx)
                 || kept_free.len() < (possible.len() / HOLD_SHARE).max(1));
         if may_hold && let Some(mi) = self.machine_to_hold(job, &holdable) {
-            let waited_ms = self.waited_ms(idx);
+            let base_reason = Arc::new(reason.clone());
             reason.message.push_str(&format!(
                 "; this job has waited {}, so {} takes no other work until it fits",
                 units::duration_ms(waited_ms),
                 fleet.machine_idx[mi].label
             ));
-            let host_group = &fleet.machine_idx[mi].host_group;
-            if host_group.is_empty() {
-                let preferred = fleet.machines[mi].policy.prefers_workload(&job.spec);
-                self.holds.insert(
-                    mi,
-                    Hold {
-                        job: job.id.clone(),
-                        waited_ms,
-                        urgent,
-                        preferred,
-                    },
-                );
-                self.bump_machine_version(mi);
-            } else {
-                for &index in host_group {
-                    let preferred = fleet.machines[index].policy.prefers_workload(&job.spec);
-                    self.holds.insert(
-                        index,
-                        Hold {
-                            job: job.id.clone(),
-                            waited_ms,
-                            urgent,
-                            preferred,
-                        },
-                    );
-                    self.bump_machine_version(index);
-                }
-            }
+            self.place_hold(mi, job, band, waited_ms, base_reason);
             self.out.reasons.insert(job.id.clone(), Arc::new(reason));
         } else {
             let shared = Arc::new(reason);

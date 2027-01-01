@@ -169,6 +169,11 @@ fn a21_mcp_plans_submits_waits_reads_logs_and_downloads_over_stdio() {
     }
     assert_eq!(waited["timed_out"], false, "{waited}");
     assert_eq!(waited["outcome"]["type"], "succeeded", "{waited}");
+    // `wait_job` returns as soon as the outcome is known (before cleanup
+    // finishes), while result-cache reuse requires `phase == finished` and
+    // `cleanup == released`.
+    let finished = fleet.wait_for_phase(&id, &["finished"]);
+    assert_eq!(finished["cleanup"], "released", "{finished}");
 
     std::fs::write(repo.join("other-component.txt"), "changed").unwrap();
     let reused = session.call(

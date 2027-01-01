@@ -91,7 +91,9 @@
 //! among those whose current capacity could hold it, the one where the
 //! smallest part of its request is still missing. For the rest of the call
 //! no other job is placed there (`ReservedForOlderJob`), except urgent
-//! ones if the claiming job is not urgent. The claim is recomputed from
+//! ones if the claiming job is not urgent, workloads preferred on that
+//! machine over an overflow hold, or a starving job in a strictly higher
+//! priority band that has already waited longer than the claiming job. The claim is recomputed from
 //! scratch each call, and since nothing new lands on the claimed machine,
 //! its reservations only drain until the job fits. Each
 //! machine is claimed by at most one job, and a machine whose protection
