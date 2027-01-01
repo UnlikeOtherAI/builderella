@@ -200,7 +200,13 @@ pub(crate) fn release(
         c.conn,
         "UPDATE attempts SET held = 0, released_at = ?1, release_reason = ?2, release_proof = ?3,
                 phase = 'finished', cleanup = 'released', uncertain = 0, outcome = ?4,
-                rejection_detail = COALESCE(?5, rejection_detail)
+                rejection_detail = COALESCE(?5, rejection_detail),
+                logs_compacted = CASE
+                    WHEN log_bytes = 0 AND NOT EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = ?6)
+                    THEN 1 ELSE logs_compacted END,
+                logs_pruned = CASE
+                    WHEN log_bytes = 0 AND NOT EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = ?6)
+                    THEN 1 ELSE 0 END
          WHERE id = ?6 AND held = 1",
         params![
             ms(c.now),

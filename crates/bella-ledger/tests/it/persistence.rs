@@ -552,7 +552,7 @@ fn migration_0014_drops_redundant_log_chunks_index_and_queries_stay_indexed() {
 }
 
 #[test]
-fn migration_0019_indexes_unread_threaded_jobs_without_table_scan() {
+fn migration_0020_indexes_maintenance_threads_and_invalidation_without_table_scans() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.sqlite");
     let clock = ManualClock::at(START);
@@ -560,41 +560,177 @@ fn migration_0019_indexes_unread_threaded_jobs_without_table_scan() {
     drop(ledger);
 
     let conn = rusqlite::Connection::open(&path).unwrap();
-    let stale_index_exists: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'jobs_unread_results'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        stale_index_exists, 0,
-        "unused jobs_unread_results index should be dropped"
-    );
+    for dropped in ["jobs_unread_results", "jobs_unread_threaded"] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [dropped],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "superseded index `{dropped}` should be dropped");
+    }
 
-    let sql = "SELECT id, result_seen_at IS NULL AS unread, seq FROM jobs
-               WHERE phase != 'finished' AND has_thread = 1
-               UNION ALL
-               SELECT id, 1, seq FROM jobs
-               WHERE phase = 'finished' AND has_thread = 1 AND result_seen_at IS NULL
-                 AND updated_at >= 100 AND updated_at <= 200 AND outcome NOT IN ('\"succeeded\"', '\"cancelled\"')
-                 AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.dedupe_key = 'failed:' || jobs.id
-                                 AND n.state IN ('sent', 'dropped'))
-               ORDER BY seq";
-    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-    let steps: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(3))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    let plan = steps.join(" | ");
+    let explain = |sql: &str| -> (String, Vec<String>) {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        (steps.join(" | "), steps)
+    };
+
+    // 1. threads::load uses active + unread-failed partial indexes and session index for supersession.
+    let (plan, steps) = explain(
+        "SELECT id, result_seen_at IS NULL AS unread, seq FROM jobs
+         WHERE phase != 'finished' AND has_thread = 1
+         UNION ALL
+         SELECT id, 1, seq FROM jobs
+         WHERE phase = 'finished' AND has_thread = 1 AND result_seen_at IS NULL
+           AND outcome_type IS NOT NULL
+           AND outcome_type != 'succeeded'
+           AND outcome_type != 'cancelled'
+           AND updated_at >= 100 AND updated_at <= 200
+           AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.dedupe_key = 'failed:' || jobs.id
+                           AND n.state IN ('sent', 'dropped'))
+           AND NOT EXISTS (
+               SELECT 1 FROM jobs n
+               WHERE n.session_id = jobs.session_id AND n.seq > jobs.seq
+                 AND n.project_id = jobs.project_id AND n.work_key = jobs.work_key
+                 AND (jobs.outcome_type = 'rejected'
+                      OR n.placement_compat_digest IS jobs.placement_compat_digest)
+           )
+         ORDER BY seq",
+    );
     assert!(
         plan.contains("USING INDEX jobs_active_threaded")
-            && plan.contains("USING INDEX jobs_unread_threaded")
+            && plan.contains("USING INDEX jobs_unread_failed_threaded")
+            && plan.contains("USING INDEX jobs_by_session")
             && !plan.contains("jobs_by_phase")
             && !steps.iter().any(|step| step == "SCAN jobs"),
         "expected threads::load to use partial indexes without scanning jobs, got: {plan}"
     );
+
+    // 2. maintenance event pruning uses events_by_at covering index instead of scanning events.
+    let (plan, _) = explain(
+        "SELECT seq FROM events
+         WHERE at < 100 AND seq < COALESCE((SELECT MAX(seq) FROM events), 0)
+         LIMIT 10000",
+    );
+    assert!(
+        plan.contains("USING COVERING INDEX events_by_at") && !plan.contains("SCAN events"),
+        "expected maintenance events query to use events_by_at, got: {plan}"
+    );
+
+    // 3. maintenance old_attempts pruning seeks attempts_unpruned_logs instead of scanning attempts or jobs.
+    let (plan, _) = explain(
+        "SELECT a.id, a.job_id FROM attempts a
+         CROSS JOIN jobs j ON j.id = a.job_id
+         WHERE a.held = 0
+           AND a.logs_pruned = 0
+           AND a.released_at < 100
+           AND j.phase = 'finished'
+           AND j.updated_at < 100
+         LIMIT 50",
+    );
+    assert!(
+        plan.contains("attempts_unpruned_logs")
+            && !plan.contains("SCAN a")
+            && !plan.contains("jobs_by_phase"),
+        "expected maintenance attempts query to use attempts_unpruned_logs, got: {plan}"
+    );
+
+    // 4. submit cache invalidation uses jobs_component_invalidation partial index.
+    let (plan, _) = explain(
+        "SELECT 1 FROM jobs later
+         WHERE later.project_id = 'p' AND later.principal_id = 'u'
+           AND later.snapshot_id = 's' AND later.recipe = 'r'
+           AND later.phase = 'finished' AND later.finished_seq > 10
+           AND later.outcome_type IS NOT NULL AND later.outcome_type != 'succeeded'",
+    );
+    assert!(
+        plan.contains("USING INDEX jobs_component_invalidation"),
+        "expected cache invalidation query to use jobs_component_invalidation, got: {plan}"
+    );
+}
+
+#[test]
+fn set_wal_autocheckpoint_configures_writer_without_breaking_passive_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = ManualClock::at(START);
+    let ledger = open(&path, &clock);
+
+    let read_autocheckpoint = || -> i64 {
+        ledger
+            .with_transaction(|tx| {
+                let pages: i64 = tx.pragma_query_value(None, "wal_autocheckpoint", |r| r.get(0))?;
+                Ok::<_, LedgerError>(pages)
+            })
+            .unwrap()
+    };
+    assert_eq!(read_autocheckpoint(), 4096);
+
+    ledger.set_wal_autocheckpoint(0).unwrap();
+    assert_eq!(read_autocheckpoint(), 0);
+
+    // Passive checkpoint on the dedicated checkpointer connection still works.
+    let (wal_pages, ckpt_pages) = ledger.checkpoint_passive().unwrap();
+    assert!(wal_pages >= ckpt_pages);
+}
+
+#[test]
+fn logs_pruned_tracks_empty_releases_and_expired_log_pruning() {
+    use bella_core::protocol::{LogChunk, LogStream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let clock = ManualClock::at(START);
+    let f = with_principals(open(&path, &clock), clock.clone());
+    let machine = f.machine("builder");
+
+    let logs_pruned = |attempt_id: &str| -> i64 {
+        f.ledger
+            .with_read(|conn| -> bella_ledger::Result<i64> {
+                Ok(conn.query_row(
+                    "SELECT logs_pruned FROM attempts WHERE id = ?1",
+                    [attempt_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+
+    // An attempt released without producing any logs is marked logs_pruned = 1 immediately.
+    let silent_job = f.submit("app");
+    let silent_attempt = f.start(&silent_job, &machine);
+    f.finish(&silent_attempt, Outcome::Succeeded);
+    assert_eq!(logs_pruned(silent_attempt.attempt_id.as_str()), 1);
+
+    // An attempt with logs stays logs_pruned = 0 until retention expires and maintenance prunes it.
+    let noisy_job = f.submit("app");
+    let noisy_attempt = f.start(&noisy_job, &machine);
+    f.ledger
+        .append_log(&LogChunk {
+            attempt: noisy_attempt.clone(),
+            step: "build".into(),
+            stream: LogStream::Stdout,
+            offset: 0,
+            data_b64: crate::common::base64(b"hello log line\n"),
+            truncated: false,
+        })
+        .unwrap();
+    f.finish(&noisy_attempt, Outcome::Succeeded);
+    assert_eq!(logs_pruned(noisy_attempt.attempt_id.as_str()), 0);
+
+    clock.advance(std::time::Duration::from_secs(8 * 24 * 3600));
+    let report = f
+        .ledger
+        .maintenance(bella_ledger::RetentionPolicy::default())
+        .unwrap();
+    assert_eq!(report.log_chunks_pruned, 1);
+    assert_eq!(logs_pruned(noisy_attempt.attempt_id.as_str()), 1);
 }
 
 #[test]
@@ -886,9 +1022,13 @@ fn upgrade_recovers_coverage_for_deduplicated_specs_without_changing_opt_outs() 
     drop(f);
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP INDEX IF EXISTS jobs_unread_threaded;
+        "DROP INDEX IF EXISTS events_by_at;
+        DROP INDEX IF EXISTS attempts_unpruned_logs;
+        DROP INDEX IF EXISTS jobs_unread_failed_threaded;
+        DROP INDEX IF EXISTS jobs_unread_threaded;
         DROP INDEX jobs_finished_work;
         DROP INDEX jobs_missing_observation_policy;
+        ALTER TABLE attempts DROP COLUMN logs_pruned;
         ALTER TABLE jobs DROP COLUMN delegates_to_daemon;
         ALTER TABLE jobs DROP COLUMN is_environment;
         UPDATE jobs SET auto_size=1;

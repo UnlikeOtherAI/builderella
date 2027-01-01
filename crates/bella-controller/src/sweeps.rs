@@ -38,16 +38,49 @@ pub(crate) async fn run(app: App) {
 /// dedicated checkpointer connection (off the SQLite writer mutex) so normal
 /// heartbeats and attempt events never stall behind a synchronous auto-checkpoint.
 async fn run_checkpoints(app: &App) {
-    const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+    const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
+    const WARN_WAL_PAGES: u64 = 4096;
+    const WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+    // Hand checkpointing over to this background task so commits on the writer
+    // connection never trigger a multi-second synchronous WAL flush under the
+    // writer mutex.
+    if let Err(error) = app.db(|ledger| ledger.set_wal_autocheckpoint(0)).await {
+        warn!(%error, "could not disable synchronous writer WAL auto-checkpoint");
+    }
+
     let mut tick = interval(CHECKPOINT_INTERVAL);
     // Skip the immediate startup tick.
     tick.tick().await;
+    let mut last_blocked_warn: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
-            () = app.shutdown.cancelled() => return,
+            () = app.shutdown.cancelled() => {
+                let _ = app.db(|ledger| ledger.checkpoint_passive()).await;
+                return;
+            }
             _ = tick.tick() => {
-                if let Err(error) = app.db(|ledger| ledger.checkpoint_passive()).await {
-                    warn!(%error, "passive ledger WAL checkpoint failed");
+                match app.db(|ledger| ledger.checkpoint_passive()).await {
+                    Ok((wal_pages, checkpointed_pages)) => {
+                        if wal_pages >= WARN_WAL_PAGES && checkpointed_pages < wal_pages {
+                            let now = tokio::time::Instant::now();
+                            if last_blocked_warn
+                                .is_none_or(|at| now.saturating_duration_since(at) >= WARN_INTERVAL)
+                            {
+                                warn!(
+                                    wal_pages,
+                                    checkpointed_pages,
+                                    "passive ledger WAL checkpoint could not catch up to WAL head"
+                                );
+                                last_blocked_warn = Some(now);
+                            }
+                        } else {
+                            last_blocked_warn = None;
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, "passive ledger WAL checkpoint failed");
+                    }
                 }
             }
         }
@@ -199,9 +232,7 @@ async fn run_maintenance_catchup(app: &App) {
                 attempts_compacted += report.attempts_compacted;
                 log_chunks_compacted += report.log_chunks_compacted;
                 pages_reclaimed += report.pages_reclaimed;
-                if passes.is_multiple_of(4) {
-                    let _ = app.db(|ledger| ledger.checkpoint_passive()).await;
-                }
+                let _ = app.db(|ledger| ledger.checkpoint_passive()).await;
                 tokio::time::sleep(MAINTENANCE_YIELD).await;
             }
             Err(error) => {

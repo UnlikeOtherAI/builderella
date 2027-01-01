@@ -626,6 +626,18 @@ impl Ledger {
         })
     }
 
+    /// Configure SQLite's `PRAGMA wal_autocheckpoint` threshold on the writer
+    /// connection. Setting `0` disables synchronous checkpoints during commits
+    /// when a background task drives [`Ledger::checkpoint_passive`] on the
+    /// dedicated checkpointer connection.
+    pub fn set_wal_autocheckpoint(&self, pages: i64) -> Result<()> {
+        let state = self.lock_writer();
+        state
+            .conn
+            .pragma_update(None, "wal_autocheckpoint", pages.max(0))?;
+        Ok(())
+    }
+
     /// Run a non-blocking `PASSIVE` WAL checkpoint on the dedicated checkpointer
     /// connection without taking the SQLite writer mutex. Returns
     /// `(wal_pages, checkpointed_pages)`.
@@ -698,15 +710,19 @@ impl Ledger {
                     |r| db::text(r, 0),
                 )?;
 
-                // Cap at 50 attempts per pass so deleting millions of historical
-                // `log_chunks` stays well under the slow-lock threshold.
+                // Cap at 50 attempts per pass so deleting historical `log_chunks`
+                // stays well under the slow-lock threshold. `attempts_unpruned_logs`
+                // seeks directly to released attempts older than the retention cutoff
+                // (`released_at <= j.updated_at` for every released attempt).
                 let old_attempts = db::all_rows(
                     c.conn,
                     "SELECT a.id, a.job_id FROM attempts a
-                     JOIN jobs j ON j.id = a.job_id
-                     WHERE j.phase = 'finished' AND j.updated_at < ?1
-                       AND a.held = 0
-                       AND EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = a.id)
+                     CROSS JOIN jobs j ON j.id = a.job_id
+                     WHERE a.held = 0
+                       AND a.logs_pruned = 0
+                       AND a.released_at < ?1
+                       AND j.phase = 'finished'
+                       AND j.updated_at < ?1
                      LIMIT 50",
                     rusqlite::params![logs_before],
                     |r| Ok((db::text(r, 0)?, db::text(r, 1)?)),
@@ -813,9 +829,10 @@ impl Ledger {
                         "SELECT a.id, a.job_id FROM attempts a
                          JOIN jobs j ON j.id = a.job_id
                          WHERE a.id IN (SELECT value FROM json_each(?1))
-                           AND j.phase = 'finished' AND j.updated_at < ?2
                            AND a.held = 0
-                           AND EXISTS (SELECT 1 FROM log_streams ls WHERE ls.attempt_id = a.id)",
+                           AND a.logs_pruned = 0
+                           AND j.phase = 'finished'
+                           AND j.updated_at < ?2",
                         rusqlite::params![&cand_json, logs_before],
                         |r| Ok((db::text(r, 0)?, db::text(r, 1)?)),
                     )?;
@@ -843,9 +860,8 @@ impl Ledger {
                         )?;
                         db::exec(
                             c.conn,
-                            "UPDATE attempts SET logs_compacted = 1
-                             WHERE id IN (SELECT value FROM json_each(?1))
-                               AND logs_compacted = 0",
+                            "UPDATE attempts SET logs_compacted = 1, logs_pruned = 1
+                             WHERE id IN (SELECT value FROM json_each(?1))",
                             rusqlite::params![&attempts_json],
                         )?;
                         removed_attempts = attempt_ids;

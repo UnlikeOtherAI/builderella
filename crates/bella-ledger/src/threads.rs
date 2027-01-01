@@ -17,10 +17,13 @@ use crate::work::Work;
 use crate::{Ledger, Result, distribution, jobs};
 use bella_core::api::{Audience, FailureHistory, JobView, MessageRule, NoticeState, SessionInfo};
 use bella_core::ids::{Digest, JobId, SessionId};
-use bella_core::job::{JobPhase, Outcome, QueueReason, QueueReasonCode as Code, RetryClass};
+use bella_core::job::{
+    JobPhase, JobSpec, Outcome, QueueReason, QueueReasonCode as Code, RetryClass,
+};
 use bella_core::platform::PlacementChoice;
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -147,7 +150,10 @@ fn listed(jobs: &[&JobId]) -> String {
     }
 }
 
-fn load(c: &Ctx<'_>) -> Result<Vec<Own>> {
+fn load(
+    c: &Ctx<'_>,
+    spec_cache: &std::sync::Mutex<HashMap<Digest, Arc<JobSpec>>>,
+) -> Result<Vec<Own>> {
     let unread_since = clamp_int(c.now.0.saturating_sub(millis(DAY)));
     let read_by_now = clamp_int(c.now.0.saturating_sub(millis(READING)));
     let found: Vec<(JobId, bool)> = all_rows(
@@ -157,21 +163,30 @@ fn load(c: &Ctx<'_>) -> Result<Vec<Own>> {
          UNION ALL
          SELECT id, 1, seq FROM jobs
          WHERE phase = 'finished' AND has_thread = 1 AND result_seen_at IS NULL
-           AND updated_at >= ?1 AND updated_at <= ?2 AND outcome NOT IN (?3, ?4)
+           AND outcome_type IS NOT NULL
+           AND outcome_type != 'succeeded'
+           AND outcome_type != 'cancelled'
+           AND updated_at >= ?1 AND updated_at <= ?2
            AND NOT EXISTS (SELECT 1 FROM notices n WHERE n.dedupe_key = 'failed:' || jobs.id
                            AND n.state IN ('sent', 'dropped'))
+           AND NOT EXISTS (
+               SELECT 1 FROM jobs n
+               WHERE n.session_id = jobs.session_id AND n.seq > jobs.seq
+                 AND n.project_id = jobs.project_id AND n.work_key = jobs.work_key
+                 AND (jobs.outcome_type = 'rejected'
+                      OR n.placement_compat_digest IS jobs.placement_compat_digest)
+           )
          ORDER BY seq",
-        params![
-            unread_since,
-            read_by_now,
-            to_json(&Outcome::Succeeded)?,
-            to_json(&Outcome::Cancelled)?
-        ],
+        params![unread_since, read_by_now],
         |row| Ok((id(row, 0)?, flag(row, 1)?)),
     )?;
-    let mut own = Vec::new();
-    for (id, unread) in found {
-        let view = jobs::view(c, &id, true)?;
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<JobId> = found.iter().map(|(job_id, _)| job_id.clone()).collect();
+    let views = jobs::views_with_specs(c, &ids, spec_cache)?;
+    let mut own = Vec::with_capacity(views.len());
+    for (view, (_, unread)) in views.into_iter().zip(found) {
         let threaded = view
             .session
             .as_ref()
@@ -787,9 +802,13 @@ fn in_the_way(c: &Ctx<'_>, view: &JobView, on: &str) -> Option<(&'static str, St
     })
 }
 
-fn drafts(c: &Ctx<'_>, patience: Duration) -> Result<Vec<(SessionInfo, Vec<Draft>)>> {
+fn drafts(
+    c: &Ctx<'_>,
+    patience: Duration,
+    spec_cache: &std::sync::Mutex<HashMap<Digest, Arc<JobSpec>>>,
+) -> Result<Vec<(SessionInfo, Vec<Draft>)>> {
     let mut sessions: Vec<(SessionInfo, Vec<Own>)> = Vec::new();
-    for own in load(c)? {
+    for own in load(c, spec_cache)? {
         let Some(session) = own.view.session.clone() else {
             continue;
         };
@@ -964,7 +983,7 @@ impl Ledger {
                 .iter()
                 .map(|(k, j, t)| (k.as_str(), (j.as_str(), t.as_str())))
                 .collect();
-            let found = drafts(c, patience.max(MINUTE))?;
+            let found = drafts(c, patience.max(MINUTE), &self.spec_cache)?;
             if open_rows.is_empty() && found.iter().all(|(_, d)| d.is_empty()) {
                 return Ok((found, Vec::new(), false, Vec::new()));
             }

@@ -472,6 +472,136 @@ pub(crate) fn view(c: &Ctx<'_>, job: &JobId, with_spec: bool) -> Result<JobView>
     Ok(view)
 }
 
+/// Batch-load job views with their `JobSpec` (serving deduplicated specs from
+/// `spec_cache` to skip repeated zstd decompression and JSON parsing) and
+/// attach attempts/steps in a fixed number of queries. Preserves `ids` order.
+pub(crate) fn views_with_specs(
+    c: &Ctx<'_>,
+    ids: &[JobId],
+    spec_cache: &std::sync::Mutex<HashMap<Digest, Arc<JobSpec>>>,
+) -> Result<Vec<JobView>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    const CHUNK: usize = 500;
+    const MAX_SPEC_CACHE: usize = 512;
+
+    let mut fetched: HashMap<JobId, (JobView, Option<Digest>, Option<String>)> =
+        HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK) {
+        let chunk_strs: Vec<&str> = chunk.iter().map(JobId::as_str).collect();
+        let ids_json = to_json(&chunk_strs)?;
+        let mut stmt = c.conn.prepare_cached(&format!(
+            "SELECT {JOB_COLUMNS}, j.spec_digest, j.spec AS raw_spec {JOB_FROM}
+             WHERE j.id IN (SELECT value FROM json_each(?1))"
+        ))?;
+        let mut rows = stmt.query(params![ids_json])?;
+        while let Some(row) = rows.next()? {
+            let view = view_from(row, false)?;
+            let spec_digest = match row.get_ref("spec_digest")? {
+                rusqlite::types::ValueRef::Null => None,
+                rusqlite::types::ValueRef::Text(b) => {
+                    let s = std::str::from_utf8(b)
+                        .map_err(|e| LedgerError::Corrupt(format!("invalid spec_digest: {e}")))?;
+                    Some(Digest::parse(s).map_err(|e| LedgerError::Corrupt(e.to_string()))?)
+                }
+                _ => None,
+            };
+            let raw_spec = row
+                .get_ref("raw_spec")?
+                .as_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            fetched.insert(view.id.clone(), (view, spec_digest, raw_spec));
+        }
+    }
+
+    let mut views: Vec<JobView> = Vec::with_capacity(ids.len());
+    let mut digests: Vec<Option<Digest>> = Vec::with_capacity(ids.len());
+    let mut raws: Vec<Option<String>> = Vec::with_capacity(ids.len());
+    for job_id in ids {
+        let (view, spec_digest, raw_spec) = fetched
+            .remove(job_id)
+            .ok_or_else(|| LedgerError::NotFound(format!("job {job_id}")))?;
+        views.push(view);
+        digests.push(spec_digest);
+        raws.push(raw_spec);
+    }
+
+    let mut missing_digests: Vec<Digest> = Vec::new();
+    let mut missing_seen: std::collections::HashSet<Digest> = std::collections::HashSet::new();
+    {
+        let cache = spec_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (i, digest_opt) in digests.iter().enumerate() {
+            if let Some(d) = digest_opt {
+                if let Some(spec) = cache.get(d) {
+                    views[i].spec = Some((**spec).clone());
+                } else if missing_seen.insert(d.clone()) {
+                    missing_digests.push(d.clone());
+                }
+            }
+        }
+    }
+    if !missing_digests.is_empty() {
+        let mut loaded: HashMap<Digest, Arc<JobSpec>> =
+            HashMap::with_capacity(missing_digests.len());
+        for chunk in missing_digests.chunks(CHUNK) {
+            let ids_json = to_json(&chunk.iter().map(Digest::as_str).collect::<Vec<_>>())?;
+            let mut stmt = c.conn.prepare_cached(
+                "SELECT digest, spec FROM job_specs
+                 WHERE digest IN (SELECT value FROM json_each(?1))",
+            )?;
+            let mut rows = stmt.query(params![ids_json])?;
+            while let Some(row) = rows.next()? {
+                let d: Digest = crate::db::digest(row, 0)?;
+                let blob = row
+                    .get_ref(1)?
+                    .as_blob()
+                    .map_err(|e| LedgerError::Corrupt(format!("expected blob spec: {e}")))?;
+                let spec = decode_spec_blob(None, Some(blob))?;
+                loaded.insert(d, Arc::new(spec));
+            }
+        }
+        {
+            let mut cache = spec_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() + loaded.len() > MAX_SPEC_CACHE {
+                let target = MAX_SPEC_CACHE / 2;
+                while cache.len() > target {
+                    if let Some(k) = cache.keys().next().cloned() {
+                        cache.remove(&k);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for (d, spec) in &loaded {
+                cache.insert(d.clone(), Arc::clone(spec));
+            }
+        }
+        for (i, digest_opt) in digests.iter().enumerate() {
+            if views[i].spec.is_none()
+                && let Some(d) = digest_opt
+                && let Some(spec) = loaded.get(d)
+            {
+                views[i].spec = Some((**spec).clone());
+            }
+        }
+    }
+    for (i, raw_opt) in raws.iter().enumerate() {
+        if views[i].spec.is_none() {
+            views[i].spec = Some(decode_spec_blob(raw_opt.as_deref(), None)?);
+        }
+    }
+
+    attach_attempts_batch(c, &mut views)?;
+    Ok(views)
+}
+
 const QUEUED: &str = "j.phase = 'queued'";
 pub(crate) const ACTIVE_WORK: &str = "j.phase IN ('queued','offered','preparing','executing')";
 
@@ -769,7 +899,7 @@ fn submit(
                             AND COALESCE(later.spec_digest, later.spec)=COALESCE(j.spec_digest, j.spec)
                             AND later.origin_platform=j.origin_platform
                             AND later.phase='finished' AND later.finished_seq>j.finished_seq
-                            AND later.outcome!=?4)
+                            AND later.outcome_type IS NOT NULL AND later.outcome_type != 'succeeded')
                  FROM jobs j WHERE j.project_id=?1 AND j.principal_id=?2 AND j.result_cache_key=?3
                    AND j.phase='finished' ORDER BY j.finished_seq DESC LIMIT 1",
                 params![
