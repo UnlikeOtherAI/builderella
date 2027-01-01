@@ -52,7 +52,7 @@ description = "Lint the scheduler and both agent submission entry points"
 hosts = ["any"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 4
-memory = "3GiB"
+memory = "1536MiB"
 disk = "15GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
