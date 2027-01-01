@@ -52,7 +52,7 @@ description = "Lint the scheduler and both agent submission entry points"
 hosts = ["any"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 4
-memory = "3GiB"
+memory = "1536MiB"
 disk = "15GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -177,7 +177,7 @@ description = "Verify the full Rust workspace including distributed compilation 
 hosts = ["any"]
 requires = ["rust>=1.89", "cargo"]
 cpu = 4
-memory = "3GiB"
+memory = "5GiB"
 disk = "16GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
@@ -249,7 +249,7 @@ run = "PATH=\"$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" nice -n 
 description = "Compact worker & client bella binary for Apple-silicon macOS (no controller or advisor)"
 hosts = ["macos-aarch64"]
 cpu = 2
-memory = "2GiB"
+memory = "3GiB"
 disk = "10GiB"
 timeout = "60m"
 caches = [{ name = "cargo-target", path = "target", scope = "project" }]
