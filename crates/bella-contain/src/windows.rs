@@ -1001,15 +1001,30 @@ fn is_batch_file(path: &Path) -> bool {
 fn batch_error(program: &str, found: &Path) -> ContainError {
     ContainError::Other(format!(
         "`{program}` is a batch file ({}); batch files are not started directly. \
-         Run it through an explicit shell argv, for example \
+         In builderella.toml, use shell-string syntax (`run = \"{program} ...\"`) for cross-platform steps, \
+         or run it through an explicit shell argv, for example \
          [\"cmd.exe\", \"/d\", \"/c\", \"<command line>\"]",
         found.display()
     ))
 }
 
+fn is_pe_image(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
 /// The first existing image for `base`: the exact name when it has an
 /// extension, otherwise `.exe`, `.com`, then the bare name. A batch file with
 /// the same stem is remembered so the error can say why it was not used.
+///
+/// Package managers such as npm, pnpm, and Corepack install an extensionless
+/// POSIX shell shim (e.g. `pnpm`) alongside `pnpm.cmd`. When a sibling `.cmd`
+/// or `.bat` exists and the bare file is not a PE image (`MZ`), record the
+/// batch file instead of returning the non-executable shim (which would fail
+/// `CreateProcessW` with `os error 193`).
 fn first_image(base: &Path, batch: &mut Option<PathBuf>) -> Option<PathBuf> {
     if base.extension().is_some() {
         return base.is_file().then(|| base.to_path_buf());
@@ -1020,14 +1035,15 @@ fn first_image(base: &Path, batch: &mut Option<PathBuf>) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    if base.is_file() {
+    let sibling_batch = ["cmd", "bat"]
+        .iter()
+        .map(|extension| base.with_extension(extension))
+        .find(|candidate| candidate.is_file());
+    if base.is_file() && (sibling_batch.is_none() || is_pe_image(base)) {
         return Some(base.to_path_buf());
     }
     if batch.is_none() {
-        *batch = ["cmd", "bat"]
-            .iter()
-            .map(|extension| base.with_extension(extension))
-            .find(|candidate| candidate.is_file());
+        *batch = sibling_batch;
     }
     None
 }
@@ -2961,6 +2977,28 @@ mod tests {
         assert!(is_batch_file(Path::new(r"C:\x\build.cmd. .")));
         assert!(!is_batch_file(Path::new(r"C:\x\build.exe")));
         assert!(!is_batch_file(Path::new(r"C:\x\cmd")));
+    }
+
+    #[test]
+    fn posix_shim_alongside_cmd_reports_batch_file_instead_of_bare_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("pnpm");
+        let cmd = dir.path().join("pnpm.cmd");
+        std::fs::write(&shim, "#!/bin/sh\nexec node pnpm.cjs \"$@\"\n").unwrap();
+        std::fs::write(&cmd, "@echo off\r\n").unwrap();
+
+        let mut batch = None;
+        assert_eq!(first_image(&shim, &mut batch), None);
+        assert_eq!(batch.as_deref(), Some(cmd.as_path()));
+
+        // A bare PE image still wins even if a sibling .cmd exists.
+        let pe = dir.path().join("tool");
+        let pe_cmd = dir.path().join("tool.cmd");
+        std::fs::write(&pe, b"MZ\x90\x00").unwrap();
+        std::fs::write(&pe_cmd, "@echo off\r\n").unwrap();
+        let mut batch = None;
+        assert_eq!(first_image(&pe, &mut batch), Some(pe));
+        assert_eq!(batch, None);
     }
 
     #[test]
