@@ -706,49 +706,56 @@ impl Ledger {
         let logs_before = cutoff(retention.finished_logs);
         let failures_before = cutoff(retention.failures);
         let artifacts_before = cutoff(retention.artifacts);
+        let artifact_min_age_before = cutoff(retention.artifact_min_age);
         let compact_before = cutoff(LOG_COMPACTION_GRACE);
 
         // Pre-select candidate IDs on a pooled read-only connection so full
         // table/index scans (`events`, `attempts`) never hold the writer mutex.
-        let (has_expired_pairing, old_events, old_failures, old_attempts, old_artifact_jobs) = self
-            .read(|c| {
-                let has_pairing = db::opt_row(
-                    c.conn,
-                    "SELECT 1 FROM pairing_codes
+        let (
+            has_expired_pairing,
+            old_events,
+            old_failures,
+            old_attempts,
+            old_artifact_jobs,
+            budget_artifact_jobs,
+        ) = self.read(|c| {
+            let has_pairing = db::opt_row(
+                c.conn,
+                "SELECT 1 FROM pairing_codes
                      WHERE (consumed_at IS NOT NULL AND consumed_at < ?1)
                         OR expires_at < ?1
                      LIMIT 1",
-                    rusqlite::params![pairing_before],
-                    |_| Ok(()),
-                )?
-                .is_some();
+                rusqlite::params![pairing_before],
+                |_| Ok(()),
+            )?
+            .is_some();
 
-                let old_events = db::all_rows(
-                    c.conn,
-                    "SELECT seq FROM events
+            let old_events = db::all_rows(
+                c.conn,
+                "SELECT seq FROM events
                      WHERE at < ?1 AND seq < COALESCE((SELECT MAX(seq) FROM events), 0)
                      LIMIT 10000",
-                    rusqlite::params![events_before],
-                    |r| Ok(r.get::<_, i64>(0)?),
-                )?;
+                rusqlite::params![events_before],
+                |r| Ok(r.get::<_, i64>(0)?),
+            )?;
 
-                let old_failures = db::all_rows(
-                    c.conn,
-                    "SELECT f.job_id FROM job_failures f
+            let old_failures = db::all_rows(
+                c.conn,
+                "SELECT f.job_id FROM job_failures f
                      WHERE f.finished_at < ?1
                        AND NOT EXISTS (SELECT 1 FROM failure_notes n WHERE n.job_id = f.job_id)
                      LIMIT 500",
-                    rusqlite::params![failures_before],
-                    |r| db::text(r, 0),
-                )?;
+                rusqlite::params![failures_before],
+                |r| db::text(r, 0),
+            )?;
 
-                // Cap at 50 attempts per pass so deleting historical `log_chunks`
-                // stays well under the slow-lock threshold. `attempts_unpruned_logs`
-                // seeks directly to released attempts older than the retention cutoff
-                // (`released_at <= j.updated_at` for every released attempt).
-                let old_attempts = db::all_rows(
-                    c.conn,
-                    "SELECT a.id, a.job_id FROM attempts a
+            // Cap at 50 attempts per pass so deleting historical `log_chunks`
+            // stays well under the slow-lock threshold. `attempts_unpruned_logs`
+            // seeks directly to released attempts older than the retention cutoff
+            // (`released_at <= j.updated_at` for every released attempt).
+            let old_attempts = db::all_rows(
+                c.conn,
+                "SELECT a.id, a.job_id FROM attempts a
                      CROSS JOIN jobs j ON j.id = a.job_id
                      WHERE a.held = 0
                        AND a.logs_pruned = 0
@@ -756,13 +763,13 @@ impl Ledger {
                        AND j.phase = 'finished'
                        AND j.updated_at < ?1
                      LIMIT 50",
-                    rusqlite::params![logs_before],
-                    |r| Ok((db::text(r, 0)?, db::text(r, 1)?)),
-                )?;
+                rusqlite::params![logs_before],
+                |r| Ok((db::text(r, 0)?, db::text(r, 1)?)),
+            )?;
 
-                let old_artifact_jobs = db::all_rows(
-                    c.conn,
-                    "SELECT DISTINCT a.job_id FROM artifacts a
+            let old_artifact_rows = db::all_rows(
+                c.conn,
+                "SELECT a.job_id, COALESCE(SUM(a.size), 0) FROM artifacts a
                      JOIN jobs j ON j.id = a.job_id
                      WHERE a.created_at < ?1
                        AND j.phase = 'finished'
@@ -774,19 +781,79 @@ impl Ledger {
                            SELECT 1 FROM build_inputs bi
                            WHERE bi.producer = j.id AND bi.resolved = 0
                        )
+                     GROUP BY a.job_id
                      LIMIT 250",
-                    rusqlite::params![artifacts_before],
-                    |r| db::text(r, 0),
-                )?;
+                rusqlite::params![artifacts_before],
+                |r| Ok((db::text(r, 0)?, r.get::<_, i64>(1)?.max(0) as u64)),
+            )?;
+            let mut old_artifact_jobs = Vec::with_capacity(old_artifact_rows.len());
+            let mut old_artifact_bytes = 0u64;
+            for (job_id, bytes) in old_artifact_rows {
+                old_artifact_jobs.push(job_id);
+                old_artifact_bytes = old_artifact_bytes.saturating_add(bytes);
+            }
 
-                Ok((
-                    has_pairing,
-                    old_events,
-                    old_failures,
-                    old_attempts,
-                    old_artifact_jobs,
-                ))
-            })?;
+            let mut budget_artifact_jobs = Vec::new();
+            if let Some(max_bytes) = retention.max_artifact_bytes {
+                let total_bytes: u64 = c
+                    .conn
+                    .query_row(
+                        "SELECT COALESCE(SUM(size), 0) FROM (
+                                 SELECT digest, MAX(size) AS size FROM artifacts GROUP BY digest
+                             )",
+                        [],
+                        |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+                    )
+                    .map_err(LedgerError::Sqlite)?;
+                let mut excess = total_bytes
+                    .saturating_sub(max_bytes)
+                    .saturating_sub(old_artifact_bytes);
+                if excess > 0 {
+                    let old_set: std::collections::HashSet<&str> =
+                        old_artifact_jobs.iter().map(String::as_str).collect();
+                    let candidates = db::all_rows(
+                        c.conn,
+                        "SELECT a.job_id, COALESCE(SUM(a.size), 0)
+                             FROM artifacts a
+                             JOIN jobs j ON j.id = a.job_id
+                             WHERE j.phase = 'finished'
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM attempts att
+                                   WHERE att.job_id = j.id AND att.held = 1
+                               )
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM build_inputs bi
+                                   WHERE bi.producer = j.id AND bi.resolved = 0
+                               )
+                             GROUP BY a.job_id
+                             HAVING MAX(a.created_at) < ?1
+                             ORDER BY MIN(a.created_at) ASC, a.job_id ASC
+                             LIMIT 250",
+                        rusqlite::params![artifact_min_age_before],
+                        |r| Ok((db::text(r, 0)?, r.get::<_, i64>(1)?.max(0) as u64)),
+                    )?;
+                    for (job_id, bytes) in candidates {
+                        if old_set.contains(job_id.as_str()) {
+                            continue;
+                        }
+                        budget_artifact_jobs.push(job_id);
+                        if bytes >= excess {
+                            break;
+                        }
+                        excess -= bytes;
+                    }
+                }
+            }
+
+            Ok((
+                has_pairing,
+                old_events,
+                old_failures,
+                old_attempts,
+                old_artifact_jobs,
+                budget_artifact_jobs,
+            ))
+        })?;
 
         let log_dir = self.log_dir.clone();
         let mut removed_attempts: Vec<String> = Vec::new();
@@ -794,7 +861,8 @@ impl Ledger {
             || !old_events.is_empty()
             || !old_failures.is_empty()
             || !old_attempts.is_empty()
-            || !old_artifact_jobs.is_empty();
+            || !old_artifact_jobs.is_empty()
+            || !budget_artifact_jobs.is_empty();
 
         if has_deletes {
             self.write_relaxed(|c| {
@@ -900,32 +968,64 @@ impl Ledger {
                     }
                 }
 
-                // Prune expired artifacts of finished, released jobs that no
-                // unresolved distributed build consumer still depends on, and clear
-                // `result_cache_key` so cached result reuse never points at an
-                // expired artifact.
-                if !old_artifact_jobs.is_empty() {
-                    let cand_json = db::to_json(&old_artifact_jobs)?;
-                    let confirmed = db::all_rows(
-                        c.conn,
-                        "SELECT j.id FROM jobs j
-                         WHERE j.id IN (SELECT value FROM json_each(?1))
-                           AND j.phase = 'finished'
-                           AND EXISTS (
-                               SELECT 1 FROM artifacts a
-                               WHERE a.job_id = j.id AND a.created_at < ?2
-                           )
-                           AND NOT EXISTS (
-                               SELECT 1 FROM attempts att
-                               WHERE att.job_id = j.id AND att.held = 1
-                           )
-                           AND NOT EXISTS (
-                               SELECT 1 FROM build_inputs bi
-                               WHERE bi.producer = j.id AND bi.resolved = 0
-                           )",
-                        rusqlite::params![&cand_json, artifacts_before],
-                        |r| db::text(r, 0),
-                    )?;
+                // Prune expired or over-budget artifacts of finished, released jobs
+                // that no unresolved distributed build consumer still depends on,
+                // and clear `result_cache_key` so cached result reuse never points
+                // at a pruned artifact.
+                if !old_artifact_jobs.is_empty() || !budget_artifact_jobs.is_empty() {
+                    let mut confirmed = Vec::new();
+                    if !old_artifact_jobs.is_empty() {
+                        let cand_json = db::to_json(&old_artifact_jobs)?;
+                        confirmed.extend(db::all_rows(
+                            c.conn,
+                            "SELECT j.id FROM jobs j
+                             WHERE j.id IN (SELECT value FROM json_each(?1))
+                               AND j.phase = 'finished'
+                               AND EXISTS (
+                                   SELECT 1 FROM artifacts a
+                                   WHERE a.job_id = j.id AND a.created_at < ?2
+                               )
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM attempts att
+                                   WHERE att.job_id = j.id AND att.held = 1
+                               )
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM build_inputs bi
+                                   WHERE bi.producer = j.id AND bi.resolved = 0
+                               )",
+                            rusqlite::params![&cand_json, artifacts_before],
+                            |r| db::text(r, 0),
+                        )?);
+                    }
+                    if !budget_artifact_jobs.is_empty() {
+                        let cand_json = db::to_json(&budget_artifact_jobs)?;
+                        confirmed.extend(db::all_rows(
+                            c.conn,
+                            "SELECT j.id FROM jobs j
+                             WHERE j.id IN (SELECT value FROM json_each(?1))
+                               AND j.phase = 'finished'
+                               AND EXISTS (
+                                   SELECT 1 FROM artifacts a
+                                   WHERE a.job_id = j.id
+                               )
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM artifacts a
+                                   WHERE a.job_id = j.id AND a.created_at >= ?2
+                               )
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM attempts att
+                                   WHERE att.job_id = j.id AND att.held = 1
+                               )
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM build_inputs bi
+                                   WHERE bi.producer = j.id AND bi.resolved = 0
+                               )",
+                            rusqlite::params![&cand_json, artifact_min_age_before],
+                            |r| db::text(r, 0),
+                        )?);
+                    }
+                    confirmed.sort();
+                    confirmed.dedup();
                     if !confirmed.is_empty() {
                         let jobs_json = db::to_json(&confirmed)?;
                         db::exec(
@@ -1029,7 +1129,13 @@ impl Ledger {
 /// log chunks, avoiding disruption to active tailing cursors.
 const LOG_COMPACTION_GRACE: Duration = Duration::from_secs(15 * 60);
 
-/// Retention windows used by [`Ledger::maintenance`].
+/// Default byte ceiling across deduplicated retained artifact digests (`100 GiB`).
+pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+/// Default minimum age before finished job artifacts are eligible for
+/// byte-budget pruning (`2 hours`), protecting outputs while callers fetch them.
+pub const DEFAULT_ARTIFACT_MIN_AGE: Duration = Duration::from_secs(2 * 3600);
+
+/// Retention windows and byte budgets used by [`Ledger::maintenance`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetentionPolicy {
     pub pairing_codes: Duration,
@@ -1037,6 +1143,15 @@ pub struct RetentionPolicy {
     pub finished_logs: Duration,
     pub failures: Duration,
     pub artifacts: Duration,
+    /// Optional byte ceiling across distinct retained artifact digests. When
+    /// exceeded, the oldest finished, released, unconsumed artifact-owning jobs
+    /// past `artifact_min_age` are pruned until retained bytes fall within
+    /// budget. `None` disables byte-budget pruning.
+    pub max_artifact_bytes: Option<u64>,
+    /// Minimum age before a finished job's artifacts may be pruned solely to
+    /// satisfy `max_artifact_bytes`. Time-based `artifacts` expiry still
+    /// applies independently.
+    pub artifact_min_age: Duration,
 }
 
 impl Default for RetentionPolicy {
@@ -1047,6 +1162,8 @@ impl Default for RetentionPolicy {
             finished_logs: Duration::from_secs(7 * 24 * 3600),
             failures: Duration::from_secs(14 * 24 * 3600),
             artifacts: Duration::from_secs(7 * 24 * 3600),
+            max_artifact_bytes: Some(DEFAULT_MAX_ARTIFACT_BYTES),
+            artifact_min_age: DEFAULT_ARTIFACT_MIN_AGE,
         }
     }
 }

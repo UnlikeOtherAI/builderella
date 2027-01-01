@@ -52,6 +52,12 @@ mod imp {
         if let Some(file) = &run.ready_file {
             args.extend(["--ready-file".into(), absolute(file)?]);
         }
+        if let Some(retention) = &run.artifact_retention {
+            args.extend(["--artifact-retention".into(), retention.clone()]);
+        }
+        if let Some(limit) = &run.max_artifact_bytes {
+            args.extend(["--max-artifact-bytes".into(), limit.clone()]);
+        }
         Ok(args)
     }
 

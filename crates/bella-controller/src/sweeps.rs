@@ -16,7 +16,7 @@ use bella_core::protocol::ControllerCommand;
 use bella_core::snapshot::Manifest;
 use bella_core::store::get_bytes;
 use bella_ledger::notes::NoteComparison;
-use bella_ledger::{AttemptTarget, LedgerError, RetentionPolicy, notes};
+use bella_ledger::{AttemptTarget, LedgerError, notes};
 use bella_store::GcReport;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -233,14 +233,12 @@ async fn run_maintenance_catchup(app: &App) {
     let mut pages_reclaimed = 0u64;
     let mut passes = 0usize;
 
+    let retention = app.tuning.retention;
     for _ in 0..MAX_MAINTENANCE_PASSES {
         if app.shutdown.is_cancelled() {
             break;
         }
-        match app
-            .db(|ledger| ledger.maintenance(RetentionPolicy::default()))
-            .await
-        {
+        match app.db(move |ledger| ledger.maintenance(retention)).await {
             Ok(report) => {
                 let pruned = report.total_pruned();
                 if pruned == 0

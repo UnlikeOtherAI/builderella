@@ -11,6 +11,8 @@ use bella_controller::{
     ADMIN_TOKEN_FILE, AlertConfig, Controller, ControllerConfig, ControllerHandle, Tls,
 };
 use bella_core::api::CreatePairingCodeRequest;
+#[cfg(feature = "controller")]
+use bella_recipe::units::parse_bytes;
 use bella_recipe::units::parse_duration_secs;
 use serde_json::json;
 #[cfg(feature = "controller")]
@@ -39,6 +41,20 @@ fn config(args: &ControllerRunArgs) -> CliResult<ControllerConfig> {
     config.tuning.warnings.queued = duration("warn-queued-after", &args.warn_queued_after)?;
     config.tuning.warnings.offline = duration("warn-offline-after", &args.warn_offline_after)?;
     config.tuning.thread_messages = !args.no_thread_messages;
+    if let Some(text) = &args.artifact_retention {
+        config.tuning.retention.artifacts = duration("artifact-retention", text)?;
+    }
+    if let Some(text) = &args.max_artifact_bytes {
+        let trimmed = text.trim();
+        config.tuning.retention.max_artifact_bytes =
+            if trimmed.eq_ignore_ascii_case("unlimited") || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                let bytes = parse_bytes(trimmed)
+                    .map_err(|error| CliError::local(format!("--max-artifact-bytes: {error}")))?;
+                (bytes > 0).then_some(bytes)
+            };
+    }
     if let Some(url) = &args.alert_webhook {
         let secret = match &args.alert_secret_file {
             Some(path) => Some(alert_secret(path)?),
@@ -260,6 +276,69 @@ pub fn compact(ctx: &Ctx, args: &ControllerCompactArgs) -> CliResult<Exit> {
         },
     );
     Ok(Exit::Success)
+}
+
+#[cfg(all(test, feature = "controller"))]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Command, ControllerCmd};
+    use clap::Parser;
+    use std::time::Duration;
+
+    fn parse_run_args(extra: &[&str]) -> ControllerRunArgs {
+        let mut argv = vec![
+            "bella",
+            "controller",
+            "run",
+            "--data-dir",
+            "/tmp/bella-test",
+        ];
+        argv.extend_from_slice(extra);
+        let cli = Cli::try_parse_from(argv).expect("cli should parse");
+        match cli.command {
+            Command::Controller(ControllerCmd::Run(args)) => *args,
+            _ => panic!("expected controller run command"),
+        }
+    }
+
+    #[test]
+    fn retention_flags_override_defaults() {
+        let args = parse_run_args(&[
+            "--artifact-retention",
+            "48h",
+            "--max-artifact-bytes",
+            "50GiB",
+        ]);
+        let cfg = config(&args).expect("config should parse");
+        assert_eq!(
+            cfg.tuning.retention.artifacts,
+            Duration::from_secs(48 * 3600)
+        );
+        assert_eq!(
+            cfg.tuning.retention.max_artifact_bytes,
+            Some(50 * 1024 * 1024 * 1024)
+        );
+
+        let unlimited = parse_run_args(&["--max-artifact-bytes", "unlimited"]);
+        assert_eq!(
+            config(&unlimited)
+                .expect("unlimited should parse")
+                .tuning
+                .retention
+                .max_artifact_bytes,
+            None
+        );
+
+        let zero = parse_run_args(&["--max-artifact-bytes", "0B"]);
+        assert_eq!(
+            config(&zero)
+                .expect("0B should parse")
+                .tuning
+                .retention
+                .max_artifact_bytes,
+            None
+        );
+    }
 }
 
 #[cfg(not(feature = "controller"))]
