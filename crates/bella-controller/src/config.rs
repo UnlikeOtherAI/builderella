@@ -164,6 +164,9 @@ pub struct Tuning {
     /// (`no_compatible_machine`) remains queued before the controller
     /// automatically rejects it. `Duration::ZERO` disables auto-rejection.
     pub never_runnable_ttl: Duration,
+    /// Retention windows and artifact byte ceiling enforced during periodic
+    /// ledger maintenance.
+    pub retention: bella_ledger::RetentionPolicy,
 }
 
 impl Default for Tuning {
@@ -207,6 +210,7 @@ impl Default for Tuning {
             thread_watch_interval: Duration::from_secs(30),
             thread_messages: true,
             never_runnable_ttl: defaults::NEVER_RUNNABLE_TTL,
+            retention: bella_ledger::RetentionPolicy::default(),
         }
     }
 }

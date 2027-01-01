@@ -197,6 +197,13 @@ pub struct ControllerRunArgs {
         requires = "alert_webhook"
     )]
     pub alert_interval: String,
+    /// Maximum age of retained finished-job artifacts (e.g. `7d`, `48h`).
+    #[arg(long, value_name = "DURATION")]
+    pub artifact_retention: Option<String>,
+    /// Maximum total bytes of deduplicated retained artifacts (e.g. `100GiB`,
+    /// `50GiB`, or `0B`/`unlimited` to disable the byte cap).
+    #[arg(long, value_name = "SIZE")]
+    pub max_artifact_bytes: Option<String>,
 }
 
 #[derive(Debug, Args)]
