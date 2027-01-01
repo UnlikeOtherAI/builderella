@@ -788,6 +788,18 @@ fn spawn_refuses_what_it_cannot_run_as_asked() {
     batch_error(scope.spawn(&by_name));
     assert_eq!(scope.members().unwrap(), Membership::Empty);
 
+    // An extensionless POSIX shell shim next to a `.cmd` (the layout npm/pnpm
+    // installs on Windows) must produce the same batch-file error instead of
+    // handing the shell script to `CreateProcessW` (os error 193).
+    std::fs::write(dir.path().join("shimtool"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(dir.path().join("shimtool.cmd"), "@exit 0\r\n").unwrap();
+    let mut by_shim = spec(&["shimtool"]);
+    by_shim
+        .env
+        .insert("PATH".into(), dir.path().to_str().unwrap().into());
+    batch_error(scope.spawn(&by_shim));
+    assert_eq!(scope.members().unwrap(), Membership::Empty);
+
     // The same script through an explicit shell runs.
     let through_shell = format!("\"{}\"", script.display());
     let mut explicit = spec(&["cmd.exe", "/d", "/c", &through_shell]);
