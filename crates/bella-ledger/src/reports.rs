@@ -1,8 +1,8 @@
 //! Diagnostics from one consistent read of current jobs and held attempts.
 
-use crate::db::{all_rows, flag, id, json, opt_json, text};
-use crate::health::{COLUMNS as HEALTH_COLUMNS, Health};
-use crate::jobs::{ACTIVE_WORK, WARNING_COLUMNS, warning_summary};
+use crate::db::{all_rows, flag, id, json, opt_json, opt_text, text};
+use crate::health::{COLUMNS as HEALTH_COLUMNS, Health, effective_no_output_timeout_secs};
+use crate::jobs::{ACTIVE_WORK, WARNING_COLUMNS, decode_spec_blob, warning_summary};
 use crate::observation::Observation;
 use crate::work::group_runs;
 use crate::{JobWarningSummary, Ledger, Result};
@@ -22,6 +22,7 @@ struct Active {
     attempt: Option<Attempt>,
     uncached: bool,
     daemon: bool,
+    no_output_timeout_secs: Option<u64>,
 }
 
 struct Attempt {
@@ -48,6 +49,19 @@ impl Active {
                     .transpose()?,
             }),
         };
+        let no_output_timeout_secs = if attempt.is_some() {
+            let raw = row.get_ref("job_spec_raw")?.as_str().ok();
+            let blob = row.get_ref("job_spec_blob")?.as_blob().ok();
+            if raw.is_some() || blob.is_some() {
+                let spec = decode_spec_blob(raw, blob)?;
+                let running_step = opt_text(row, "running_step")?;
+                effective_no_output_timeout_secs(&spec, running_step.as_deref())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Self {
             job,
             dependencies: if phase == JobPhase::Queued {
@@ -58,6 +72,7 @@ impl Active {
             attempt,
             uncached: !flag(row, "has_caches")? && !flag(row, "result_cacheable")?,
             daemon: flag(row, "delegates_to_daemon")?,
+            no_output_timeout_secs,
         })
     }
 
@@ -126,9 +141,14 @@ impl Ledger {
             let sql = format!(
                 "SELECT {WARNING_COLUMNS}, j.dependency_warnings, j.delegates_to_daemon,
                     j.has_caches, j.result_cache_key IS NOT NULL AS result_cacheable,
+                    j.spec AS job_spec_raw, js.spec AS job_spec_blob,
+                    (SELECT name FROM attempt_steps
+                     WHERE attempt_id = a.id AND state = 'running'
+                     ORDER BY position DESC LIMIT 1) AS running_step,
                     a.id AS attempt_id, m.name AS machine, a.start_committed_at IS NOT NULL AS committed,
                     a.reserved, a.usage, {HEALTH_COLUMNS}
                  FROM jobs j JOIN projects p ON p.id=j.project_id
+                 LEFT JOIN job_specs js ON js.digest=j.spec_digest
                  LEFT JOIN attempts a ON a.job_id=j.id AND a.generation=j.generation AND a.held=1
                  LEFT JOIN machines m ON m.id=a.machine_id
                  WHERE {ACTIVE_WORK} OR j.phase IN ('collecting','cleaning','quarantined')
@@ -147,9 +167,16 @@ impl Ledger {
                 let Some(health) = &attempt.health else { continue };
                 let build = !row.job.is_environment && !row.job.cancel_requested;
                 let usage = attempt.usage.as_ref();
-                health.findings(c.now, build, &attempt.reservation, usage, |kind, message| {
-                    findings.push(row.finding(kind, message, &attempt.machine));
-                });
+                health.findings(
+                    c.now,
+                    build,
+                    row.no_output_timeout_secs,
+                    &attempt.reservation,
+                    usage,
+                    |kind, message| {
+                        findings.push(row.finding(kind, message, &attempt.machine));
+                    },
+                );
                 if build && row.uncached && uncached.len() < MAX_UNCACHED_FINDINGS
                     && let Some(start) = health.executing_since()
                     && Observation::live(start, c.now, row.daemon, usage).long_uncached_build()

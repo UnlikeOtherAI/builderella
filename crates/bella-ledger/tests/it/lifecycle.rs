@@ -1242,3 +1242,143 @@ fn contact_is_scoped_to_the_held_generation_and_delayed_samples_keep_their_age()
     assert_eq!(stale.kind, TelemetryUnavailable);
     assert!(stale.message.contains("measurement"));
 }
+
+#[test]
+fn job_reports_respect_no_output_timeout_budget_and_step_overrides() {
+    use bella_core::api::FindingKind::*;
+    use bella_core::protocol::{
+        AttemptReport, LocalAttemptState, LogChunk, LogStream, UsageSummary,
+    };
+
+    let f = fixture();
+    let machine = f.machine("builder");
+    let mut job_spec = spec();
+    job_spec.no_output_timeout_secs = Some(5400);
+    job_spec.steps[1].no_output_timeout_secs = Some(0);
+    let job = f.submit_spec("app", job_spec);
+    let attempt = f.start(&job, &machine);
+    f.events(
+        &attempt,
+        1,
+        vec![
+            AttemptEvent::Started { scope: scope() },
+            AttemptEvent::StepChanged {
+                step: "compile".into(),
+                state: StepState::Running,
+                exit_code: None,
+            },
+        ],
+    );
+    let mut seq = 0u64;
+    let mut beat = || {
+        seq += 1;
+        let mut hb = crate::common::heartbeat(&machine, &boot(1), 1, seq);
+        hb.sent_at = f.now();
+        hb.attempts.push(AttemptReport {
+            attempt: attempt.clone(),
+            job_id: job.clone(),
+            state: LocalAttemptState::Running,
+            last_event_seq: 1,
+            reserved: vector(2000, 4),
+            usage_sampled_at: Some(f.now()),
+            usage: Some(UsageSummary {
+                cpu_time_ms: seq * 1000,
+                memory_current_bytes: 512 << 20,
+                ..Default::default()
+            }),
+        });
+        f.ledger.record_heartbeat(&hb).unwrap();
+    };
+    let silence_kinds = || {
+        f.ledger
+            .reports()
+            .unwrap()
+            .findings
+            .into_iter()
+            .filter(|finding| matches!(finding.kind, NoFirstOutput | QuietAttempt))
+            .map(|finding| finding.kind)
+            .collect::<Vec<_>>()
+    };
+
+    let mut advance_with_beats = |total_secs: u64| {
+        let step = 25u64;
+        let mut remaining = total_secs;
+        while remaining > 0 {
+            let delta = remaining.min(step);
+            f.advance_secs(delta);
+            beat();
+            remaining -= delta;
+        }
+    };
+
+    // After 30m with no output yet, 90m budget suppresses NoFirstOutput.
+    advance_with_beats(30 * 60);
+    assert!(silence_kinds().is_empty());
+
+    // Emit stdout, then stay quiet for 40m (< 90m): QuietAttempt stays suppressed.
+    f.ledger
+        .append_log(&LogChunk {
+            attempt: attempt.clone(),
+            step: "compile".into(),
+            stream: LogStream::Stdout,
+            offset: 0,
+            data_b64: crate::common::base64(b"started recording\n"),
+            truncated: false,
+        })
+        .unwrap();
+    advance_with_beats(40 * 60);
+    assert!(silence_kinds().is_empty());
+
+    // Past 90m of silence, QuietAttempt fires.
+    advance_with_beats(50 * 60);
+    assert_eq!(silence_kinds(), [QuietAttempt]);
+
+    // Step-level `no_output_timeout_secs = Some(0)` suppresses silence reports while running.
+    f.events(
+        &attempt,
+        3,
+        vec![
+            AttemptEvent::StepChanged {
+                step: "compile".into(),
+                state: StepState::Succeeded,
+                exit_code: Some(0),
+            },
+            AttemptEvent::StepChanged {
+                step: "test".into(),
+                state: StepState::Running,
+                exit_code: None,
+            },
+        ],
+    );
+    advance_with_beats(30 * 60);
+    assert!(silence_kinds().is_empty());
+
+    // Finish first job and verify job-level `no_output_timeout_secs = Some(0)` also suppresses.
+    f.events(&attempt, 5, vec![exited(Outcome::Succeeded), released()]);
+    let mut disabled = spec();
+    disabled.no_output_timeout_secs = Some(0);
+    let job2 = f.submit_spec("app", disabled);
+    let attempt2 = f.start(&job2, &machine);
+    f.events(&attempt2, 1, vec![AttemptEvent::Started { scope: scope() }]);
+    for _ in 0..48 {
+        f.advance_secs(25);
+        seq += 1;
+        let mut hb = crate::common::heartbeat(&machine, &boot(1), 1, seq);
+        hb.sent_at = f.now();
+        hb.attempts.push(AttemptReport {
+            attempt: attempt2.clone(),
+            job_id: job2.clone(),
+            state: LocalAttemptState::Running,
+            last_event_seq: 1,
+            reserved: vector(2000, 4),
+            usage_sampled_at: Some(f.now()),
+            usage: Some(UsageSummary {
+                cpu_time_ms: seq * 1000,
+                memory_current_bytes: 512 << 20,
+                ..Default::default()
+            }),
+        });
+        f.ledger.record_heartbeat(&hb).unwrap();
+    }
+    assert!(silence_kinds().is_empty());
+}

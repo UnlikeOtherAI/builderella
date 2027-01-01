@@ -12,7 +12,7 @@ use crate::db::{
     Ctx, all_rows, clamp_int, count, enum_text, exec, flag, id, ms, opt_row, time, to_json, uint,
 };
 use crate::failures::{self, Alike};
-use crate::health::Health;
+use crate::health::{Health, effective_no_output_timeout_secs};
 use crate::work::Work;
 use crate::{Ledger, Result, distribution, jobs};
 use bella_core::api::{Audience, FailureHistory, JobView, MessageRule, NoticeState, SessionInfo};
@@ -21,6 +21,7 @@ use bella_core::job::{
     JobPhase, JobSpec, Outcome, QueueReason, QueueReasonCode as Code, RetryClass,
 };
 use bella_core::platform::PlacementChoice;
+use bella_core::protocol::StepState;
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -755,8 +756,25 @@ fn unresponsive(
             ));
         }
     }
+    let running_step = view.current_attempt().and_then(|attempt| {
+        attempt
+            .steps
+            .iter()
+            .rev()
+            .find(|step| step.state == StepState::Running)
+            .map(|step| step.name.as_str())
+    });
+    let no_output_timeout = view
+        .spec
+        .as_ref()
+        .and_then(|spec| effective_no_output_timeout_secs(spec, running_step));
+    if no_output_timeout == Some(0) {
+        return None;
+    }
+    let silent_limit =
+        no_output_timeout.map_or(SILENT, |secs| SILENT.max(Duration::from_secs(secs)));
     let quiet = c.now.since(health.progress_at()?);
-    (quiet >= SILENT).then(|| {
+    (quiet >= silent_limit).then(|| {
         (
             "silent",
             format!(
