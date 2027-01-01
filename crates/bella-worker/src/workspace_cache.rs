@@ -25,6 +25,7 @@ const PROJECT_DIR: &str = "project";
 const SLOTS_DIR: &str = "slots";
 const FIXED_DIR: &str = "f";
 const LAST_USED_MARKER: &str = ".bella-last-used";
+const EVICTING_PREFIX: &str = ".evicting-";
 /// Maximum cleanup passes a `Move` cache slot stays leased while waiting for a
 /// transient Windows lock (`os error 5/32/33`) to clear before falling back to
 /// workspace removal. Prevents a broken cache destination from wedging cleanup.
@@ -81,6 +82,19 @@ pub(crate) struct AcquiredCaches {
     pub env_vars: BTreeMap<String, PathBuf>,
     /// Non-fatal notes to write to the attempt's system log.
     pub notes: Vec<String>,
+}
+
+/// Summary of a disk-pressure workspace cache eviction pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DiskEvictionReport {
+    pub slots_removed: usize,
+    pub cocoapods_removed: usize,
+}
+
+impl DiskEvictionReport {
+    pub(crate) fn any_removed(self) -> bool {
+        self.slots_removed > 0 || self.cocoapods_removed > 0
+    }
 }
 
 /// Coordinates persistent cache directories and exclusive slot leases for one worker daemon.
@@ -490,7 +504,40 @@ impl WorkspaceCachePool {
         self.gc_cocoapods_external(retention.min(COCOAPODS_EXTERNAL_RETENTION));
     }
 
-    fn gc_cocoapods_external(&self, retention: Duration) {
+    /// Evict oldest unleased workspace cache slots (across both Move and Fixed
+    /// pools) until `free_bytes()` reaches `target_free_bytes` or no evictable
+    /// slots remain. Active leased slots are never touched.
+    pub(crate) fn evict_for_disk_pressure(
+        &self,
+        target_free_bytes: u64,
+        mut free_bytes: impl FnMut() -> Option<u64>,
+    ) -> DiskEvictionReport {
+        let mut report = DiskEvictionReport::default();
+        if free_bytes().is_none_or(|free| free >= target_free_bytes) {
+            return report;
+        }
+
+        let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+        self.collect_unleased_slots(&self.root.join(SLOTS_DIR), "slot-", &mut candidates);
+        self.collect_unleased_slots(&self.root.join(FIXED_DIR), "s", &mut candidates);
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (_, path) in candidates {
+            if free_bytes().is_none_or(|free| free >= target_free_bytes) {
+                break;
+            }
+            if self.remove_unleased_slot(&path) {
+                report.slots_removed += 1;
+            }
+        }
+
+        if free_bytes().is_some_and(|free| free < target_free_bytes) {
+            report.cocoapods_removed = self.gc_cocoapods_external(Duration::ZERO);
+        }
+        report
+    }
+
+    fn gc_cocoapods_external(&self, retention: Duration) -> usize {
         let external = self
             .root
             .join(TOOL_DIR)
@@ -499,11 +546,11 @@ impl WorkspaceCachePool {
             .join("Pods")
             .join("External");
         if !external.is_dir() {
-            return;
+            return 0;
         }
         let now = SystemTime::now();
         let Ok(pods) = fs::read_dir(&external) else {
-            return;
+            return 0;
         };
         let mut removed = 0usize;
         for pod in pods.flatten() {
@@ -550,6 +597,7 @@ impl WorkspaceCachePool {
                 "pruned stale CocoaPods External cache entries"
             );
         }
+        removed
     }
 
     fn gc_tree(&self, root: &Path, slot_prefix: &str, retention: Duration) {
@@ -567,14 +615,12 @@ impl WorkspaceCachePool {
                 if !path.is_dir() {
                     continue;
                 }
-                let is_slot = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_prefix(slot_prefix))
-                    .is_some_and(|rest| {
-                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
-                    });
-                if !is_slot {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with(EVICTING_PREFIX) {
+                    let _ = bella_materialize::remove_tree(&path);
+                    continue;
+                }
+                if !is_slot_name(name, slot_prefix) {
                     stack.push(path);
                     continue;
                 }
@@ -587,17 +633,93 @@ impl WorkspaceCachePool {
                 if leased {
                     continue;
                 }
-                let last_used = fs::metadata(path.join(LAST_USED_MARKER))
-                    .or_else(|_| fs::metadata(&path))
-                    .and_then(|m| m.modified())
-                    .ok();
-                if let Some(at) = last_used
+                if let Some(at) = slot_last_used(&path)
                     && now.duration_since(at).unwrap_or(Duration::ZERO) >= retention
                 {
-                    let _ = bella_materialize::remove_tree(&path);
+                    self.remove_unleased_slot(&path);
                 }
             }
         }
+    }
+
+    fn collect_unleased_slots(
+        &self,
+        root: &Path,
+        slot_prefix: &str,
+        out: &mut Vec<(SystemTime, PathBuf)>,
+    ) {
+        if !root.is_dir() {
+            return;
+        }
+        let leased_snapshot: std::collections::HashSet<PathBuf> = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .leased_slots
+            .keys()
+            .cloned()
+            .collect();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with(EVICTING_PREFIX) {
+                    let _ = bella_materialize::remove_tree(&path);
+                    continue;
+                }
+                if !is_slot_name(name, slot_prefix) {
+                    stack.push(path);
+                    continue;
+                }
+                if leased_snapshot.contains(&path) {
+                    continue;
+                }
+                let last_used = slot_last_used(&path).unwrap_or(SystemTime::UNIX_EPOCH);
+                out.push((last_used, path));
+            }
+        }
+    }
+
+    /// Atomically claim an unleased slot by renaming it to a hidden sibling
+    /// while holding `self.state`, then remove the renamed tree outside the
+    /// lock so concurrent `acquire()` calls can never race with deletion.
+    fn remove_unleased_slot(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let evicting = parent.join(format!("{EVICTING_PREFIX}{name}"));
+        let renamed = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.leased_slots.contains_key(path) {
+                return false;
+            }
+            if evicting.exists() {
+                let _ = bella_materialize::remove_tree(&evicting);
+            }
+            fs::rename(path, &evicting).is_ok()
+        };
+        if !renamed {
+            return false;
+        }
+        if let Err(error) = bella_materialize::remove_tree(&evicting) {
+            tracing::warn!(
+                path = %evicting.display(),
+                %error,
+                "could not remove evicted workspace cache slot"
+            );
+            return false;
+        }
+        true
     }
 
     fn lease_slot(
@@ -795,6 +917,18 @@ fn remove_dir_link(link: &Path) -> std::io::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+fn is_slot_name(name: &str, slot_prefix: &str) -> bool {
+    name.strip_prefix(slot_prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn slot_last_used(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path.join(LAST_USED_MARKER))
+        .or_else(|_| fs::metadata(path))
+        .and_then(|m| m.modified())
+        .ok()
 }
 
 fn slot_is_warm(dir: &Path) -> bool {
@@ -1136,5 +1270,151 @@ mod tests {
         assert!(!ext_entry.exists());
         assert!(!cocoapods.join("External/React-Core-prebuilt").exists());
         assert!(rel_entry.join("WebRTC.xcframework").exists());
+    }
+
+    #[test]
+    fn evict_for_disk_pressure_evicts_oldest_unleased_slots_until_target_met() {
+        let work = tempfile::tempdir().unwrap();
+        let pool = WorkspaceCachePool::new(work.path());
+        let project = ProjectId::derive(b"disk-proj");
+        let move_mount = |name: &str, path: &str| {
+            vec![CacheMount {
+                name: name.into(),
+                path: path.into(),
+                scope: CacheScope::Project,
+                mode: CacheMountMode::Move,
+                env: None,
+            }]
+        };
+        let fixed_mount = vec![CacheMount {
+            name: "fixed-old".into(),
+            path: String::new(),
+            scope: CacheScope::Recipe,
+            mode: CacheMountMode::Fixed,
+            env: None,
+        }];
+
+        // Create three released slots and one actively leased slot.
+        let a_old = AttemptId::derive(b"a-old");
+        let src_old = work.path().join("ws-old/src");
+        fs::create_dir_all(&src_old).unwrap();
+        pool.acquire(
+            &a_old,
+            &project,
+            "r1",
+            &src_old,
+            &move_mount("old-move", "c1"),
+        );
+        fs::write(src_old.join("c1/data"), b"old").unwrap();
+        pool.release(&a_old, true).unwrap();
+
+        let a_fixed = AttemptId::derive(b"a-fixed");
+        let src_fixed = work.path().join("ws-fixed/src");
+        fs::create_dir_all(&src_fixed).unwrap();
+        let acq_fixed = pool.acquire(&a_fixed, &project, "r2", &src_fixed, &fixed_mount);
+        let fixed_slot = acq_fixed.env_vars["BELLA_CACHE_FIXED_OLD"].clone();
+        fs::write(fixed_slot.join("data"), b"fixed").unwrap();
+        pool.release(&a_fixed, true).unwrap();
+
+        let a_new = AttemptId::derive(b"a-new");
+        let src_new = work.path().join("ws-new/src");
+        fs::create_dir_all(&src_new).unwrap();
+        pool.acquire(
+            &a_new,
+            &project,
+            "r3",
+            &src_new,
+            &move_mount("new-move", "c3"),
+        );
+        fs::write(src_new.join("c3/data"), b"new").unwrap();
+        pool.release(&a_new, true).unwrap();
+
+        let a_leased = AttemptId::derive(b"a-leased");
+        let src_leased = work.path().join("ws-leased/src");
+        fs::create_dir_all(&src_leased).unwrap();
+        let acq_leased = pool.acquire(
+            &a_leased,
+            &project,
+            "r4",
+            &src_leased,
+            &[CacheMount {
+                name: "active-fixed".into(),
+                path: String::new(),
+                scope: CacheScope::Recipe,
+                mode: CacheMountMode::Fixed,
+                env: None,
+            }],
+        );
+        let leased_slot = acq_leased.env_vars["BELLA_CACHE_ACTIVE_FIXED"].clone();
+        fs::write(leased_slot.join("data"), b"active").unwrap();
+
+        let old_slot = work
+            .path()
+            .join("_caches/slots")
+            .join(sanitize_key(project.as_str()))
+            .join("project/old-move/slot-0");
+        let new_slot = work
+            .path()
+            .join("_caches/slots")
+            .join(sanitize_key(project.as_str()))
+            .join("project/new-move/slot-0");
+
+        // Set deterministic mtimes: leased (oldest, must be skipped) < old_slot < fixed_slot < new_slot.
+        let base = SystemTime::now();
+        let set_age = |dir: &Path, secs_ago: u64| {
+            let marker = dir.join(LAST_USED_MARKER);
+            let _ = fs::write(&marker, b"");
+            let t = base.checked_sub(Duration::from_secs(secs_ago)).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&marker).unwrap();
+            f.set_modified(t).unwrap();
+        };
+        set_age(&leased_slot, 10_000);
+        set_age(&old_slot, 3_600);
+        set_age(&fixed_slot, 1_800);
+        set_age(&new_slot, 60);
+
+        // Above target: nothing evicted.
+        let noop = pool.evict_for_disk_pressure(50, || Some(60));
+        assert_eq!(noop, DiskEvictionReport::default());
+        assert!(old_slot.exists() && fixed_slot.exists() && new_slot.exists());
+
+        // Simulate free space starting at 46 and gaining 3 per removed slot (target = 52 -> needs 2 slots).
+        let report = pool.evict_for_disk_pressure(52, || {
+            let removed = [old_slot.exists(), fixed_slot.exists(), new_slot.exists()]
+                .into_iter()
+                .filter(|exists| !exists)
+                .count() as u64;
+            Some(46 + removed * 3)
+        });
+        assert_eq!(report.slots_removed, 2);
+        assert!(
+            !old_slot.exists(),
+            "oldest unleased move slot evicted first"
+        );
+        assert!(
+            !fixed_slot.exists(),
+            "second-oldest fixed slot evicted second"
+        );
+        assert!(
+            new_slot.exists(),
+            "newest warm slot preserved once target met"
+        );
+        assert!(leased_slot.exists(), "actively leased slot never evicted");
+
+        pool.release(&a_leased, true).unwrap();
+    }
+
+    #[test]
+    fn gc_sweeps_leftover_evicting_directories() {
+        let work = tempfile::tempdir().unwrap();
+        let pool = WorkspaceCachePool::new(work.path());
+        let orphan = work
+            .path()
+            .join("_caches/slots/prj/project/foo/.evicting-slot-0");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("stale"), b"1").unwrap();
+
+        pool.gc(Duration::from_secs(7 * 24 * 60 * 60));
+        assert!(!orphan.exists());
     }
 }
