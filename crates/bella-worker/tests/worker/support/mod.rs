@@ -630,6 +630,14 @@ type StreamKey = (AttemptId, String, LogStream);
 /// panics when the worker breaks the numbering rules: an event sequence
 /// with a gap, an acknowledged event or log range sent again, a log chunk
 /// that leaves a hole or contradicts bytes already received.
+/// Selected worker->controller frames in exact arrival order on the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireEvent {
+    Heartbeat(usize),
+    OfferReply(AttemptId, OfferDecision),
+    Released(AttemptId),
+}
+
 pub struct Ctl {
     rt: tokio::runtime::Handle,
     accept: mpsc::UnboundedReceiver<ServerSide>,
@@ -649,6 +657,7 @@ pub struct Ctl {
     pub acked_log: BTreeMap<StreamKey, u64>,
     pub truncated: BTreeSet<StreamKey>,
     pub heartbeats: Vec<Heartbeat>,
+    pub wire: Vec<WireEvent>,
     pub acks: Vec<(CommandId, CommandResult)>,
     pub replies: Vec<(CommandId, AttemptRef, OfferDecision)>,
     pub pongs: Vec<u64>,
@@ -764,12 +773,20 @@ impl Ctl {
                     );
                 }
                 self.heartbeats.push(*heartbeat);
+                self.wire
+                    .push(WireEvent::Heartbeat(self.heartbeats.len() - 1));
             }
             WorkerMsg::OfferReply {
                 command_id,
                 attempt,
                 decision,
-            } => self.replies.push((command_id, attempt, decision)),
+            } => {
+                self.wire.push(WireEvent::OfferReply(
+                    attempt.attempt_id.clone(),
+                    decision.clone(),
+                ));
+                self.replies.push((command_id, attempt, decision));
+            }
             WorkerMsg::CommandAck { command_id, result } => self.acks.push((command_id, result)),
             WorkerMsg::Pong { nonce } => self.pongs.push(nonce),
             WorkerMsg::InventoryChanged { .. } => {}
@@ -811,6 +828,9 @@ impl Ctl {
                 } else {
                     assert_eq!(event.seq, last + 1, "event sequence of {id} has a gap");
                     self.event_seq.insert(id.clone(), event.seq);
+                    if matches!(event.event, AttemptEvent::Released { .. }) {
+                        self.wire.push(WireEvent::Released(id.clone()));
+                    }
                     self.events.push(event);
                 }
                 if self.auto_ack {
@@ -1317,6 +1337,7 @@ impl Harness {
                 acked_log: BTreeMap::new(),
                 truncated: BTreeSet::new(),
                 heartbeats: Vec::new(),
+                wire: Vec::new(),
                 acks: Vec::new(),
                 replies: Vec::new(),
                 pongs: Vec::new(),

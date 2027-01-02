@@ -119,6 +119,7 @@ fn machine_state(
         capabilities: view.inventory.capabilities,
         managed_ceiling: view.managed_ceiling,
         effective_budget: view.effective_budget,
+        allow_idle_entry: status.allow_idle_entry,
         reserved: view.reserved,
         staying,
         held_attempts: u32::try_from(view.attempts.len()).unwrap_or(u32::MAX),

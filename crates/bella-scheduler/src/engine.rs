@@ -1308,7 +1308,15 @@ impl<'a> Pass<'a> {
         let peak = &job.spec.envelope.peak;
 
         let load = &mut self.loads[mi];
-        let capacity = load.capacity.clone();
+        let mut capacity = load.capacity.clone();
+        if load.held_attempts == 0
+            && let Some(idle_mem) = load.idle_entry_memory_ceiling
+            && peak.memory_bytes > capacity.memory_bytes
+        {
+            // Atomically permits this single idle-entry offer in the ledger
+            // while enforcing exact fit so `held == 0` still holds inside the tx.
+            capacity.memory_bytes = peak.memory_bytes.min(idle_mem);
+        }
         load.reserved.add_assign_saturating(peak);
         load.held_attempts = load.held_attempts.saturating_add(1);
         let has_physical = load.physical.is_some();
@@ -1403,9 +1411,34 @@ impl<'a> Pass<'a> {
 
 fn will_have_room_for(job: &QueuedJob, machine: &MachineState, load: &MachineLoad) -> bool {
     let peak = &job.spec.envelope.peak;
-    peak.fits_within_sub(&load.capacity, &machine.staying)
+    let cap_storage;
+    let cap = if machine.staying.memory_bytes == 0
+        && let Some(idle_mem) = load.idle_entry_memory_ceiling
+        && idle_mem > load.capacity.memory_bytes
+    {
+        let mut c = load.capacity.clone();
+        c.memory_bytes = idle_mem;
+        cap_storage = c;
+        &cap_storage
+    } else {
+        &load.capacity
+    };
+    peak.fits_within_sub(cap, &machine.staying)
         && load.physical.as_ref().is_none_or(|p| {
-            peak.fits_within_sub_shared(&p.capacity, &p.staying, !p.cross_os_guest)
+            let p_cap_storage;
+            let p_cap = if p.all_memory_staying == 0
+                && !p.cross_os_guest
+                && p.host_allow_idle_entry
+                && p.host_memory_ceiling > p.capacity.memory_bytes
+            {
+                let mut c = p.capacity.clone();
+                c.memory_bytes = p.host_memory_ceiling;
+                p_cap_storage = c;
+                &p_cap_storage
+            } else {
+                &p.capacity
+            };
+            peak.fits_within_sub_shared(p_cap, &p.staying, !p.cross_os_guest)
                 && peak.memory_bytes <= p.host_memory_ceiling.saturating_sub(p.all_memory_staying)
         })
 }

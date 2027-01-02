@@ -269,12 +269,16 @@ fn random_admission_sequences_never_break_capacity_or_immediate_safety() {
 
             let input = host.input();
             let report = budget(&input);
+            let mut single_free = report.free.clone();
+            if report.allow_idle_entry {
+                single_free.memory_bytes = ceiling.memory_bytes;
+            }
             match admit(&input, &q) {
                 Ok(()) => {
                     admitted += 1;
                     assert_admission_was_sound(&host, &q, &context);
                     assert!(report.admitting, "{context}: budget disagrees");
-                    assert!(q.fits_within(&report.free), "{context}: beyond free");
+                    assert!(q.fits_within(&single_free), "{context}: beyond free");
                     next_attempt += 1;
                     let mut grant = offered(next_attempt, 0, 0);
                     grant.reserved = q;
@@ -285,7 +289,7 @@ fn random_admission_sequences_never_break_capacity_or_immediate_safety() {
                     assert!(!rejection.message.is_empty(), "{context}");
                     // The budget must not advertise what `admit` refuses.
                     assert!(
-                        !(report.admitting && q.fits_within(&report.free)),
+                        !(report.admitting && q.fits_within(&single_free)),
                         "{context}: budget offers what was refused: {}",
                         rejection.message
                     );

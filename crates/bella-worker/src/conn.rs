@@ -300,10 +300,11 @@ async fn serve_generation(
     };
 
     let (control_tx, control_rx) = mpsc::unbounded_channel::<WorkerMsg>();
+    let (hb_sync_tx, hb_sync_rx) = mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
     let ended = tokio::select! {
-        reason = read(core, generation, &mut rx, &control_tx) => reason,
-        reason = heartbeats(core, heartbeat_interval, &control_tx, inventory) => reason,
-        reason = write(core, generation, &tx, control_rx) => reason,
+        reason = read(core, generation, &mut rx, &control_tx, &hb_sync_tx) => reason,
+        reason = heartbeats(core, heartbeat_interval, &control_tx, inventory, hb_sync_rx) => reason,
+        reason = write(core, generation, &tx, control_rx, &hb_sync_tx) => reason,
     };
     Ok(ended)
 }
@@ -316,6 +317,7 @@ async fn read(
     generation: u64,
     rx: &mut mpsc::Receiver<ControllerMsg>,
     control: &mpsc::UnboundedSender<WorkerMsg>,
+    hb_sync: &mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
 ) -> String {
     // One at a time, and beside the messages that follow: T3 Code can take
     // seconds to answer.
@@ -389,6 +391,16 @@ async fn read(
             Err(error) => return error.to_string(),
         };
         for reply in replies {
+            if matches!(reply, WorkerMsg::OfferReply { .. }) {
+                // Flush the refreshed budget and admission flags ahead of every
+                // offer reply so the controller observes post-offer capacity
+                // (including `allow_idle_entry = false` on accept and tighter
+                // headroom on reject) before dispatching further queued work.
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                if hb_sync.send(ack_tx).is_ok() {
+                    let _ = ack_rx.await;
+                }
+            }
             if control.send(reply).is_err() {
                 return "the connection's writer ended".to_string();
             }
@@ -404,8 +416,13 @@ async fn heartbeats(
     interval: Duration,
     control: &mpsc::UnboundedSender<WorkerMsg>,
     mut inventory: tokio::sync::watch::Receiver<bella_core::machine::Inventory>,
+    mut sync_rx: mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
 ) -> String {
+    let mut pending_acks: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
     loop {
+        while let Ok(ack) = sync_rx.try_recv() {
+            pending_acks.push(ack);
+        }
         let reporter = core.clone();
         match blocking(move || reporter.heartbeat()).await {
             Ok(Ok(heartbeat)) => {
@@ -416,9 +433,19 @@ async fn heartbeats(
             Ok(Err(error)) => tracing::warn!(%error, "could not build a heartbeat"),
             Err(error) => return error.to_string(),
         }
+        for ack in pending_acks.drain(..) {
+            let _ = ack.send(());
+        }
+        if let Ok(ack) = sync_rx.try_recv() {
+            pending_acks.push(ack);
+            continue;
+        }
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
             () = core.heartbeat_wake.notified() => {}
+            Some(ack) = sync_rx.recv() => {
+                pending_acks.push(ack);
+            }
             Ok(()) = inventory.changed() => {
                 let updated = inventory.borrow_and_update().clone();
                 if control.send(WorkerMsg::InventoryChanged { inventory: Box::new(updated) }).is_err() {
@@ -436,6 +463,7 @@ async fn write(
     generation: u64,
     tx: &mpsc::Sender<WorkerMsg>,
     mut control: mpsc::UnboundedReceiver<WorkerMsg>,
+    hb_sync: &mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
 ) -> String {
     const CLOSED: &str = "the connection closed";
     loop {
@@ -452,6 +480,19 @@ async fn write(
             };
         let more = !batch.is_empty();
         for message in batch {
+            if matches!(
+                &message,
+                WorkerMsg::AttemptEvent { event }
+                    if matches!(event.event, bella_core::protocol::AttemptEvent::Released { .. })
+            ) {
+                // Ensure the controller observes our post-release effective
+                // budget before `Released` frees the reservation and triggers
+                // dispatch.
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                if hb_sync.send(ack_tx).is_ok() {
+                    let _ = ack_rx.await;
+                }
+            }
             // Anything urgent that arrived meanwhile goes first.
             while let Ok(urgent) = control.try_recv() {
                 if tx.send(urgent).await.is_err() {

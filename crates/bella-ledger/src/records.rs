@@ -82,6 +82,9 @@ pub struct MachineStatus {
     pub view: bella_core::api::MachineView,
     /// The worker said, in its last heartbeat, that it would accept an offer.
     pub admitting: bool,
+    /// The idle worker said, in its last heartbeat, that one single job may
+    /// exceed `effective_budget.memory_bytes` up to its managed ceiling.
+    pub allow_idle_entry: bool,
     /// The machine has reconciled since it connected, in the current
     /// epoch. Only such a machine can be offered work.
     pub reconciled: bool,

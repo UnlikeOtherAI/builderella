@@ -108,6 +108,7 @@ impl Worker {
         seen.policy = controller_policy.clone();
         seen.managed_ceiling = controller_policy.managed_ceiling(&self.hardware);
         seen.effective_budget = Some(budget.ceiling);
+        seen.allow_idle_entry = budget.allow_idle_entry;
         seen.admitting = budget.admitting;
         seen.flags = budget.flags;
         seen.reserved = self.grants.iter().fold(ResourceVector::ZERO, |sum, grant| {
@@ -248,4 +249,77 @@ fn a_token_the_controller_policy_does_not_declare_is_never_offered() {
     let found = blocker(&seen, &wants("gpu", 1)).expect("the ceiling has no gpu");
     assert_eq!(found.code, Code::MachineTooSmall);
     assert!(found.permanent);
+}
+
+/// When a machine is idle with enough headroom for idle-entry (>= 4 GiB) but
+/// less than its static policy ceiling, the worker publishes honest concurrent
+/// headroom in `effective_budget` alongside `allow_idle_entry = true`.
+///
+/// The scheduler must:
+/// 1. Admit ONE job larger than live concurrent headroom (up to static ceiling)
+///    without packing a second job in the same dispatch pass.
+/// 2. For a burst of smaller jobs, pack only up to live concurrent headroom,
+///    never relying on `static_ceiling` to admit multiple jobs simultaneously.
+#[test]
+fn idle_entry_admits_one_large_job_without_packing_a_second_beyond_headroom() {
+    // Host: 16 CPUs, 64 GiB RAM (dedicated ceiling 57.6 GiB), 9 GiB available.
+    // Floor is 1 GiB (DedicatedBuilder), guard is 0.5 GiB -> 7.5 GiB headroom.
+    let mut worker = Worker::declaring(&[]);
+    worker.telemetry.memory_available_bytes = 9 * GIB;
+
+    let budget = bella_protect::budget(&worker.input());
+    assert!(budget.admitting, "{:?}", budget.reasons);
+    assert!(budget.allow_idle_entry);
+    assert_eq!(budget.ceiling.memory_bytes, 7 * GIB + GIB / 2);
+
+    // Case 1: two 12 GiB jobs queued. Only one is offered (via idle-entry);
+    // the second waits for capacity instead of bouncing off the worker.
+    let seen = worker.seen();
+    let p = project("app");
+    let big_a = job("big-a", &p, 10, spec(2, 12));
+    let big_b = job("big-b", &p, 5, spec(2, 12));
+    let plan = schedule(&fleet(
+        vec![seen.clone()],
+        vec![p.clone()],
+        vec![big_a.clone(), big_b.clone()],
+    ));
+    assert_eq!(plan.offers.len(), 1, "only one idle-entry job fits");
+    assert_eq!(plan.offers[0].job_id, big_a.id);
+    assert!(worker.admits(&ResourceVector::new(2000, 12 * GIB, 0)));
+    let b_blocker = blocker_on(reason_for(&plan, &big_b), &seen.name);
+    assert_eq!(b_blocker.code, Code::WaitingForCapacity);
+
+    // Once the worker holds the 12 GiB job, both sides refuse a second job.
+    worker.grants.push(Grant {
+        attempt_id: AttemptId::derive(b"big-a"),
+        reserved: ResourceVector::new(2000, 12 * GIB, 0),
+        memory_used_bytes: None,
+        memory_peak_bytes: None,
+        cpu_used_milli: None,
+        disk_used_bytes: None,
+        started: false,
+        priority: Priority::Normal,
+        retry_class: RetryClass::Pure,
+        started_at: None,
+        paused: false,
+        working: false,
+    });
+    let after = worker.seen();
+    assert!(!after.allow_idle_entry);
+    assert!(!worker.admits(&ResourceVector::new(2000, 2 * GIB, 0)));
+    assert!(!offers(&after, &ResourceVector::new(2000, 2 * GIB, 0)));
+
+    // Case 2: back to idle with 7.5 GiB headroom and four 3 GiB jobs queued.
+    // The single dispatch pass packs at most 2 (6 GiB <= 7.5 GiB), never 3 (9 GiB).
+    worker.grants.clear();
+    let seen = worker.seen();
+    let jobs: Vec<_> = (0..4)
+        .map(|i| job(&format!("j{i}"), &p, i, spec(2, 3)))
+        .collect();
+    let plan = schedule(&fleet(vec![seen], vec![p], jobs));
+    assert_eq!(
+        plan.offers.len(),
+        2,
+        "multi-job packing must stop at live 7.5 GiB headroom, not 57.6 GiB ceiling"
+    );
 }

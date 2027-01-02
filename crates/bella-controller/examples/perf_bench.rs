@@ -188,6 +188,7 @@ fn bench_scheduler() {
                 policy: MachinePolicy::defaults_for(MachineProfile::DedicatedBuilder),
                 managed_ceiling: ceiling.clone(),
                 effective_budget: Some(ceiling),
+                allow_idle_entry: false,
                 reserved,
                 staying: ResourceVector::ZERO,
                 held_attempts: if i < 40 { 3 } else { 1 },

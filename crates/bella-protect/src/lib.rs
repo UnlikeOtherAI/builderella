@@ -323,11 +323,19 @@ pub struct Budget {
     /// cap one. See [Tokens](crate#tokens).
     pub ceiling: ResourceVector,
     /// `ceiling` minus what the grants are charged. Zero in every dimension
-    /// without fresh telemetry. It describes capacity only; whether an
-    /// offer would be accepted at all is `admitting`.
+    /// without fresh telemetry. It describes concurrent capacity only; whether
+    /// an offer would be accepted at all is `admitting`, and single-job idle
+    /// entry beyond `ceiling.memory_bytes` is signalled by `allow_idle_entry`.
     pub free: ResourceVector,
+    /// True when the machine holds no grant, memory pressure is normal (or
+    /// unknown) and live headroom covers at least `idle_entry_bytes`, so one
+    /// single job may exceed `ceiling.memory_bytes` up to the machine's static
+    /// managed memory ceiling.
+    pub allow_idle_entry: bool,
     /// Would an offer be accepted right now? [`admit`] accepts a request
-    /// exactly when this is `true` and the request fits within `free`.
+    /// when this is `true` and the request fits within `free` (or, for the
+    /// first job on an idle machine when `allow_idle_entry` is `true`, within
+    /// the static memory ceiling).
     pub admitting: bool,
     /// Sorted, without duplicates.
     pub flags: Vec<AvailabilityFlag>,

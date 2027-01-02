@@ -177,7 +177,7 @@ impl CapabilityHysteresis {
                                 .map(String::as_str)
                                 .unwrap_or("unspecified"),
                         ),
-                        None => ("Missing".to_string(), "not found on PATH"),
+                        None => ("Missing".to_string(), "not reported by probe"),
                     };
                     tracing::warn!(
                         capability = %prev.name,

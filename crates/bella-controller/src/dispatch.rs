@@ -169,11 +169,12 @@ pub(crate) fn apply_history(ledger: &Ledger, state: &mut FleetState) {
                 .iter()
                 .filter(|machine| possible.contains(&machine.id))
                 .map(|machine| {
-                    most_for_one(
-                        machine.managed_ceiling.memory_bytes,
-                        machine.effective_budget.as_ref().map(|b| b.memory_bytes),
-                        declared,
-                    )
+                    let budget = if machine.allow_idle_entry {
+                        Some(machine.managed_ceiling.memory_bytes)
+                    } else {
+                        machine.effective_budget.as_ref().map(|b| b.memory_bytes)
+                    };
+                    most_for_one(machine.managed_ceiling.memory_bytes, budget, declared)
                 })
                 .min()
                 .map_or(0, |smallest| seen.min(smallest));

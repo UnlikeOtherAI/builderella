@@ -319,10 +319,14 @@ fn an_idle_machine_takes_one_job_on_the_entry_charge() {
     assert_eq!(host.admit(&request(1000, 20 * GIB)), Ok(()));
     let budget = host.budget();
     assert!(budget.admitting);
+    assert!(
+        budget.allow_idle_entry,
+        "an idle machine with >= 4 GiB headroom signals single-job idle entry"
+    );
     assert_eq!(
         budget.free.memory_bytes,
-        host.policy.managed_ceiling(&host.hardware).memory_bytes,
-        "an idle machine offers its whole ceiling"
+        5 * GIB + 512 * MIB,
+        "effective concurrent headroom stays honest instead of inflating to the static ceiling"
     );
 
     // Below the entry charge it does not.
@@ -331,11 +335,14 @@ fn an_idle_machine_takes_one_job_on_the_entry_charge() {
         .admit(&request(1000, 20 * GIB))
         .expect_err("too little");
     assert_eq!(rejection.code, QueueReasonCode::ForegroundProtection);
-    assert_eq!(host.budget().free.memory_bytes, 3 * GIB + 512 * MIB);
+    let below = host.budget();
+    assert!(!below.allow_idle_entry);
+    assert_eq!(below.free.memory_bytes, 3 * GIB + 512 * MIB);
 
     // A second job needs the full request.
     host.set_available(8 * GIB);
     host.grants = vec![offered(1, 1000, 20 * GIB)];
+    assert!(!host.budget().allow_idle_entry);
     assert!(host.admit(&request(1000, 2 * GIB)).is_err());
 }
 

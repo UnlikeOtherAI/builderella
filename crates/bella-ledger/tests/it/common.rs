@@ -217,6 +217,7 @@ pub fn heartbeat(machine: &MachineId, boot_id: &BootId, connection: u64, seq: u6
         telemetry: Telemetry::default(),
         local_control: LocalControl::default(),
         effective_budget: capacity(),
+        allow_idle_entry: false,
         admitting: true,
         flags: Vec::new(),
         attempts: Vec::new(),

@@ -965,6 +965,7 @@ impl FakeWorker {
             },
             local_control: LocalControl::default(),
             effective_budget: self.budget.clone(),
+            allow_idle_entry: false,
             admitting: true,
             flags: Vec::new(),
             attempts: Vec::new(),

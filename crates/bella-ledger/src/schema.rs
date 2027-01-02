@@ -34,6 +34,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0018_observation_policy.sql"),
     include_str!("../migrations/0019_threads_unread_index.sql"),
     include_str!("../migrations/0020_maintenance_and_thread_indexes.sql"),
+    include_str!("../migrations/0021_idle_entry_budget.sql"),
 ];
 
 /// Bring `component` up to `migrations.len()`. Must run inside a
@@ -162,7 +163,7 @@ pub(crate) fn begin_epoch(conn: &Connection, now: UnixMillis) -> Result<(u64, Fl
     )?;
     exec(
         conn,
-        "UPDATE machine_runtime SET admitting = 0
+        "UPDATE machine_runtime SET admitting = 0, allow_idle_entry = 0
          WHERE machine_id IN (SELECT id FROM machines WHERE connected = 1)",
         params![],
     )?;

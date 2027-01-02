@@ -441,3 +441,126 @@ fn a25_unverifiable_cleanup_is_quarantined_and_retried_never_released() {
     });
     h.assert_no_workspaces();
 }
+
+/// Budget coherence on the wire:
+/// 1. Idle host with 10 GiB available RAM advertises honest 7.5 GiB headroom
+///    plus `allow_idle_entry = true` (not the 57.6 GiB static ceiling).
+/// 2. Accepting a 12 GiB idle-entry offer flushes a post-accept `Heartbeat`
+///    (`allow_idle_entry = false`, `admitting = false`) strictly BEFORE
+///    `OfferReply::Accepted`.
+/// 3. Rejecting a concurrent offer flushes a fresh `Heartbeat` strictly BEFORE
+///    `OfferReply::Rejected`.
+/// 4. Releasing the completed attempt resamples telemetry and flushes a fresh
+///    post-release `Heartbeat` strictly BEFORE `AttemptEvent::Released`.
+#[test]
+fn offer_reply_and_release_follow_fresh_heartbeat_on_wire() {
+    let mut h = Harness::with(Options::default());
+    // DedicatedBuilder defaults: floor = 1 GiB, guard = 0.5 GiB -> 9 GiB avail
+    // yields 7.5 GiB real headroom (above 4 GiB idle_entry_bytes).
+    h.telemetry.lock().unwrap().memory_available_bytes = 9 * GIB;
+    h.start_connected();
+
+    let expected_headroom = 7 * GIB + GIB / 2;
+    let idle_beat = h
+        .ctl
+        .wait_heartbeat("idle honest headroom", |beat| beat.allow_idle_entry);
+    assert_eq!(idle_beat.effective_budget.memory_bytes, expected_headroom);
+    assert!(idle_beat.admitting);
+
+    // 1. Accept one 12 GiB idle-entry offer.
+    let mut big_spec = spec(vec![helper("work", "lines|1|0")]);
+    big_spec.envelope =
+        bella_core::resources::ResourceEnvelope::fixed(ResourceVector::new(2000, 12 * GIB, 0));
+    let first = h.offer(big_spec);
+    let first_id = first.attempt.attempt_id.clone();
+    assert_eq!(h.ctl.offer(&first), OfferDecision::Accepted);
+
+    let accept_pos = h
+        .ctl
+        .wire
+        .iter()
+        .position(|ev| matches!(ev, WireEvent::OfferReply(id, OfferDecision::Accepted) if *id == first_id))
+        .expect("OfferReply::Accepted recorded");
+    let before_accept = h.ctl.wire[..accept_pos]
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            WireEvent::Heartbeat(idx) => Some(&h.ctl.heartbeats[*idx]),
+            _ => None,
+        })
+        .expect("a heartbeat arrived before OfferReply::Accepted");
+    assert!(
+        !before_accept.allow_idle_entry,
+        "post-accept heartbeat must clear allow_idle_entry before OfferReply::Accepted"
+    );
+    assert!(
+        !before_accept.admitting,
+        "12 GiB held on 7.5 GiB headroom must stop admission immediately"
+    );
+
+    // 2. Offer a second job while the first is still held: must reject, with a
+    //    heartbeat flushed ahead of the rejection.
+    let wire_before_second = h.ctl.wire.len();
+    let second = h.offer(spec(vec![helper("second", "lines|1|0")]));
+    let second_id = second.attempt.attempt_id.clone();
+    assert!(matches!(
+        h.ctl.offer(&second),
+        OfferDecision::Rejected { .. }
+    ));
+    let reject_pos = h.ctl.wire[wire_before_second..]
+        .iter()
+        .position(
+            |ev| matches!(ev, WireEvent::OfferReply(id, OfferDecision::Rejected { .. }) if *id == second_id),
+        )
+        .expect("OfferReply::Rejected recorded")
+        + wire_before_second;
+    assert!(
+        h.ctl.wire[wire_before_second..reject_pos]
+            .iter()
+            .any(|ev| matches!(ev, WireEvent::Heartbeat(_))),
+        "a fresh heartbeat must precede OfferReply::Rejected on the wire"
+    );
+
+    // 3. Start the first attempt and wait for it to finish and release.
+    let authority = ExecutionAuthority {
+        valid_until: h.now().plus_secs(300),
+        hard_deadline: h.now().plus_secs(3600),
+        disconnected_continuation_secs: 0,
+    };
+    assert_eq!(
+        h.ctl.start(&first.attempt, authority),
+        CommandResult::Applied
+    );
+    h.ctl.wait_released(&first_id);
+
+    let release_pos = h
+        .ctl
+        .wire
+        .iter()
+        .position(|ev| matches!(ev, WireEvent::Released(id) if *id == first_id))
+        .expect("AttemptEvent::Released recorded");
+    let before_release = h.ctl.wire[..release_pos]
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            WireEvent::Heartbeat(idx) => Some(&h.ctl.heartbeats[*idx]),
+            _ => None,
+        })
+        .expect("a heartbeat arrived before AttemptEvent::Released");
+    assert!(
+        before_release.allow_idle_entry,
+        "post-release heartbeat before Released must restore idle-entry"
+    );
+    assert_eq!(
+        before_release.effective_budget.memory_bytes, expected_headroom,
+        "post-release heartbeat must report honest post-release headroom before Released"
+    );
+    assert!(
+        !before_release
+            .attempts
+            .iter()
+            .any(|report| report.attempt.attempt_id == first_id
+                && report.state != LocalAttemptState::Released),
+        "post-release heartbeat must no longer show the released attempt as holding resources"
+    );
+}

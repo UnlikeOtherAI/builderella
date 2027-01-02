@@ -34,6 +34,10 @@ pub struct MachineState {
     /// [`effective_capacity`](crate::effective_capacity)). `None` until the
     /// worker has reported one; such a machine gets no offers.
     pub effective_budget: Option<ResourceVector>,
+    /// True when the idle worker advertised single-job idle-entry memory
+    /// admission beyond `effective_budget.memory_bytes`, up to its capped
+    /// static memory ceiling. Only applies when `held_attempts == 0`.
+    pub allow_idle_entry: bool,
     /// Sum of every reservation held on this machine, including offered,
     /// uncertain and quarantined ones.
     pub reserved: ResourceVector,

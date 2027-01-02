@@ -240,3 +240,60 @@ fn atomic_offer_respects_external_reservations_and_physical_host() {
         .unwrap_err();
     assert!(matches!(err, LedgerError::PolicyDenied(_)), "{err:?}");
 }
+
+#[test]
+fn allow_idle_entry_persists_in_machine_status_and_enforces_single_attempt() {
+    let f = fixture();
+    let host = f.machine("server1"); // 16 CPUs, 64 GiB -> dedicated ceiling 57.6 GiB
+    let mut hb = heartbeat(&host, &boot(1), 1, 1);
+    hb.effective_budget = ResourceVector::new(14_400, 6 * GIB, 200 * GIB);
+    hb.allow_idle_entry = true;
+    f.ledger.record_heartbeat(&hb).unwrap();
+
+    let status = f.ledger.machine_status(&host).unwrap();
+    assert!(status.allow_idle_entry);
+    assert_eq!(
+        status
+            .view
+            .effective_budget
+            .as_ref()
+            .map(|v| v.memory_bytes),
+        Some(6 * GIB)
+    );
+
+    // While idle, `create_offer` permits one large job above live 6 GiB headroom
+    // up to the static ceiling.
+    let first = f.submit("app");
+    let second = f.submit("app");
+    let idle_cap = ResourceVector::new(14_400, 12 * GIB, 200 * GIB);
+    f.ledger
+        .create_offer(
+            &first,
+            &host,
+            &vector(2000, 12),
+            &idle_cap,
+            None,
+            f.expiry(),
+        )
+        .unwrap();
+
+    // A second concurrent offer must be rejected atomically even if the caller
+    // passes a generous `capacity`: the host is no longer idle (`n == 1`), so
+    // `check_physical_budget` falls back to live `effective_budget` (6 GiB).
+    let err = f
+        .ledger
+        .create_offer(
+            &second,
+            &host,
+            &vector(2000, 2),
+            &idle_cap,
+            None,
+            f.expiry(),
+        )
+        .unwrap_err();
+    assert!(matches!(err, LedgerError::Capacity { .. }), "{err:?}");
+
+    // Disconnecting clears `allow_idle_entry`.
+    assert!(f.ledger.machine_disconnected(&host, 1).unwrap());
+    assert!(!f.ledger.machine_status(&host).unwrap().allow_idle_entry);
+}

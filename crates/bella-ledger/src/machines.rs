@@ -51,6 +51,7 @@ pub(crate) struct MachineRow {
     pub telemetry: Option<Telemetry>,
     pub effective_budget: Option<ResourceVector>,
     pub admitting: bool,
+    pub allow_idle_entry: bool,
     pub worker_flags: Vec<AvailabilityFlag>,
     pub controller_flags: Vec<AvailabilityFlag>,
     pub local_control: LocalControl,
@@ -58,11 +59,13 @@ pub(crate) struct MachineRow {
 
 const MACHINE_COLUMNS: &str = "m.id, m.name, m.lifecycle, m.inventory, m.policy, m.boot_id, m.connected, \
      m.connection_generation, m.reconciled_epoch, r.last_seen_at, r.telemetry, \
-     r.effective_budget, r.admitting, r.worker_flags, m.controller_flags, r.local_control";
+     r.effective_budget, r.admitting, r.worker_flags, m.controller_flags, r.local_control, \
+     r.allow_idle_entry";
 
 const MACHINE_SLIM_COLUMNS: &str = "m.id, m.name, m.lifecycle, m.inventory_digest, m.policy_revision, \
      m.boot_id, m.connected, m.connection_generation, m.reconciled_epoch, r.last_seen_at, r.telemetry, \
-     r.effective_budget, r.admitting, r.worker_flags, m.controller_flags, r.local_control";
+     r.effective_budget, r.admitting, r.worker_flags, m.controller_flags, r.local_control, \
+     r.allow_idle_entry";
 
 const MACHINE_FROM: &str = "FROM machines m JOIN machine_runtime r ON r.machine_id = m.id";
 
@@ -82,6 +85,7 @@ struct SlimMachineRow {
     telemetry: Option<Telemetry>,
     effective_budget: Option<ResourceVector>,
     admitting: bool,
+    allow_idle_entry: bool,
     worker_flags: Vec<AvailabilityFlag>,
     controller_flags: Vec<AvailabilityFlag>,
     local_control: LocalControl,
@@ -105,6 +109,7 @@ fn slim_machine_from(row: &Row<'_>) -> Result<SlimMachineRow> {
         worker_flags: json(row, 13)?,
         controller_flags: json(row, 14)?,
         local_control: json(row, 15)?,
+        allow_idle_entry: flag(row, 16)?,
     })
 }
 
@@ -164,6 +169,7 @@ fn hydrate_slim(c: &Ctx<'_>, slim: SlimMachineRow, cache: &StaticCache) -> Resul
         telemetry: slim.telemetry,
         effective_budget: slim.effective_budget,
         admitting: slim.admitting,
+        allow_idle_entry: slim.allow_idle_entry,
         worker_flags: slim.worker_flags,
         controller_flags: slim.controller_flags,
         local_control: slim.local_control,
@@ -188,6 +194,7 @@ fn machine_from(row: &Row<'_>) -> Result<MachineRow> {
         worker_flags: json(row, 13)?,
         controller_flags: json(row, 14)?,
         local_control: json(row, 15)?,
+        allow_idle_entry: flag(row, 16)?,
     })
 }
 
@@ -284,6 +291,7 @@ fn assemble_status(
     MachineStatus {
         view,
         admitting: row.admitting,
+        allow_idle_entry: row.allow_idle_entry,
         reconciled: row.reconciled_epoch == Some(c.epoch),
         boot_id: row.boot_id,
         connection_generation: row.connection_generation,
@@ -583,7 +591,7 @@ fn end_lifecycle(
     )?;
     exec(
         c.conn,
-        "UPDATE machine_runtime SET admitting = 0 WHERE machine_id = ?1",
+        "UPDATE machine_runtime SET admitting = 0, allow_idle_entry = 0 WHERE machine_id = ?1",
         params![machine.as_str()],
     )?;
     emit(
@@ -990,7 +998,7 @@ impl Ledger {
             )?;
             exec(
                 c.conn,
-                "UPDATE machine_runtime SET admitting = 0 WHERE machine_id = ?1",
+                "UPDATE machine_runtime SET admitting = 0, allow_idle_entry = 0 WHERE machine_id = ?1",
                 params![machine.as_str()],
             )?;
             emit(
@@ -1076,14 +1084,15 @@ impl Ledger {
                 c.conn,
                 "UPDATE machine_runtime SET heartbeat_seq = ?1,
                         last_seen_at = ?2, telemetry = ?3, effective_budget = ?4, admitting = ?5,
-                        worker_flags = ?6, local_control = ?7
-                 WHERE machine_id = ?8",
+                        allow_idle_entry = ?6, worker_flags = ?7, local_control = ?8
+                 WHERE machine_id = ?9",
                 params![
                     int(heartbeat.seq)?,
                     ms(c.now),
                     to_json(&heartbeat.telemetry)?,
                     to_json(&heartbeat.effective_budget)?,
                     heartbeat.admitting,
+                    heartbeat.allow_idle_entry,
                     to_json(&flags)?,
                     to_json(&heartbeat.local_control)?,
                     machine.as_str()

@@ -116,19 +116,29 @@ fn explicit_cap_limits_memory_and_disk_too() {
 #[test]
 fn memory_ceiling_is_what_is_charged_plus_what_is_safe_to_grant() {
     let mut host = Host::shared_workstation();
-    // 10 − 2 floor − 0.5 guard = 7.5 GiB, enough for the idle entry charge:
-    // a machine holding nothing offers its whole ceiling for one job.
+    // 10 − 2 floor − 0.5 guard = 7.5 GiB live concurrent headroom. Because
+    // the machine is idle at normal pressure with ≥4 GiB headroom, it signals
+    // `allow_idle_entry` for a single larger job while still reporting honest
+    // concurrent headroom in `ceiling.memory_bytes`.
     host.set_available(10 * GIB);
     let empty = host.budget();
-    let ceiling = host.policy.managed_ceiling(&host.hardware).memory_bytes;
-    assert_eq!(empty.ceiling.memory_bytes, ceiling);
-    assert_eq!(empty.free.memory_bytes, ceiling);
+    assert_eq!(empty.ceiling.memory_bytes, 7 * GIB + GIB / 2);
+    assert_eq!(empty.free.memory_bytes, 7 * GIB + GIB / 2);
+    assert!(empty.allow_idle_entry);
+
+    // Below the 4 GiB idle-entry threshold, idle entry is not advertised.
+    host.set_available(5 * GIB);
+    let tight = host.budget();
+    assert_eq!(tight.ceiling.memory_bytes, 2 * GIB + GIB / 2);
+    assert!(!tight.allow_idle_entry);
+    host.set_available(10 * GIB);
 
     // A started grant using 3 of its 4 GiB still has 1 GiB promised.
     host.grants.push(running(1, 1000, 4 * GIB, 3 * GIB));
     let one = host.budget();
     assert_eq!(one.free.memory_bytes, 6 * GIB + GIB / 2);
     assert_eq!(one.ceiling.memory_bytes, 10 * GIB + GIB / 2);
+    assert!(!one.allow_idle_entry);
 
     // An offered grant promises all of its 2 GiB.
     host.grants.push(offered(2, 1000, 2 * GIB));
@@ -136,6 +146,7 @@ fn memory_ceiling_is_what_is_charged_plus_what_is_safe_to_grant() {
     assert_eq!(two.free.memory_bytes, 4 * GIB + GIB / 2);
     assert_eq!(two.ceiling.memory_bytes, 10 * GIB + GIB / 2);
     assert_eq!(two.free.cpu_milli, 6000);
+    assert!(!two.allow_idle_entry);
 }
 
 #[test]

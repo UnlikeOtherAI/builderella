@@ -127,6 +127,9 @@ pub(crate) fn total_cpu_milli(machine: &MachineState) -> u64 {
 pub(crate) struct MachineLoad {
     pub physical: Option<PhysicalLoad>,
     pub capacity: ResourceVector,
+    /// Capped static memory ceiling available for one single job when
+    /// `held_attempts == 0` and the worker advertised `allow_idle_entry`.
+    pub idle_entry_memory_ceiling: Option<u64>,
     pub reserved: ResourceVector,
     pub held_attempts: u32,
     pub live_cpu_used_milli: u64,
@@ -161,6 +164,8 @@ pub(crate) struct PhysicalLoad {
     pub all_memory_staying: u64,
     /// Static physical host memory ceiling (hardware minus host foreground and external reserve).
     pub host_memory_ceiling: u64,
+    /// True when the physical host advertised single-job idle-entry memory admission.
+    pub host_allow_idle_entry: bool,
     /// External reservations held on the physical host.
     pub external_reserved: ResourceVector,
 }
@@ -182,6 +187,51 @@ fn ratio_bps(used: u64, cap: u64) -> u64 {
     }
 }
 
+/// Zero-allocation check matching `reserved.sum_fits_within_shared(peak, capacity, include_mem_disk)`
+/// with an explicit memory ceiling (used to permit single-job idle-entry on the fast path).
+#[inline]
+fn sum_fits_with_memory_ceiling(
+    reserved: &ResourceVector,
+    peak: &ResourceVector,
+    capacity: &ResourceVector,
+    memory_ceiling: u64,
+    include_mem_disk: bool,
+) -> bool {
+    let add_mem = if include_mem_disk {
+        peak.memory_bytes
+    } else {
+        0
+    };
+    let add_disk = if include_mem_disk { peak.disk_bytes } else { 0 };
+    if reserved.cpu_milli.saturating_add(peak.cpu_milli) > capacity.cpu_milli
+        || reserved.memory_bytes.saturating_add(add_mem) > memory_ceiling
+        || reserved.disk_bytes.saturating_add(add_disk) > capacity.disk_bytes
+    {
+        return false;
+    }
+    if reserved.tokens.is_empty() && peak.tokens.is_empty() {
+        return true;
+    }
+    for (name, &a) in &reserved.tokens {
+        let total = if peak.tokens.is_empty() {
+            a
+        } else {
+            a.saturating_add(peak.token(name))
+        };
+        if total > capacity.token(name) {
+            return false;
+        }
+    }
+    if !peak.tokens.is_empty() {
+        for (name, &b) in &peak.tokens {
+            if !reserved.tokens.contains_key(name) && b > capacity.token(name) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl MachineLoad {
     pub(crate) fn of(machine: &MachineState) -> Self {
         let capacity = if machine.external_exclusive {
@@ -193,9 +243,20 @@ impl MachineLoad {
                 &machine.external_reserved,
             )
         };
+        let idle_entry_memory_ceiling = if !machine.external_exclusive && machine.allow_idle_entry {
+            Some(
+                machine
+                    .managed_ceiling
+                    .memory_bytes
+                    .saturating_sub(machine.external_reserved.memory_bytes),
+            )
+        } else {
+            None
+        };
         let mut load = Self {
             physical: None,
             capacity,
+            idle_entry_memory_ceiling,
             reserved: machine.reserved.clone(),
             held_attempts: machine.held_attempts,
             live_cpu_used_milli: machine.live_cpu_used_milli,
@@ -828,6 +889,7 @@ impl<'a> Fleet<'a> {
                 .managed_ceiling
                 .memory_bytes
                 .saturating_sub(host.external_reserved.memory_bytes),
+            host_allow_idle_entry: !host.external_exclusive && host.allow_idle_entry,
             external_reserved: host.external_reserved.clone(),
         };
         let mut guest_live_cpu = 0u64;
@@ -1126,10 +1188,18 @@ impl<'a> Fleet<'a> {
             if p.limit.is_some_and(|limit| p.attempts >= limit) {
                 return false;
             }
-            if !p
-                .reserved
-                .sum_fits_within_shared(peak, &p.capacity, !p.cross_os_guest)
-            {
+            let p_mem_cap = if p.attempts == 0 && !p.cross_os_guest && p.host_allow_idle_entry {
+                p.capacity.memory_bytes.max(p.host_memory_ceiling)
+            } else {
+                p.capacity.memory_bytes
+            };
+            if !sum_fits_with_memory_ceiling(
+                &p.reserved,
+                peak,
+                &p.capacity,
+                p_mem_cap,
+                !p.cross_os_guest,
+            ) {
                 return false;
             }
             if p.all_memory_reserved.saturating_add(peak.memory_bytes) > p.host_memory_ceiling {
@@ -1142,7 +1212,14 @@ impl<'a> Fleet<'a> {
                 }
             }
         }
-        if !load.reserved.sum_fits_within(peak, &load.capacity) {
+        let mem_cap = if load.held_attempts == 0
+            && let Some(idle_mem) = load.idle_entry_memory_ceiling
+        {
+            load.capacity.memory_bytes.max(idle_mem)
+        } else {
+            load.capacity.memory_bytes
+        };
+        if !sum_fits_with_memory_ceiling(&load.reserved, peak, &load.capacity, mem_cap, true) {
             return false;
         }
         if load.held_attempts > 0 && load.adaptive_cpu_scale_bps < 10_000 {
@@ -1754,9 +1831,22 @@ pub(crate) fn load_blocker_labeled(
                 "physical host concurrency limit reached",
             ));
         }
+        let physical_cap_storage;
+        let physical_cap = if p.attempts == 0
+            && !p.cross_os_guest
+            && p.host_allow_idle_entry
+            && p.host_memory_ceiling > p.capacity.memory_bytes
+        {
+            let mut c = p.capacity.clone();
+            c.memory_bytes = p.host_memory_ceiling;
+            physical_cap_storage = c;
+            &physical_cap_storage
+        } else {
+            &p.capacity
+        };
         if let Some(short) =
             p.reserved
-                .sum_first_shortfall_shared(peak, &p.capacity, !p.cross_os_guest)
+                .sum_first_shortfall_shared(peak, physical_cap, !p.cross_os_guest)
         {
             let dim = short.dimension.as_str();
             let wanted = if p.cross_os_guest && matches!(dim, "memory" | "disk") {
@@ -1828,7 +1918,19 @@ pub(crate) fn load_blocker_labeled(
             }
         }
     }
-    if let Some(short) = load.reserved.sum_first_shortfall(peak, &load.capacity) {
+    let idle_cap_storage;
+    let check_cap = if load.held_attempts == 0
+        && let Some(idle_mem) = load.idle_entry_memory_ceiling
+        && idle_mem > load.capacity.memory_bytes
+    {
+        let mut c = load.capacity.clone();
+        c.memory_bytes = idle_mem;
+        idle_cap_storage = c;
+        &idle_cap_storage
+    } else {
+        &load.capacity
+    };
+    if let Some(short) = load.reserved.sum_first_shortfall(peak, check_cap) {
         let dim = short.dimension.as_str();
         let capacity = short.available;
         let reserved = units::dimension_of(&load.reserved, dim);
@@ -1857,10 +1959,13 @@ pub(crate) fn load_blocker_labeled(
         let ext_reserved = units::dimension_of(&machine.external_reserved, dim);
         let mut code = Code::WaitingForCapacity;
         if ext_reserved > 0 {
-            let without_external = units::dimension_of(
+            let mut without_external = units::dimension_of(
                 &effective_capacity(&machine.managed_ceiling, machine.effective_budget.as_ref()),
                 dim,
             );
+            if dim == "memory" && load.held_attempts == 0 && machine.allow_idle_entry {
+                without_external = without_external.max(machine.managed_ceiling.memory_bytes);
+            }
             if reserved.saturating_add(wanted) <= without_external {
                 code = Code::ExternalReservation;
             }

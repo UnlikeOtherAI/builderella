@@ -348,6 +348,7 @@ pub fn budget(input: &Input) -> Budget {
         return Budget {
             ceiling: static_ceiling,
             free: ResourceVector::ZERO,
+            allow_idle_entry: false,
             admitting,
             flags,
             reasons,
@@ -396,18 +397,13 @@ pub fn budget(input: &Input) -> Budget {
         }
     }
 
+    let headroom = memory_headroom(input, sample, &sums).unwrap_or(0);
+    let allow_idle_entry = idle_entry(input, sample) && headroom >= input.config.idle_entry_bytes;
     let ceiling = ResourceVector {
         cpu_milli: cpu.ceiling,
-        memory_bytes: {
-            let headroom = memory_headroom(input, sample, &sums).unwrap_or(0);
-            if idle_entry(input, sample) && headroom >= input.config.idle_entry_bytes {
-                static_ceiling.memory_bytes
-            } else {
-                static_ceiling
-                    .memory_bytes
-                    .min(sums.memory_charged.saturating_add(headroom))
-            }
-        },
+        memory_bytes: static_ceiling
+            .memory_bytes
+            .min(sums.memory_charged.saturating_add(headroom)),
         disk_bytes: static_ceiling.disk_bytes.min(
             sums.reserved
                 .disk_bytes
@@ -434,6 +430,7 @@ pub fn budget(input: &Input) -> Budget {
     Budget {
         ceiling,
         free,
+        allow_idle_entry,
         admitting,
         flags,
         reasons,

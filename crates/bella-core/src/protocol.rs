@@ -360,6 +360,11 @@ pub struct Heartbeat {
     /// What the local protection loop would currently grant to managed work
     /// in total, including what is already granted.
     pub effective_budget: ResourceVector,
+    /// Whether this idle machine may accept one single job whose memory request
+    /// exceeds `effective_budget.memory_bytes` up to its managed ceiling
+    /// (normal pressure with at least the idle-entry headroom available).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_idle_entry: bool,
     /// Would the worker accept any new offer right now?
     pub admitting: bool,
     #[serde(default)]

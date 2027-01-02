@@ -48,6 +48,7 @@ pub fn machine(name: &str, cpus: u64, memory_gib: u64) -> MachineState {
         policy: MachinePolicy::defaults_for(MachineProfile::DedicatedBuilder),
         managed_ceiling: ceiling.clone(),
         effective_budget: Some(ceiling),
+        allow_idle_entry: false,
         reserved: ResourceVector::ZERO,
         held_attempts: 0,
         connected: true,

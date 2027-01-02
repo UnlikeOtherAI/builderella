@@ -560,6 +560,7 @@ enum Ownership {
 #[derive(PartialEq, Eq)]
 struct DispatchState {
     admitting: bool,
+    allow_idle_entry: bool,
     flags: Vec<AvailabilityFlag>,
     local_control: LocalControl,
     effective_budget: ResourceVector,
@@ -701,6 +702,7 @@ impl Session {
         let adaptive_changed = adaptive_update.is_some();
         let dispatch_state = DispatchState {
             admitting: heartbeat.admitting,
+            allow_idle_entry: heartbeat.allow_idle_entry,
             flags: heartbeat.flags.clone(),
             local_control: heartbeat.local_control,
             effective_budget: heartbeat.effective_budget.clone(),

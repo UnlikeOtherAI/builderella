@@ -252,6 +252,11 @@ fn check_physical_budget(
         },
         tokens: reservation.tokens.clone(),
     };
+    if n == 0 && !cross_os_guest && host.allow_idle_entry {
+        effective_ceiling.memory_bytes = effective_ceiling
+            .memory_bytes
+            .max(static_ceiling.memory_bytes);
+    }
     if let Some(shortfall) = shortfall(&shared_cpu_tokens, &req_for_shared, &effective_ceiling) {
         return Err(LedgerError::Capacity { shortfall });
     }

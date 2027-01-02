@@ -872,12 +872,75 @@ impl Core {
         self.state().attempts.insert(handle.id().clone(), handle);
     }
 
+    /// Recompute `state.budget`, `state.admitting`, and `state.flags` from the
+    /// live attempts, telemetry, policy, and controls. Returns whether
+    /// `admitting` or `flags` changed.
+    fn refresh_budget_locked(&self, state: &mut State, now: UnixMillis) -> bool {
+        let grants: Vec<Grant> = state.attempts.values().map(|h| h.grant()).collect();
+        let mut control = state.control;
+        control.draining |= state.controller_drain;
+        let hardware = self.inventory.borrow();
+        let input = Input {
+            policy: &state.policy,
+            hardware: &hardware.hardware,
+            telemetry: state.telemetry.as_ref(),
+            now,
+            grants: &grants,
+            control,
+            config: &self.tuning.protect,
+        };
+        let budget = bella_protect::budget(&input);
+        let stopped = state.history.admission_stopped().is_some();
+        let mut flags = budget.flags.clone();
+        if stopped {
+            flags.push(AvailabilityFlag::PressureLimited);
+        }
+        if state.disk_full {
+            flags.push(AvailabilityFlag::DiskLow);
+        }
+        if state
+            .attempts
+            .values()
+            .any(|h| h.state() == LocalAttemptState::Quarantined)
+        {
+            flags.push(AvailabilityFlag::Quarantined);
+        }
+        flags.sort();
+        flags.dedup();
+        let admitting = budget.admitting && !stopped && !state.disk_full;
+        let changed = admitting != state.admitting || flags != state.flags;
+        state.admitting = admitting;
+        state.flags = flags;
+        state.budget = Some(budget);
+        changed
+    }
+
     /// The attempt was released: forget its handle and what it pinned.
     pub(crate) fn released(&self, handle: &AttemptHandle) {
         let usage = handle.usage();
         self.finished_cpu_ms
             .fetch_add(usage.cpu_time_ms, Ordering::SeqCst);
-        self.state().attempts.remove(handle.id());
+        let remaining: Vec<Arc<AttemptHandle>> = {
+            let mut state = self.state();
+            state.attempts.remove(handle.id());
+            state.attempts.values().cloned().collect()
+        };
+        let mut managed = ManagedUsage {
+            cpu_time_ms_total: self.finished_cpu_ms.load(Ordering::SeqCst),
+            memory_bytes: 0,
+        };
+        for other in &remaining {
+            managed.memory_bytes = managed
+                .memory_bytes
+                .saturating_add(other.usage().memory_current_bytes);
+        }
+        let sample = self.sample(managed);
+        {
+            let mut state = self.state();
+            state.telemetry = Some(sample);
+            state.managed = managed;
+            self.refresh_budget_locked(&mut state, self.clock.now());
+        }
         self.cache.unpin(handle.id());
         if let Some(logs) = self.logs.get(handle.id()) {
             logs.close();
@@ -890,7 +953,13 @@ impl Core {
 
     /// Drop an offer that never started: it holds nothing any more.
     fn drop_offer(&self, attempt: &AttemptId) {
-        if let Some(handle) = self.state().attempts.remove(attempt) {
+        let removed = {
+            let mut state = self.state();
+            let removed = state.attempts.remove(attempt);
+            self.refresh_budget_locked(&mut state, self.clock.now());
+            removed
+        };
+        if let Some(handle) = removed {
             handle.mark_done();
         }
         self.cache.unpin(attempt);
@@ -1080,30 +1149,7 @@ impl Core {
                 }
             }
             state.history.record(&applied, now);
-            let budget = bella_protect::budget(&input);
-            let stopped = state.history.admission_stopped().is_some();
-            let mut flags = budget.flags.clone();
-            if stopped {
-                flags.push(AvailabilityFlag::PressureLimited);
-            }
-            if state.disk_full {
-                flags.push(AvailabilityFlag::DiskLow);
-            }
-            if state
-                .attempts
-                .values()
-                .any(|h| h.state() == LocalAttemptState::Quarantined)
-            {
-                flags.push(AvailabilityFlag::Quarantined);
-            }
-            flags.sort();
-            flags.dedup();
-            let admitting = budget.admitting && !stopped && !state.disk_full;
-            let changed = admitting != state.admitting || flags != state.flags;
-            state.admitting = admitting;
-            state.flags = flags;
-            state.budget = Some(budget);
-            changed
+            self.refresh_budget_locked(state, now)
         };
         let changed = changed || !told.is_empty() || boost_cleared;
         for (handle, text) in told {
@@ -1618,7 +1664,11 @@ impl Core {
         }
         match self.journal.set_policy(policy) {
             Ok(_) => {
-                self.state().policy = policy.clone();
+                {
+                    let mut state = self.state();
+                    state.policy = policy.clone();
+                    self.refresh_budget_locked(&mut state, self.clock.now());
+                }
                 self.heartbeat_wake.notify_one();
                 true
             }
@@ -1638,7 +1688,8 @@ impl Core {
             (conn.generation, conn.heartbeat_seq)
         };
         let now = self.clock.now();
-        let state = self.state();
+        let mut state = self.state();
+        self.refresh_budget_locked(&mut state, now);
         for report in &mut attempts {
             if report.usage.is_none()
                 && let Some(handle) = state.attempts.get(&report.attempt.attempt_id)
@@ -1658,11 +1709,14 @@ impl Core {
                 }
             }
         }
-        let effective_budget = match &state.budget {
-            Some(budget) => budget.ceiling.clone(),
-            None => state
-                .policy
-                .managed_ceiling(&self.inventory.borrow().hardware),
+        let (effective_budget, allow_idle_entry) = match &state.budget {
+            Some(budget) => (budget.ceiling.clone(), budget.allow_idle_entry),
+            None => (
+                state
+                    .policy
+                    .managed_ceiling(&self.inventory.borrow().hardware),
+                false,
+            ),
         };
         let mut local_control = state.control;
         local_control.draining |= state.controller_drain;
@@ -1678,6 +1732,7 @@ impl Core {
             telemetry: state.telemetry.clone().unwrap_or_default(),
             local_control,
             effective_budget,
+            allow_idle_entry,
             admitting: state.admitting,
             flags: state.flags.clone(),
             attempts,
@@ -2007,7 +2062,11 @@ impl Core {
             }
             ControllerCommand::UpdatePolicy { policy } => self.on_update_policy(&id, &policy),
             ControllerCommand::SetDrain { draining } => {
-                self.state().controller_drain = draining;
+                {
+                    let mut state = self.state();
+                    state.controller_drain = draining;
+                    self.refresh_budget_locked(&mut state, self.clock.now());
+                }
                 self.heartbeat_wake.notify_one();
                 self.journal
                     .record_command(&id, &CommandResult::Applied)
@@ -2070,10 +2129,14 @@ impl Core {
                 if self.handle(&offer.attempt.attempt_id).is_none() {
                     self.cache
                         .pin(&offer.attempt.attempt_id, [offer.manifest_digest.clone()]);
-                    self.insert_handle(AttemptHandle::new(offer, LocalAttemptState::OfferHeld));
+                    let handle = AttemptHandle::new(offer, LocalAttemptState::OfferHeld);
+                    let mut state = self.state();
+                    state.attempts.insert(handle.id().clone(), handle);
+                    self.refresh_budget_locked(&mut state, self.clock.now());
                 }
                 self.applied(command);
-                self.heartbeat_wake.notify_one();
+                // `conn::read` synchronously flushes a fresh heartbeat before
+                // sending `OfferReply`, so we do not double-trigger here.
                 // Wake the protection loop immediately from any idle stretch
                 // so the newly held attempt is monitored on the 1 s cadence.
                 self.stopping_changed.notify_all();
@@ -2085,10 +2148,6 @@ impl Core {
                     message: serde_json::to_string(&decision).unwrap_or_default(),
                 };
                 let _ = self.journal.record_command(command, &stored);
-                // Push an immediate heartbeat carrying our refreshed budget and
-                // admission flags so the controller updates before offering the
-                // rest of the queue.
-                self.heartbeat_wake.notify_one();
             }
         }
         decision
@@ -2170,27 +2229,7 @@ impl Core {
                 // Refresh our published budget/admitting snapshot immediately
                 // from the fresh telemetry we just sampled so the wake-up
                 // heartbeat reports the tighter capacity to the controller.
-                let budget = bella_protect::budget(&input);
-                let stopped = state.history.admission_stopped().is_some();
-                let mut flags = budget.flags.clone();
-                if stopped {
-                    flags.push(AvailabilityFlag::PressureLimited);
-                }
-                if state.disk_full {
-                    flags.push(AvailabilityFlag::DiskLow);
-                }
-                if state
-                    .attempts
-                    .values()
-                    .any(|h| h.state() == LocalAttemptState::Quarantined)
-                {
-                    flags.push(AvailabilityFlag::Quarantined);
-                }
-                flags.sort();
-                flags.dedup();
-                state.admitting = budget.admitting && !stopped && !state.disk_full;
-                state.flags = flags;
-                state.budget = Some(budget);
+                self.refresh_budget_locked(&mut state, now);
                 return reject(rejection.code, rejection.message);
             }
         }
@@ -2376,7 +2415,11 @@ impl Core {
             tx.record_command(command, &CommandResult::Applied)?;
             Ok(())
         })?;
-        self.state().policy = policy.clone();
+        {
+            let mut state = self.state();
+            state.policy = policy.clone();
+            self.refresh_budget_locked(&mut state, self.clock.now());
+        }
         self.heartbeat_wake.notify_one();
         Ok(CommandResult::Applied)
     }

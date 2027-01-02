@@ -101,6 +101,7 @@ mod tests {
             policy: MachinePolicy::defaults_for(MachineProfile::DedicatedBuilder),
             managed_ceiling: ResourceVector::ZERO,
             effective_budget: None,
+            allow_idle_entry: false,
             reserved: ResourceVector::ZERO,
             staying: ResourceVector::ZERO,
             held_attempts: 0,

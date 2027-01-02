@@ -1087,6 +1087,7 @@ fn upgrade_recovers_coverage_for_deduplicated_specs_without_changing_opt_outs() 
         ALTER TABLE attempts DROP COLUMN logs_pruned;
         ALTER TABLE jobs DROP COLUMN delegates_to_daemon;
         ALTER TABLE jobs DROP COLUMN is_environment;
+        ALTER TABLE machine_runtime DROP COLUMN allow_idle_entry;
         UPDATE jobs SET auto_size=1;
         UPDATE schema_versions SET version=17 WHERE component='ledger';",
     )
